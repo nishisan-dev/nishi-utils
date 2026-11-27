@@ -137,7 +137,8 @@ final class WriterEpochFixtures {
 
     /**
      * {@code V} dado por {@code registered}; vota quem tem teto válido em {@code voters}; "já votou" inclui
-     * {@link FakeVoters#everVoted}; nó sem arquivo é bootstrap pendente; sempre em dia.
+     * {@link FakeVoters#everVoted}; nó sem arquivo é bootstrap pendente; alcançável quem não está em
+     * {@link FakeVoters#down}; sempre em dia.
      */
     static WriterEpochAllocator.Membership membership(Supplier<Set<String>> registered, FakeVoters voters) {
         return new WriterEpochAllocator.Membership() {
@@ -172,6 +173,11 @@ final class WriterEpochFixtures {
             public boolean bootstrapPending(String nodeId) {
                 WriterEpochState state = voters.state(nodeId);
                 return state != null && state.kind() == WriterEpochState.Kind.ABSENT;
+            }
+
+            @Override
+            public boolean reachable(String nodeId) {
+                return !voters.down.contains(nodeId);
             }
         };
     }

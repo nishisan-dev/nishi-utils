@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.node;
 
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.node.WriterEpochFixtures.FakeVoters;
 import dev.nishisan.utils.oss.cluster.node.WriterEpochFixtures.History;
 import org.junit.jupiter.api.AfterEach;
@@ -186,6 +187,31 @@ class WriterEpochAllocatorTest {
                 () -> allocator(voters, Set.of("a", "b", "c")).acquire("p", TIMEOUT));
         assertEquals(ErrorCode.TIMEOUT, pending.code(), pending.getMessage());
 
+        // Um pendente fora do ar não termina o bootstrap (falta par para a visão completa): ausência estável,
+        // nunca um TIMEOUT que se repetiria para sempre.
+        voters.down.add("c");
+        NgrrdClusterException unreachable = assertThrows(NgrrdClusterException.class,
+                () -> allocator(voters, Set.of("a", "b", "c")).acquire("p", TIMEOUT));
+        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, unreachable.code(), unreachable.getMessage());
+        assertTrue(unreachable.getMessage().contains("votante pendente inalcançável: [c]; esqueça o nó ou suba-o"),
+                unreachable.getMessage());
+        voters.down.clear();
+        NgrrdClusterException back = assertThrows(NgrrdClusterException.class,
+                () -> allocator(voters, Set.of("a", "b", "c")).acquire("p", TIMEOUT));
+        assertEquals(ErrorCode.TIMEOUT, back.code(), "de volta à malha, o bootstrap pode terminar: " + back.getMessage());
+
+        // |V| = 2: um votante e o outro nó em bootstrap pelo quórum; fora do ar, a ausência é estável.
+        FakeVoters pair = FakeVoters.ready("a");
+        pair.states.put("b", WriterEpochFixtures.memoryState(WriterEpochState.Kind.CORRUPT, 0));
+        assertEquals(ErrorCode.TIMEOUT, assertThrows(NgrrdClusterException.class,
+                () -> allocator(pair, Set.of("a", "b")).acquire("p", TIMEOUT)).code());
+        pair.down.add("b");
+        NgrrdClusterException pairStuck = assertThrows(NgrrdClusterException.class,
+                () -> allocator(pair, Set.of("a", "b")).acquire("p", TIMEOUT));
+        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, pairStuck.code());
+        assertTrue(pairStuck.getMessage().contains(StorageCapabilities.WRITER_EPOCH_CORRUPT_REASON),
+                pairStuck.getMessage());
+
         // Um nó de versão anterior em V (sem estado aqui: não é pendente) torna a ausência estável.
         FakeVoters upgrade = new FakeVoters();
         upgrade.states.put("a", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
@@ -300,7 +326,8 @@ class WriterEpochAllocatorTest {
     void forgetSemMaioriaNaoTiraONoDoCatalogo() {
         FakeVoters voters = FakeVoters.ready("a", "b", "c", "d");
         WriterEpochAllocator allocator = allocator(voters, Set.of("a", "b", "c", "d"));
-        voters.down.addAll(Set.of("c", "d"));
+        // V' = {a, b, c} exige 2 tetos lidos; só a responde.
+        voters.down.addAll(Set.of("b", "c", "d"));
 
         AtomicBoolean ran = new AtomicBoolean();
         NgrrdClusterException failure = assertThrows(NgrrdClusterException.class,
@@ -347,9 +374,9 @@ class WriterEpochAllocatorTest {
     }
 
     @Test
-    void forgetDeAlvoQueNuncaVotouLeAMaioriaDeVLinha() {
-        // V = {a, b, c, x}: a e b válidos, c corrompido, x novo sem arquivo (nunca votou). Ler a maioria de V
-        // exigiria 3 tetos válidos; como x não guarda intervalo nenhum, basta a maioria de V' = {a, b, c}.
+    void forgetLeAMaioriaDeVLinhaParaQualquerAlvo() {
+        // V = {a, b, c, x}: a e b válidos, c corrompido (já votou), x novo sem arquivo (nunca votou). Os dois
+        // forgets concluem lendo a maioria de V' (2 de 3), sem bifurcação por "já votou".
         FakeVoters voters = FakeVoters.ready("a", "b");
         voters.state("a").sync(900);
         voters.states.put("c", WriterEpochFixtures.memoryState(WriterEpochState.Kind.CORRUPT, 0));
@@ -360,11 +387,50 @@ class WriterEpochAllocatorTest {
 
         assertTrue(allocator.forget("x", () -> registered.remove("x"), TIMEOUT));
         assertEquals(900, voters.state("b").ceiling(), "SYNC do teto à maioria de V'");
+        assertTrue(allocator.forget("c", () -> registered.remove("c"), TIMEOUT));
+        assertEquals(Set.of("a", "b"), Set.copyOf(registered));
+    }
 
-        // Um alvo que já votou exige a maioria de V: com só 2 válidos em V de 4, o forget de c falha.
-        registered.add("x");
-        assertThrows(NgrrdClusterException.class, () -> allocator.forget("c", () -> registered.remove("c"), TIMEOUT));
-        assertTrue(registered.contains("c"));
+    @Test
+    void forgetDeVotanteMortoEmVDeQuatroComDoisValidosConcluiSemRepetirEpoca() {
+        // Todos votam; os intervalos aceitos podem estar numa maioria que inclui t. Depois t morre e c perde o
+        // teto (corrompido): dos 3 restantes, só a e b têm teto válido. maj(V') = 2 basta (prova no Javadoc).
+        FakeVoters voters = FakeVoters.ready("a", "b", "c", "t");
+        Set<String> registered = new CopyOnWriteArraySet<>(List.of("a", "b", "c", "t"));
+        WriterEpochAllocator before = allocator(voters, () -> Set.copyOf(registered));
+        History history = new History();
+        for (int i = 0; i < 20; i++) {
+            history.record(() -> before.acquire("p", TIMEOUT));
+        }
+        voters.down.add("t");
+        voters.states.put("c", WriterEpochFixtures.memoryState(WriterEpochState.Kind.CORRUPT, 0));
+        voters.everVoted.addAll(Set.of("a", "b", "c", "t"));
+
+        WriterEpochAllocator leader = allocator(voters, () -> Set.copyOf(registered));
+        assertTrue(leader.forget("t", () -> registered.remove("t"), TIMEOUT));
+        for (int i = 0; i < 20; i++) {
+            history.record(() -> leader.acquire("p", TIMEOUT));
+        }
+        history.assertLinearizable();
+        assertEquals(40, history.size());
+    }
+
+    @Test
+    void forgetDoUnicoNoMantemOComportamento() {
+        // Único nó, que já votou: V' vazio não tem maioria a ler, o forget falha.
+        FakeVoters voted = FakeVoters.ready("t");
+        voted.down.add("t");
+        AtomicBoolean ran = new AtomicBoolean();
+        assertThrows(NgrrdClusterException.class, () -> allocator(voted, Set.of("t")).forget("t", () -> {
+            ran.set(true);
+            return null;
+        }, TIMEOUT));
+        assertFalse(ran.get());
+
+        // Único nó, que nunca votou: atalho, o registrador nunca foi usado.
+        FakeVoters never = new FakeVoters();
+        never.states.put("t", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        assertEquals("ok", allocator(never, Set.of("t")).forget("t", () -> "ok", TIMEOUT));
     }
 
     @Test

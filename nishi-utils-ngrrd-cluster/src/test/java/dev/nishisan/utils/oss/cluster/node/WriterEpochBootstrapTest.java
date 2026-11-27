@@ -239,6 +239,45 @@ class WriterEpochBootstrapTest {
     }
 
     @Test
+    void quorumDeLeituraComXAlcancavelESemArquivoDependeDoEstadoDeN() {
+        // X entrou e ainda está sem arquivo, alcançável; só A e B têm teto válido.
+        FakeVoters peers = FakeVoters.ready("a", "b");
+        peers.state("a").sync(100);
+        peers.state("b").sync(50);
+        peers.states.put("x", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        Views views = new Views(Set.of("a", "b", "n", "x"));
+
+        // N com o arquivo corrompido: o próprio CORRUPT bloqueia a visão completa, e 2 válidos não fazem quórum.
+        WriterEpochRequestHandler corrupt = handler(NodeId.of("n"),
+                WriterEpochFixtures.memoryState(WriterEpochState.Kind.CORRUPT, 0), peers, views, new LeaderView());
+        assertFalse(corrupt.tryBootstrap());
+        assertEquals(WriterEpochState.Kind.CORRUPT, corrupt.state().kind());
+
+        // N com o arquivo apagado: visão completa sem CORRUPT, entra com o máximo dos válidos.
+        WriterEpochRequestHandler absent = handler(NodeId.of("n"),
+                WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0), peers, views, new LeaderView());
+        assertTrue(absent.tryBootstrap());
+        assertEquals(100, absent.state().ceiling());
+    }
+
+    @Test
+    void parComTetoValidoMasNaoAdmitidoNaoContaParaOQuorum() {
+        // x corrompido (sem visão completa); V = {a, b, c, x} exige 3 pares admitidos com teto válido.
+        FakeVoters peers = FakeVoters.ready("a", "b", "c");
+        peers.state("a").sync(10);
+        peers.state("b").sync(90);
+        peers.state("c").sync(20);
+        Views views = new Views(Set.of("a", "b", "c", "x"));
+        views.admitted = Set.of("a", "c");
+        WriterEpochRequestHandler corrupt = handler(WriterEpochState.Kind.CORRUPT, peers, views);
+
+        assertFalse(corrupt.tryBootstrap(), "b responde, mas não foi admitido pelo líder");
+        views.admitted = Set.of("a", "b", "c");
+        assertTrue(corrupt.tryBootstrap());
+        assertEquals(90, corrupt.state().ceiling());
+    }
+
+    @Test
     void tresNosSemArquivoFazendoBootstrapEmParaleloConvergem() throws Exception {
         FakeVoters cluster = new FakeVoters();
         List<String> ids = List.of("p", "q", "r");
@@ -436,9 +475,17 @@ class WriterEpochBootstrapTest {
         volatile Set<String> active = Set.of();
         volatile boolean caughtUp = true;
         volatile boolean leaderKnown = true;
+        /** Admitidos pelo líder; {@code null} = todos. */
+        volatile Set<String> admitted;
 
         Views(Set<String> registered) {
             this.registered = registered;
+        }
+
+        @Override
+        public boolean admitted(String nodeId) {
+            Set<String> current = admitted;
+            return current == null || current.contains(nodeId);
         }
 
         @Override

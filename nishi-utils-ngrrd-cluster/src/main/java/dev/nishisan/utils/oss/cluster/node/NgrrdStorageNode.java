@@ -442,6 +442,7 @@ public final class NgrrdStorageNode implements Closeable {
                 statusReporter.leaderReporting(rpc);
                 statusReporter.dynamicCapabilities(writerEpochHandler::capabilities);
                 statusReporter.writerEpochMetrics(writerEpochHandler::metrics);
+                statusReporter.writerEpochCeiling(writerEpochHandler::reportedCeiling);
                 statusReporter.distribution(cfg.distributionMode(), cfg.weight());
                 statusReporter.volumeMetrics(blobMetrics);
                 // Issue #167 (item 3): cota dura e fingerprint das regras de placement em todo status.

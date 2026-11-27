@@ -68,8 +68,8 @@ import java.util.stream.Collectors;
  * <p><b>Bootstrap.</b> Um nó sem teto válido (arquivo ausente ou ilegível) não vota nem anuncia
  * {@code writer.epoch.provider}. Uma tarefa periódica lê o teto dos pares e grava o máximo com fsync quando:</p>
  * <ol>
- *   <li><b>maioria durável:</b> pares com teto válido em número de pelo menos {@code min(⌊|V|/2⌋+1, |V|-1)}
- *       responderam. Qualquer maioria que aceitou um intervalo intersecta esse conjunto num nó que ainda o
+ *   <li><b>maioria durável:</b> pares <b>admitidos</b> pelo líder com teto válido em número de pelo menos
+ *       {@code min(⌊|V|/2⌋+1, |V|-1)} responderam. Qualquer maioria que aceitou um intervalo intersecta esse conjunto num nó que ainda o
  *       guarda; ou</li>
  *   <li><b>visão completa ({@code mode=fresh}):</b> todos os pares de {@code V} responderam e nenhum nó de
  *       {@code V}, o próprio incluído, tem teto ilegível ({@code CORRUPT}). Pares sem arquivo e pares com teto
@@ -103,6 +103,14 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
 
         /** Se há um líder eleito conhecido. */
         boolean leaderKnown();
+
+        /**
+         * Se {@code nodeId} foi admitido como votante pelo líder ({@code writerEpochVoterSince} em
+         * {@code ngrrd.nodes}): só tetos de admitidos contam para o quórum de leitura do bootstrap.
+         */
+        default boolean admitted(String nodeId) {
+            return true;
+        }
     }
 
     private final NodeId self;
@@ -150,7 +158,8 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             ClusterRpc rpc, PlacementRequestHandler.LeaderView leaderView, BooleanSupplier nodesCaughtUp,
             Duration requestTimeout, String storageRole) {
         NodeId self = node.transport().local().nodeId();
-        WriterEpochAllocator.Membership membership = membership(catalog, self, state, nodesCaughtUp);
+        WriterEpochAllocator.Membership membership = membership(catalog, self, state, nodesCaughtUp,
+                leaderView::reachableNodeIds);
         BootstrapView bootstrapView = new BootstrapView() {
             @Override
             public Set<String> registered() {
@@ -174,19 +183,41 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             public boolean leaderKnown() {
                 return rpc.leaderId().isPresent();
             }
+
+            @Override
+            public boolean admitted(String nodeId) {
+                return membership.everVoted(nodeId);
+            }
         };
         return new WriterEpochRequestHandler(node.transport(), self, state, rpc, leaderView, membership,
                 bootstrapView, requestTimeout);
     }
 
     /**
-     * {@code V} e votantes lidos da réplica local de {@code ngrrd.nodes}: votam os que anunciam
-     * {@code writer.epoch.provider} (o próprio nó, só com o teto local também pronto); "já votou" vem do campo
-     * pegajoso {@code writerEpochVoterSince} de cada status, o do líder incluído.
+     * {@code V} e votantes lidos da réplica local de {@code ngrrd.nodes}. Vota o nó <b>admitido</b> pelo líder
+     * ({@code writerEpochVoterSince}) que anuncia {@code writer.epoch.provider} (o próprio nó, com o teto local
+     * pronto); anunciar a capacidade sozinho não basta. "Admitido" vale para todos os nós, o líder incluído. É
+     * candidato à admissão o nó que anuncia a capacidade e ainda não foi admitido; é pendente o nó desta versão
+     * registrado e não admitido, sem teto corrompido.
      */
     static WriterEpochAllocator.Membership membership(CatalogService catalog, NodeId self, WriterEpochState state,
             BooleanSupplier nodesCaughtUp) {
+        return membership(catalog, self, state, nodesCaughtUp, null);
+    }
+
+    /**
+     * Como {@link #membership(CatalogService, NodeId, WriterEpochState, BooleanSupplier)}, com a malha alcançável
+     * vista pelo líder ({@code null} = todos alcançáveis); o próprio nó é sempre alcançável.
+     */
+    static WriterEpochAllocator.Membership membership(CatalogService catalog, NodeId self, WriterEpochState state,
+            BooleanSupplier nodesCaughtUp, Supplier<Set<String>> reachableNodes) {
         return new WriterEpochAllocator.Membership() {
+            @Override
+            public boolean reachable(String nodeId) {
+                return reachableNodes == null || nodeId.equals(self.value())
+                        || reachableNodes.get().contains(nodeId);
+            }
+
             @Override
             public Set<String> registered() {
                 return catalog.nodesLocal().stream()
@@ -194,14 +225,17 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                         .collect(Collectors.toUnmodifiableSet());
             }
 
-            @Override
-            public boolean votes(String nodeId) {
+            /** Anuncia o provider no catálogo; o próprio nó, também com o teto local pronto. */
+            private boolean provider(String nodeId) {
                 boolean advertised = catalog.nodeStatusLocal(nodeId)
                         .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER))
                         .orElse(false);
-                // O próprio nó só vota depois de o status com a capacidade estar no catálogo, onde o campo
-                // pegajoso writerEpochVoterSince já foi gravado: o teto local pronto sozinho não basta.
                 return nodeId.equals(self.value()) ? advertised && state.isReady() : advertised;
+            }
+
+            @Override
+            public boolean votes(String nodeId) {
+                return everVoted(nodeId) && provider(nodeId);
             }
 
             @Override
@@ -210,14 +244,20 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             }
 
             @Override
+            public boolean candidate(String nodeId) {
+                return !everVoted(nodeId) && provider(nodeId);
+            }
+
+            @Override
             public boolean bootstrapPending(String nodeId) {
+                if (everVoted(nodeId) || corrupt(nodeId)) {
+                    return false;
+                }
                 if (nodeId.equals(self.value())) {
-                    return state.kind() == WriterEpochState.Kind.ABSENT;
+                    return true;
                 }
                 return catalog.nodeStatusLocal(nodeId)
-                        .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_ACQUIRE)
-                                && !status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER)
-                                && !status.advertises(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT))
+                        .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_ACQUIRE))
                         .orElse(false);
             }
 
@@ -268,6 +308,11 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             case CORRUPT -> Set.of(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT);
             case ABSENT -> Set.of();
         };
+    }
+
+    /** Teto de época reportado no status do nó: o teto durável, ou {@code null} sem teto válido. */
+    public Long reportedCeiling() {
+        return state.isReady() ? state.ceiling() : null;
     }
 
     /** Métricas do registrador ({@code writerEpoch.ceiling}, {@code writerEpoch.ready}) e do alocador. */
@@ -334,10 +379,14 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                 requestTimeout, Integer.MAX_VALUE, vote -> true);
         long max = 0L;
         int ready = 0;
-        for (WriterEpochVote vote : votes.values()) {
-            if (vote.outcome() == Outcome.OK) {
-                ready++;
-                max = Math.max(max, vote.ceiling());
+        for (Map.Entry<String, WriterEpochVote> entry : votes.entrySet()) {
+            if (entry.getValue().outcome() == Outcome.OK) {
+                max = Math.max(max, entry.getValue().ceiling());
+                // Só o teto de um votante admitido conta para o quórum: um nó READY que voltou com um volume
+                // antigo (esquecido ou restaurado) responde, mas ainda não foi admitido pelo líder.
+                if (bootstrapView.admitted(entry.getKey())) {
+                    ready++;
+                }
             }
         }
         boolean anyCorrupt = state.kind() == WriterEpochState.Kind.CORRUPT

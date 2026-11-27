@@ -45,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -124,11 +125,24 @@ public final class WriterEpochAllocator implements AutoCloseable {
         }
 
         /**
-         * Se {@code nodeId} é desta versão e ainda faz o bootstrap do teto sem arquivo (não vota, não está
-         * corrompido): a falta de votantes por causa dele é transitória.
+         * Se {@code nodeId} é pendente: desta versão, registrado, não admitido e sem teto corrompido (em bootstrap do
+         * teto ou aguardando admissão).
          */
         default boolean bootstrapPending(String nodeId) {
             return false;
+        }
+
+        /** Se {@code nodeId} é candidato à admissão: anuncia {@code writer.epoch.provider} e não foi admitido. */
+        default boolean candidate(String nodeId) {
+            return false;
+        }
+
+        /**
+         * Se {@code nodeId} está alcançável agora pela malha. Um nó em bootstrap fora do ar não termina o
+         * bootstrap (falta par para a visão completa), então não conta como bootstrap em andamento.
+         */
+        default boolean reachable(String nodeId) {
+            return true;
         }
     }
 
@@ -390,42 +404,181 @@ public final class WriterEpochAllocator implements AutoCloseable {
             String counts = view.voters().size() + " de |V|=" + view.registered().size() + " (maioria "
                     + view.majority() + ")";
             if (bootstrapCanComplete(view, nonVoters, corrupt)) {
-                // Bootstrap em andamento (cluster novo, upgrade, nó que perdeu o arquivo): recusa retentável.
-                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "votantes de época ainda em bootstrap: " + counts
-                        + "; pendentes=" + nonVoters);
+                // Bootstrap ou admissão em andamento: recusa retentável.
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "votantes de época ainda em bootstrap ou admissão: "
+                        + counts + "; pendentes=" + nonVoters);
             }
+            List<String> unreachable = nonVoters.stream()
+                    .filter(node -> membership.bootstrapPending(node) && !membership.reachable(node)).toList();
             throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, "votantes de época abaixo da maioria: "
                     + counts + (corrupt.isEmpty() ? "" : "; " + StorageCapabilities.WRITER_EPOCH_CORRUPT_REASON
-                            + ": " + corrupt));
+                            + ": " + corrupt)
+                    + (unreachable.isEmpty() ? "" : "; votante pendente inalcançável: " + unreachable
+                            + "; esqueça o nó ou suba-o"));
         }
         return view;
     }
 
     /**
-     * Se a falta de votantes é só bootstrap em andamento, com as regras do bootstrap
-     * ({@link WriterEpochRequestHandler}): pela visão completa, que exige todos os não votantes desta versão e
-     * nenhum corrompido em {@code V}; ou pelo quórum de leitura de {@code min(maioria, |V|-1)} votantes, que só
-     * fica abaixo da maioria com {@code |V| = 2}. Fora disso (nó corrompido sem pares suficientes, nó de versão
-     * anterior em {@code V}) a ausência é estável.
+     * Se a falta de votantes é só bootstrap ou admissão em andamento. Só então o líder responde {@code TIMEOUT},
+     * que o cliente retenta; em qualquer outro caso a ausência é estável e a resposta é
+     * {@code UNSUPPORTED_BY_NODE} com o motivo, nunca um {@code TIMEOUT} que se repetiria para sempre. Pode
+     * terminar um não votante alcançável que seja:
+     * <ul>
+     *   <li>corrompido, pelo quórum de leitura de {@code min(maioria, |V|-1)} votantes;</li>
+     *   <li>candidato (anuncia o provider sem admissão): pela admissão, que lê a maioria de {@code V} sem ele ou
+     *       todos os admitidos; ou, sem nenhum admitido em {@code V}, pela primeira admissão, que exige uma
+     *       maioria de {@code V} em candidatos;</li>
+     *   <li>pendente sem teto: pela visão completa (todos os não votantes pendentes e alcançáveis, nenhum
+     *       corrompido em {@code V}) ou pelo quórum de leitura.</li>
+     * </ul>
+     * <p>Estáveis: nó corrompido sem pares suficientes, nó de versão anterior em {@code V}, pendente fora do ar.</p>
      */
     private boolean bootstrapCanComplete(View view, List<String> nonVoters, List<String> corrupt) {
-        if (nonVoters.isEmpty()) {
-            return false;
-        }
         int n = view.registered().size();
-        boolean fresh = corrupt.isEmpty() && nonVoters.stream().allMatch(membership::bootstrapPending);
-        boolean quorum = n >= 2 && view.voters().size() >= Math.min(view.majority(), n - 1)
-                && nonVoters.stream().anyMatch(node -> membership.bootstrapPending(node) || membership.corrupt(node));
-        return fresh || quorum;
+        int voters = view.voters().size();
+        boolean quorumRead = n >= 2 && voters >= Math.min(view.majority(), n - 1);
+        boolean anyAdmitted = view.registered().stream().anyMatch(membership::everVoted);
+        boolean allAdmittedVoting = view.registered().stream().filter(membership::everVoted)
+                .allMatch(node -> view.voters().contains(node) && membership.reachable(node));
+        boolean fresh = corrupt.isEmpty() && nonVoters.stream()
+                .allMatch(node -> membership.bootstrapPending(node) && membership.reachable(node));
+        long reachableCandidates = nonVoters.stream()
+                .filter(node -> membership.candidate(node) && membership.reachable(node)).count();
+        for (String node : nonVoters) {
+            if (!membership.reachable(node)) {
+                continue;
+            }
+            if (membership.corrupt(node)) {
+                if (quorumRead) {
+                    return true;
+                }
+            } else if (membership.candidate(node)) {
+                if (!anyAdmitted ? reachableCandidates >= view.majority()
+                        : allAdmittedVoting || voters >= view.without(node).majority()) {
+                    return true;
+                }
+            } else if (membership.bootstrapPending(node) && (fresh || quorumRead)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Admite {@code nodeId} como votante do registrador de época, sob o lock do alocador (serializado com as
+     * rodadas, o {@code forget-node} e o registro de nós). Só vale para um candidato: registrado, anunciando
+     * {@code writer.epoch.provider} e não admitido.
+     * <ol>
+     *   <li>lê o teto dos votantes admitidos; vale a leitura de uma maioria de {@code V' = V \ {nodeId}} ou de
+     *       todos os admitidos;</li>
+     *   <li>manda {@code SYNC{m}} ao candidato, com {@code m = max(maxSeen, lidos)}, e exige o {@code OK};</li>
+     *   <li>só então roda {@code markAdmitted}, que grava {@code writerEpochVoterSince} sob o lock do nó.</li>
+     * </ol>
+     * <p><b>Por que basta.</b> Todo intervalo aceito foi aceito por uma maioria {@code M} de votantes admitidos.
+     * Com o candidato possivelmente em {@code M} (nó rebaixado que já votou), {@code |M \ {nodeId}| >= maj(V) - 1}
+     * dentro de {@code V'}, e {@code maj(V') + maj(V) - 1 > |V'|}: a leitura intersecta {@code M}. Ler todos os
+     * admitidos contém {@code M}. O candidato sai com teto maior ou igual a todo intervalo aceito antes de votar.</p>
+     * <p><b>Primeira admissão.</b> Sem nenhum admitido em {@code V}, nenhuma alocação foi feita (só admitidos votam):
+     * o alocador admite de uma vez os candidatos, desde que sejam uma maioria de {@code V}, depois de ler o teto de
+     * todos eles e de propagar o máximo a todos. Os candidatos chegaram ao teto pela visão completa do bootstrap.</p>
+     *
+     * @param markAdmitted grava a admissão de um nó; roda sob o lock do alocador
+     * @return os nós admitidos nesta chamada (vazio se {@code nodeId} não é candidato)
+     * @throws NgrrdClusterException sem a leitura de maioria ou sem o {@code OK} do candidato
+     */
+    public List<String> admit(String nodeId, Consumer<String> markAdmitted, Duration lockWait) {
+        Objects.requireNonNull(nodeId, "nodeId");
+        Objects.requireNonNull(markAdmitted, "markAdmitted");
+        return underLock(lockWait, "admissão de " + nodeId, () -> {
+            if (!membership.caughtUp()) {
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT,
+                        "líder ainda sincronizando ngrrd.nodes; tente novamente em instantes");
+            }
+            Set<String> registered = new TreeSet<>(membership.registered());
+            if (!registered.contains(nodeId) || !membership.candidate(nodeId)) {
+                return List.of();
+            }
+            if (registered.stream().noneMatch(membership::everVoted)) {
+                return admitFirst(registered, markAdmitted);
+            }
+            View withoutCandidate = View.of(registered, membership::votes).without(nodeId);
+            List<String> admitted = registered.stream()
+                    .filter(node -> !node.equals(nodeId) && membership.everVoted(node)).toList();
+            // Para na maioria; abaixo dela a espera vai até todos responderem (regra "todos os admitidos").
+            Map<String, WriterEpochVote> reads = fanOut(executor, withoutCandidate.voters(), peers::read,
+                    requestTimeout, withoutCandidate.majority(), vote -> vote.outcome() == Outcome.OK);
+            List<String> readOk = reads.entrySet().stream().filter(e -> e.getValue().outcome() == Outcome.OK)
+                    .map(Map.Entry::getKey).toList();
+            if (readOk.size() < withoutCandidate.majority() && !readOk.containsAll(admitted)) {
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "admissão de " + nodeId + " sem leitura de maioria:"
+                        + " lidos=" + readOk.size() + " maioria=" + withoutCandidate.majority() + " admitidos="
+                        + admitted.size());
+            }
+            long ceiling = Math.max(maxSeen, reads.values().stream().filter(vote -> vote.outcome() == Outcome.OK)
+                    .mapToLong(WriterEpochVote::ceiling).max().orElse(0L));
+            syncCandidates(List.of(nodeId), ceiling);
+            maxSeen = ceiling;
+            lastView = null;
+            markAdmitted.accept(nodeId);
+            LOGGER.info("NGRRD_WRITER_EPOCH_ADMITTED mode=quorum node=" + nodeId + " ceiling=" + ceiling
+                    + " lidos=" + readOk.size());
+            return List.of(nodeId);
+        });
+    }
+
+    /** Sob o lock: primeira admissão, sem nenhum admitido em {@code V} (ver {@link #admit}). */
+    private List<String> admitFirst(Set<String> registered, Consumer<String> markAdmitted) {
+        List<String> candidates = registered.stream().filter(membership::candidate).toList();
+        int majority = registered.size() / 2 + 1;
+        if (candidates.size() < majority) {
+            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "primeira admissão aguarda uma maioria de candidatos:"
+                    + " candidatos=" + candidates.size() + " maioria=" + majority);
+        }
+        Map<String, WriterEpochVote> reads = fanOut(executor, candidates, peers::read, requestTimeout,
+                Integer.MAX_VALUE, vote -> vote.outcome() == Outcome.OK);
+        if (reads.values().stream().filter(vote -> vote.outcome() == Outcome.OK).count() < candidates.size()) {
+            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "primeira admissão sem a leitura de todos os candidatos");
+        }
+        long ceiling = Math.max(maxSeen,
+                reads.values().stream().mapToLong(WriterEpochVote::ceiling).max().orElse(0L));
+        syncCandidates(candidates, ceiling);
+        maxSeen = ceiling;
+        lastView = null;
+        candidates.forEach(markAdmitted);
+        LOGGER.info("NGRRD_WRITER_EPOCH_ADMITTED mode=first nodes=" + candidates + " ceiling=" + ceiling);
+        return candidates;
+    }
+
+    /** Sob o lock: {@code SYNC{ceiling}} a cada candidato, exigindo o {@code OK} de todos. */
+    private void syncCandidates(List<String> candidates, long ceiling) {
+        Map<String, WriterEpochVote> acks = fanOut(executor, candidates,
+                (node, timeout) -> peers.sync(node, ceiling, timeout), requestTimeout, Integer.MAX_VALUE,
+                vote -> vote.outcome() == Outcome.OK);
+        for (String candidate : candidates) {
+            WriterEpochVote ack = acks.get(candidate);
+            if (ack == null || ack.outcome() != Outcome.OK || ack.ceiling() < ceiling) {
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "SYNC do teto " + ceiling + " sem OK de "
+                        + candidate + ": " + ack);
+            }
+        }
     }
 
     /**
      * {@code forget-node} de {@code target} sob o lock do alocador (§3.3.6, "Saída"): lê o teto de uma maioria
-     * do {@code V} atual, manda {@code SYNC{m}} com {@code m = max(maxSeen, lidos)} a {@code V' = V \ {target}} e
+     * de {@code V' = V \ {target}}, manda {@code SYNC{m}} com {@code m = max(maxSeen, lidos)} a {@code V'} e
      * exige {@code OK} de uma maioria de {@code V'}. Só então roda {@code action} (que tira o nó do catálogo),
      * ainda sob o lock. Se nenhum nó de {@code V}, o líder incluído, jamais anunciou {@code writer.epoch.provider}
      * ({@link Membership#everVoted}, campo pegajoso), o registrador nunca foi usado e {@code action} roda direto.
-     * Se o alvo nunca anunciou, a leitura é da maioria de {@code V'}: ele não guarda intervalo aceito.
+     *
+     * <p><b>Por que ler a maioria de {@code V'} basta, para qualquer alvo.</b> Todo intervalo aceito foi aceito
+     * por uma maioria {@code M} de {@code V}. No pior caso o alvo está em {@code M}, e então
+     * {@code |M \ {alvo}| >= maj(V) - 1}, com {@code M \ {alvo}} contido em {@code V'}. Como
+     * {@code maj(V') + maj(V) - 1 > |V'|} para todo {@code |V| = n >= 2} (a desigualdade se reduz a
+     * {@code n > n - 1}), qualquer leitura de {@code maj(V')} nós de {@code V'} intersecta {@code M \ {alvo}} num
+     * nó que guarda o fim do intervalo, e {@code m} o cobre. O {@code SYNC} de {@code m} a uma maioria de
+     * {@code V'} intersecta toda maioria futura de {@code V'}. Com {@code |V'| = 0} (forget do único nó, que já
+     * votou) não há maioria a ler, e o forget falha como antes.</p>
      *
      * <p>O lock fica preso durante {@code action}; quem chama limita o tempo dela.</p>
      *
@@ -446,12 +599,9 @@ public final class WriterEpochAllocator implements AutoCloseable {
                 lastView = null;
                 return action.get();
             }
-            View view = View.of(registered, membership::votes);
-            View withoutTarget = view.without(target);
-            // Um alvo que nunca votou não guarda intervalo nenhum: todo intervalo aceito está numa maioria de
-            // votantes de V \ {alvo}, e basta ler a maioria de V'. Um alvo que já votou exige a maioria de V.
-            View readView = membership.everVoted(target) ? view.withVoters(withoutTarget.voters()) : withoutTarget;
-            long read = readMajority(readView, "leitura do teto no forget-node");
+            View withoutTarget = View.of(registered, membership::votes).without(target);
+            // Leitura da maioria de V', para qualquer alvo (prova no Javadoc).
+            long read = readMajority(withoutTarget, "leitura do teto no forget-node");
             long ceiling = Math.max(maxSeen, read);
             Map<String, WriterEpochVote> acks = fanOut(executor, withoutTarget.voters(),
                     (node, timeout) -> peers.sync(node, ceiling, timeout), requestTimeout, withoutTarget.majority(),
@@ -618,11 +768,6 @@ public final class WriterEpochAllocator implements AutoCloseable {
             Set<String> all = new TreeSet<>(registered);
             all.remove(nodeId);
             return new View(Set.copyOf(all), voters.stream().filter(voter -> !voter.equals(nodeId)).toList());
-        }
-
-        /** Mesmo {@code V} (e mesma maioria), consultando só {@code subset} dos votantes. */
-        View withVoters(List<String> subset) {
-            return new View(registered, List.copyOf(subset));
         }
     }
 }

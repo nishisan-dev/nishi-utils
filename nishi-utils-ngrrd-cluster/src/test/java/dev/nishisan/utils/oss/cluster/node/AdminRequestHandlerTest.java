@@ -762,9 +762,10 @@ class AdminRequestHandlerTest {
         leaderView.reachable.add("storage-a");
         catalog.putNodeStatus(new StorageNodeStatus(SELF.value(), NodeState.ACTIVE, 0, 0, 0, 1_000L));
         catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
-        // O alvo já anunciou o provider: o campo pegajoso só sai com o forget.
+        // O alvo foi admitido como votante: o campo só sai com o forget.
         catalog.putNodeStatus(voterReport("storage-old", withProvider()).mergeInto(
-                Optional.of(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L))));
+                Optional.of(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L)))
+                .withWriterEpochVoterSince(1_000L));
         assertTrue(catalog.nodeStatusLocal("storage-old").orElseThrow().writerEpochVoter());
         rpc.responseFor("storage-a", new AdminForgetResponse(SeriesStatus.OK, null, "storage-old",
                 List.of("storage-a"), List.of(), null));
@@ -814,12 +815,13 @@ class AdminRequestHandlerTest {
     }
 
     @Test
-    void votanteDeEpocaVemDoCampoPegajosoDoCatalogoInclusiveParaOLider() {
+    void votanteDeEpocaVemDaAdmissaoNoCatalogoInclusiveParaOLider() {
         WriterEpochState ready = WriterEpochFixtures.memoryState(WriterEpochState.Kind.READY, 0);
         // Líder com teto pronto, mas o status com a capacidade ainda não foi mesclado: não vota nem "já votou".
         catalog.putNodeStatus(voterReport(SELF.value(), StorageCapabilities.ALL).mergeInto(Optional.empty()));
-        // Par que anunciou e reiniciou com o teto corrompido.
-        StorageNodeStatus announced = voterReport("storage-a", withProvider()).mergeInto(Optional.empty());
+        // Par admitido que reiniciou com o teto corrompido.
+        StorageNodeStatus announced = voterReport("storage-a", withProvider()).mergeInto(Optional.empty())
+                .withWriterEpochVoterSince(1_000L);
         catalog.putNodeStatus(voterReport("storage-a", Set.of(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT,
                 StorageCapabilities.WRITER_EPOCH_ACQUIRE)).mergeInto(Optional.of(announced)));
         WriterEpochAllocator.Membership membership = WriterEpochRequestHandler.membership(catalog, SELF, ready,
@@ -832,16 +834,24 @@ class AdminRequestHandlerTest {
         assertTrue(membership.corrupt("storage-a"));
         assertFalse(membership.bootstrapPending("storage-a"));
 
+        // Anunciar o provider não basta: o líder é candidato até a admissão.
         catalog.putNodeStatus(voterReport(SELF.value(), withProvider())
                 .mergeInto(catalog.nodeStatusLocal(SELF.value())));
+        assertFalse(membership.votes(SELF.value()));
+        assertTrue(membership.candidate(SELF.value()));
+        assertTrue(membership.bootstrapPending(SELF.value()));
+
+        catalog.putNodeStatus(catalog.nodeStatusLocal(SELF.value()).orElseThrow().withWriterEpochVoterSince(2_000L));
         assertTrue(membership.votes(SELF.value()));
         assertTrue(membership.everVoted(SELF.value()));
+        assertFalse(membership.candidate(SELF.value()));
     }
 
     @Test
     void mergeDoLiderNuncaApagaOVotanteDeEpocaNemComReportSemOCampo() {
         leaderView.leader = true;
-        catalog.putNodeStatus(voterReport("storage-a", withProvider()).mergeInto(Optional.empty()));
+        catalog.putNodeStatus(voterReport("storage-a", withProvider()).mergeInto(Optional.empty())
+                .withWriterEpochVoterSince(1_000L));
         long since = catalog.nodeStatusLocal("storage-a").orElseThrow().writerEpochVoterSince();
 
         // Report de um nó 8.15 em rollback: sem a capacidade e sem o campo.
@@ -861,6 +871,78 @@ class AdminRequestHandlerTest {
     private static NodeStatusReport voterReport(String nodeId, Set<String> capabilities) {
         return new NodeStatusReport(nodeId, 0, 0, 0, 1_000L, DistributionMode.COUNT, 1.0, 0, capabilities, null, 0, 0,
                 null);
+    }
+
+    @Test
+    void registroDeNoNovoSoAconteceSobOLockDoAlocadorEOJaRegistradoNaoEspera() throws Exception {
+        leaderView.leader = true;
+        catalog.putNodeStatus(voterReport("storage-a", StorageCapabilities.ALL).mergeInto(Optional.empty()));
+        WriterEpochFixtures.FakeVoters voters = WriterEpochFixtures.FakeVoters.ready("storage-a");
+        try (WriterEpochAllocator allocator = epochAllocator(voters)) {
+            handler.writerEpochAllocator(allocator, Duration.ofMillis(200));
+            CountDownLatch held = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            Thread holder = Thread.ofVirtual().start(() -> allocator.serialized(() -> {
+                held.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return null;
+            }, Duration.ofSeconds(5)));
+            assertTrue(held.await(5, TimeUnit.SECONDS));
+
+            // Nó já registrado: mescla só sob o lock do nó, sem esperar o alocador.
+            AdminNodeStatusResponse known = (AdminNodeStatusResponse) handler.handle(Commands.NODE_STATUS_REPORT,
+                    voterReport("storage-a", StorageCapabilities.ALL), SELF);
+            assertEquals(SeriesStatus.OK, known.status(), known.message());
+            // Nó novo: o registro exige o lock do alocador, ocupado aqui.
+            AdminNodeStatusResponse blocked = (AdminNodeStatusResponse) handler.handle(Commands.NODE_STATUS_REPORT,
+                    voterReport("storage-new", StorageCapabilities.ALL), SELF);
+            assertEquals(SeriesStatus.ERROR, blocked.status());
+            assertTrue(catalog.nodeStatusLocal("storage-new").isEmpty(), "sem o lock do alocador, nada é registrado");
+
+            release.countDown();
+            holder.join(5_000L);
+            AdminNodeStatusResponse registered = (AdminNodeStatusResponse) handler.handle(
+                    Commands.NODE_STATUS_REPORT, voterReport("storage-new", StorageCapabilities.ALL), SELF);
+            assertEquals(SeriesStatus.OK, registered.status(), registered.message());
+            assertTrue(catalog.nodeStatusLocal("storage-new").isPresent());
+        }
+    }
+
+    @Test
+    void reportDeNoEsquecidoNaoORegistraDeNovoForaDoLockDoAlocador() throws Exception {
+        // O forget roda sob o lock do alocador e tira o nó do catálogo; um report que chega nesse meio-tempo não
+        // encontra o nó sob o lock dele e precisa do lock do alocador para registrá-lo de novo.
+        leaderView.leader = true;
+        catalog.putNodeStatus(voterReport("storage-gone", StorageCapabilities.ALL).mergeInto(Optional.empty()));
+        WriterEpochFixtures.FakeVoters voters = WriterEpochFixtures.FakeVoters.ready("storage-gone");
+        try (WriterEpochAllocator allocator = epochAllocator(voters)) {
+            handler.writerEpochAllocator(allocator, Duration.ofMillis(200));
+            CountDownLatch removed = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            Thread forget = Thread.ofVirtual().start(() -> allocator.serialized(() -> {
+                catalog.removeNodeStatus("storage-gone");
+                removed.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return null;
+            }, Duration.ofSeconds(5)));
+            assertTrue(removed.await(5, TimeUnit.SECONDS));
+
+            AdminNodeStatusResponse late = (AdminNodeStatusResponse) handler.handle(Commands.NODE_STATUS_REPORT,
+                    voterReport("storage-gone", StorageCapabilities.ALL), SELF);
+
+            assertEquals(SeriesStatus.ERROR, late.status(), "o novo registro espera o forget terminar");
+            assertTrue(catalog.nodeStatusLocal("storage-gone").isEmpty(), "o nó esquecido não volta por fora do lock");
+            release.countDown();
+            forget.join(5_000L);
+        }
     }
 
     /** Alocador de época sobre {@code voters}, com {@code V} lido do catálogo deste teste. */

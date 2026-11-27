@@ -58,9 +58,12 @@ import java.util.Set;
  *                         por {@link #maintenance()}
  * @param maintenanceRequestedBy quem marcou a manutenção; {@code null} sem manutenção
  * @param maintenanceReason motivo informado pelo operador; {@code null} sem manutenção ou sem motivo
- * @param writerEpochVoterSince instante do primeiro status mesclado no líder em que o nó anunciou
- *                         {@code writer.epoch.provider} (8.16.0); {@code null} = nunca anunciou. Campo pegajoso:
- *                         o merge preserva o valor anterior e só o {@code forget-node} o remove
+ * @param writerEpochVoterSince instante em que o líder admitiu o nó como votante do registrador de época
+ *                         (8.16.0), depois de propagar a ele o teto lido da maioria; {@code null} = não admitido. O
+ *                         merge do status preserva o valor; só o {@code forget-node} e o rebaixamento por teto
+ *                         regredido o removem
+ * @param writerEpochCeiling último teto de época reportado pelo nó (8.16.0); {@code null} = não reportado. Um teto
+ *                         reportado menor que este indica volume restaurado de backup
  */
 public record StorageNodeStatus(
         String nodeId,
@@ -76,7 +79,8 @@ public record StorageNodeStatus(
         long quotaMaxBytes,
         String placementRulesHash,
         Long maintenanceSinceEpochMs, String maintenanceRequestedBy, String maintenanceReason,
-        Long writerEpochVoterSince)
+        Long writerEpochVoterSince,
+        Long writerEpochCeiling)
         implements Serializable {
 
     /** B1 (achado do Debugger): ver Javadoc de {@code SeriesPlacement#serialVersionUID}. */
@@ -113,9 +117,24 @@ public record StorageNodeStatus(
                 null, null, null);
     }
 
-    /** Status sem cota nem hash de regras — a forma do record da 8.7.0, antes deles existirem. */
     /**
-     * Construtor na assinatura anterior à 8.16.0 com manutenção (D32): {@code writerEpochVoterSince} nulo.
+     * Status sem o teto de época reportado — a forma do record antes de {@code writerEpochCeiling}: o teto fica
+     * nulo.
+     */
+    public StorageNodeStatus(String nodeId, NodeState state, long seriesCount, long usedBytes,
+            long capacityBytes, long reportedAtEpochMs, DistributionMode distributionMode, double weight,
+            long reservedBytes, Set<String> capabilities, CatalogReplicaStatus catalogReplica,
+            long quotaMaxSeries, long quotaMaxBytes, String placementRulesHash,
+            Long maintenanceSinceEpochMs, String maintenanceRequestedBy, String maintenanceReason,
+            Long writerEpochVoterSince) {
+        this(nodeId, state, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs, distributionMode, weight,
+                reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
+                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, writerEpochVoterSince, null);
+    }
+
+    /**
+     * Status sem o votante de época — a forma do record da 8.16.0 antes de {@code writerEpochVoterSince}, com os
+     * campos de manutenção (D32): o votante de época fica nulo.
      */
     public StorageNodeStatus(String nodeId, NodeState state, long seriesCount, long usedBytes,
             long capacityBytes, long reportedAtEpochMs, DistributionMode distributionMode, double weight,
@@ -124,9 +143,10 @@ public record StorageNodeStatus(
             Long maintenanceSinceEpochMs, String maintenanceRequestedBy, String maintenanceReason) {
         this(nodeId, state, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs, distributionMode, weight,
                 reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
-                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, null);
+                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, null, null);
     }
 
+    /** Status sem cota nem hash de regras — a forma do record da 8.7.0, antes deles existirem. */
     public StorageNodeStatus(String nodeId, NodeState state, long seriesCount, long usedBytes,
             long capacityBytes, long reportedAtEpochMs, DistributionMode distributionMode, double weight,
             long reservedBytes, Set<String> capabilities, CatalogReplicaStatus catalogReplica) {
@@ -166,7 +186,8 @@ public record StorageNodeStatus(
     public StorageNodeStatus withLoad(long seriesCount, long usedBytes, long capacityBytes, long now) {
         return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, now, distributionMode, weight,
                 reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
-                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, writerEpochVoterSince);
+                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, writerEpochVoterSince,
+                writerEpochCeiling);
     }
 
     /**
@@ -176,7 +197,8 @@ public record StorageNodeStatus(
     public StorageNodeStatus withState(NodeState newState, long now) {
         return new StorageNodeStatus(nodeId, newState, seriesCount, usedBytes, capacityBytes, now, distributionMode,
                 weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
-                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, writerEpochVoterSince);
+                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, writerEpochVoterSince,
+                writerEpochCeiling);
     }
 
     /**
@@ -187,7 +209,7 @@ public record StorageNodeStatus(
         return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, now, distributionMode,
                 weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
                 info == null ? null : info.sinceEpochMs(), info == null ? null : info.requestedBy(),
-                info == null ? null : info.reason(), writerEpochVoterSince);
+                info == null ? null : info.reason(), writerEpochVoterSince, writerEpochCeiling);
     }
 
     /** Manutenção marcada pelo operador, montada sob demanda a partir dos campos do JDK; vazio fora dela. */
@@ -202,13 +224,30 @@ public record StorageNodeStatus(
     }
 
     /**
-     * Se o nó já anunciou {@code writer.epoch.provider} alguma vez (8.16.0): o campo
-     * {@code writerEpochVoterSince} é gravado pelo líder no merge do status e nunca é limpo nem diminuído por
-     * ele; só o {@code forget-node} o remove, junto com o status. Diz se o nó pode ter votado no registrador de
-     * época, mesmo que hoje não anuncie a capacidade (teto perdido ou corrompido).
+     * Se o nó foi admitido como votante do registrador de época (8.16.0): o líder grava
+     * {@code writerEpochVoterSince} na admissão, sob o lock do alocador, depois de propagar ao nó o teto lido da
+     * maioria. O merge do status preserva o campo; só o {@code forget-node} e o rebaixamento por teto regredido o
+     * removem. Um nó admitido pode ter votado, mesmo que hoje não anuncie a capacidade (teto perdido ou
+     * corrompido).
      */
     public boolean writerEpochVoter() {
         return writerEpochVoterSince != null;
+    }
+
+    /** Cópia com o votante de época {@code since} ({@code null} rebaixa o nó). */
+    public StorageNodeStatus withWriterEpochVoterSince(Long since) {
+        return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs,
+                distributionMode, weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes,
+                placementRulesHash, maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, since,
+                writerEpochCeiling);
+    }
+
+    /** Cópia com o teto de época reportado {@code ceiling}. */
+    public StorageNodeStatus withWriterEpochCeiling(Long ceiling) {
+        return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs,
+                distributionMode, weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes,
+                placementRulesHash, maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason,
+                writerEpochVoterSince, ceiling);
     }
 
     /**

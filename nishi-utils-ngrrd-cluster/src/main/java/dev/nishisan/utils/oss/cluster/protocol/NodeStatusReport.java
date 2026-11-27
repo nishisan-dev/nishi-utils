@@ -19,13 +19,13 @@ package dev.nishisan.utils.oss.cluster.protocol;
 
 import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
-import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.logging.Logger;
 
 /**
  * Corpo de {@link Commands#NODE_STATUS_REPORT}: só os campos que o próprio storage node <em>mede</em> —
@@ -46,6 +46,7 @@ import java.util.Set;
  * @param quotaMaxSeries    cota dura de séries ({@code 0} = sem limite)
  * @param quotaMaxBytes     cota dura de bytes ({@code 0} = sem limite)
  * @param placementRulesHash fingerprint das regras de placement; {@code null} = sem regras
+ * @param writerEpochCeiling teto de época do nó (8.16.0); {@code null} = sem teto válido ou não informado
  */
 public record NodeStatusReport(
         String nodeId,
@@ -60,11 +61,23 @@ public record NodeStatusReport(
         CatalogReplicaStatus catalogReplica,
         long quotaMaxSeries,
         long quotaMaxBytes,
-        String placementRulesHash) {
+        String placementRulesHash,
+        Long writerEpochCeiling) {
+
+    private static final Logger LOGGER = Logger.getLogger(NodeStatusReport.class.getName());
 
     public NodeStatusReport {
         Objects.requireNonNull(nodeId, "nodeId é obrigatório");
         capabilities = capabilities == null ? Set.of() : Set.copyOf(capabilities);
+    }
+
+    /** Report sem o teto de época — a forma anterior a {@code writerEpochCeiling}: o teto fica nulo. */
+    public NodeStatusReport(String nodeId, long seriesCount, long usedBytes, long capacityBytes,
+            long reportedAtEpochMs, DistributionMode distributionMode, double weight, long reservedBytes,
+            Set<String> capabilities, CatalogReplicaStatus catalogReplica, long quotaMaxSeries, long quotaMaxBytes,
+            String placementRulesHash) {
+        this(nodeId, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs, distributionMode, weight,
+                reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash, null);
     }
 
     /** Extrai de {@code measured} só os campos medidos; {@code state} e manutenção dele são descartados. */
@@ -72,27 +85,36 @@ public record NodeStatusReport(
         return new NodeStatusReport(measured.nodeId(), measured.seriesCount(), measured.usedBytes(),
                 measured.capacityBytes(), measured.reportedAtEpochMs(), measured.distributionMode(),
                 measured.weight(), measured.reservedBytes(), measured.capabilities(), measured.catalogReplica(),
-                measured.quotaMaxSeries(), measured.quotaMaxBytes(), measured.placementRulesHash());
+                measured.quotaMaxSeries(), measured.quotaMaxBytes(), measured.placementRulesHash(),
+                measured.writerEpochCeiling());
     }
 
     /**
      * Aplica os campos medidos sobre {@code current}, preservando o {@code state}, a manutenção e o votante de
      * época ({@code writerEpochVoterSince}) dele. Sem status anterior (nó que nunca reportou nada) o nó entra
-     * {@link NodeState#ACTIVE} e fora de manutenção. O votante de época só é gravado quando ainda não existe e o
-     * report anuncia {@code writer.epoch.provider}; nunca é limpo aqui.
+     * {@link NodeState#ACTIVE}, fora de manutenção e não admitido.
+     *
+     * <p>O merge nunca grava o votante de época: só a admissão pelo líder o faz. A única exceção é o
+     * rebaixamento: se o nó admitido reporta um teto menor que o último registrado para ele (volume restaurado de
+     * backup), o campo é limpo, com {@code SEVERE NGRRD_WRITER_EPOCH_CEILING_REGRESSED}, e o nó passa por nova
+     * admissão. Um report sem teto (nó sem teto válido ou de versão anterior) mantém o último teto registrado.</p>
      */
     public StorageNodeStatus mergeInto(Optional<StorageNodeStatus> current) {
         NodeState state = current.map(StorageNodeStatus::state).orElse(NodeState.ACTIVE);
         Long since = current.map(StorageNodeStatus::maintenanceSinceEpochMs).orElse(null);
         String requestedBy = current.map(StorageNodeStatus::maintenanceRequestedBy).orElse(null);
         String reason = current.map(StorageNodeStatus::maintenanceReason).orElse(null);
-        // Votante de época pegajoso (8.16.0): nunca é limpo nem trocado pelo merge, mesmo com um report sem a
-        // capacidade (teto perdido, corrompido ou nó de versão anterior); só é gravado na primeira vez em que o
-        // nó anuncia writer.epoch.provider.
-        Long voterSince = current.map(StorageNodeStatus::writerEpochVoterSince)
-                .orElse(capabilities.contains(StorageCapabilities.WRITER_EPOCH_PROVIDER) ? reportedAtEpochMs : null);
+        Long voterSince = current.map(StorageNodeStatus::writerEpochVoterSince).orElse(null);
+        Long lastCeiling = current.map(StorageNodeStatus::writerEpochCeiling).orElse(null);
+        if (voterSince != null && lastCeiling != null && writerEpochCeiling != null
+                && writerEpochCeiling < lastCeiling) {
+            LOGGER.severe("NGRRD_WRITER_EPOCH_CEILING_REGRESSED node=" + nodeId + " reported=" + writerEpochCeiling
+                    + " last=" + lastCeiling + " — votante rebaixado até nova admissão");
+            voterSince = null;
+        }
+        Long ceiling = writerEpochCeiling != null ? writerEpochCeiling : lastCeiling;
         return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs,
                 distributionMode, weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries,
-                quotaMaxBytes, placementRulesHash, since, requestedBy, reason, voterSince);
+                quotaMaxBytes, placementRulesHash, since, requestedBy, reason, voterSince, ceiling);
     }
 }

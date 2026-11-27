@@ -22,6 +22,7 @@ import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.cluster.admin.AdminService;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRules;
@@ -47,6 +48,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -92,6 +94,11 @@ import java.util.stream.Collectors;
  * {@link WriterEpochAllocator}: lê o teto de uma maioria de {@code V}, propaga-o com {@code WRITER_EPOCH_SYNC} a
  * uma maioria de {@code V \ {alvo}} e só então segue para a propagação aos peers e a remoção do catálogo. Sem
  * essa maioria, responde {@code ERROR} com "teto de época não propagado", sem nenhum efeito.</p>
+ *
+ * <p>Admissão de votantes do registrador de época (8.16.0): depois de mesclar o {@code NODE_STATUS_REPORT} de um nó
+ * que anuncia {@code writer.epoch.provider} e ainda não foi admitido, o líder pede ao {@link WriterEpochAllocator}
+ * que leia o teto da maioria e o propague ao nó; só então grava {@code writerEpochVoterSince}, sob o lock do nó e
+ * ainda sob o lock do alocador. Uma admissão que falha não recusa o report e é tentada de novo no próximo.</p>
  */
 public final class AdminRequestHandler extends RequestHandlerSupport {
 
@@ -255,19 +262,62 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         }
         try {
             WriterEpochAllocator allocator = writerEpochAllocator;
-            // Registro de um nó novo muda o V do alocador de época: serializado com as rodadas e o forget (§3.3.6).
-            StorageNodeStatus merged = allocator != null && catalog.nodeStatusLocal(report.nodeId()).isEmpty()
-                    ? allocator.serialized(() -> mergeStatusReport(report), writerEpochLockWait)
-                    : mergeStatusReport(report);
+            StorageNodeStatus merged;
+            if (allocator == null) {
+                merged = mergeStatusReport(report, true);
+            } else {
+                // Registro de um nó novo muda o V do alocador de época: serializado com as rodadas e o forget
+                // (§3.3.6). O nó já registrado é mesclado só sob o lock do nó, e a checagem "já registrado" e o put
+                // acontecem sob esse lock, sem janela para um forget no meio. Se o nó não está registrado, a
+                // checagem e o registro se repetem sob o lock do alocador (ordem: alocador -> lock do nó).
+                merged = mergeStatusReport(report, false);
+                if (merged == null) {
+                    merged = allocator.serialized(() -> mergeStatusReport(report, true), writerEpochLockWait);
+                }
+                if (merged.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER) && !merged.writerEpochVoter()) {
+                    admitWriterEpochVoter(allocator, merged.nodeId());
+                }
+            }
             return new AdminNodeStatusResponse(SeriesStatus.OK, self.value(), merged, null);
         } catch (RuntimeException e) {
             return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null, e.getMessage());
         }
     }
 
-    private StorageNodeStatus mergeStatusReport(NodeStatusReport report) {
+    /**
+     * Admite {@code nodeId} como votante do registrador de época (8.16.0): o alocador lê o teto da maioria,
+     * propaga-o ao nó e só então este handler grava {@code writerEpochVoterSince}, sob o lock do nó (ordem: alocador
+     * -> lock do nó). Uma falha não recusa o report: a admissão é tentada de novo no próximo.
+     */
+    private void admitWriterEpochVoter(WriterEpochAllocator allocator, String nodeId) {
+        try {
+            allocator.admit(nodeId, this::markWriterEpochVoter, writerEpochLockWait);
+        } catch (NgrrdClusterException e) {
+            LOGGER.fine("NGRRD_WRITER_EPOCH_ADMISSION_PENDING node=" + nodeId + " motivo=" + e.getMessage());
+        }
+    }
+
+    /** Sob o lock do alocador: grava a admissão no status de {@code nodeId}, se ele ainda não foi admitido. */
+    private void markWriterEpochVoter(String nodeId) {
+        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(nodeId))) {
+            catalog.nodeStatusLocal(nodeId)
+                    .filter(status -> !status.writerEpochVoter())
+                    .ifPresent(status -> catalog.putNodeStatus(
+                            status.withWriterEpochVoterSince(System.currentTimeMillis())));
+        }
+    }
+
+    /**
+     * Mescla o report sob o lock do nó. Com {@code register=false}, não registra nó ausente do catálogo e devolve
+     * {@code null}: o registro precisa passar pelo lock do alocador de época.
+     */
+    private StorageNodeStatus mergeStatusReport(NodeStatusReport report, boolean register) {
         try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(report.nodeId()))) {
-            StorageNodeStatus merged = report.mergeInto(catalog.nodeStatusLocal(report.nodeId()));
+            Optional<StorageNodeStatus> current = catalog.nodeStatusLocal(report.nodeId());
+            if (current.isEmpty() && !register) {
+                return null;
+            }
+            StorageNodeStatus merged = report.mergeInto(current);
             catalog.putNodeStatus(merged);
             return merged;
         }

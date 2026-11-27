@@ -65,7 +65,8 @@ public final class StorageCapabilities {
     /**
      * O nó participa do registrador de época do escritor como votante ({@code PROMISE}/{@code READ}/{@code SYNC}),
      * com teto de época válido (arquivo legível ou bootstrap pelos pares) (8.16.0). Dinâmica: fica fora de
-     * {@link #ALL}. O líder só manda {@code PROMISE} a quem a anuncia.
+     * {@link #ALL}. Anunciar não basta para votar: o líder admite o nó (campo {@code writerEpochVoterSince} de
+     * {@link StorageNodeStatus}) depois de propagar a ele o teto lido da maioria.
      */
     public static final String WRITER_EPOCH_PROVIDER = "writer.epoch.provider";
     /**

@@ -190,6 +190,14 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     /** Métricas do registrador de época ({@code writerEpoch.*}, 8.16.0); {@code null} = não configurado. */
     private volatile Supplier<Map<String, Long>> writerEpochMetrics;
 
+    /** Teto de época reportado ao líder (8.16.0); {@code null} = não configurado ou sem teto válido. */
+    private volatile Supplier<Long> writerEpochCeiling;
+
+    /** Configura a fonte do teto de época enviado em cada status (detecção de volume restaurado no líder). */
+    public void writerEpochCeiling(Supplier<Long> supplier) {
+        this.writerEpochCeiling = supplier;
+    }
+
     /** Configura as capacidades dinâmicas (ver {@link #dynamicCapabilities}). */
     public void dynamicCapabilities(Supplier<Set<String>> supplier) {
         this.dynamicCapabilities = supplier;
@@ -198,6 +206,11 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     /** Configura a fonte das métricas do registrador de época, mescladas em {@code lifecycleMetrics}. */
     public void writerEpochMetrics(Supplier<Map<String, Long>> supplier) {
         this.writerEpochMetrics = supplier;
+    }
+
+    private Long currentWriterEpochCeiling() {
+        Supplier<Long> supplier = writerEpochCeiling;
+        return supplier != null ? supplier.get() : null;
     }
 
     /** {@link StorageCapabilities#ALL} mais as capacidades dinâmicas do momento. */
@@ -611,7 +624,8 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
             long usedBytes = sum(stats.shardUsedBytes());
             StorageNodeStatus measured = new StorageNodeStatus(nodeId, NodeState.ACTIVE, seriesCount, usedBytes,
                     capacityBytes, now, distributionMode, weight, volume.storage().reservedBytes(),
-                    currentCapabilities(), safeCatalogReplica(), quotaMaxSeries, quotaMaxBytes, placementRulesHash);
+                    currentCapabilities(), safeCatalogReplica(), quotaMaxSeries, quotaMaxBytes, placementRulesHash)
+                    .withWriterEpochCeiling(currentWriterEpochCeiling());
             if (reportToLeader(measured)) {
                 return;
             }

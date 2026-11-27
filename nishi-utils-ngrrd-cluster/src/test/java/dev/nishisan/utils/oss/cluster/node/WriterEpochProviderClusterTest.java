@@ -271,6 +271,29 @@ class WriterEpochProviderClusterTest {
     }
 
     @Test
+    void restartDeUmNoComOutroForaMantemOProviderAtendendo(@TempDir Path base) throws Exception {
+        startCluster(base, 3);
+        NgrrdClusterClient client = connectClient(ACQUIRE_BUDGET);
+        NgrrdStorageNode leader = harness.leaderNode();
+        List<NgrrdStorageNode> followers = followersOf(leader);
+        int downIndex = harness.nodes().indexOf(followers.get(0));
+        int restartIndex = harness.nodes().indexOf(followers.get(1));
+        History history = new History();
+        AtomicInteger failures = new AtomicInteger();
+        burst(List.of(() -> client.acquireWriterEpoch("antes")), 4, 10, history, failures, null);
+
+        // Um nó fora e outro reiniciando com o próprio volume: o reiniciado continua admitido e vota sem
+        // bootstrap, e o provider atende com 2 de 3.
+        harness.stopStorageNode(downIndex);
+        harness.stopStorageNode(restartIndex);
+        NgrrdStorageNode restarted = startNode(restartIndex);
+        assertTrue(restarted.writerEpochHandler().state().isReady(), "volume próprio: teto válido na subida");
+        burst(List.of(() -> client.acquireWriterEpoch("com-um-fora")), 4, 10, history, failures, null);
+        assertEquals(0, failures.get());
+        history.assertLinearizable();
+    }
+
+    @Test
     void forgetConcorrenteComRajadaEEntradaDeNoNovo(@TempDir Path base) throws Exception {
         startCluster(base, 4);
         NgrrdClusterClient admin = connectClient(ACQUIRE_BUDGET);
@@ -514,7 +537,7 @@ class WriterEpochProviderClusterTest {
         return harness.nodes().stream().filter(node -> node != leader).toList();
     }
 
-    /** Espera o líder ver {@code ids} anunciando {@code writer.epoch.provider}. */
+    /** Espera o líder ver {@code ids} anunciando {@code writer.epoch.provider} e admitidos como votantes. */
     private void awaitProviders(Set<String> ids) {
         awaitTrue("líder vê " + ids + " anunciando " + StorageCapabilities.WRITER_EPOCH_PROVIDER, () -> {
             Optional<NgrrdStorageNode> leader = harness.nodes().stream().filter(NgrrdStorageNode::isLeader).findFirst();
@@ -522,7 +545,8 @@ class WriterEpochProviderClusterTest {
                 return false;
             }
             Set<String> advertising = leader.get().catalog().nodesLocal().stream()
-                    .filter(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER))
+                    .filter(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER)
+                            && status.writerEpochVoter())
                     .map(StorageNodeStatus::nodeId)
                     .collect(Collectors.toSet());
             return advertising.containsAll(ids);
