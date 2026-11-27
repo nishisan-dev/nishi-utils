@@ -192,6 +192,9 @@ import java.util.function.Function;
  * @param definitions              definição persistida e reabertura pelo disco ({@code ngrrd.definitions}, 8.16):
  *                                 {@code persist}, {@code bindingCommitInterval}, {@code maxEntries},
  *                                 {@code maxYamlBytes}, {@code gcGrace}. Default {@link DefinitionSettings#defaults()}
+ * @param unfencedWrites           escrita sem {@code writerEpoch} numa série que já viu epoch
+ *                                 ({@code ngrrd.fencing.unfencedWrites}, 8.16): {@code REJECT} (default) responde
+ *                                 {@code FENCED} ao cliente 8.16 e {@code ERROR} ao 8.15; {@code ACCEPT} aceita
  */
 public record StorageNodeConfig(
         String nodeId,
@@ -242,7 +245,8 @@ public record StorageNodeConfig(
         VolumeWriteMode volumeWriteMode,
         LocalCheckpointSettings localCheckpoint,
         int handleIdleTtlStepFactor,
-        DefinitionSettings definitions) {
+        DefinitionSettings definitions,
+        WriterFencing.UnfencedWrites unfencedWrites) {
 
     /** Default de {@link #handleIdleTtlStepFactor()}. */
     public static final int DEFAULT_HANDLE_IDLE_TTL_STEP_FACTOR = 2;
@@ -250,7 +254,10 @@ public record StorageNodeConfig(
     /** Default de {@link #placementInspectTimeout()}. */
     public static final Duration DEFAULT_PLACEMENT_INSPECT_TIMEOUT = Duration.ofSeconds(2);
 
-    /** Construtor de compatibilidade (forma da 8.15.0), com {@code definitions} no padrão ({@link DefinitionSettings#defaults()}). */
+    /**
+     * Construtor de compatibilidade (forma da 8.15.0), com {@code definitions} no padrão
+     * ({@link DefinitionSettings#defaults()}) e {@code unfencedWrites} em {@code REJECT}.
+     */
     public StorageNodeConfig(
         String nodeId,
         String host,
@@ -310,7 +317,7 @@ public record StorageNodeConfig(
                 orphanGrace, seriesObjectPrefix, distributionMode, weight, migrationBytesPerSecond,
                 maxDestinationCatalogLag, quotaMaxSeries, quotaMaxBytes, placementRules,
                 placementInspectTimeout, volumeWriteMode, localCheckpoint, handleIdleTtlStepFactor,
-                DefinitionSettings.defaults());
+                DefinitionSettings.defaults(), WriterFencing.UnfencedWrites.REJECT);
     }
 
     /** Construtor de compatibilidade (forma da 8.14.0 sem o fator), com {@code handleIdleTtlStepFactor} no default. */
@@ -776,6 +783,7 @@ public record StorageNodeConfig(
         Objects.requireNonNull(volumeWriteMode, "volumeWriteMode é obrigatório");
         Objects.requireNonNull(localCheckpoint, "localCheckpoint é obrigatório");
         definitions = Objects.requireNonNullElseGet(definitions, DefinitionSettings::defaults);
+        unfencedWrites = Objects.requireNonNullElse(unfencedWrites, WriterFencing.UnfencedWrites.REJECT);
         Objects.requireNonNull(placementInspectTimeout, "placementInspectTimeout é obrigatório");
         if (placementInspectTimeout.isNegative() || placementInspectTimeout.isZero()) {
             throw new IllegalArgumentException("ngrrd.placement.inspectTimeout deve ser > 0: " + placementInspectTimeout);
@@ -1062,6 +1070,13 @@ public record StorageNodeConfig(
             if (ngrrd.definitions != null) {
                 builder.definitions(parseDefinitions(ngrrd.definitions));
             }
+            if (ngrrd.fencing != null && ngrrd.fencing.unfencedWrites != null) {
+                try {
+                    builder.unfencedWrites(WriterFencing.UnfencedWrites.parse(ngrrd.fencing.unfencedWrites));
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException("ngrrd.fencing.unfencedWrites: " + e.getMessage(), e);
+                }
+            }
             return builder.build();
         }
 
@@ -1169,6 +1184,12 @@ public record StorageNodeConfig(
         public PlacementSection placement;
         public CheckpointSection checkpoint;
         public DefinitionsSection definitions;
+        public FencingSection fencing;
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private static final class FencingSection {
+        public String unfencedWrites;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -1272,6 +1293,7 @@ public record StorageNodeConfig(
         private VolumeWriteMode volumeWriteMode = VolumeWriteMode.MMAP;
         private LocalCheckpointSettings localCheckpoint = LocalCheckpointSettings.disabled();
         private DefinitionSettings definitions = DefinitionSettings.defaults();
+        private WriterFencing.UnfencedWrites unfencedWrites = WriterFencing.UnfencedWrites.REJECT;
         private Duration statusReportInterval = Duration.ofSeconds(10);
         /** {@code null} = calculado em {@link #build()} a partir de {@link #statusReportInterval}. */
         private Duration nodeStatusStaleAfter;
@@ -1588,6 +1610,15 @@ public record StorageNodeConfig(
             return this;
         }
 
+        /**
+         * Escrita sem {@code writerEpoch} numa série que já viu epoch ({@code ngrrd.fencing.unfencedWrites}); default
+         * {@code REJECT}.
+         */
+        public Builder unfencedWrites(WriterFencing.UnfencedWrites unfencedWrites) {
+            this.unfencedWrites = unfencedWrites;
+            return this;
+        }
+
         public StorageNodeConfig build() {
             Duration resolvedStaleAfter = nodeStatusStaleAfter != null
                     ? nodeStatusStaleAfter
@@ -1602,7 +1633,7 @@ public record StorageNodeConfig(
                     maxSeriesBytes, migrationStatusPollInterval, reconcileInterval, orphanGrace,
                     seriesObjectPrefix, distributionMode, weight, migrationBytesPerSecond, maxDestinationCatalogLag,
                     quotaMaxSeries, quotaMaxBytes, placementRules, placementInspectTimeout, volumeWriteMode,
-                    localCheckpoint, handleIdleTtlStepFactor, definitions);
+                    localCheckpoint, handleIdleTtlStepFactor, definitions, unfencedWrites);
         }
 
         private static Duration maxDuration(Duration a, Duration b) {

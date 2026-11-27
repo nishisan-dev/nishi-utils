@@ -33,6 +33,8 @@ public final class SeriesLifecycleService {
     private final LongAdder deletesCancelled = new LongAdder();
     private final LongAdder recoveryAttempts = new LongAdder();
     private final java.util.concurrent.atomic.AtomicLong pendingDeletes = new java.util.concurrent.atomic.AtomicLong();
+    /** Cerca por escritor (8.16); {@code null} sem ela (testes e montagens sem o committer). */
+    private volatile WriterFencing fencing;
 
     public SeriesLifecycleService(SeriesLifecycleJournal journal, BlobVolume volume, CatalogView catalog,
             SeriesHandleRegistry registry, String self, String prefix, Clock clock, long interval) {
@@ -42,6 +44,10 @@ public final class SeriesLifecycleService {
     }
     String objectKey(String key) { return SeriesObjectKeys.objectKey(prefix, key); }
     public SeriesLifecycleJournal journal() { return journal; }
+    /** Liga a cerca por escritor ({@code writerEpoch}) sobre este journal. */
+    public void fencing(WriterFencing value) { this.fencing = value; }
+    /** Cerca por escritor, ou {@code null} se não ligada. */
+    public WriterFencing fencing() { return fencing; }
     public long seriesDeleted() { return deleted.sum(); }
     public Map<DeleteStatus, Long> refusalCounts() {
         Map<DeleteStatus, Long> result = new EnumMap<>(DeleteStatus.class);
@@ -67,6 +73,8 @@ public final class SeriesLifecycleService {
         }
         metrics.put("quarantinedSeries", count);
         metrics.put("quarantinedBytes", bytes);
+        WriterFencing currentFencing = fencing;
+        if (currentFencing != null) metrics.putAll(currentFencing.metrics());
         return Map.copyOf(metrics);
     }
 
@@ -199,7 +207,14 @@ public final class SeriesLifecycleService {
     public void initialize(String key, SeriesPlacement placement) { journal.put(key, initialEntry(key, placement)); }
 
     /** Caller holds the sorted operation locks of all series in this batch. */
-    public void receipts(Collection<String> keys) {
+    public void receipts(Collection<String> keys) { receipts(keys, Map.of()); }
+
+    /**
+     * Como {@link #receipts(Collection)}, adotando no mesmo {@code putAll} (um {@code fsync}) o {@code writerEpoch} das
+     * séries de {@code adoptEpochs} que for maior que o da entrada (8.16, §3.3.1). O epoch nunca diminui: a herança do
+     * journal guarda o máximo na mesma geração.
+     */
+    public void receipts(Collection<String> keys, Map<String, Long> adoptEpochs) {
         Map<String, SeriesLifecycleJournal.Entry> updates = new LinkedHashMap<>();
         long upper = SeriesLifecycleJournal.upperBound(clock.millis(), interval);
         for (String key : keys) {
@@ -209,8 +224,11 @@ public final class SeriesLifecycleService {
                 entry = initialEntry(key, placement);
             }
             if (entry.phase() != ACTIVE) throw new IllegalStateException("series not active: " + key);
-            if (upper > entry.receivedThrough() || journal.get(key) == null)
-                updates.put(key, new SeriesLifecycleJournal.Entry(entry.generationId(), Math.max(upper, entry.receivedThrough()), ACTIVE, null));
+            long adopt = adoptEpochs.getOrDefault(key, 0L);
+            boolean raise = adopt > entry.writerEpoch();
+            if (upper > entry.receivedThrough() || journal.get(key) == null || raise)
+                updates.put(key, new SeriesLifecycleJournal.Entry(entry.generationId(), Math.max(upper, entry.receivedThrough()),
+                        ACTIVE, null, null, raise ? adopt : 0L));
         }
         journal.putAll(updates);
         if (!updates.isEmpty()) receiptForces.increment();

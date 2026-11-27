@@ -53,9 +53,14 @@ public final class StorageCapabilities {
      * 8.16.
      */
     public static final String SERIES_DEFINITION_PERSISTED = "series.definition.persisted";
+    /**
+     * O dono honra {@code writerEpoch} no {@code OPEN} e {@code writerEpochs} no {@code WRITE_BATCH} (8.16): cerca
+     * escritas e OPENs de epoch menor com {@code FENCED}. Exigida pelo cliente que abre com {@code WriterOptions}.
+     */
+    public static final String WRITE_FENCING = "write.fencing";
     /** Todas as capacidades anunciadas por um storage node desta versão. */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
-            SERIES_DELETE, RECONCILE, SERIES_DEFINITION_PERSISTED);
+            SERIES_DELETE, RECONCILE, SERIES_DEFINITION_PERSISTED, WRITE_FENCING);
 
     private StorageCapabilities() {
     }

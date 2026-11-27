@@ -222,6 +222,7 @@ class StorageNodeConfigTest {
                 c.placementInspectTimeout(), c.volumeWriteMode(), c.localCheckpoint(), c.handleIdleTtlStepFactor());
 
         assertEquals(DefinitionSettings.defaults(), legacy.definitions());
+        assertEquals(WriterFencing.UnfencedWrites.REJECT, legacy.unfencedWrites());
         assertEquals(DefinitionSettings.defaults(), minimal(base).build().definitions());
         assertEquals(c.handleIdleTtlStepFactor(), legacy.handleIdleTtlStepFactor());
     }

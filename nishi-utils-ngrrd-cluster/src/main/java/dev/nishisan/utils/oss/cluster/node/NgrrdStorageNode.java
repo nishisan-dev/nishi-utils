@@ -112,7 +112,7 @@ public final class NgrrdStorageNode implements Closeable {
      * {@code threads=0} (o padrão: force inline no writer). Só termina depois do {@code registry.close()}.
      */
     private final ThreadPoolExecutor forcePool;
-    /** Commit em grupo dos vínculos; {@code null} com {@code ngrrd.definitions.persist=false}. */
+    /** Commit em grupo dos vínculos e dos epochs de escritor. */
     private final BindingCommitter bindingCommitter;
     /** Repositório local de definições; {@code null} com {@code ngrrd.definitions.persist=false}. */
     private final DefinitionStore definitionStore;
@@ -309,19 +309,21 @@ public final class NgrrdStorageNode implements Closeable {
                         cfg.seriesObjectPrefix(), Clock.systemUTC(), Long.getLong("ngrrd.series.receiptIntervalMillis", 3_600_000L));
                 registry.lifecycle(lifecycle);
                 // 8.16: definição persistida (vínculo no journal + YAML por hash) e reabertura pelo disco.
-                BindingCommitter bindingCommitter = null;
+                // O committer existe sempre: além dos vínculos, ele torna durável o epoch do escritor (cerca, §3.3).
+                BindingCommitter bindingCommitter = new BindingCommitter(lifecycleJournal,
+                        cfg.definitions().bindingCommitInterval());
+                startupCommitter = bindingCommitter;
+                lifecycle.fencing(new WriterFencing(lifecycleJournal, bindingCommitter, cfg.unfencedWrites()));
                 DefinitionStore definitionStore = null;
                 if (cfg.definitions().persist()) {
                     definitionStore = new DefinitionStore(
                             cfg.volumeDir().resolve(cfg.volumeName()).resolve("definitions"),
                             cfg.definitions().storeSettings(), Clock.systemUTC(), registry::cachedYamlByHash);
                     startupStore = definitionStore;
-                    bindingCommitter = new BindingCommitter(lifecycleJournal, cfg.definitions().bindingCommitInterval());
-                    startupCommitter = bindingCommitter;
-                    registry.definitions(definitionStore, bindingCommitter, cfg.defaultDurability());
                     definitionStore.startCollector(DEFINITION_GC_INTERVAL, registry::isDefinitionReferenced,
                             registry::onDefinitionCollected);
                 }
+                registry.definitions(definitionStore, bindingCommitter, cfg.defaultDurability());
                 NodeId self = node.transport().local().nodeId();
                 // Adaptador em vez de método de referência: StorageRequestHandler.PlacementLookup agora
                 // também exige placementStrong (round-trip ao líder), usado quando a réplica local do
@@ -693,9 +695,7 @@ public final class NgrrdStorageNode implements Closeable {
         // 8.16 (D-8.15-9): o committer drena os vínculos pendentes depois de nenhuma requisição nova entrar e antes
         // de o registry fechar o journal; o repositório fecha depois do registry, mesmo que ele lance a exceção
         // agregada de writers abandonados.
-        if (bindingCommitter != null) {
-            safely("binding committer", bindingCommitter::close);
-        }
+        safely("binding committer", bindingCommitter::close);
         safely("series handle registry", registry::close);
         if (definitionStore != null) {
             safely("definition store", definitionStore::close);

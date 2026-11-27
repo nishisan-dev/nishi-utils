@@ -18,17 +18,28 @@
 package dev.nishisan.utils.oss.cluster.protocol;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
  * Lote de amostras a aplicar num dono, agrupando escritas de uma ou mais séries
  * cujo dono é o mesmo nó.
  *
- * @param writes amostras do lote; nunca {@code null} (vazio quando ausente)
+ * @param writes       amostras do lote; nunca {@code null} (vazio quando ausente)
+ * @param writerEpochs epoch do escritor por série (8.16, mapa esparso: séries sem epoch ficam fora). Presente, mesmo
+ *                     vazio, em todo lote de um cliente 8.16. <strong>Nulo não é normalizado para vazio</strong>, ao
+ *                     contrário de {@code writes}: nulo identifica um cliente 8.15, que recebe {@code ERROR} (e não
+ *                     {@link SeriesStatus#FENCED}, que ele não conhece) numa série cercada
  */
-public record WriteBatchRequest(List<SeriesWrite> writes) {
+public record WriteBatchRequest(List<SeriesWrite> writes, Map<String, Long> writerEpochs) {
 
     public WriteBatchRequest {
         writes = List.copyOf(Objects.requireNonNullElse(writes, List.of()));
+        writerEpochs = writerEpochs == null ? null : Map.copyOf(writerEpochs);
+    }
+
+    /** Lote sem {@code writerEpochs} (assinatura da 8.15; o dono o trata como cliente 8.15). */
+    public WriteBatchRequest(List<SeriesWrite> writes) {
+        this(writes, null);
     }
 }

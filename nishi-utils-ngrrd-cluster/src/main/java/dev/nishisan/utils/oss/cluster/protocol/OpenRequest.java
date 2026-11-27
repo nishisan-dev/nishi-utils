@@ -40,6 +40,9 @@ import java.util.Objects;
  *                          {@link SeriesStatus#NOT_FOUND} caso contrário; {@code null} equivale a
  *                          {@code true} — compatível com clientes anteriores a esta issue, que não
  *                          enviam o campo. Use {@link #createIfMissingOrDefault()} para normalizar.
+ * @param writerEpoch       epoch do escritor (8.16, cerca por escritor): {@code > 0} pede que o dono cerque
+ *                          escritas e OPENs de epoch menor na geração corrente; {@code null} ou {@code <= 0} =
+ *                          sem epoch (cliente anterior ou escritor sem cerca)
  */
 public record OpenRequest(
         String seriesKey,
@@ -48,10 +51,17 @@ public record OpenRequest(
         Durability durability,
         OnGeometryChange onGeometryChange,
         SeriesPlacement placementHint,
-        Boolean createIfMissing) {
+        Boolean createIfMissing,
+        Long writerEpoch) {
 
     public OpenRequest {
         tags = Map.copyOf(Objects.requireNonNullElse(tags, Map.of()));
+    }
+
+    /** Construtor de compatibilidade com a assinatura da 8.15 (7 argumentos), sem {@code writerEpoch}. */
+    public OpenRequest(String seriesKey, String yaml, Map<String, String> tags, Durability durability,
+            OnGeometryChange onGeometryChange, SeriesPlacement placementHint, Boolean createIfMissing) {
+        this(seriesKey, yaml, tags, durability, onGeometryChange, placementHint, createIfMissing, null);
     }
 
     /**

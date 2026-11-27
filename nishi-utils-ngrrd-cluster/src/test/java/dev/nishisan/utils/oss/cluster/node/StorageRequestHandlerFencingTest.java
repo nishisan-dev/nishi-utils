@@ -1,0 +1,444 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+
+package dev.nishisan.utils.oss.cluster.node;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.nishisan.utils.ngrid.cluster.transport.Transport;
+import dev.nishisan.utils.ngrid.cluster.transport.TransportListener;
+import dev.nishisan.utils.ngrid.common.ClusterMessage;
+import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.ngrid.common.NodeInfo;
+import dev.nishisan.utils.oss.api.Durability;
+import dev.nishisan.utils.oss.api.OnGeometryChange;
+import dev.nishisan.utils.oss.blob.BlobVolume;
+import dev.nishisan.utils.oss.blob.BlobVolumeRegistry;
+import dev.nishisan.utils.oss.blob.NgrrdBlob;
+import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.OpenRequest;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
+import dev.nishisan.utils.oss.cluster.protocol.WriteBatchRequest;
+import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Cerca por escritor no storage node (8.16, T6): tabela de §3.3.1 no OPEN e no {@code WRITE_BATCH}, {@code ERROR}
+ * para o cliente 8.15 (sem {@code writerEpochs}), durabilidade antes do OK (D27), adoção do epoch no fsync de
+ * {@code receipts()} e commit em grupo das subidas de epoch.
+ */
+@Timeout(value = 120, unit = TimeUnit.SECONDS)
+class StorageRequestHandlerFencingTest {
+
+    private static final String SELF = "node-self";
+    private static final NodeId SOURCE = NodeId.of("node-client");
+    private static final long HOUR = 3_600_000L;
+    private static final long T0 = 1_700_000_100_000L;
+
+    @TempDir Path base;
+    private String yaml;
+    private long now = Instant.parse("2026-11-26T10:00:00Z").toEpochMilli();
+    private final Clock clock = new Clock() {
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId zone) { return this; }
+        @Override public Instant instant() { return Instant.ofEpochMilli(now); }
+    };
+    private final Map<String, SeriesPlacement> leader = new ConcurrentHashMap<>();
+    private final LookupFake lookup = new LookupFake();
+    private final Duration commitInterval = Duration.ofHours(1);
+    private WriterFencing.UnfencedWrites policy = WriterFencing.UnfencedWrites.REJECT;
+    private final ExecutorService pool = Executors.newCachedThreadPool();
+    private Node node;
+
+    @BeforeEach
+    void setUp() throws IOException {
+        yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
+        node = new Node();
+    }
+
+    @AfterEach
+    void tearDown() {
+        pool.shutdownNow();
+        if (node != null) node.close();
+    }
+
+    // ------------------------------------------------------------------ OPEN
+
+    @Test
+    void openSegueATabelaDeEpochEOkSoSaiComOEpochDuravel() {
+        String key = "s-open";
+        place(key);
+        SeriesStatusResponse first = open(key, 5L);
+        assertEquals(SeriesStatus.OK, first.status());
+        assertEquals(Boolean.TRUE, first.writerEpochAccepted());
+        assertEquals(5L, first.writerEpoch());
+        assertEquals(5L, node.journal.get(key).writerEpoch(), "o OK do OPEN que sobe o epoch só sai depois do fsync");
+
+        SeriesStatusResponse zombie = open(key, 4L);
+        assertEquals(SeriesStatus.FENCED, zombie.status());
+        assertEquals(5L, zombie.writerEpoch());
+        assertEquals("FENCED série=" + key + " epoch=4 atual=5", zombie.message());
+
+        SeriesStatusResponse unfenced = open(key, null);
+        assertEquals(SeriesStatus.OK, unfenced.status());
+        assertNull(unfenced.writerEpochAccepted(), "OPEN sem epoch não confirma cerca");
+        assertEquals(5L, node.journal.get(key).writerEpoch());
+
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+        assertEquals(SeriesStatus.OK, open(key, 6L).status());
+        assertEquals(6L, node.journal.get(key).writerEpoch());
+        Map<String, Long> metrics = node.lifecycle.metrics();
+        assertEquals(1L, metrics.get("fencing.rejectedOpens"));
+        assertEquals(2L, metrics.get("fencing.epochRaises"));
+    }
+
+    @Test
+    void openCercadoNaoTocaAImagemNemAbreOHandle() throws Exception {
+        String key = "s-zombie";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 6L).status());
+        node.registry.discard(key);
+        byte[] before = node.volume.storage().seriesStaticSection("series/" + key + ".ngrr").orElseThrow();
+
+        String v2 = yaml.replace("metadata:\n", "metadata:\n  schemaRevision: 2\n").replace("rows: 8640", "rows: 864");
+        SeriesStatusResponse zombie = (SeriesStatusResponse) node.handler.handle(Commands.OPEN,
+                new OpenRequest(key, v2, Map.of(), null, OnGeometryChange.RECREATE, null, true, 5L), SOURCE);
+        assertEquals(SeriesStatus.FENCED, zombie.status());
+        assertFalse(node.registry.isOpen(key), "o OPEN cercado não chega a registry.open");
+        assertArrayEquals(before, node.volume.storage().seriesStaticSection("series/" + key + ".ngrr").orElseThrow());
+    }
+
+    @Test
+    void openComOMesmoEpochPendenteEsperaOMesmoFsyncEEscritaMenorJaECercada() throws Exception {
+        String key = "s-pending";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+        ReentrantLock commitLock = commitLock(node.committer);
+        commitLock.lock();
+        Future<SeriesStatusResponse> first;
+        Future<SeriesStatusResponse> retry;
+        try {
+            first = pool.submit(() -> open(key, 8L));
+            awaitPending(node.committer);
+            retry = pool.submit(() -> open(key, 8L));
+            Thread.sleep(300);
+            assertFalse(first.isDone(), "nenhum OK antes do fsync do epoch novo");
+            assertFalse(retry.isDone(), "o retry com o epoch pendente espera o mesmo future");
+            // O epoch novo já vale em memória para as escritas.
+            assertEquals(SeriesStatus.FENCED, write(key, Map.of(key, 7L)).statusBySeries().get(key));
+            assertEquals(5L, node.journal.get(key).writerEpoch());
+        } finally {
+            commitLock.unlock();
+        }
+        assertEquals(SeriesStatus.OK, first.get(10, TimeUnit.SECONDS).status());
+        assertEquals(SeriesStatus.OK, retry.get(10, TimeUnit.SECONDS).status());
+        assertEquals(8L, node.journal.get(key).writerEpoch());
+    }
+
+    @Test
+    void quedaAntesDoFsyncNaoDevolveOkEOEpochPendenteSoCercaEmMemoria() throws Exception {
+        String key = "s-crash";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+        ReentrantLock commitLock = commitLock(node.committer);
+        commitLock.lock();
+        Future<SeriesStatusResponse> raising;
+        try {
+            raising = pool.submit(() -> open(key, 9L));
+            awaitPending(node.committer);
+            node.journal.close();
+        } finally {
+            commitLock.unlock();
+        }
+        SeriesStatusResponse failed = raising.get(10, TimeUnit.SECONDS);
+        assertEquals(SeriesStatus.ERROR, failed.status(), "falha de I/O no commit: o OPEN não responde OK");
+        // O epoch pendente continua valendo em memória: só cerca mais.
+        assertEquals(SeriesStatus.FENCED, write(key, Map.of(key, 8L)).statusBySeries().get(key));
+
+        restart();
+        assertEquals(5L, node.journal.get(key).writerEpoch());
+        // Sem repositório de definições neste teste, a série volta pelo OPEN do cliente (sem epoch: não muda nada).
+        assertEquals(SeriesStatus.OK, open(key, null).status());
+        // Nenhum OK com 9 saiu: depois do restart, o escritor com 8 é aceito.
+        assertEquals(SeriesStatus.OK, write(key, Map.of(key, 8L)).statusBySeries().get(key));
+        assertEquals(8L, node.journal.get(key).writerEpoch());
+    }
+
+    @Test
+    void muitosOpensQueSobemOEpochPagamPoucosFsyncs() throws Exception {
+        int series = 40;
+        for (int i = 0; i < series; i++) {
+            place("g" + i);
+            assertEquals(SeriesStatus.OK, open("g" + i, null).status());
+        }
+        long before = node.journal.fsyncCount();
+        List<Future<SeriesStatusResponse>> opens = new ArrayList<>();
+        for (int i = 0; i < series; i++) {
+            String key = "g" + i;
+            opens.add(pool.submit(() -> open(key, 10L)));
+        }
+        for (Future<SeriesStatusResponse> response : opens) {
+            assertEquals(SeriesStatus.OK, response.get(30, TimeUnit.SECONDS).status());
+        }
+        long fsyncs = node.journal.fsyncCount() - before;
+        assertTrue(fsyncs < series, "commit em grupo: " + fsyncs + " fsyncs para " + series + " OPENs");
+        for (int i = 0; i < series; i++) assertEquals(10L, node.journal.get("g" + i).writerEpoch());
+    }
+
+    // ------------------------------------------------------------------ WRITE_BATCH
+
+    @Test
+    void escritaSegueATabelaEAdotaEpochMaiorNoFsyncDeReceipts() {
+        String key = "s-write";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+
+        assertEquals(SeriesStatus.OK, write(key, Map.of(key, 5L)).statusBySeries().get(key));
+        WriteBatchResponse fenced = write(key, Map.of(key, 4L));
+        assertEquals(SeriesStatus.FENCED, fenced.statusBySeries().get(key));
+        assertEquals("FENCED série=" + key + " epoch=4 atual=5", fenced.errorBySeries().get(key));
+        long fsyncs = node.journal.fsyncCount();
+        assertEquals(SeriesStatus.OK, write(key, Map.of(key, 7L)).statusBySeries().get(key));
+        assertEquals(7L, node.journal.get(key).writerEpoch(), "adotado no mesmo putAll de receipts()");
+        assertEquals(fsyncs + 1, node.journal.fsyncCount(), "sem fsync extra além do de receipts()");
+        assertEquals(SeriesStatus.FENCED, write(key, Map.of(key, 5L)).statusBySeries().get(key));
+
+        // Sem epoch: cliente 8.16 (campo presente, vazio) recebe FENCED; cliente 8.15 (campo ausente) recebe ERROR.
+        assertEquals(SeriesStatus.FENCED, write(key, Map.of()).statusBySeries().get(key));
+        WriteBatchResponse legacy = (WriteBatchResponse) node.handler.handle(Commands.WRITE_BATCH,
+                new WriteBatchRequest(List.of(new SeriesWrite(key, "in_octets", T0, 1d))), SOURCE);
+        assertEquals(SeriesStatus.ERROR, legacy.statusBySeries().get(key));
+        assertEquals("FENCED série=" + key + " epoch=0 atual=7", legacy.errorBySeries().get(key));
+
+        Map<String, Long> metrics = node.lifecycle.metrics();
+        assertEquals(3L, metrics.get("fencing.rejectedWrites"));
+        assertEquals(1L, metrics.get("fencing.legacyRejected"));
+        assertEquals(1L, metrics.get("fencing.epochAdoptedOnWrite"));
+        assertEquals(4L, node.handler.metricsSnapshot().samplesFailed());
+    }
+
+    @Test
+    void escritaSemEpochEmSerieSemEpochEComPoliticaAcceptEAceita() throws Exception {
+        String plain = "s-plain";
+        place(plain);
+        assertEquals(SeriesStatus.OK, open(plain, null).status());
+        assertEquals(SeriesStatus.OK, write(plain, null).statusBySeries().get(plain));
+
+        node.close();
+        policy = WriterFencing.UnfencedWrites.ACCEPT;
+        node = new Node();
+        String key = "s-accept";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+        assertEquals(SeriesStatus.OK, write(key, null).statusBySeries().get(key));
+        assertEquals(SeriesStatus.OK, write(key, Map.of()).statusBySeries().get(key));
+    }
+
+    @Test
+    void writerEpochsNuloEPreservadoENaoViraVazio() throws Exception {
+        List<SeriesWrite> writes = List.of(new SeriesWrite("k", "in_octets", T0, 1d));
+        assertNull(new WriteBatchRequest(writes).writerEpochs());
+        assertNull(new WriteBatchRequest(writes, null).writerEpochs());
+        assertEquals(Map.of(), new WriteBatchRequest(writes, Map.of()).writerEpochs());
+        ObjectMapper mapper = new ObjectMapper();
+        assertNull(mapper.readValue(mapper.writeValueAsBytes(new WriteBatchRequest(writes)), WriteBatchRequest.class)
+                .writerEpochs());
+        assertNull(mapper.readValue("{\"writes\":[]}", WriteBatchRequest.class).writerEpochs());
+        assertEquals(Map.of("k", 3L), mapper.readValue(mapper.writeValueAsBytes(
+                new WriteBatchRequest(writes, Map.of("k", 3L))), WriteBatchRequest.class).writerEpochs());
+        assertEquals(Map.of(), mapper.readValue(mapper.writeValueAsBytes(
+                new WriteBatchRequest(writes, Map.of())), WriteBatchRequest.class).writerEpochs());
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private void restart() throws IOException {
+        node.close();
+        node = null;
+        node = new Node();
+    }
+
+    private void place(String key) {
+        SeriesPlacement placement = SeriesPlacement.active(SELF, now);
+        leader.put(key, placement);
+        lookup.local.put(key, placement);
+    }
+
+    private SeriesStatusResponse open(String key, Long epoch) {
+        return (SeriesStatusResponse) node.handler.handle(Commands.OPEN,
+                new OpenRequest(key, yaml, Map.of(), null, null, null, null, epoch), SOURCE);
+    }
+
+    private WriteBatchResponse write(String key, Map<String, Long> epochs) {
+        return (WriteBatchResponse) node.handler.handle(Commands.WRITE_BATCH,
+                new WriteBatchRequest(List.of(new SeriesWrite(key, "in_octets", T0, 1d)), epochs), SOURCE);
+    }
+
+    private static ReentrantLock commitLock(BindingCommitter committer) throws ReflectiveOperationException {
+        Field field = BindingCommitter.class.getDeclaredField("commitLock");
+        field.setAccessible(true);
+        return (ReentrantLock) field.get(committer);
+    }
+
+    private static void awaitPending(BindingCommitter committer) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (committer.pendingCount() == 0) {
+            if (System.nanoTime() > deadline) throw new AssertionError("pedido não chegou ao committer");
+            Thread.sleep(5);
+        }
+    }
+
+    private CatalogView catalog() {
+        return (CatalogView) Proxy.newProxyInstance(CatalogView.class.getClassLoader(), new Class<?>[]{CatalogView.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "placementStrong", "placementLocal" -> Optional.ofNullable(leader.get(args[0]));
+                    case "placementLock" -> leader;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    /** Um "processo" do storage node sobre os diretórios de {@link #base}, com a cerca ligada. */
+    private final class Node {
+        final BlobVolumeRegistry volumes;
+        final BlobVolume volume;
+        final SeriesHandleRegistry registry;
+        final SeriesLifecycleJournal journal;
+        final DefinitionStore store;
+        final BindingCommitter committer;
+        final SeriesLifecycleService lifecycle;
+        final StorageRequestHandler handler;
+
+        Node() throws IOException {
+            volumes = NgrrdBlob.registry().basePath(base.resolve("volume")).volume("ngrrd").build();
+            volume = volumes.require("ngrrd");
+            registry = new SeriesHandleRegistry(volume, "ngrrd", Duration.ofMinutes(15), 2, 10_000, clock);
+            journal = new SeriesLifecycleJournal(base.resolve("lifecycle"));
+            lifecycle = new SeriesLifecycleService(journal, volume, catalog(), registry, SELF, "series", clock, HOUR);
+            registry.lifecycle(lifecycle);
+            committer = new BindingCommitter(journal, commitInterval);
+            lifecycle.fencing(new WriterFencing(journal, committer, policy));
+            store = null;
+            registry.definitions(null, committer, Durability.FSYNC);
+            handler = new StorageRequestHandler(new FakeTransport(NodeId.of(SELF)), lookup, registry, volume,
+                    "series", NodeId.of(SELF), Durability.FSYNC, OnGeometryChange.FAIL, clock);
+        }
+
+        void close() {
+            if (committer != null) committer.close();
+            try {
+                registry.close();
+            } catch (IllegalStateException ignored) {
+                // Writer abandonado em algum teste: o agregado da 8.15 não interessa aqui.
+            }
+            if (store != null) store.close();
+            volumes.close();
+        }
+    }
+
+    /** Réplica local em {@link #local}; o líder é {@link #leader} do teste. */
+    private final class LookupFake implements StorageRequestHandler.PlacementLookup {
+        final Map<String, SeriesPlacement> local = new ConcurrentHashMap<>();
+        final List<List<String>> batches = new CopyOnWriteArrayList<>();
+        volatile boolean leaderKnown = true;
+        volatile RuntimeException failure;
+
+        @Override public Optional<SeriesPlacement> placementLocal(String seriesKey) {
+            return Optional.ofNullable(local.get(seriesKey));
+        }
+
+        @Override public Optional<SeriesPlacement> placementStrong(String seriesKey) {
+            return Optional.ofNullable(leader.get(seriesKey));
+        }
+
+        @Override public Map<String, SeriesPlacement> placementsAtLeader(Collection<String> seriesKeys, Duration maxWait) {
+            batches.add(List.copyOf(seriesKeys));
+            RuntimeException current = failure;
+            if (current != null) throw current;
+            Map<String, SeriesPlacement> found = new java.util.LinkedHashMap<>();
+            seriesKeys.forEach(key -> {
+                SeriesPlacement placement = leader.get(key);
+                if (placement != null) found.put(key, placement);
+            });
+            return found;
+        }
+
+        @Override public boolean leaderKnown() {
+            return leaderKnown;
+        }
+    }
+
+    private static final class FakeTransport implements Transport {
+        private final NodeInfo local;
+
+        FakeTransport(NodeId id) {
+            this.local = new NodeInfo(id, "127.0.0.1", 0);
+        }
+
+        @Override public void start() { }
+        @Override public NodeInfo local() { return local; }
+        @Override public Collection<NodeInfo> peers() { return List.of(); }
+        @Override public void addListener(TransportListener listener) { }
+        @Override public void removeListener(TransportListener listener) { }
+        @Override public void broadcast(ClusterMessage message) { }
+        @Override public void send(ClusterMessage message) { }
+        @Override public CompletableFuture<ClusterMessage> sendAndAwait(ClusterMessage message) {
+            return new CompletableFuture<>();
+        }
+        @Override public boolean isConnected(NodeId nodeId) { return false; }
+        @Override public boolean isReachable(NodeId nodeId) { return false; }
+        @Override public void addPeer(NodeInfo peer) { }
+        @Override public void close() { }
+    }
+}

@@ -460,11 +460,32 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             if (registry.isMigrating(request.seriesKey())) {
                 return new SeriesStatusResponse(SeriesStatus.MIGRATING, self.value(), null);
             }
-            return openWithMetadata(request);
+            // 8.16 (§3.3.1): o gate de writerEpoch roda antes de qualquer coisa tocar a imagem (geometria, abertura,
+            // MIGRATE/RECREATE). Um OPEN cercado responde FENCED com o epoch corrente.
+            WriterFencing fencing = fencing();
+            WriterFencing.OpenDecision fence = fencing == null ? null
+                    : fencing.onOpen(request.seriesKey(), request.writerEpoch());
+            if (fence != null && fence.fenced()) {
+                recordError(SeriesStatus.FENCED);
+                return new SeriesStatusResponse(SeriesStatus.FENCED, self.value(),
+                        WriterFencing.fencedMessage(request.seriesKey(), request.writerEpoch(), fence.epoch()), null,
+                        null, fence.epoch());
+            }
+            return openWithMetadata(request, fence);
         }
     }
 
-    private Object openWithMetadata(OpenRequest request) {
+    /** Cerca por escritor do lifecycle, ou {@code null} (sem lifecycle ou sem a cerca ligada). */
+    private WriterFencing fencing() {
+        return registry.lifecycle() == null ? null : registry.lifecycle().fencing();
+    }
+
+    /** Indica se o pedido trouxe um {@code writerEpoch} de verdade ({@code > 0}). */
+    private static boolean hasWriterEpoch(OpenRequest request) {
+        return request.writerEpoch() != null && request.writerEpoch() > 0;
+    }
+
+    private Object openWithMetadata(OpenRequest request, WriterFencing.OpenDecision fence) {
         Ownership ownership = ownership(request.seriesKey(), request.placementHint());
         if (ownership.status() != SeriesStatus.OK) {
             recordError(ownership.status());
@@ -516,10 +537,17 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             Optional<CompletableFuture<Void>> durableBinding = registry.bindDefinition(request.seriesKey(),
                     request.durability());
             // Confirma ao cliente que um OPEN sem criar foi honrado — um storage anterior responderia OK
-            // sem este campo, e o cliente saberia que o createIfMissing=false pode ter sido ignorado.
+            // sem este campo, e o cliente saberia que o createIfMissing=false pode ter sido ignorado. Da mesma forma,
+            // writerEpochAccepted=TRUE confirma que o epoch foi honrado (o cliente 8.16 exige o campo).
+            boolean epochHonored = fence != null && hasWriterEpoch(request);
             SeriesStatusResponse ok = new SeriesStatusResponse(SeriesStatus.OK, self.value(), null,
-                    request.createIfMissingOrDefault() ? null : Boolean.TRUE);
-            return durableBinding.<Object>map(future -> new PendingOpen(this, future, ok)).orElse(ok);
+                    request.createIfMissingOrDefault() ? null : Boolean.TRUE, epochHonored ? Boolean.TRUE : null,
+                    epochHonored ? fence.epoch() : null);
+            // D27: nenhum OK se apoia num epoch (ou numa troca de hash) ainda não durável.
+            List<CompletableFuture<Void>> durable = new java.util.ArrayList<>(2);
+            durableBinding.ifPresent(durable::add);
+            if (epochHonored && fence.durable() != null) durable.add(fence.durable());
+            return durable.isEmpty() ? ok : new PendingOpen(this, List.copyOf(durable), ok);
         } catch (SeriesNotFoundException e) {
             // Defesa em profundidade: o objeto sumiu entre a checagem acima e o open() propriamente dito
             // (corrida com uma limpeza externa, por exemplo) — o writer recusa criar e sinaliza aqui.
@@ -632,6 +660,11 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         Map<String, Ownership> ownerships = ownershipBatch(writesBySeries.keySet(), null);
         Map<String, SeriesStatus> gates = new LinkedHashMap<>();
         Map<String, Ownership> barrierRefusals = new LinkedHashMap<>();
+        Map<String, WriterFencing.WriteDecision> fenced = new LinkedHashMap<>();
+        Map<String, Long> adoptEpochs = new HashMap<>();
+        WriterFencing fencing = fencing();
+        // null = cliente 8.15 (recebe ERROR numa série cercada); vazio = cliente 8.16 (recebe FENCED).
+        Map<String, Long> writerEpochs = request.writerEpochs();
         if (registry.lifecycle() != null) {
             for (var series : writesBySeries.entrySet()) {
                 SeriesStatus blocked = null;
@@ -641,14 +674,27 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 }
                 if (blocked != null) gates.put(series.getKey(), blocked);
             }
+            // §3.3.1: gate de writerEpoch logo depois do gate de lifecycle, sob os stripes; a adoção de um epoch maior
+            // que o durável vai no mesmo putAll de receipts() (um fsync).
+            if (fencing != null) {
+                for (String key : writesBySeries.keySet()) {
+                    if (gates.containsKey(key) || ownerships.get(key).status() != SeriesStatus.OK) continue;
+                    WriterFencing.WriteDecision decision = fencing.onWrite(key,
+                            writerEpochs == null ? null : writerEpochs.get(key), writerEpochs != null);
+                    if (decision.status() != null) fenced.put(key, decision);
+                    else if (decision.adopt() > 0) adoptEpochs.put(key, decision.adopt());
+                }
+            }
             var candidates = writesBySeries.keySet().stream().filter(key -> !gates.containsKey(key)
-                    && ownerships.get(key).status() == SeriesStatus.OK).toList();
+                    && !fenced.containsKey(key) && ownerships.get(key).status() == SeriesStatus.OK).toList();
             // D26: a barreira de dono da reabertura vinda do journal roda antes de receipts(), numa consulta só;
             // uma série recusada nunca avança receivedThrough.
             barrierRefusals.putAll(ownerBarrier(candidates));
             var admitted = candidates.stream().filter(key -> !barrierRefusals.containsKey(key)).toList();
+            adoptEpochs.keySet().retainAll(admitted);
             try {
-                registry.lifecycle().receipts(admitted);
+                registry.lifecycle().receipts(admitted, adoptEpochs);
+                if (fencing != null) fencing.recordAdopted(adoptEpochs.size());
                 // A legacy writer may have had no local journal yet. Check its tokens against
                 // the generation initialized by the authoritative placement before admitting samples.
                 for (String key : admitted) for (var write : writesBySeries.get(key)) {
@@ -667,6 +713,15 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 statusBySeries.put(seriesKey, blocked);
                 errorBySeries.putIfAbsent(seriesKey, registry.lifecycle().message(blocked, seriesKey));
                 recordError(blocked);
+                samplesFailedCount.add(entry.getValue().size());
+                continue;
+            }
+            WriterFencing.WriteDecision fence = fenced.get(seriesKey);
+            if (fence != null) {
+                // Terminal para as amostras deste epoch: contam como falha, como os demais gates.
+                statusBySeries.put(seriesKey, fence.status());
+                errorBySeries.put(seriesKey, fence.message());
+                recordError(fence.status());
                 samplesFailedCount.add(entry.getValue().size());
                 continue;
             }
@@ -999,18 +1054,18 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
      * OPEN aberto sob o stripe cujo OK depende de um commit síncrono do vínculo; {@link #handle} o conclui fora do
      * stripe. Falha do commit vira {@link SeriesStatus#ERROR}.
      */
-    private record PendingOpen(StorageRequestHandler owner, CompletableFuture<Void> durable,
+    private record PendingOpen(StorageRequestHandler owner, List<CompletableFuture<Void>> durable,
             SeriesStatusResponse ok) {
 
         SeriesStatusResponse await() {
             try {
-                durable.get();
+                CompletableFuture.allOf(durable.toArray(CompletableFuture[]::new)).get();
                 return ok;
             } catch (ExecutionException e) {
                 owner.recordError(SeriesStatus.ERROR);
                 Throwable cause = e.getCause() != null ? e.getCause() : e;
                 return new SeriesStatusResponse(SeriesStatus.ERROR, owner.self.value(),
-                        "vínculo da definição não ficou durável: " + describe(cause));
+                        "vínculo da definição ou epoch do escritor não ficou durável: " + describe(cause));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 owner.recordError(SeriesStatus.ERROR);

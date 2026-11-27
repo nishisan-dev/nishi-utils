@@ -636,6 +636,22 @@ class StorageNodeConfigYamlTest {
         assertTrue(zero.getMessage().contains("ngrrd.definitions.maxEntries"), zero.getMessage());
     }
 
+    @Test
+    void unfencedWritesTemPadraoRejectELeOYamlSemDiferenciarCaixa() {
+        assertEquals(WriterFencing.UnfencedWrites.REJECT,
+                StorageNodeConfig.fromYaml(CHECKPOINT_BASE, NO_ENV).unfencedWrites());
+        assertEquals(WriterFencing.UnfencedWrites.ACCEPT, StorageNodeConfig.fromYaml(CHECKPOINT_BASE + """
+                  fencing:
+                    unfencedWrites: accept
+                """, NO_ENV).unfencedWrites());
+        IllegalArgumentException invalid = assertThrows(IllegalArgumentException.class,
+                () -> StorageNodeConfig.fromYaml(CHECKPOINT_BASE + """
+                          fencing:
+                            unfencedWrites: maybe
+                        """, NO_ENV));
+        assertTrue(invalid.getMessage().contains("ngrrd.fencing.unfencedWrites"), invalid.getMessage());
+    }
+
     private static final String CHECKPOINT_BASE = """
             node:
               id: storage-0

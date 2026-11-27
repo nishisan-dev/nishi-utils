@@ -63,5 +63,12 @@ public enum SeriesStatus {
      * Só é emitido para quem anuncia {@link PlaceRequest#acceptsPlacementUnavailable()}; séries já
      * posicionadas continuam operando normalmente.
      */
-    PLACEMENT_UNAVAILABLE
+    PLACEMENT_UNAVAILABLE,
+
+    /**
+     * Cerca por escritor (8.16): o {@code writerEpoch} do pedido é menor que o maior já visto pelo dono na geração
+     * corrente da série. Terminal para as amostras daquele epoch. Só é enviado a quem mandou {@code writerEpochs} (ou
+     * {@code writerEpoch} no {@code OPEN}); um cliente 8.15 recebe {@link #ERROR} com a mensagem {@code FENCED}.
+     */
+    FENCED
 }
