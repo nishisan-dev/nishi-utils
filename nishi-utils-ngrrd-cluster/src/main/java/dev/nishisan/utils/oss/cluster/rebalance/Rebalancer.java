@@ -28,6 +28,7 @@ import dev.nishisan.utils.oss.cluster.node.PlacementRequestHandler;
 import dev.nishisan.utils.oss.cluster.placement.DestinationEligibility;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRules;
 import dev.nishisan.utils.oss.cluster.rebalance.MigrationCoordinator.MigrationResult;
+import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 
 import java.io.Closeable;
 import java.time.Clock;
@@ -47,6 +48,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -82,6 +84,11 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
      * INFO só quando o conjunto muda — um nó que segue atrasado repetiria a mesma linha a cada ciclo.
      */
     private volatile Map<String, String> lastExcludedDestinations = Map.of();
+    /**
+     * Catch-up de {@code ngrrd.nodes} (8.16.0, §4.3.2): a promoção a {@code DRAINED} grava status e só roda
+     * com a réplica do líder em dia. Padrão: sempre pronto (testes).
+     */
+    private volatile BooleanSupplier nodesCaughtUp = () -> true;
     private volatile ScheduledFuture<?> intervalTask;
     private volatile ScheduledFuture<?> debounceTask;
 
@@ -113,6 +120,11 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
             thread.setDaemon(true);
             return thread;
         });
+    }
+
+    /** Configura a fonte do catch-up de {@code ngrrd.nodes} do líder. */
+    public void nodesCatchUp(BooleanSupplier nodesCaughtUp) {
+        this.nodesCaughtUp = Objects.requireNonNull(nodesCaughtUp, "nodesCaughtUp");
     }
 
     @Override
@@ -326,7 +338,7 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
      * o próximo ciclo tenta de novo.
      */
     private void promoteDrainedNodes() {
-        if (!leaderView.isLeader()) {
+        if (!leaderView.isLeader() || !nodesCaughtUp.getAsBoolean()) {
             return;
         }
         Map<String, List<String>> seriesByOwner = catalog.seriesByOwnerLocal();
@@ -344,8 +356,16 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
             if (hasOwnedSeries || migratingSources.contains(status.nodeId())) {
                 continue;
             }
-            try {
-                catalog.putNodeStatus(status.withState(NodeState.DRAINED, now));
+            try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(status.nodeId()))) {
+                // Relê sob o lock do nó: entre a varredura acima e aqui o admin pode ter feito activate
+                // (reverteria) ou marcado manutenção (seria apagada). Só promove quem segue DRAINING, e
+                // preserva a manutenção (withState copia os campos).
+                Optional<StorageNodeStatus> fresh = catalog.nodeStatusLocal(status.nodeId())
+                        .filter(current -> current.state() == NodeState.DRAINING);
+                if (fresh.isEmpty()) {
+                    continue;
+                }
+                catalog.putNodeStatus(fresh.get().withState(NodeState.DRAINED, now));
                 LOGGER.info("NGRRD_NODE_DRAINED nodeId=" + status.nodeId());
             } catch (RuntimeException e) {
                 LOGGER.log(Level.FINE, "Falha ao promover " + status.nodeId() + " para DRAINED "
@@ -421,6 +441,11 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
         Map<String, String> excluded = new TreeMap<>();
         for (StorageNodeStatus node : nodes) {
             if (node.state() != NodeState.ACTIVE || !reachable.contains(node.nodeId())) {
+                continue;
+            }
+            if (node.inMaintenance()) {
+                // Nem origem nem destino (§4.3.4): fica visível ao operador como destino excluído.
+                excluded.put(node.nodeId(), DestinationEligibility.maintenanceReason(node).orElse("maintenance"));
                 continue;
             }
             Optional<String> reason = leaderId.map(node.nodeId()::equals).orElse(false) ? Optional.empty()

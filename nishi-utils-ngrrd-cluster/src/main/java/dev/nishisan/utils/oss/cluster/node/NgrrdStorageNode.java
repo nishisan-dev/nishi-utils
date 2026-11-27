@@ -275,7 +275,9 @@ public final class NgrrdStorageNode implements Closeable {
                     // Issue #178: entre dois sobreviventes com fronteiras incomparáveis (cada um com uma op
                     // que o outro não tem), o CATÁLOGO decide — perder uma op de status (`ngrrd.nodes`,
                     // regravada a cada tick) é irrelevante; perder um flip do catálogo perde uma migração.
-                    .priorityTopics(java.util.List.of(MapClusterService.topicFor(CatalogService.CATALOG_MAP)));
+                    // 8.16.0: depois do catálogo, o ngrrd.nodes também desempata (manutenção e state vivem nele).
+                    .priorityTopics(java.util.List.of(MapClusterService.topicFor(CatalogService.CATALOG_MAP),
+                            MapClusterService.topicFor(CatalogService.NODES_MAP)));
             CatalogService.declareMaps(builder);
             if (cfg.seed() != null) {
                 builder.seed(cfg.seed());
@@ -379,16 +381,13 @@ public final class NgrrdStorageNode implements Closeable {
                 // Fence do catálogo (issue #178): o novo líder só retoma migrações MIGRATING quando a réplica
                 // local do catálogo drenou o relay e alcançou a maior fronteira anunciada pelos peers elegíveis.
                 String catalogTopicForFence = MapClusterService.topicFor(CatalogService.CATALOG_MAP);
-                java.util.function.BooleanSupplier catalogFence = () -> {
-                    var status = node.replicationManager().getTopicReplicationStatuses().get(catalogTopicForFence);
-                    if (status == null) {
-                        return true;
-                    }
-                    boolean drained = status.relayBacklog() == 0 && !status.syncing() && !status.relayPendingBootstrap();
-                    boolean caughtUp = status.maxPeerFrontier() < 0
-                            || status.nextExpectedSequence() - 1 >= status.maxPeerFrontier();
-                    return drained && caughtUp;
-                };
+                java.util.function.BooleanSupplier catalogFence = () ->
+                        topicCaughtUp(node.replicationManager().getTopicReplicationStatuses().get(catalogTopicForFence));
+                // 8.16.0 (§4.3.2): mesmo critério para ngrrd.nodes — o líder só mescla status e atende admin
+                // depois do catch-up desse mapa.
+                String nodesTopicForFence = MapClusterService.topicFor(CatalogService.NODES_MAP);
+                java.util.function.BooleanSupplier nodesFence = () ->
+                        topicCaughtUp(node.replicationManager().getTopicReplicationStatuses().get(nodesTopicForFence));
                 SeriesDeleteHandler deleteHandler = new SeriesDeleteHandler(node.transport(), catalog, rpc,
                         lifecycle, node.coordinator()::isLeader, catalogFence, Clock.systemUTC(),
                         leaderView::reachableNodeIds, cfg.placementInspectTimeout());
@@ -418,6 +417,9 @@ public final class NgrrdStorageNode implements Closeable {
                         catalog, statusReporter::metricsSnapshot, rpc, rebalancer, adminService, migrationCoordinator,
                         cfg.placementRules(), peerId -> node.decommissionPeer(NodeId.of(peerId)));
 
+                adminHandler.nodesCatchUp(nodesFence);
+                rebalancer.nodesCatchUp(nodesFence);
+                statusReporter.leaderReporting(rpc);
                 statusReporter.distribution(cfg.distributionMode(), cfg.weight());
                 statusReporter.volumeMetrics(blobMetrics);
                 // Issue #167 (item 3): cota dura e fingerprint das regras de placement em todo status.
@@ -498,6 +500,21 @@ public final class NgrrdStorageNode implements Closeable {
             }
             throw e;
         }
+    }
+
+    /**
+     * Se a réplica local de um mapa já drenou o relay e alcançou a maior fronteira anunciada pelos peers
+     * elegíveis — o critério do fence do catálogo (issue #178), reaproveitado para {@code ngrrd.nodes}
+     * (8.16.0). Sem estado do tópico ({@code null}), não há o que esperar.
+     */
+    static boolean topicCaughtUp(dev.nishisan.utils.ngrid.replication.ReplicationManager.TopicReplicationStatus status) {
+        if (status == null) {
+            return true;
+        }
+        boolean drained = status.relayBacklog() == 0 && !status.syncing() && !status.relayPendingBootstrap();
+        boolean caughtUp = status.maxPeerFrontier() < 0
+                || status.nextExpectedSequence() - 1 >= status.maxPeerFrontier();
+        return drained && caughtUp;
     }
 
     /**

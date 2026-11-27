@@ -22,6 +22,7 @@ import java.nio.file.Files;
 import dev.nishisan.utils.oss.config.NgrrdYamlLoader;
 import dev.nishisan.utils.oss.format.SeriesGeometry;
 import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.ngrid.structures.NGrid;
 import dev.nishisan.utils.ngrid.structures.NGridCluster;
@@ -40,6 +41,7 @@ import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRule;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRules;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminMaintenanceRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminRebalanceResponse;
@@ -48,6 +50,7 @@ import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateControlRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateResponse;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateStatus;
+import dev.nishisan.utils.oss.cluster.protocol.NodeStatusReport;
 import dev.nishisan.utils.oss.cluster.protocol.NodeStatusView;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.rebalance.MigrationCoordinator;
@@ -396,6 +399,171 @@ class AdminRequestHandlerTest {
 
         assertEquals(SeriesStatus.OK, response.status());
         assertEquals(NodeState.DRAINING, response.nodeStatus().state());
+    }
+
+    // ---- 8.16.0: manutenção e merge de status (T8) ----
+
+    private static NodeStatusReport report(String nodeId, long seriesCount) {
+        return NodeStatusReport.from(new StorageNodeStatus(nodeId, NodeState.ACTIVE, seriesCount, 10, 1_000, 5_000L,
+                DistributionMode.COUNT, 1, 0, StorageCapabilities.ALL));
+    }
+
+    @Test
+    void statusReportMesclaPreservandoStateEManutencaoDoAdmin() {
+        leaderView.leader = true;
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 1, 0, 0, 1_000L)
+                .withMaintenance(new MaintenanceInfo(7_000L, "admin", "reboot"), 1_000L));
+
+        AdminNodeStatusResponse response = (AdminNodeStatusResponse) handler.handle(Commands.NODE_STATUS_REPORT,
+                report("storage-a", 9), CLIENT);
+
+        assertEquals(SeriesStatus.OK, response.status());
+        StorageNodeStatus stored = catalog.nodeStatusLocal("storage-a").orElseThrow();
+        assertEquals(NodeState.DRAINING, stored.state());
+        assertEquals(new MaintenanceInfo(7_000L, "admin", "reboot"), stored.maintenance().orElseThrow());
+        assertEquals(9, stored.seriesCount());
+        assertEquals(StorageCapabilities.ALL, stored.capabilities());
+        assertEquals(response.nodeStatus(), stored);
+    }
+
+    @Test
+    void statusReportDeNoSemHistoricoEntraActiveForaDeManutencao() {
+        leaderView.leader = true;
+
+        handler.handle(Commands.NODE_STATUS_REPORT, report("storage-new", 0), CLIENT);
+
+        StorageNodeStatus stored = catalog.nodeStatusLocal("storage-new").orElseThrow();
+        assertEquals(NodeState.ACTIVE, stored.state());
+        assertFalse(stored.inMaintenance());
+    }
+
+    @Test
+    void statusReportForaDoLiderRespondeNotLeader() {
+        leaderView.leader = false;
+        leaderView.leaderId = Optional.of("storage-b");
+
+        AdminNodeStatusResponse response = (AdminNodeStatusResponse) handler.handle(Commands.NODE_STATUS_REPORT,
+                report("storage-a", 1), CLIENT);
+
+        assertEquals(SeriesStatus.NOT_LEADER, response.status());
+        assertEquals("storage-b", response.leaderNodeId());
+        assertTrue(catalog.nodeStatusLocal("storage-a").isEmpty());
+    }
+
+    @Test
+    void liderComNodesAtrasadoNaoAtendeMergeNemAdminNemForget() {
+        leaderView.leader = true;
+        AdminRequestHandler fenced = forgetHandler(new CopyOnWriteArrayList<>());
+        fenced.nodesCatchUp(() -> false);
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+
+        for (var call : List.<Map.Entry<String, Object>>of(
+                Map.entry(Commands.NODE_STATUS_REPORT, report("storage-a", 5)),
+                Map.entry(Commands.ADMIN_DRAIN, new AdminNodeRequest("storage-a", false)),
+                Map.entry(Commands.ADMIN_ACTIVATE, new AdminNodeRequest("storage-a", false)),
+                Map.entry(Commands.ADMIN_MAINTENANCE, new AdminMaintenanceRequest("storage-a", true, null)))) {
+            AdminNodeStatusResponse response = (AdminNodeStatusResponse) fenced.handle(call.getKey(), call.getValue(), CLIENT);
+            assertEquals(SeriesStatus.ERROR, response.status(), call.getKey());
+            assertTrue(response.message().contains("ngrrd.nodes"), call.getKey());
+        }
+        AdminForgetResponse forgetResponse = (AdminForgetResponse) fenced.handle(Commands.ADMIN_FORGET,
+                forget("storage-a", false), CLIENT);
+        assertEquals(SeriesStatus.ERROR, forgetResponse.status());
+        StorageNodeStatus untouched = catalog.nodeStatusLocal("storage-a").orElseThrow();
+        assertEquals(0, untouched.seriesCount());
+        assertEquals(NodeState.ACTIVE, untouched.state());
+        assertFalse(untouched.inMaintenance());
+
+        fenced.nodesCatchUp(() -> true);
+        AdminNodeStatusResponse ok = (AdminNodeStatusResponse) fenced.handle(Commands.NODE_STATUS_REPORT,
+                report("storage-a", 5), CLIENT);
+        assertEquals(SeriesStatus.OK, ok.status());
+    }
+
+    @Test
+    void maintenanceNoLiderMarcaEDesmarcaSemMudarOState() {
+        leaderView.leader = true;
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 1, 0, 0, 1_000L));
+        catalog.putPlacement("series-1", SeriesPlacement.active("storage-a", 1_000L));
+
+        AdminNodeStatusResponse on = (AdminNodeStatusResponse) handler.handle(Commands.ADMIN_MAINTENANCE,
+                new AdminMaintenanceRequest("storage-a", true, "troca de disco"), CLIENT);
+
+        assertEquals(SeriesStatus.OK, on.status());
+        assertEquals(NodeState.DRAINING, on.nodeStatus().state());
+        var info = on.nodeStatus().maintenance().orElseThrow();
+        assertEquals(CLIENT.value(), info.requestedBy());
+        assertEquals("troca de disco", info.reason());
+
+        AdminNodeStatusResponse off = (AdminNodeStatusResponse) handler.handle(Commands.ADMIN_MAINTENANCE,
+                new AdminMaintenanceRequest("storage-a", false, null), CLIENT);
+
+        assertEquals(SeriesStatus.OK, off.status());
+        assertEquals(NodeState.DRAINING, off.nodeStatus().state());
+        assertFalse(off.nodeStatus().inMaintenance());
+    }
+
+    @Test
+    void maintenanceForaDoLiderRespondeNotLeader() {
+        leaderView.leader = false;
+        leaderView.leaderId = Optional.of("storage-b");
+
+        AdminNodeStatusResponse response = (AdminNodeStatusResponse) handler.handle(Commands.ADMIN_MAINTENANCE,
+                new AdminMaintenanceRequest("storage-a", true, null), CLIENT);
+
+        assertEquals(SeriesStatus.NOT_LEADER, response.status());
+        assertEquals("storage-b", response.leaderNodeId());
+    }
+
+    @Test
+    void maintenanceDeNoDesconhecidoRespondeError() {
+        leaderView.leader = true;
+
+        AdminNodeStatusResponse response = (AdminNodeStatusResponse) handler.handle(Commands.ADMIN_MAINTENANCE,
+                new AdminMaintenanceRequest("storage-x", true, null), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(response.message().contains("storage-x"));
+    }
+
+    @Test
+    void drainDeNoEmManutencaoRespondeErrorComAOrientacao() {
+        leaderView.leader = true;
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        handler.handle(Commands.ADMIN_MAINTENANCE, new AdminMaintenanceRequest("storage-a", true, null), CLIENT);
+
+        AdminNodeStatusResponse response = (AdminNodeStatusResponse) handler.handle(Commands.ADMIN_DRAIN,
+                new AdminNodeRequest("storage-a", false), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(response.message().contains("--off"), response.message());
+    }
+
+    @Test
+    void reportsConcorrentesAoAdminNuncaApagamAManutencao() throws Exception {
+        leaderView.leader = true;
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            var reports = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int i = 0; i < 200; i++) {
+                int n = i;
+                reports.add(pool.submit(() -> handler.handle(Commands.NODE_STATUS_REPORT, report("storage-a", n), CLIENT)));
+            }
+            pool.submit(() -> handler.handle(Commands.ADMIN_MAINTENANCE,
+                    new AdminMaintenanceRequest("storage-a", true, "rolling"), CLIENT)).get(10, TimeUnit.SECONDS);
+            for (var future : reports) {
+                future.get(10, TimeUnit.SECONDS);
+            }
+            // Depois de marcada, nenhum report (anterior ou posterior) pode ter apagado a manutenção.
+            for (int i = 0; i < 50; i++) {
+                handler.handle(Commands.NODE_STATUS_REPORT, report("storage-a", i), CLIENT);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertTrue(catalog.nodeStatusLocal("storage-a").orElseThrow().inMaintenance());
     }
 
     // ---- ngrrd.admin.forget (revisão #178, B9) ----

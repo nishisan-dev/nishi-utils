@@ -45,7 +45,7 @@ import java.util.stream.Collectors;
 /**
  * CLI de administração do cluster ngrrd (seção 4 da spec do M4):
  * {@code java -cp ... dev.nishisan.utils.oss.cluster.admin.NgrrdClusterAdminCli --seed host:port
- * [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|forget-node <nodeId>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]>}.
+ * [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason "<texto>"|--off]|forget-node <nodeId>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]>}.
  *
  * <p>Entra na malha como cliente transparente ({@code roles client+leader-ineligible}, o mesmo papel de
  * {@link NgrrdClusterClient}), executa um único comando e sai — sem dependência de nenhuma biblioteca de
@@ -55,7 +55,7 @@ import java.util.stream.Collectors;
 public final class NgrrdClusterAdminCli {
 
     private static final String USAGE = "uso: NgrrdClusterAdminCli --seed host:port [--client-id x] "
-            + "<status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|forget-node <nodeId>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]>";
+            + "<status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason \"<texto>\"|--off]|forget-node <nodeId>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]>";
 
     public static void main(String[] args) {
         int exitCode = new NgrrdClusterAdminCli().run(args, System.out, System.err);
@@ -136,6 +136,11 @@ public final class NgrrdClusterAdminCli {
                     printNodeStatus("activate", client.activateNode(parsed.nodeId), out);
                     return 0;
                 }
+                case "maintenance" -> {
+                    printNodeStatus(parsed.maintenanceOff ? "maintenance --off" : "maintenance",
+                            client.maintenanceNode(parsed.nodeId, !parsed.maintenanceOff, parsed.reason), out);
+                    return 0;
+                }
                 case "forget-node" -> {
                     return printForget(client.forgetNode(parsed.nodeId), out, err);
                 }
@@ -160,19 +165,24 @@ public final class NgrrdClusterAdminCli {
         // Issue #167 (item 3): regras do líder; cada nó mostra o próprio fingerprint, com "!" quando diverge.
         out.println("REGRAS: " + orDash(response.placementRulesHash()) + " (" + response.placementRulesCount()
                 + " regras)");
-        out.printf(Locale.ROOT, "%-24s %-10s %-10s %8s %14s %7s %10s %10s %14s %20s %9s %8s %s%n", "NODE", "STATE",
+        out.printf(Locale.ROOT, "%-24s %-22s %-10s %8s %14s %7s %10s %10s %14s %20s %9s %8s %s%n", "NODE", "STATE",
                 "REACHABLE", "SERIES", "BYTES", "FILL%", "MODE", "WEIGHT", "RESERVED", "QUOTA", "RULES", "CAT_LAG",
                 "CAPABILITIES");
         for (NodeStatusView view : response.nodes()) {
             StorageNodeStatus status = view.status();
-            out.printf(Locale.ROOT, "%-24s %-10s %-10s %8d %14d %6.1f%% %10s %10.3f %14d %20s %9s %8s %s%n",
-                    status.nodeId(), status.state(), view.reachable(), status.seriesCount(), status.usedBytes(),
+            out.printf(Locale.ROOT, "%-24s %-22s %-10s %8d %14d %6.1f%% %10s %10.3f %14d %20s %9s %8s %s%n",
+                    status.nodeId(), formatState(status), view.reachable(), status.seriesCount(), status.usedBytes(),
                     status.fillRatio() * 100.0, status.distributionMode(), status.weight(), status.reservedBytes(),
                     formatQuota(status), formatRules(status, response.placementRulesHash()),
                     CatalogReplicaStatus.describeLag(status.catalogReplica()), formatCapabilities(status));
         }
         out.println("MIGRACOES EM CURSO: " + response.migrationsInFlight());
         out.println("GEOMETRIAS PENDENTES: " + response.geometriesPending());
+    }
+
+    /** {@code state}, com {@code " (MAINTENANCE)"} quando o nó está em manutenção (não é um valor de {@code NodeState}). */
+    private static String formatState(StorageNodeStatus status) {
+        return status.inMaintenance() ? status.state() + " (MAINTENANCE)" : status.state().toString();
     }
 
     /** {@code <maxSeries|->/<maxBytes|->}: cota dura do nó; {@code -} = sem limite. */
@@ -275,15 +285,18 @@ public final class NgrrdClusterAdminCli {
     private void printNodeStatus(String command, StorageNodeStatus status, PrintStream out) {
         out.println(command + " OK");
         out.printf(Locale.ROOT, "%-24s %-10s %8s %14s%n", "NODE", "STATE", "SERIES", "BYTES");
-        out.printf(Locale.ROOT, "%-24s %-10s %8d %14d%n", status.nodeId(), status.state(), status.seriesCount(),
+        out.printf(Locale.ROOT, "%-24s %-10s %8d %14d%n", status.nodeId(), formatState(status), status.seriesCount(),
                 status.usedBytes());
+        status.maintenance().ifPresent(info -> out.println("manutenção desde " + info.sinceEpochMs()
+                + " por " + orDash(info.requestedBy()) + " motivo=" + orDash(info.reason())));
     }
 
     /** Argumentos já parseados e validados de {@link #run(String[], PrintStream, PrintStream)}. */
     private record ParsedArgs(String seed, String clientId, String command, String nodeId,
-                              long cutoff, ReconcileRequest.Action reconcileAction, String series) {
+                              long cutoff, ReconcileRequest.Action reconcileAction, String series,
+                              String reason, boolean maintenanceOff) {
 
-        private static final List<String> NODE_ID_COMMANDS = List.of("metrics", "drain", "activate", "forget-node", "reconcile", "series-delete");
+        private static final List<String> NODE_ID_COMMANDS = List.of("metrics", "drain", "activate", "maintenance", "forget-node", "reconcile", "series-delete");
 
         static ParsedArgs parse(String[] args) {
             if (args == null) {
@@ -295,6 +308,8 @@ public final class NgrrdClusterAdminCli {
             boolean cutoffSpecified = false;
             ReconcileRequest.Action action = ReconcileRequest.Action.REPORT;
             String series = null;
+            String reason = null;
+            boolean maintenanceOff = false;
             List<String> positional = new ArrayList<>();
             int i = 0;
             while (i < args.length) {
@@ -307,6 +322,10 @@ public final class NgrrdClusterAdminCli {
                     i += 2;
                 } else if ("--last-write-before".equals(arg)) {
                     cutoff = Long.parseLong(requireValue(args, i + 1, arg)); cutoffSpecified = true; i += 2;
+                } else if ("--reason".equals(arg)) {
+                    reason = requireValue(args, i + 1, arg); i += 2;
+                } else if ("--off".equals(arg)) {
+                    maintenanceOff = true; i++;
                 } else if ("--series".equals(arg)) {
                     series = requireValue(args, i + 1, arg); i += 2;
                 } else if ("--adopt".equals(arg) || "--purge-orphans".equals(arg)) {
@@ -323,7 +342,7 @@ public final class NgrrdClusterAdminCli {
             }
             if (positional.isEmpty()) {
                 throw new IllegalArgumentException(
-                        "comando é obrigatório: status|metrics|drain|activate|forget-node|rebalance");
+                        "comando é obrigatório: status|metrics|drain|activate|maintenance|forget-node|rebalance");
             }
             String command = positional.get(0).toLowerCase(Locale.ROOT);
             String nodeId = positional.size() > 1 ? positional.get(1) : null;
@@ -337,9 +356,14 @@ public final class NgrrdClusterAdminCli {
                 throw new IllegalArgumentException("reconcile options require reconcile");
             if (cutoff < 0 || (cutoffSpecified && !"series-delete".equals(command)))
                 throw new IllegalArgumentException("--last-write-before requires series-delete and a non-negative epoch-ms");
-            if (("reconcile".equals(command) || "series-delete".equals(command)) && positional.size() != 2)
+            if ((reason != null || maintenanceOff) && !"maintenance".equals(command))
+                throw new IllegalArgumentException("--reason e --off exigem o comando maintenance");
+            if (maintenanceOff && reason != null)
+                throw new IllegalArgumentException("--reason não se aplica a maintenance --off");
+            if (("reconcile".equals(command) || "series-delete".equals(command) || "maintenance".equals(command))
+                    && positional.size() != 2)
                 throw new IllegalArgumentException("unexpected arguments for " + command);
-            return new ParsedArgs(seed, resolvedClientId, command, nodeId, cutoff, action, series);
+            return new ParsedArgs(seed, resolvedClientId, command, nodeId, cutoff, action, series, reason, maintenanceOff);
         }
 
         private static String requireValue(String[] args, int index, String flag) {

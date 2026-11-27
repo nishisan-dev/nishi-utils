@@ -224,7 +224,8 @@ class StorageNodeStatusTest {
         assertEquals("series.definition.persisted", StorageCapabilities.SERIES_DEFINITION_PERSISTED);
         assertEquals("write.fencing", StorageCapabilities.WRITE_FENCING);
         assertEquals(Set.of("catalog.lookup", "open.createIfMissing", "series.exists.batch", "series.delete",
-                "series.reconcile", "series.definition.persisted", "write.fencing"), StorageCapabilities.ALL);
+                "series.reconcile", "series.definition.persisted", "write.fencing", "node.maintenance",
+                "node.statusReport"), StorageCapabilities.ALL);
     }
 
     @Test

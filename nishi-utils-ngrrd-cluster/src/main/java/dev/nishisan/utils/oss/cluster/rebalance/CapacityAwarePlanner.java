@@ -67,7 +67,9 @@ final class CapacityAwarePlanner {
             candidates.put(owner, new ArrayList<>(owned.stream().filter(sizes::containsKey).toList()));
         });
         weights = DistributionWeights.resolve(statuses, reachable);
-        active = nodes.values().stream().filter(n -> n.state() == NodeState.ACTIVE && reachable.contains(n.nodeId()))
+        // Nó em manutenção não é ativo: nem origem nem destino de movimento algum (§4.3.4).
+        active = nodes.values().stream()
+                .filter(n -> n.state() == NodeState.ACTIVE && !n.inMaintenance() && reachable.contains(n.nodeId()))
                 .map(StorageNodeStatus::nodeId).toList();
     }
 
@@ -92,7 +94,8 @@ final class CapacityAwarePlanner {
             }
         }
         for (var node : nodes.values()) {
-            if (node.state() != NodeState.DRAINING) { continue; }
+            // DRAINING em manutenção: o drain fica pausado até a saída da manutenção (§4.3.3).
+            if (node.state() != NodeState.DRAINING || node.inMaintenance()) { continue; }
             for (String key : List.copyOf(candidates.getOrDefault(node.nodeId(), List.of()))) {
                 if (full()) { return List.copyOf(moves); }
                 boolean moved = false;

@@ -28,7 +28,12 @@ import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.BlobVolumeSummary;
 import dev.nishisan.utils.oss.cluster.metrics.NgrrdClusterMetricsListener;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
+import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.NodeStatusReport;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.rebalance.MigrationExecutor;
+import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.metrics.BlobVolumeMetrics;
 import dev.nishisan.utils.oss.metrics.BlobVolumeStats;
 
@@ -143,6 +148,18 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      * (issue #177); {@code null} = não configurada (o campo sai {@code null}).
      */
     private volatile Supplier<CatalogReplicaStatus> catalogReplication;
+
+    /** Canal até o líder para o {@code NODE_STATUS_REPORT}; {@code null} = só o caminho antigo (testes). */
+    private volatile ClusterRpc leaderRpc;
+
+    /**
+     * Liga o envio do status medido ao líder ({@code ngrrd.node.statusReport}), que o mescla ao catálogo
+     * preservando {@code state} e manutenção. Sem isto, ou com um líder que não anuncia
+     * {@link StorageCapabilities#NODE_STATUS_REPORT}, o reporter usa o caminho antigo (leitura forte + put).
+     */
+    public void leaderReporting(ClusterRpc rpc) {
+        this.leaderRpc = rpc;
+    }
 
     /**
      * Configura a fonte do estado da réplica local do catálogo publicado a cada status e logado no
@@ -556,17 +573,50 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
             BlobVolumeStats stats = volume.stats();
             long seriesCount = stats.catalogEntryCount();
             long usedBytes = sum(stats.shardUsedBytes());
+            StorageNodeStatus measured = new StorageNodeStatus(nodeId, NodeState.ACTIVE, seriesCount, usedBytes,
+                    capacityBytes, now, distributionMode, weight, volume.storage().reservedBytes(),
+                    StorageCapabilities.ALL, safeCatalogReplica(), quotaMaxSeries, quotaMaxBytes, placementRulesHash);
+            if (reportToLeader(measured)) {
+                return;
+            }
+            // Caminho antigo (líder sem node.statusReport, ainda 8.15 no meio do rolling): leitura forte +
+            // put herdando o que pertence ao admin — state E manutenção. Nesta janela a corrida com o admin
+            // continua possível; ela se fecha quando o líder passa para a 8.16.
             Optional<StorageNodeStatus> strong = catalog.nodeStatusStrong(nodeId);
             // Vazio de verdade (nó nunca reportou nada, nem no líder) é o único caso legítimo de
             // assumir ACTIVE por omissão — não é "a réplica", é a confirmação forte de que não há
             // histórico algum.
-            NodeState state = strong.map(StorageNodeStatus::state).orElse(NodeState.ACTIVE);
-            catalog.putNodeStatus(new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, now,
-                    distributionMode, weight, volume.storage().reservedBytes(), StorageCapabilities.ALL,
-                    safeCatalogReplica(), quotaMaxSeries, quotaMaxBytes, placementRulesHash));
+            catalog.putNodeStatus(NodeStatusReport.from(measured).mergeInto(strong));
         } finally {
             publishing.set(false);
         }
+    }
+
+    /**
+     * Envia ao líder o {@code NODE_STATUS_REPORT} com os campos medidos, para ele mesclar sob o lock do nó
+     * (8.16.0, §4.3.2). Devolve {@code false} — e o chamador cai no caminho antigo — quando o envio não está
+     * configurado ({@link #leaderReporting}), não há líder conhecido ou o líder não anuncia
+     * {@link StorageCapabilities#NODE_STATUS_REPORT} na réplica local de {@code ngrrd.nodes} (líder 8.15 ou
+     * status dele ainda não visto). Uma recusa do líder (catch-up de {@code ngrrd.nodes}, troca de líder)
+     * <b>propaga</b> para o backoff de {@link #reportWithRetry}.
+     */
+    private boolean reportToLeader(StorageNodeStatus measured) {
+        ClusterRpc rpc = leaderRpc;
+        if (rpc == null) {
+            return false;
+        }
+        Optional<NodeId> leader = rpc.leaderId();
+        if (leader.isEmpty() || !catalog.nodeStatusLocal(leader.get().value())
+                .map(status -> status.advertises(StorageCapabilities.NODE_STATUS_REPORT)).orElse(false)) {
+            return false;
+        }
+        AdminNodeStatusResponse response = rpc.call(leader.get(), Commands.NODE_STATUS_REPORT,
+                NodeStatusReport.from(measured), AdminNodeStatusResponse.class);
+        if (response.status() != SeriesStatus.OK) {
+            throw new IllegalStateException("ngrrd.node.statusReport respondeu " + response.status()
+                    + (response.message() != null ? " (" + response.message() + ")" : ""));
+        }
+        return true;
     }
 
     /**

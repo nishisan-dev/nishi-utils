@@ -497,6 +497,42 @@ class ProtocolCodecTest {
     }
 
     @Test
+    void adminMaintenanceRequestSobreviveAoRoundTrip() throws IOException {
+        AdminMaintenanceRequest on = new AdminMaintenanceRequest("node-a", true, "troca de disco");
+        assertEquals(on, roundTripRequestBody(Commands.ADMIN_MAINTENANCE, on));
+        AdminMaintenanceRequest off = new AdminMaintenanceRequest("node-a", false, null);
+        assertEquals(off, roundTripRequestBody(Commands.ADMIN_MAINTENANCE, off));
+    }
+
+    @Test
+    void nodeStatusReportSobreviveAoRoundTripSemStateNemManutencao() throws IOException {
+        NodeStatusReport original = NodeStatusReport.from(new StorageNodeStatus("node-a", NodeState.ACTIVE, 5, 1_000,
+                10_000, 5_000L, DistributionMode.WEIGHT, 2.5, 7, StorageCapabilities.ALL, null, 3, 4, "hash"));
+
+        NodeStatusReport roundTripped = roundTripRequestBody(Commands.NODE_STATUS_REPORT, original);
+
+        assertEquals(original, roundTripped);
+        StorageNodeStatus merged = roundTripped.mergeInto(java.util.Optional.of(
+                new StorageNodeStatus("node-a", NodeState.DRAINING, 0, 0, 0, 1L).withMaintenance(
+                        new dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo(9L, "admin", "r"), 1L)));
+        assertEquals(NodeState.DRAINING, merged.state());
+        assertEquals(9L, merged.maintenanceSinceEpochMs());
+        assertEquals(5, merged.seriesCount());
+    }
+
+    @Test
+    void adminNodeStatusResponseComManutencaoSobreviveAoRoundTrip() throws IOException {
+        StorageNodeStatus status = new StorageNodeStatus("node-a", NodeState.DRAINING, 5, 1_000, 10_000, 5_000L)
+                .withMaintenance(new dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo(9L, "admin", "r"), 5_000L);
+        AdminNodeStatusResponse original = new AdminNodeStatusResponse(SeriesStatus.OK, "node-a", status, null);
+
+        AdminNodeStatusResponse roundTripped = roundTripResponseBody(Commands.ADMIN_MAINTENANCE, original);
+
+        assertEquals(original, roundTripped);
+        assertTrue(roundTripped.nodeStatus().inMaintenance());
+    }
+
+    @Test
     void adminNodeRequestSobreviveAoRoundTrip() throws IOException {
         AdminNodeRequest original = new AdminNodeRequest("node-a", false);
         assertEquals(original, roundTripRequestBody(Commands.ADMIN_DRAIN, original));

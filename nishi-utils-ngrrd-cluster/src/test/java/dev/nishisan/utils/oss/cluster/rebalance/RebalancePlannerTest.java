@@ -17,6 +17,7 @@
 
 package dev.nishisan.utils.oss.cluster.rebalance;
 
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
@@ -68,6 +69,57 @@ class RebalancePlannerTest {
         assertEquals(5, moves.size());
         assertTrue(moves.stream().allMatch(m -> m.src().equals("a")));
         assertTrue(moves.stream().allMatch(m -> m.dst().equals("b") || m.dst().equals("c")));
+    }
+
+    private static StorageNodeStatus inMaintenance(StorageNodeStatus status) {
+        return status.withMaintenance(new MaintenanceInfo(1_000L, "test", null), 1_000L);
+    }
+
+    @Test
+    void noAtivoEmManutencaoNaoEhOrigemNemDestino() {
+        List<StorageNodeStatus> nodes = List.of(
+                inMaintenance(node("a", NodeState.ACTIVE, 0)),
+                node("b", NodeState.ACTIVE, 100),
+                node("c", NodeState.ACTIVE, 0));
+        Map<String, List<String>> seriesByOwner = Map.of("b", seriesRange("s", 100));
+
+        List<Move> moves = RebalancePlanner.plan(nodes, seriesByOwner, Set.of("a", "b", "c"), Set.of(),
+                new RebalanceSettings(1L, 0.0, 200));
+
+        assertFalse(moves.isEmpty());
+        assertTrue(moves.stream().allMatch(m -> m.src().equals("b") && m.dst().equals("c")), moves.toString());
+    }
+
+    @Test
+    void noAtivoEmManutencaoComSeriesNaoCedeNada() {
+        List<StorageNodeStatus> nodes = List.of(
+                inMaintenance(node("a", NodeState.ACTIVE, 100)),
+                node("b", NodeState.ACTIVE, 0),
+                node("c", NodeState.ACTIVE, 0));
+        Map<String, List<String>> seriesByOwner = Map.of("a", seriesRange("s", 100));
+
+        List<Move> moves = RebalancePlanner.plan(nodes, seriesByOwner, Set.of("a", "b", "c"), Set.of(),
+                new RebalanceSettings(1L, 0.0, 200));
+
+        assertTrue(moves.isEmpty(), moves.toString());
+    }
+
+    @Test
+    void noDrainingEmManutencaoNaoTemDrainPlanejado() {
+        List<StorageNodeStatus> nodes = List.of(
+                inMaintenance(node("a", NodeState.DRAINING, 5)),
+                node("b", NodeState.ACTIVE, 0),
+                node("c", NodeState.ACTIVE, 0));
+        Map<String, List<String>> seriesByOwner = Map.of("a", seriesRange("s", 5));
+
+        List<Move> paused = RebalancePlanner.plan(nodes, seriesByOwner, Set.of("a", "b", "c"), Set.of(),
+                new RebalanceSettings(50L, 0.10, 50));
+        assertTrue(paused.isEmpty(), paused.toString());
+
+        // Fora da manutenção o mesmo drain volta a ser planejado.
+        List<StorageNodeStatus> resumed = List.of(node("a", NodeState.DRAINING, 5), nodes.get(1), nodes.get(2));
+        assertEquals(5, RebalancePlanner.plan(resumed, seriesByOwner, Set.of("a", "b", "c"), Set.of(),
+                new RebalanceSettings(50L, 0.10, 50)).size());
     }
 
     @Test

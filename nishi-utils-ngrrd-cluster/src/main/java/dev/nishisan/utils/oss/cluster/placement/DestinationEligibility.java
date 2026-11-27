@@ -79,9 +79,18 @@ public final class DestinationEligibility {
         return rules.exclusionReason(seriesKey, definitionName, nodeId);
     }
 
-    /** Cota primeiro, depois regra; vazio quando o nó é elegível como destino. */
+    /** Motivo {@code maintenance} quando o nó está em manutenção: não recebe séries novas nem migrações. */
+    public static Optional<String> maintenanceReason(StorageNodeStatus node) {
+        return node.inMaintenance() ? Optional.of("maintenance") : Optional.empty();
+    }
+
+    /** Manutenção, depois cota, depois regra; vazio quando o nó é elegível como destino. */
     public static Optional<String> reason(StorageNodeStatus node, long pendingSeries, long pendingBytes,
             long requestedBytes, PlacementRules rules, String seriesKey, String definitionName) {
+        Optional<String> maintenance = maintenanceReason(node);
+        if (maintenance.isPresent()) {
+            return maintenance;
+        }
         Optional<String> quota = quotaReason(node, pendingSeries, pendingBytes, requestedBytes);
         return quota.isPresent() ? quota : ruleReason(rules, seriesKey, definitionName, node.nodeId());
     }

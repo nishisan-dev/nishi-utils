@@ -58,9 +58,14 @@ public final class StorageCapabilities {
      * escritas e OPENs de epoch menor com {@code FENCED}. Exigida pelo cliente que abre com {@code WriterOptions}.
      */
     public static final String WRITE_FENCING = "write.fencing";
+    /** O líder atende {@code ngrrd.admin.maintenance} (marca e desmarca o nó em manutenção) — exigida pela CLI. */
+    public static final String NODE_MAINTENANCE = "node.maintenance";
+    /** O líder atende {@code ngrrd.node.statusReport} com merge do status — exigida pelo {@code NodeStatusReporter}. */
+    public static final String NODE_STATUS_REPORT = "node.statusReport";
     /** Todas as capacidades anunciadas por um storage node desta versão. */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
-            SERIES_DELETE, RECONCILE, SERIES_DEFINITION_PERSISTED, WRITE_FENCING);
+            SERIES_DELETE, RECONCILE, SERIES_DEFINITION_PERSISTED, WRITE_FENCING, NODE_MAINTENANCE,
+            NODE_STATUS_REPORT);
 
     private StorageCapabilities() {
     }

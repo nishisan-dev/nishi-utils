@@ -25,16 +25,19 @@ import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRules;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminMaintenanceRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminRebalanceResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminStatusResponse;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.NodeStatusReport;
 import dev.nishisan.utils.oss.cluster.protocol.NodeStatusView;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.rebalance.MigrationCoordinator;
 import dev.nishisan.utils.oss.cluster.rebalance.Rebalancer;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
+import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 import dev.nishisan.utils.oss.cluster.rpc.RequestHandlerSupport;
 
 import java.util.ArrayList;
@@ -43,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -68,6 +72,12 @@ import java.util.stream.Collectors;
  * transição em si a {@link AdminService}, que já dispara um ciclo do {@link Rebalancer}. Um
  * {@code nodeId} desconhecido do catálogo responde {@link SeriesStatus#ERROR}.</p>
  *
+ * <p>{@code ADMIN_MAINTENANCE} e {@code NODE_STATUS_REPORT} (8.16.0): só o líder responde. Os dois, junto com
+ * {@code drain}/{@code activate}/{@code forget}, só são atendidos depois do catch-up de {@code ngrrd.nodes}
+ * ({@link #nodesCatchUp}) e gravam o {@link StorageNodeStatus} sob {@code catalog.nodeStatusLock(nodeId)}.
+ * {@code NODE_STATUS_REPORT} mescla os campos medidos pelo nó preservando {@code state} e manutenção, que
+ * pertencem ao admin.</p>
+ *
  * <p>{@code ADMIN_FORGET} (revisão #178, B9; desde a 8.8.0): sem {@link AdminNodeRequest#forwarded()},
  * só o líder responde — recusa ({@code ERROR}) se o nó ainda é o próprio líder, ainda está alcançável ou
  * ainda tem séries/migrações de entrada no catálogo (drene antes); senão propaga a ordem, com
@@ -90,6 +100,13 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
     private final PlacementRules placementRules;
     /** Esquece um peer votante no transporte deste nó ({@code ngrrd.admin.forget}); {@code null} = não suportado. */
     private final Predicate<String> peerDecommissioner;
+    /**
+     * Se a réplica local de {@code ngrrd.nodes} já alcançou o que os peers anunciam (8.16.0, §4.3.2). O
+     * líder só atende {@code NODE_STATUS_REPORT}, os comandos de admin que gravam status e o
+     * {@code forget} depois do catch-up: um líder recém-eleito com a réplica atrasada mesclaria sobre um
+     * status velho e apagaria um {@code state}/manutenção já gravado. Padrão: sempre pronto (testes).
+     */
+    private volatile BooleanSupplier nodesCaughtUp = () -> true;
 
     public AdminRequestHandler(Transport transport, NodeId self, PlacementRequestHandler.LeaderView leaderView,
             CatalogService catalog, Supplier<NodeMetricsSnapshot> localMetricsSupplier, ClusterRpc rpc,
@@ -121,7 +138,8 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             Rebalancer rebalancer, AdminService adminService, MigrationCoordinator migrationCoordinator,
             PlacementRules placementRules, Predicate<String> peerDecommissioner) {
         super(transport, Set.of(Commands.ADMIN_STATUS, Commands.ADMIN_METRICS, Commands.ADMIN_REBALANCE,
-                Commands.ADMIN_DRAIN, Commands.ADMIN_ACTIVATE, Commands.ADMIN_FORGET));
+                Commands.ADMIN_DRAIN, Commands.ADMIN_ACTIVATE, Commands.ADMIN_FORGET, Commands.ADMIN_MAINTENANCE,
+                Commands.NODE_STATUS_REPORT));
         this.placementRules = Objects.requireNonNullElse(placementRules, PlacementRules.NONE);
         this.peerDecommissioner = peerDecommissioner;
         this.self = Objects.requireNonNull(self, "self");
@@ -134,6 +152,11 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         this.migrationCoordinator = Objects.requireNonNull(migrationCoordinator, "migrationCoordinator");
     }
 
+    /** Configura a fonte do catch-up de {@code ngrrd.nodes} do líder (ver {@link #nodesCaughtUp}). */
+    public void nodesCatchUp(BooleanSupplier nodesCaughtUp) {
+        this.nodesCaughtUp = Objects.requireNonNull(nodesCaughtUp, "nodesCaughtUp");
+    }
+
     @Override
     protected Object handle(String command, Object body, NodeId source) {
         return switch (command) {
@@ -143,6 +166,8 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             case Commands.ADMIN_DRAIN -> handleDrain((AdminNodeRequest) body);
             case Commands.ADMIN_ACTIVATE -> handleActivate((AdminNodeRequest) body);
             case Commands.ADMIN_FORGET -> handleForget((AdminNodeRequest) body);
+            case Commands.ADMIN_MAINTENANCE -> handleMaintenance((AdminMaintenanceRequest) body, source);
+            case Commands.NODE_STATUS_REPORT -> handleStatusReport((NodeStatusReport) body);
             default -> throw new IllegalArgumentException("Comando não suportado por AdminRequestHandler: " + command);
         };
     }
@@ -160,12 +185,57 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         if (!leaderView.isLeader()) {
             return new AdminNodeStatusResponse(SeriesStatus.NOT_LEADER, leaderView.leaderId().orElse(null), null, null);
         }
+        if (!nodesCaughtUp.getAsBoolean()) {
+            return nodesCatchUpInProgress();
+        }
         try {
             StorageNodeStatus updated = transition.apply(request.nodeId());
             return new AdminNodeStatusResponse(SeriesStatus.OK, self.value(), updated, null);
         } catch (RuntimeException e) {
             return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null, e.getMessage());
         }
+    }
+
+    private AdminNodeStatusResponse handleMaintenance(AdminMaintenanceRequest request, NodeId source) {
+        if (!leaderView.isLeader()) {
+            return new AdminNodeStatusResponse(SeriesStatus.NOT_LEADER, leaderView.leaderId().orElse(null), null, null);
+        }
+        if (!nodesCaughtUp.getAsBoolean()) {
+            return nodesCatchUpInProgress();
+        }
+        try {
+            StorageNodeStatus updated = adminService.maintenance(request.nodeId(), request.enable(),
+                    source != null ? source.value() : null, request.reason());
+            return new AdminNodeStatusResponse(SeriesStatus.OK, self.value(), updated, null);
+        } catch (RuntimeException e) {
+            return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null, e.getMessage());
+        }
+    }
+
+    /**
+     * {@link Commands#NODE_STATUS_REPORT}: mescla os campos medidos pelo nó ao status do catálogo, sob o
+     * lock do nó, preservando {@code state} e manutenção (M8). Lê da réplica local, que no líder é a
+     * autoritativa depois do catch-up.
+     */
+    private AdminNodeStatusResponse handleStatusReport(NodeStatusReport report) {
+        if (!leaderView.isLeader()) {
+            return new AdminNodeStatusResponse(SeriesStatus.NOT_LEADER, leaderView.leaderId().orElse(null), null, null);
+        }
+        if (!nodesCaughtUp.getAsBoolean()) {
+            return nodesCatchUpInProgress();
+        }
+        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(report.nodeId()))) {
+            StorageNodeStatus merged = report.mergeInto(catalog.nodeStatusLocal(report.nodeId()));
+            catalog.putNodeStatus(merged);
+            return new AdminNodeStatusResponse(SeriesStatus.OK, self.value(), merged, null);
+        } catch (RuntimeException e) {
+            return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null, e.getMessage());
+        }
+    }
+
+    private AdminNodeStatusResponse nodesCatchUpInProgress() {
+        return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null,
+                "líder ainda sincronizando ngrrd.nodes; tente novamente em instantes");
     }
 
     private AdminForgetResponse handleForget(AdminNodeRequest request) {
@@ -184,6 +254,10 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         }
         if (!leaderView.isLeader()) {
             return AdminForgetResponse.of(SeriesStatus.NOT_LEADER, leaderView.leaderId().orElse(null), target, null);
+        }
+        if (!nodesCaughtUp.getAsBoolean()) {
+            return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
+                    "líder ainda sincronizando ngrrd.nodes; tente novamente em instantes");
         }
         if (target.equals(self.value())) {
             return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
@@ -227,7 +301,9 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         }
         peerDecommissioner.test(target);
         forgottenOn.add(self.value());
-        catalog.removeNodeStatus(target);
+        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(target))) {
+            catalog.removeNodeStatus(target);
+        }
         return new AdminForgetResponse(SeriesStatus.OK, self.value(), target, forgottenOn, failedOn,
                 failedOn.isEmpty() ? null : "repita o comando quando voltarem: " + String.join(", ", failedOn));
     }

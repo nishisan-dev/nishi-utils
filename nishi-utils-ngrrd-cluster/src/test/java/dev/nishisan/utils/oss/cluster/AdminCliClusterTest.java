@@ -137,6 +137,61 @@ class AdminCliClusterTest {
     }
 
     /**
+     * 8.16.0 (T8): {@code maintenance} via CLI marca o nó no líder; os reports periódicos do próprio nó
+     * (merge no líder) não apagam a marca, {@code drain} é recusado, o nó não recebe série nova e
+     * {@code maintenance --off} volta ao normal.
+     */
+    @Test
+    void maintenanceViaCliSobreviveAosReportsExcluiONoDoPlacementEVoltaComOff(@TempDir Path base) throws Exception {
+        String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
+        harness = NgrrdClusterTestHarness.start(base, STORAGE_NODE_COUNT,
+                builder -> builder.rebalanceEnabled(false));
+        harness.awaitLeader();
+        harness.awaitNodeStatuses(STORAGE_NODE_COUNT);
+        String seed = seedAddress();
+        NgrrdClusterAdminCli cli = new NgrrdClusterAdminCli();
+        String target = harness.nodes().get(1).nodeId();
+
+        Capture on = run(cli, "--seed", seed, "maintenance", target, "--reason", "troca de disco");
+        assertEquals(0, on.exitCode, on.err);
+        assertTrue(on.out.contains("ACTIVE (MAINTENANCE)"), on.out);
+
+        // Vários reports do próprio nó depois da marca: o merge no líder preserva a manutenção.
+        long markedAt = System.currentTimeMillis();
+        awaitTrue("o nó deveria ter reportado de novo depois da marca", () ->
+                harness.leaderNode().catalog().nodeStatusLocal(target)
+                        .map(status -> status.reportedAtEpochMs() > markedAt + 3_000L).orElse(false));
+        var afterReports = harness.leaderNode().catalog().nodeStatusLocal(target).orElseThrow();
+        assertTrue(afterReports.inMaintenance(), "o report do nó apagou a manutenção: " + afterReports);
+        assertEquals("troca de disco", afterReports.maintenanceReason());
+        assertTrue(run(cli, "--seed", seed, "status").out.contains("ACTIVE (MAINTENANCE)"));
+
+        Capture drain = run(cli, "--seed", seed, "drain", target);
+        assertEquals(1, drain.exitCode);
+        assertTrue(drain.err.contains("--off"), drain.err);
+
+        NgrrdClusterClient client = harness.connectClient(builder -> builder
+                .requestTimeout(Duration.ofSeconds(5)).retryTimeout(Duration.ofSeconds(30))
+                .closeTimeout(Duration.ofSeconds(20)));
+        int seriesCount = 6;
+        for (int i = 0; i < seriesCount; i++) {
+            Map<String, String> tags = Map.of("deviceId", "maint" + i, "interfaceId", "eth0",
+                    "region", "br-sp", "vendor", "x", "role", "core");
+            retryUntilSuccess(() -> client.open(yaml, tags));
+        }
+        harness.awaitPlacements(seriesCount);
+        long onMaintenanceNode = harness.leaderNode().catalog().placementsLocal().values().stream()
+                .filter(placement -> target.equals(placement.ownerNodeId())).count();
+        assertEquals(0, onMaintenanceNode, "nó em manutenção não recebe série nova");
+
+        Capture off = run(cli, "--seed", seed, "maintenance", target, "--off");
+        assertEquals(0, off.exitCode, off.err);
+        awaitTrue("manutenção deveria ter sido limpa", () -> harness.leaderNode().catalog().nodeStatusLocal(target)
+                .map(status -> !status.inMaintenance() && status.state() == NodeState.ACTIVE).orElse(false));
+        client.close();
+    }
+
+    /**
      * O CLI administrativo entra na malha como membro efêmero (cliente, inelegível a líder) e sai no fim
      * de cada comando. Os storages não podem guardá-lo como peer nem seguir discando para ele: antes do
      * LEAVE, cada execução do CLI deixava um id {@code ngrrd-cluster-admin-*} conhecido para sempre,

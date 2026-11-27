@@ -17,6 +17,7 @@
 
 package dev.nishisan.utils.oss.cluster.node;
 
+import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.ngrid.structures.NGrid;
 import dev.nishisan.utils.ngrid.structures.NGridCluster;
 import dev.nishisan.utils.ngrid.structures.NGridNode;
@@ -29,6 +30,7 @@ import dev.nishisan.utils.oss.blob.NgrrdBlob;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
@@ -37,7 +39,11 @@ import dev.nishisan.utils.oss.cluster.metrics.BlobVolumeSummary;
 import dev.nishisan.utils.oss.cluster.metrics.LatencySnapshot;
 import dev.nishisan.utils.oss.cluster.metrics.NgrrdClusterMetricsListener;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
+import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.NodeStatusReport;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.metrics.BlobVolumeMetrics;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -497,6 +503,128 @@ class NodeStatusReporterTest {
         } finally {
             releasePut.countDown();
             reporter.close();
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void caminhoAntigoHerdaStateEManutencaoDaLeituraForte() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        catalog.nodeStatuses.put("storage-real", new StorageNodeStatus("storage-real", NodeState.DRAINING, 1, 0, 0, 500L)
+                .withMaintenance(new MaintenanceInfo(7_000L, "admin", "reboot"), 500L));
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofSeconds(30));
+        try {
+            reporter.start();
+            awaitTrue("status deveria ter sido publicado", () -> !catalog.published.isEmpty());
+            StorageNodeStatus published = catalog.published.get(0);
+            assertEquals(NodeState.DRAINING, published.state());
+            assertEquals(new MaintenanceInfo(7_000L, "admin", "reboot"), published.maintenance().orElseThrow());
+            assertEquals(StorageCapabilities.ALL, published.capabilities());
+        } finally {
+            reporter.close();
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void comLiderQueAnunciaStatusReportEnviaSoOsCamposMedidosEOPutFicaComOLider() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        catalog.nodeStatuses.put("storage-leader", new StorageNodeStatus("storage-leader", NodeState.ACTIVE, 0, 0, 0,
+                500L, dev.nishisan.utils.oss.cluster.placement.DistributionMode.COUNT, 1, 0,
+                StorageCapabilities.ALL));
+        LeaderRpcFake rpc = new LeaderRpcFake("storage-leader", 0);
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofSeconds(30));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("report deveria ter chegado ao líder", () -> !rpc.reports.isEmpty());
+            NodeStatusReport report = rpc.reports.get(0);
+            assertEquals("storage-real", report.nodeId());
+            assertEquals(1_000_000L, report.capacityBytes());
+            assertEquals(StorageCapabilities.ALL, report.capabilities());
+            assertTrue(catalog.published.isEmpty(), "com o líder atendendo o merge, o reporter não faz put: "
+                    + catalog.published);
+        } finally {
+            reporter.close();
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void comLiderSemStatusReportCaiNoCaminhoAntigo() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        // Líder 8.15: status dele sem a capacidade node.statusReport.
+        catalog.nodeStatuses.put("storage-leader", new StorageNodeStatus("storage-leader", NodeState.ACTIVE, 0, 0, 0,
+                500L, dev.nishisan.utils.oss.cluster.placement.DistributionMode.COUNT, 1, 0,
+                java.util.Set.of(StorageCapabilities.CATALOG_LOOKUP)));
+        LeaderRpcFake rpc = new LeaderRpcFake("storage-leader", 0);
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofSeconds(30));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("status deveria ter sido publicado pelo caminho antigo", () -> !catalog.published.isEmpty());
+            assertTrue(rpc.reports.isEmpty(), "líder sem node.statusReport não recebe o comando");
+            assertEquals(NodeState.ACTIVE, catalog.published.get(0).state());
+        } finally {
+            reporter.close();
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void recusaDoLiderPorCatchUpDeNodesVaiParaOBackoffEReenvia() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        catalog.nodeStatuses.put("storage-leader", new StorageNodeStatus("storage-leader", NodeState.ACTIVE, 0, 0, 0,
+                500L, dev.nishisan.utils.oss.cluster.placement.DistributionMode.COUNT, 1, 0,
+                StorageCapabilities.ALL));
+        LeaderRpcFake rpc = new LeaderRpcFake("storage-leader", 1);
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofSeconds(30));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("o report recusado deveria ser reenviado pelo backoff", () -> rpc.accepted.get() >= 1);
+            assertTrue(rpc.calls.get() >= 2);
+            assertTrue(catalog.published.isEmpty());
+        } finally {
+            reporter.close();
+        }
+    }
+
+    /** {@link ClusterRpc} fake do líder: recusa as primeiras {@code refusals} chamadas e aceita as seguintes. */
+    private static final class LeaderRpcFake implements ClusterRpc {
+        final String leader;
+        final AtomicInteger refusalsRemaining;
+        final AtomicInteger calls = new AtomicInteger();
+        final AtomicInteger accepted = new AtomicInteger();
+        final List<NodeStatusReport> reports = new CopyOnWriteArrayList<>();
+
+        LeaderRpcFake(String leader, int refusals) {
+            this.leader = leader;
+            this.refusalsRemaining = new AtomicInteger(refusals);
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <R> R call(NodeId target, String command, Object body, Class<R> responseType) {
+            assertEquals(Commands.NODE_STATUS_REPORT, command);
+            calls.incrementAndGet();
+            reports.add((NodeStatusReport) body);
+            if (refusalsRemaining.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                return (R) new AdminNodeStatusResponse(SeriesStatus.ERROR, leader, null,
+                        "líder ainda sincronizando ngrrd.nodes; tente novamente em instantes");
+            }
+            accepted.incrementAndGet();
+            return (R) new AdminNodeStatusResponse(SeriesStatus.OK, leader, null, null);
+        }
+
+        @Override
+        public NodeId localId() {
+            return NodeId.of("storage-real");
+        }
+
+        @Override
+        public Optional<NodeId> leaderId() {
+            return Optional.of(NodeId.of(leader));
         }
     }
 

@@ -52,6 +52,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -181,6 +182,105 @@ class AdminServiceTest {
             return placement.isPresent() && "storage-b".equals(placement.get().ownerNodeId())
                     && statusA.isPresent() && statusA.get().state() == NodeState.DRAINED;
         });
+    }
+
+    @Test
+    void maintenanceMarcaONoSemMudarOStateERegistraQuemEPorQue() {
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+
+        StorageNodeStatus result = adminService.maintenance("storage-a", true, "admin-cli", "troca de disco");
+
+        assertEquals(NodeState.ACTIVE, result.state());
+        assertTrue(result.inMaintenance());
+        var info = catalog.nodeStatusLocal("storage-a").orElseThrow().maintenance().orElseThrow();
+        assertEquals("admin-cli", info.requestedBy());
+        assertEquals("troca de disco", info.reason());
+        assertTrue(info.sinceEpochMs() > 0);
+    }
+
+    @Test
+    void maintenanceOffPreservaODrainingDoNo() {
+        // Com uma série no nó o ciclo disparado pela manutenção não o promove a DRAINED (sem destino).
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 1, 0, 0, 1_000L));
+        catalog.putPlacement("series-0", SeriesPlacement.active("storage-a", 1_000L).withGeometry(geometryId, true, 1_000L));
+        adminService.maintenance("storage-a", true, "admin-cli", null);
+
+        StorageNodeStatus result = adminService.maintenance("storage-a", false, "admin-cli", null);
+
+        assertEquals(NodeState.DRAINING, result.state());
+        assertFalse(result.inMaintenance());
+        assertEquals(NodeState.DRAINING, catalog.nodeStatusLocal("storage-a").orElseThrow().state());
+    }
+
+    @Test
+    void maintenanceEIdempotentePreservandoOInstanteOriginal() throws InterruptedException {
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        long first = adminService.maintenance("storage-a", true, "a", "um").maintenance().orElseThrow().sinceEpochMs();
+        Thread.sleep(5L);
+
+        var again = adminService.maintenance("storage-a", true, "b", "dois").maintenance().orElseThrow();
+
+        assertEquals(first, again.sinceEpochMs());
+        assertEquals("b", again.requestedBy());
+        assertEquals("dois", again.reason());
+    }
+
+    @Test
+    void maintenanceDeNoDesconhecidoLancaIllegalArgumentException() {
+        assertThrows(IllegalArgumentException.class, () -> adminService.maintenance("storage-fantasma", true, "x", null));
+    }
+
+    @Test
+    void drainDeNoEmManutencaoERecusado() {
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 1, 0, 0, 1_000L));
+        adminService.maintenance("storage-a", true, "admin-cli", null);
+
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> adminService.drain("storage-a"));
+
+        assertTrue(e.getMessage().contains("maintenance storage-a --off"), e.getMessage());
+        assertEquals(NodeState.ACTIVE, catalog.nodeStatusLocal("storage-a").orElseThrow().state());
+    }
+
+    @Test
+    void activateLimpaAManutencaoEVoltaAActive() {
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 1, 0, 0, 1_000L));
+        adminService.maintenance("storage-a", true, "admin-cli", "reboot");
+
+        StorageNodeStatus result = adminService.activate("storage-a");
+
+        assertEquals(NodeState.ACTIVE, result.state());
+        assertFalse(result.inMaintenance());
+        assertFalse(catalog.nodeStatusLocal("storage-a").orElseThrow().inMaintenance());
+    }
+
+    @Test
+    void promocaoADrainedPreservaAManutencaoMarcada() throws InterruptedException {
+        // Nó DRAINING já vazio e em manutenção: a promoção a DRAINED não pode apagar a manutenção.
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 0, 0, 0, 1_000L));
+        adminService.maintenance("storage-a", true, "admin-cli", "reboot");
+
+        rebalancer.triggerNow();
+
+        awaitTrue("storage-a promovido a DRAINED", () -> catalog.nodeStatusLocal("storage-a")
+                .map(status -> status.state() == NodeState.DRAINED).orElse(false));
+        assertTrue(catalog.nodeStatusLocal("storage-a").orElseThrow().inMaintenance());
+    }
+
+    @Test
+    void promocaoADrainedNaoReverteUmActivateFeitoDuranteOCiclo() throws Exception {
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 0, 0, 0, 1_000L));
+        Thread cycle;
+        try (var guard = dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks.acquire(catalog.nodeStatusLock("storage-a"))) {
+            // O ciclo varre o catálogo (DRAINING, vazio) e bloqueia no lock do nó; o admin segura o lock,
+            // reativa o nó e só então libera. A promoção relê sob o lock e não pode reverter o activate.
+            cycle = new Thread(rebalancer::triggerNow);
+            cycle.start();
+            Thread.sleep(300L);
+            catalog.putNodeStatus(catalog.nodeStatusLocal("storage-a").orElseThrow().withState(NodeState.ACTIVE, 2_000L));
+        }
+        cycle.join(10_000L);
+
+        assertEquals(NodeState.ACTIVE, catalog.nodeStatusLocal("storage-a").orElseThrow().state());
     }
 
     private static void awaitTrue(String description, BooleanSupplier condition) throws InterruptedException {
