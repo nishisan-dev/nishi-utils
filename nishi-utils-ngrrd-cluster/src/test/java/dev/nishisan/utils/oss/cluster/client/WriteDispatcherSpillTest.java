@@ -1,0 +1,703 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+
+package dev.nishisan.utils.oss.cluster.client;
+
+import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.oss.cluster.api.BufferLimit;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.api.NodeBufferMetrics;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
+import dev.nishisan.utils.oss.cluster.protocol.WriteBatchRequest;
+import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
+import dev.nishisan.utils.queue.NQueue;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.stream.Stream;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Política {@code SPILL} do {@link WriteDispatcher} (T11, spec 8.16.0, §5.3.2 e §12.1): transbordo com o nó
+ * parado, ordem por série com redirecionamento e troca de geração, pausa por identidade, rotação do spill parado,
+ * teto em disco, spill efêmero, thread própria e {@code close}.
+ */
+class WriteDispatcherSpillTest {
+
+    private static final Duration AWAIT = Duration.ofSeconds(30);
+    private static final String A = "storage-a";
+    private static final String B = "storage-b";
+    private static final String C = "storage-c";
+    private static final RetryPolicy RETRY =
+            new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(40));
+    private static final long MIB = 1L << 20;
+
+    @TempDir
+    Path tempDir;
+
+    private FakeCluster cluster;
+    private WriteDispatcher dispatcher;
+    private RecordingDisk disk;
+    private final Map<String, String> generations = new ConcurrentHashMap<>();
+
+    @AfterEach
+    void tearDown() {
+        if (dispatcher != null) {
+            dispatcher.close(Duration.ofSeconds(2));
+        }
+    }
+
+    private Path spillRoot() {
+        return tempDir.resolve("spill");
+    }
+
+    private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, RecordingDisk probe,
+            Function<String, Boolean> reopener) {
+        cluster = new FakeCluster();
+        disk = probe;
+        RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
+        rpc.respondByTarget(cluster::respond);
+        WriteDispatcher.SpillSettings settings = new WriteDispatcher.SpillSettings(spillRoot(), maxBytesPerNode,
+                1L << 30, Duration.ofMinutes(15), probe);
+        dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, batch, Duration.ofMillis(10),
+                new BufferLimit.Samples(capacity), NgrrdClusterConfig.BufferFullPolicy.SPILL, Duration.ofSeconds(5),
+                reopener, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                NgrrdClusterConfig.WriteFailureReporting.BARRIER, 2, settings);
+        return dispatcher;
+    }
+
+    private WriteDispatcher newDispatcher(long capacity, int batch) {
+        return newDispatcher(capacity, batch, 64 * MIB, new RecordingDisk(1), key -> true);
+    }
+
+    private void open(String key, String generation, String owner) {
+        generations.put(key, generation);
+        dispatcher.beginGeneration(key, generation, owner);
+    }
+
+    private void write(String key, long ts) {
+        dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, generations.get(key)));
+    }
+
+    private NodeBufferMetrics metrics(String node) {
+        return dispatcher.bufferMetrics().get(node);
+    }
+
+    /**
+     * Espera as {@code total} amostras admitidas ficarem entre a memória do nó e o spill, com todos os blocos do
+     * spill já gravados em disco. A divisão exata entre memória e spill depende do lote em voo no momento do
+     * transbordo; devolve as amostras no spill.
+     */
+    private long awaitSpilledOnDisk(String node, long total) {
+        Await.untilTrue("spill de " + node + " gravado em disco", AWAIT, () -> {
+            NodeSpill spill = dispatcher.nodeSpill(node);
+            return spill != null && spill.liveSamples() > 0 && spill.liveBytes() > 0 && spill.samplesInMemory() == 0
+                    && metrics(node).bufferSamples() + spill.liveSamples() == total;
+        });
+        return dispatcher.nodeSpill(node).liveSamples();
+    }
+
+    private static void assertInOrder(List<Long> actual, long from, long toInclusive) {
+        List<Long> expected = new ArrayList<>();
+        for (long ts = from; ts <= toInclusive; ts++) {
+            expected.add(ts);
+        }
+        assertEquals(expected, actual);
+    }
+
+    @Test
+    void transbordaParaDiscoComONoParadoEVoltaParaMemoriaNaOrdem() throws IOException {
+        newDispatcher(20, 5);
+        cluster.down.add(A);
+        for (String key : List.of("s1", "s2", "s3")) {
+            open(key, "g-" + key, A);
+        }
+        for (long ts = 0; ts < 100; ts++) {
+            for (String key : List.of("s1", "s2", "s3")) {
+                write(key, ts);
+            }
+        }
+        Await.untilTrue("spill gravado em disco", AWAIT, () -> {
+            NodeSpill spill = dispatcher.nodeSpill(A);
+            return spill != null && spill.liveSamples() >= 250 && spill.blocksWritten() > 0;
+        });
+        assertTrue(metrics(A).spillActive());
+        try (Stream<Path> files = Files.walk(spillRoot())) {
+            assertTrue(files.anyMatch(Files::isRegularFile), "o spill grava em <dataDir>/spill/<nó>/");
+        }
+
+        cluster.down.remove(A);
+        Await.untilTrue("todas as amostras entregues", AWAIT, () -> cluster.deliveredCount() == 300);
+        for (String key : List.of("s1", "s2", "s3")) {
+            assertInOrder(cluster.delivered(key, "g-" + key), 0, 99);
+        }
+        Await.untilTrue("nó de volta a MEMORY", AWAIT, () -> !metrics(A).spillActive());
+        dispatcher.flushAllSync();
+        NodeBufferMetrics after = metrics(A);
+        assertEquals(0L, after.spillSamples());
+        assertEquals(0L, dispatcher.samplesFailed());
+        assertTrue(after.spillBytesPerSample() > 0.0 && after.spillBytesPerSample() < 120.0,
+                "bytes/amostra medidos nos blocos: " + after.spillBytesPerSample());
+        // M6: o NQueue só é tocado pela thread de plataforma do spill.
+        NodeSpill spill = dispatcher.nodeSpill(A);
+        assertEquals(0L, spill.threadViolations());
+        assertFalse(spill.thread().isVirtual());
+        assertEquals("ngrrd-spill-" + A, spill.thread().getName());
+        assertTrue(disk.directoryCallers.stream().allMatch(name -> name.startsWith("ngrrd-spill-")),
+                "medições do diretório fora da thread do spill: " + disk.directoryCallers);
+    }
+
+    @Test
+    void diretorioResidualEApagadoAntesDeAbrirENaoEReexposto() throws IOException {
+        Path residual = spillRoot().resolve(WriteDispatcher.spillDirName(A));
+        try (NQueue<byte[]> queue = NQueue.open(residual, "seg-0", NQueue.Options.defaults().withFsync(false))) {
+            queue.offer(SpillBlockCodec.encode(List.of(
+                    new Sample(new SeriesWrite("ghost", "in", 1L, 1.0, "g-ghost"), 0L))));
+        }
+        Files.writeString(spillRoot().resolve("junk.txt"), "resto de outra execução");
+
+        newDispatcher(10, 5);
+        assertFalse(Files.exists(spillRoot()), "a raiz do spill é apagada na subida");
+
+        cluster.down.add(A);
+        open("s1", "g1", A);
+        for (long ts = 0; ts < 50; ts++) {
+            write("s1", ts);
+        }
+        awaitSpilledOnDisk(A, 50);
+        cluster.down.remove(A);
+        Await.untilTrue("entregues", AWAIT, () -> cluster.deliveredCount() == 50);
+        assertInOrder(cluster.delivered("s1", "g1"), 0, 49);
+        assertTrue(cluster.delivered("ghost", "g-ghost").isEmpty(), "spill residual reexposto");
+    }
+
+    @Test
+    void spillCheioPassaABloquearComWarnPorEpisodioEUsoFisicoNaoPassaDoTeto() throws Exception {
+        long ceiling = 32 * 1024L;
+        // Filesystem simulado: cada medição conta o diretório em dobro, como se uma compactação copiasse tudo.
+        newDispatcher(10, 5, ceiling, new RecordingDisk(2), key -> true);
+        CapturedLog log = CapturedLog.on(NodeSpill.class);
+        try {
+            cluster.down.add(A);
+            open("s1", "g1", A);
+            AtomicLong written = new AtomicLong();
+            Thread writer = Thread.ofPlatform().start(() -> {
+                for (long ts = 0; ts < 2_000; ts++) {
+                    write("s1", ts);
+                    written.incrementAndGet();
+                }
+            });
+            Await.untilTrue("spill cheio", AWAIT, () -> metrics(A) != null && metrics(A).spillFullEpisodes() >= 1);
+            long stalled = written.get();
+            Thread.sleep(300);
+            assertEquals(stalled, written.get(), "com o spill cheio, a admissão bloqueia (BLOCK)");
+            assertTrue(writer.isAlive());
+            assertTrue(disk.maxObserved.get() <= ceiling,
+                    "uso físico simulado " + disk.maxObserved.get() + " passou do teto " + ceiling);
+            assertEquals(metrics(A).spillFullEpisodes(), log.count("NGRRD_CLIENT_SPILL_FULL"));
+
+            cluster.down.remove(A);
+            writer.join(AWAIT.toMillis());
+            assertFalse(writer.isAlive());
+            Await.untilTrue("entregues", AWAIT, () -> cluster.deliveredCount() == 2_000);
+            assertInOrder(cluster.delivered("s1", "g1"), 0, 1_999);
+        } finally {
+            log.close();
+        }
+    }
+
+    @Test
+    void falhaDeIoNoSpillLevaABlockComSevereSemPerderOQueEstaEmMemoria() throws Exception {
+        newDispatcher(10, 5);
+        // Um arquivo no lugar da raiz do spill: a thread do spill não consegue abrir o segmento.
+        Files.writeString(spillRoot(), "não é diretório");
+        CapturedLog log = CapturedLog.on(NodeSpill.class);
+        try {
+            cluster.down.add(A);
+            open("s1", "g1", A);
+            AtomicLong written = new AtomicLong();
+            Thread writer = Thread.ofPlatform().start(() -> {
+                for (long ts = 0; ts < 100; ts++) {
+                    write("s1", ts);
+                    written.incrementAndGet();
+                }
+            });
+            Await.untilTrue("spill com falha", AWAIT,
+                    () -> dispatcher.nodeSpill(A) != null && dispatcher.nodeSpill(A).isFailed());
+            Thread.sleep(300);
+            long stalled = written.get();
+            Thread.sleep(300);
+            assertEquals(stalled, written.get(), "com falha de I/O no spill, a admissão bloqueia (BLOCK)");
+            assertTrue(stalled < 100);
+            assertTrue(log.count("NGRRD_CLIENT_SPILL_FAILURE") >= 1);
+
+            cluster.down.remove(A);
+            writer.join(AWAIT.toMillis());
+            assertFalse(writer.isAlive());
+            Await.untilTrue("entregues", AWAIT, () -> cluster.deliveredCount() == 100);
+            assertInOrder(cluster.delivered("s1", "g1"), 0, 99);
+            assertEquals(0L, dispatcher.samplesFailed());
+        } finally {
+            log.close();
+        }
+    }
+
+    @Test
+    void rotacaoEntregaSeriesRedirecionadasComONoDoSpillParado() {
+        // Lote de 2: com y ocupando a memória, nem o lote em voo deixa a memória de A abaixo da metade.
+        newDispatcher(10, 2);
+        cluster.down.add(A);
+        open("x", "gx", A);
+        open("y", "gy", A);
+        write("x", 0);
+        for (long ts = 0; ts < 9; ts++) {
+            write("y", ts);
+        }
+        for (long ts = 1; ts < 30; ts++) {
+            write("x", ts);
+            write("y", ts + 8);
+        }
+        write("y", 38);
+        write("y", 39);
+        awaitSpilledOnDisk(A, 70);
+
+        // A volta, mas não drena: y fica em MIGRATING com metade da memória; x passa a ser de B.
+        cluster.owner.put("x", B);
+        cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
+        cluster.down.remove(A);
+
+        Await.untilTrue("x entregue em B sem esperar A drenar", AWAIT, () -> cluster.delivered("x", "gx").size() == 30);
+        assertInOrder(cluster.delivered("x", "gx"), 0, 29);
+        assertTrue(cluster.delivered("y", "gy").isEmpty());
+        assertTrue(metrics(A).spillRotations() >= 1, "rotação do spill parado");
+        assertEquals(0L, metrics(A).spillPausedSeries());
+
+        cluster.forced.remove(A + "/y");
+        Await.untilTrue("y entregue", AWAIT, () -> cluster.delivered("y", "gy").size() == 40);
+        assertInOrder(cluster.delivered("y", "gy"), 0, 39);
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    @Test
+    void admissoesNovasDuranteAPausaVaoParaOSpillEODonoNovoTambemTransborda() {
+        newDispatcher(10, 5);
+        dispatcher.holdSpillDrain(true);
+        cluster.down.add(A);
+        open("x", "gx", A);
+        for (long ts = 0; ts < 30; ts++) {
+            write("x", ts);
+        }
+        awaitSpilledOnDisk(A, 30);
+
+        cluster.owner.put("x", B);
+        cluster.down.remove(A);
+        Await.untilTrue("x pausada no dono novo", AWAIT, () -> metrics(A).spillPausedSeries() == 1L);
+        long pending = dispatcher.spilledPending("x");
+        long movedBacklog = metrics(B).bufferSamples();
+        assertEquals(30L, pending + movedBacklog, "o backlog em memória vai para B, pausado");
+        assertTrue(pending > 0 && movedBacklog > 0);
+
+        for (long ts = 30; ts < 40; ts++) {
+            write("x", ts);
+        }
+        assertEquals(pending + 10, dispatcher.spilledPending("x"), "admissões novas da série vão para o spill dela");
+        assertEquals(movedBacklog, metrics(B).bufferSamples());
+
+        // B, com a memória cheia da série pausada, também transborda para as séries dele.
+        cluster.owner.put("w", B);
+        open("w", "gw", B);
+        for (long ts = 0; ts < 20; ts++) {
+            write("w", ts);
+        }
+        assertTrue(metrics(B).spillActive());
+        assertTrue(cluster.delivered("x", "gx").isEmpty(), "x não sai de B enquanto há amostras dela no spill");
+
+        dispatcher.holdSpillDrain(false);
+        Await.untilTrue("x e w entregues", AWAIT,
+                () -> cluster.delivered("x", "gx").size() == 40 && cluster.delivered("w", "gw").size() == 20);
+        assertInOrder(cluster.delivered("x", "gx"), 0, 39);
+        assertInOrder(cluster.delivered("w", "gw"), 0, 19);
+        Await.untilTrue("spills vazios", AWAIT, () -> !metrics(A).spillActive() && !metrics(B).spillActive());
+        assertEquals(0L, dispatcher.spilledPending("x"));
+    }
+
+    @Test
+    void geracaoNovaNaoFicaPausadaPelaGeracaoMortaEODesfechoEContadoUmaVez() {
+        newDispatcher(10, 5);
+        cluster.down.add(A);
+        // f ocupa a memória de A (fora do ar): a geração morta de s0 fica toda no spill, sem reabastecimento.
+        open("f", "gf", A);
+        for (long ts = 0; ts < 10; ts++) {
+            write("f", ts);
+        }
+        open("s0", "g1", A);
+        for (long ts = 0; ts < 30; ts++) {
+            write("s0", ts);
+        }
+        awaitSpilledOnDisk(A, 40);
+
+        cluster.owner.put("s0", B);
+        open("s0", "g2", B);
+        assertEquals(30L, dispatcher.samplesFailed(), "a troca conta o desfecho da geração antiga");
+        assertEquals(0L, dispatcher.spilledPending("s0"), "a rota nova não herda o contador");
+        for (long ts = 100; ts < 120; ts++) {
+            write("s0", ts);
+        }
+        Await.untilTrue("geração nova entregue com a antiga ainda no spill", AWAIT,
+                () -> cluster.delivered("s0", "g2").size() == 20);
+        assertInOrder(cluster.delivered("s0", "g2"), 100, 119);
+        assertTrue(dispatcher.nodeSpill(A).liveSamples() > 0, "a geração morta continua no spill de A");
+
+        cluster.down.remove(A);
+        Await.untilTrue("amostras da geração morta descartadas", AWAIT,
+                () -> dispatcher.nodeSpill(A).liveSamples() == 0L);
+        dispatcher.flushAllSync();
+        assertInOrder(cluster.delivered("f", "gf"), 0, 9);
+        assertEquals(30L, dispatcher.samplesFailed(), "o descarte no reabastecimento não conta falha de novo");
+        assertTrue(cluster.delivered("s0", "g1").isEmpty());
+    }
+
+    @Test
+    void liberacaoDoSpillDaGeracaoDestacadaNaoDesfazAPausaDeReaberturaDaGeracaoNova() throws Exception {
+        CountDownLatch reopenEntered = new CountDownLatch(1);
+        CountDownLatch reopenRelease = new CountDownLatch(1);
+        newDispatcher(10, 5, 64 * MIB, new RecordingDisk(1), key -> {
+            reopenEntered.countDown();
+            try {
+                return reopenRelease.await(AWAIT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        });
+        dispatcher.holdSpillDrain(true);
+        cluster.down.add(A);
+        open("s0", "g1", A);
+        for (long ts = 0; ts < 30; ts++) {
+            write("s0", ts);
+        }
+        awaitSpilledOnDisk(A, 30);
+
+        // g1 é redirecionada para B com amostras no spill de A: fica pausada em B pela pausa do spill.
+        cluster.owner.put("s0", B);
+        cluster.down.remove(A);
+        Await.untilTrue("g1 pausada em B", AWAIT, () -> metrics(A).spillPausedSeries() == 1L);
+
+        // g2 em B recebe NOT_OPEN e fica pausada pela reabertura, que não termina.
+        cluster.forced.put(B + "/s0", SeriesStatus.NOT_OPEN);
+        open("s0", "g2", B);
+        for (long ts = 100; ts < 105; ts++) {
+            write("s0", ts);
+        }
+        assertTrue(reopenEntered.await(AWAIT.toMillis(), TimeUnit.MILLISECONDS));
+        int receiptsBefore = cluster.receipts(B, "s0");
+
+        // A libera o spill de g1 (destacada): as amostras são descartadas e a pausa de g1 é desfeita.
+        dispatcher.holdSpillDrain(false);
+        Await.untilTrue("spill de g1 descartado", AWAIT, () -> dispatcher.nodeSpill(A).liveSamples() == 0L);
+        Thread.sleep(300);
+        assertEquals(receiptsBefore, cluster.receipts(B, "s0"), "a pausa de reabertura de g2 foi desfeita");
+
+        cluster.forced.remove(B + "/s0");
+        reopenRelease.countDown();
+        Await.untilTrue("g2 entregue depois da reabertura", AWAIT, () -> cluster.delivered("s0", "g2").size() == 5);
+        assertInOrder(cluster.delivered("s0", "g2"), 100, 104);
+        assertEquals(30L, dispatcher.samplesFailed());
+    }
+
+    @Test
+    void rotaComAmostrasNoSpillNaoEOciosaENaoSaiDoMapa() {
+        newDispatcher(10, 5);
+        Object holder = new Object();
+        cluster.down.add(A);
+        generations.put("s1", "g1");
+        dispatcher.beginGeneration("s1", "g1", A, holder);
+        for (long ts = 0; ts < 30; ts++) {
+            write("s1", ts);
+        }
+        awaitSpilledOnDisk(A, 30);
+
+        dispatcher.endGeneration("s1", "g1", holder);
+        assertTrue(dispatcher.hasRoute("s1"), "rota com amostras no spill não é removida");
+
+        cluster.down.remove(A);
+        Await.untilTrue("entregues", AWAIT, () -> cluster.delivered("s1", "g1").size() == 30);
+        Await.untilTrue("rota removida depois do dreno", AWAIT, () -> !dispatcher.hasRoute("s1"));
+        assertInOrder(cluster.delivered("s1", "g1"), 0, 29);
+    }
+
+    @Test
+    void closeContaOQueSobrouNoSpillEApagaODiretorio() {
+        newDispatcher(10, 5);
+        cluster.down.add(A);
+        open("s1", "g1", A);
+        for (long ts = 0; ts < 50; ts++) {
+            write("s1", ts);
+        }
+        awaitSpilledOnDisk(A, 50);
+        NodeSpill spill = dispatcher.nodeSpill(A);
+
+        dispatcher.close(Duration.ofMillis(200));
+
+        assertEquals(50L, dispatcher.samplesFailed(), "o que estava em memória e no spill");
+        assertFalse(spill.thread().isAlive());
+        assertFalse(Files.exists(spillRoot()), "o close() apaga o spill");
+        assertEquals(0L, spill.threadViolations());
+        dispatcher = null;
+    }
+
+    /**
+     * Propriedade (A4): com nós intermitentes, redirecionamentos por {@code WRONG_OWNER} e troca de geração com spill
+     * ativo, cada série chega ao dono na ordem de admissão, sem perda nem duplicata, e o desfecho da geração
+     * substituída é contado uma única vez.
+     */
+    @Test
+    void propriedadeOrdemPorSerieComNoIntermitenteRedirecionamentoETrocaDeGeracao() throws Exception {
+        newDispatcher(15, 4);
+        List<String> nodes = List.of(A, B, C);
+        List<String> keys = List.of("s0", "s1", "s2", "s3", "s4", "s5");
+        for (String key : keys) {
+            open(key, "g1-" + key, A);
+        }
+        Random random = new Random(20261126L);
+        Map<String, Long> written = new HashMap<>();
+        int rounds = 400;
+        for (int round = 0; round < rounds; round++) {
+            if (round > 0 && round % 25 == 0) {
+                String node = nodes.get(random.nextInt(nodes.size()));
+                if (!cluster.down.remove(node)) {
+                    cluster.down.add(node);
+                }
+                cluster.owner.put(keys.get(random.nextInt(keys.size())), nodes.get(random.nextInt(nodes.size())));
+            }
+            if (round == rounds / 2) {
+                // Sem OK possível para s0/g1 (dono fora do ar), a conta da troca é exata.
+                cluster.owner.put("s0", "storage-z");
+                cluster.down.add("storage-z");
+                Thread.sleep(200);
+                cluster.owner.put("s0", A);
+                open("s0", "g2-s0", A);
+            }
+            for (String key : keys) {
+                write(key, round);
+                written.merge(key + "/" + generations.get(key), 1L, Long::sum);
+            }
+        }
+        cluster.down.removeAll(nodes);
+        for (String key : keys) {
+            String generation = generations.get(key);
+            long expected = written.get(key + "/" + generation);
+            Await.untilTrue(key + " entregue", Duration.ofSeconds(60),
+                    () -> cluster.delivered(key, generation).size() == expected);
+        }
+        for (String key : keys) {
+            long from = key.equals("s0") ? rounds / 2 : 0;
+            assertInOrder(cluster.delivered(key, generations.get(key)), from, rounds - 1);
+        }
+        List<Long> oldGeneration = cluster.delivered("s0", "g1-s0");
+        assertInOrder(oldGeneration, 0, oldGeneration.size() - 1);
+        assertEquals(written.get("s0/g1-s0") - oldGeneration.size(), dispatcher.samplesFailed(),
+                "desfecho da geração substituída contado uma vez");
+    }
+
+    // ------------------------------------------------------------------ apoio
+
+    /** Cluster simulado: dono por série, nós fora do ar e status forçados por {@code nó/série}. */
+    private static final class FakeCluster {
+        final Set<String> down = ConcurrentHashMap.newKeySet();
+        final Map<String, String> owner = new ConcurrentHashMap<>();
+        final Map<String, SeriesStatus> forced = new ConcurrentHashMap<>();
+        private final Map<String, List<Long>> delivered = new HashMap<>();
+        private final Map<String, AtomicInteger> receipts = new ConcurrentHashMap<>();
+        private int deliveredCount;
+
+        Object respond(NodeId target, String command, Object body) {
+            String node = target.value();
+            if (down.contains(node)) {
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "nó fora do ar: " + node);
+            }
+            WriteBatchRequest request = (WriteBatchRequest) body;
+            Map<String, List<SeriesWrite>> bySeries = new LinkedHashMap<>();
+            for (SeriesWrite write : request.writes()) {
+                bySeries.computeIfAbsent(write.seriesKey(), ignored -> new ArrayList<>()).add(write);
+            }
+            Map<String, SeriesStatus> status = new LinkedHashMap<>();
+            Map<String, String> owners = new LinkedHashMap<>();
+            synchronized (this) {
+                for (Map.Entry<String, List<SeriesWrite>> entry : bySeries.entrySet()) {
+                    String key = entry.getKey();
+                    receipts.computeIfAbsent(node + "/" + key, ignored -> new AtomicInteger()).incrementAndGet();
+                    SeriesStatus override = forced.get(node + "/" + key);
+                    String trueOwner = owner.getOrDefault(key, A);
+                    if (override != null) {
+                        status.put(key, override);
+                    } else if (!trueOwner.equals(node)) {
+                        status.put(key, SeriesStatus.WRONG_OWNER);
+                        owners.put(key, trueOwner);
+                    } else {
+                        status.put(key, SeriesStatus.OK);
+                        for (SeriesWrite write : entry.getValue()) {
+                            delivered.computeIfAbsent(key + "/" + write.generationId(), ignored -> new ArrayList<>())
+                                    .add(write.tsEpochMs());
+                            deliveredCount++;
+                        }
+                    }
+                }
+            }
+            return new WriteBatchResponse(status, owners, Map.of());
+        }
+
+        synchronized List<Long> delivered(String key, String generation) {
+            return List.copyOf(delivered.getOrDefault(key + "/" + generation, List.of()));
+        }
+
+        synchronized int deliveredCount() {
+            return deliveredCount;
+        }
+
+        int receipts(String node, String key) {
+            AtomicInteger count = receipts.get(node + "/" + key);
+            return count == null ? 0 : count.get();
+        }
+    }
+
+    /** Sonda de disco real, com fator de uso simulado, máximo observado e as threads que mediram o diretório. */
+    private static final class RecordingDisk implements SpillSizing.Disk {
+        final int factor;
+        final AtomicLong maxObserved = new AtomicLong();
+        final Set<String> directoryCallers = ConcurrentHashMap.newKeySet();
+
+        RecordingDisk(int factor) {
+            this.factor = factor;
+        }
+
+        @Override
+        public long directoryBytes(Path dir) throws IOException {
+            directoryCallers.add(Thread.currentThread().getName());
+            long bytes = SpillSizing.REAL_DISK.directoryBytes(dir) * factor;
+            maxObserved.accumulateAndGet(bytes, Math::max);
+            return bytes;
+        }
+
+        @Override
+        public long usableBytes(Path dir) {
+            return 100L << 30;
+        }
+    }
+
+    /** Handler de log capturado. */
+    static final class CapturedLog extends Handler {
+        private final Logger logger;
+        private final List<String> messages = Collections.synchronizedList(new ArrayList<>());
+
+        private CapturedLog(Logger logger) {
+            this.logger = logger;
+        }
+
+        static CapturedLog on(Class<?> type) {
+            Logger logger = Logger.getLogger(type.getName());
+            CapturedLog captured = new CapturedLog(logger);
+            logger.addHandler(captured);
+            return captured;
+        }
+
+        long count(String marker) {
+            synchronized (messages) {
+                return messages.stream().filter(message -> message.contains(marker)).count();
+            }
+        }
+
+        @Override
+        public void publish(LogRecord record) {
+            if (record.getMessage() != null) {
+                messages.add(record.getMessage());
+            }
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+            logger.removeHandler(this);
+        }
+    }
+
+    private static final class UnusedPlacementLookup implements PlacementLookup {
+        @Override
+        public SeriesPlacement resolve(String seriesKey, String definitionHashHex) {
+            throw new UnsupportedOperationException("não usado");
+        }
+
+        @Override
+        public SeriesPlacement resolveExisting(String seriesKey, Duration maxWait) {
+            throw new UnsupportedOperationException("não usado");
+        }
+
+        @Override
+        public SeriesPlacement resolveExistingAtLeader(String seriesKey, Duration maxWait) {
+            throw new UnsupportedOperationException("não usado");
+        }
+
+        @Override
+        public Optional<SeriesPlacement> placementCached(String seriesKey) {
+            return Optional.empty();
+        }
+
+        @Override
+        public void invalidate(String seriesKey) {
+        }
+
+        @Override
+        public void noteOwner(String seriesKey, String ownerNodeId) {
+        }
+    }
+
+}

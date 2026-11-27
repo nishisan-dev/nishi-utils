@@ -27,6 +27,8 @@ import dev.nishisan.utils.oss.cluster.api.NodeBufferMetrics;
 import dev.nishisan.utils.oss.cluster.api.WriteMark;
 import dev.nishisan.utils.oss.cluster.api.WriteMarkResult;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
+import dev.nishisan.utils.oss.cluster.client.NodeSpill.RouteKey;
+import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.metrics.NgrrdClusterMetricsListener;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
@@ -37,6 +39,9 @@ import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 
 import java.io.Closeable;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -87,8 +92,19 @@ import java.util.stream.Collectors;
  *
  * <p>Cada nó de destino tem seu próprio buffer limitado, com FIFO por série
  * ({@link BufferLimit}: amostras, bytes estimados ou tempo); ao encher, {@link #enqueue} bloqueia
- * ({@link NgrrdClusterConfig.BufferFullPolicy#BLOCK}) ou lança
- * {@link ErrorCode#BUFFER_FULL} ({@link NgrrdClusterConfig.BufferFullPolicy#FAIL}).</p>
+ * ({@link NgrrdClusterConfig.BufferFullPolicy#BLOCK}), lança
+ * {@link ErrorCode#BUFFER_FULL} ({@link NgrrdClusterConfig.BufferFullPolicy#FAIL}) ou transborda para disco
+ * ({@link NgrrdClusterConfig.BufferFullPolicy#SPILL}).</p>
+ *
+ * <p><strong>Spill ({@code SPILL}, spec 8.16.0, §5.3.2).</strong> Cada nó tem um estado {@code MEMORY} ou
+ * {@code SPILLING}: com a memória cheia, o nó passa a {@code SPILLING}, e toda admissão nova dele vai para o fim do
+ * spill ({@link NodeSpill}), mesmo que a memória libere espaço; volta a {@code MEMORY} com o spill vazio e a memória
+ * abaixo de 50%. Cada rota conta as amostras dela no spill ({@code spilledPending}) e o nó do spill
+ * ({@code spillNode}): enquanto houver amostra no spill, as admissões novas da série vão para o mesmo spill, e um
+ * redirecionamento pausa a série no dono novo por identidade ({@code spillPause}), até o spill dela zerar. Uma rota
+ * com amostra no spill não está ociosa. A troca de geração cria uma rota nova, sem herança: as amostras da geração
+ * morta são descartadas no reabastecimento, só decrementando o contador da rota antiga (o desfecho delas já foi
+ * contado na troca).</p>
  *
  * <p><strong>Dicas de dono contraditórias (#177).</strong> Um {@code WRONG_OWNER} com dono informado é
  * seguido enquanto a cadeia de saltos for plausível, com backoff exponencial por série que atravessa os
@@ -116,6 +132,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private static final Logger LOGGER = Logger.getLogger(WriteDispatcher.class.getName());
     private static final long ENQUEUE_WAIT_POLL_MS = 200L;
     private static final long DRAIN_POLL_MS = 20L;
+    /** Espera pelo fim de cada thread de spill no {@code close()}. */
+    private static final long SPILL_STOP_TIMEOUT_MS = 2_000L;
     /** Default dos construtores que não recebem {@code ownerChanged} explicitamente (testes antigos). */
     private static final BiConsumer<String, String> NO_OP_OWNER_CHANGED = (seriesKey, newOwner) -> { };
     /**
@@ -193,6 +211,45 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     private volatile boolean closed;
 
+    /** Configuração do spill; {@code null} fora da política {@code SPILL}. */
+    private final SpillSettings spillSettings;
+    /** Teto da soma dos spills ({@link SpillSizing#totalCeiling}); recalculado a cada minuto. */
+    private volatile long spillTotalMax = Long.MAX_VALUE;
+    /** Teto por nó até o primeiro recálculo do nó. */
+    private final long initialNodeSpillMax;
+    /** {@code true} a partir do fim do dreno do {@code close()}: nenhum spill novo é criado. */
+    private volatile boolean spillsStopped;
+    /** Só para testes: segura o reabastecimento e a rotação de todos os spills (as gravações continuam). */
+    private volatile boolean spillDrainHeld;
+
+    /**
+     * Configuração da política {@code SPILL}.
+     *
+     * @param root            diretório raiz dos spills ({@code <dataDir>/spill}), apagado na subida e no fechamento
+     * @param maxBytesPerNode teto por nó, ou {@link SpillSizing#AUTO}
+     * @param maxBytesTotal   teto da soma dos spills, ou {@link SpillSizing#AUTO}
+     * @param coverageTarget  prazo que o spill deve cobrir (o {@code maintenanceTimeout}, D24)
+     * @param disk            sonda de disco
+     */
+    record SpillSettings(Path root, long maxBytesPerNode, long maxBytesTotal, Duration coverageTarget,
+            SpillSizing.Disk disk) {
+        SpillSettings {
+            Objects.requireNonNull(root, "root");
+            Objects.requireNonNull(coverageTarget, "coverageTarget");
+            Objects.requireNonNull(disk, "disk");
+            if (maxBytesPerNode < 0 || maxBytesTotal < 0) {
+                throw new IllegalArgumentException("tetos do spill devem ser >= 0 (0 = auto)");
+            }
+        }
+
+        /** Spill em {@code <dataDir>/spill}, com os tetos da configuração e o prazo padrão de cobertura. */
+        static SpillSettings of(NgrrdClusterConfig cfg) {
+            Objects.requireNonNull(cfg.dataDir(), "SPILL exige dataDir");
+            return new SpillSettings(cfg.dataDir().resolve("spill"), cfg.spillMaxBytesPerNode(),
+                    cfg.spillMaxBytesTotal(), SpillSizing.DEFAULT_COVERAGE_TARGET, SpillSizing.REAL_DISK);
+        }
+    }
+
     /** {@code true} em {@link NgrrdClusterConfig.WriteFailureReporting#MARKS}. */
     private final boolean marksMode;
     /** Serializa {@link #mark()} e protege {@link #openMarks}, {@link #nextMarkId} e {@link #lastMarkAdmitted}. */
@@ -257,6 +314,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 // Destacada já aqui, sob previous.lock: o compute só publica a rota nova depois que este lambda
                 // solta o lock, e quem pegar o lock nessa janela ainda veria previous no mapa.
                 previous.detached = true;
+                // As amostras dela no spill ficam lá e são descartadas no reabastecimento (só decrementam o
+                // spilledPending dela); a geração nova não fica pausada por elas.
+                forgetSpillRedirect(previous);
                 for (NodeBuffer buffer : buffers.values()) extractSeriesFrom(buffer, key);
                 long remaining = previous.submitted - previous.completed;
                 samplesFailedCount.add(remaining);
@@ -508,6 +568,23 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             Function<String, Boolean> reopener, BiConsumer<String, String> ownerChanged, Clock clock,
             NgrrdClusterMetricsListener metricsListener, Supplier<ClientMetricsSnapshot> metricsSupplier,
             NgrrdClusterConfig.WriteFailureReporting failureReporting, int reopenParallelism) {
+        this(rpc, placementLookup, retryPolicy, batchMaxSamples, batchMaxDelay, bufferLimit, bufferFullPolicy,
+                closeTimeout, reopener, ownerChanged, clock, metricsListener, metricsSupplier, failureReporting,
+                reopenParallelism, null);
+    }
+
+    /**
+     * Variante completa com a configuração do spill ({@code spill}), obrigatória com
+     * {@link NgrrdClusterConfig.BufferFullPolicy#SPILL} e ignorada nas outras políticas. Apaga a raiz do spill antes
+     * de qualquer admissão (spill efêmero, D13).
+     */
+    WriteDispatcher(ClusterRpc rpc, PlacementLookup placementLookup, RetryPolicy retryPolicy,
+            int batchMaxSamples, Duration batchMaxDelay, BufferLimit bufferLimit,
+            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout,
+            Function<String, Boolean> reopener, BiConsumer<String, String> ownerChanged, Clock clock,
+            NgrrdClusterMetricsListener metricsListener, Supplier<ClientMetricsSnapshot> metricsSupplier,
+            NgrrdClusterConfig.WriteFailureReporting failureReporting, int reopenParallelism,
+            SpillSettings spill) {
         this.marksMode = Objects.requireNonNull(failureReporting, "failureReporting")
                 == NgrrdClusterConfig.WriteFailureReporting.MARKS;
         this.rpc = Objects.requireNonNull(rpc, "rpc");
@@ -553,6 +630,21 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.metricsListener = metricsListener;
         this.metricsSupplier = metricsSupplier;
+        if (bufferFullPolicy == NgrrdClusterConfig.BufferFullPolicy.SPILL) {
+            this.spillSettings = Objects.requireNonNull(spill, "bufferFullPolicy=SPILL exige a configuração do spill");
+            try {
+                NodeSpill.deleteRecursively(spill.root());
+            } catch (IOException e) {
+                throw new UncheckedIOException("falha ao apagar o spill residual em " + spill.root(), e);
+            }
+            long diskBytes = usableSpillDisk();
+            this.spillTotalMax = SpillSizing.totalCeiling(spill.maxBytesTotal(), diskBytes);
+            this.initialNodeSpillMax = SpillSizing.nodeCeiling(spill.maxBytesPerNode(), 0.0, spill.coverageTarget(),
+                    SpillSizing.DEFAULT_BYTES_PER_SAMPLE, diskBytes).bytes();
+        } else {
+            this.spillSettings = null;
+            this.initialNodeSpillMax = 0L;
+        }
 
         this.flushPool = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("ngrrd-write-flush-", 0).factory());
@@ -580,6 +672,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             String owner;
             boolean accepted = false;
             boolean triggerFlush = false;
+            boolean spillWait = false;
             route.lock.lock();
             try {
                 while (route.redirectPending) {
@@ -605,30 +698,63 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 // The caller may have read RemoteSeriesHandle.owner before a concurrent redirect.
                 // Every admission uses the same route as the backlog, under the series lock.
                 owner = route.owner;
-                buf = buffers.computeIfAbsent(owner, id -> new NodeBuffer());
+                NodeBuffer ownerBuf = buffers.computeIfAbsent(owner, NodeBuffer::new);
+                if (!offeredCounted) {
+                    // Tentativa de admissão: conta uma vez por amostra, entre ou não no buffer, para a taxa
+                    // ofertada não cair só porque o buffer encheu.
+                    offeredCounted = true;
+                    ownerBuf.offered.increment();
+                }
+                // D20: com amostras da série no spill, as admissões novas vão para o mesmo spill, atrás delas,
+                // e não para a memória do dono novo.
+                boolean toSpill = spillSettings != null && route.spilledPending > 0;
+                buf = toSpill ? buffers.computeIfAbsent(route.spillNode, NodeBuffer::new) : ownerBuf;
                 buf.lock.lock();
                 try {
-                    long capacity = capacityOf(buf);
-                    if (!offeredCounted) {
-                        // Tentativa de admissão: conta uma vez por amostra, entre ou não no buffer, para a taxa
-                        // ofertada não cair só porque o buffer encheu.
-                        offeredCounted = true;
-                        buf.offered.increment();
-                    }
-                    if (buf.queue.size() < capacity) {
-                        buf.queue.addLast(write);
-                        if (isIdle(route)) {
-                            synchronized (pendingLock) {
-                                pendingRoutes.add(route);
+                    if (!toSpill) {
+                        if (spillSettings != null && buf.spilling) {
+                            // SPILLING: a ordem FIFO do nó manda tudo para o fim do spill.
+                            toSpill = true;
+                        } else if (buf.queue.size() < capacityOf(buf)) {
+                            buf.queue.addLast(write);
+                            if (isIdle(route)) {
+                                synchronized (pendingLock) {
+                                    pendingRoutes.add(route);
+                                }
                             }
+                            route.submitted++;
+                            samplesEnqueuedCount.increment();
+                            accepted = true;
+                            triggerFlush = buf.queue.size() >= batchMaxSamples;
+                        } else if (bufferFullPolicy == NgrrdClusterConfig.BufferFullPolicy.FAIL) {
+                            throw new NgrrdClusterException(ErrorCode.BUFFER_FULL,
+                                    "buffer de escrita cheio para o nó " + owner);
+                        } else if (spillSettings != null) {
+                            buf.spilling = true;
+                            toSpill = true;
                         }
-                        route.submitted++;
-                        samplesEnqueuedCount.increment();
-                        accepted = true;
-                        triggerFlush = buf.queue.size() >= batchMaxSamples;
-                    } else if (bufferFullPolicy == NgrrdClusterConfig.BufferFullPolicy.FAIL) {
-                        throw new NgrrdClusterException(ErrorCode.BUFFER_FULL,
-                                "buffer de escrita cheio para o nó " + owner);
+                    }
+                    if (toSpill) {
+                        NodeSpill spill = spillFor(buf);
+                        if (spill != null && spill.acceptsLocked()) {
+                            boolean wasIdle = isIdle(route);
+                            spill.addLocked(new Sample(write, writerEpochOf(write)));
+                            if (route.spilledPending++ == 0) {
+                                route.spillNode = buf.nodeId;
+                                buf.spilledRoutes.put(routeKey(route), route);
+                            }
+                            if (wasIdle) {
+                                synchronized (pendingLock) {
+                                    pendingRoutes.add(route);
+                                }
+                            }
+                            route.submitted++;
+                            samplesEnqueuedCount.increment();
+                            accepted = true;
+                        } else {
+                            // Spill cheio, com falha ou com os blocos em memória lotados: comporta-se como BLOCK.
+                            spillWait = true;
+                        }
                     }
                 } finally {
                     buf.lock.unlock();
@@ -646,7 +772,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             // this very series and free capacity. Re-read the route after every wake-up.
             buf.lock.lock();
             try {
-                if (!closed && buf.queue.size() >= capacityOf(buf)) {
+                if (!closed && mustWaitLocked(buf, spillWait)) {
                     long waitStartNanos = System.nanoTime();
                     try {
                         buf.notFull.await(ENQUEUE_WAIT_POLL_MS, TimeUnit.MILLISECONDS);
@@ -661,6 +787,43 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 buf.lock.unlock();
             }
         }
+    }
+
+    /** A admissão recusada ainda não cabe: memória cheia ou, no spill, sem espaço. Sob {@code buf.lock}. */
+    private boolean mustWaitLocked(NodeBuffer buf, boolean spillWait) {
+        if (spillWait) {
+            return buf.spilling && (buf.spill == null || !buf.spill.acceptsLocked()) && !spillsStopped;
+        }
+        return buf.queue.size() >= capacityOf(buf);
+    }
+
+    /**
+     * Epoch do escritor gravado na amostra admitida (D31). Sem fencing no cliente, é sempre {@code 0}; o fencing
+     * do cliente (T7) passa a devolver aqui o epoch da rota no momento da admissão.
+     */
+    private static long writerEpochOf(SeriesWrite write) {
+        return 0L;
+    }
+
+    private static RouteKey routeKey(SeriesRoute route) {
+        return new RouteKey(route.key, route.generation);
+    }
+
+    /** O spill do nó, criado (e com a thread iniciada) na primeira vez; {@code null} depois do fechamento. Sob {@code buf.lock}. */
+    private NodeSpill spillFor(NodeBuffer buf) {
+        if (buf.spill == null && !spillsStopped) {
+            Path dir = spillSettings.root().resolve(spillDirName(buf.nodeId));
+            NodeSpill spill = new NodeSpill(buf.nodeId, dir, buf.lock, buf.notFull, batchMaxSamples,
+                    batchMaxDelayMillis, clock, spillSettings.disk(), new SpillSink(buf));
+            buf.spill = spill;
+            spill.start();
+        }
+        return buf.spill;
+    }
+
+    /** Nome de diretório seguro para o id do nó, sem colisão entre ids que só diferem em caracteres trocados. */
+    static String spillDirName(String nodeId) {
+        return nodeId.replaceAll("[^A-Za-z0-9._-]", "_") + "-" + Integer.toHexString(nodeId.hashCode());
     }
 
     @Override
@@ -1099,6 +1262,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        // Os spills param antes do descarte final: nenhuma amostra volta para a memória depois dele.
+        stopSpills();
         drained = true;
 
         for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
@@ -1116,6 +1281,61 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 LOGGER.log(Level.SEVERE, remaining + " amostra(s) pendente(s) para " + entry.getKey()
                         + " descartada(s) ao fechar o dispatcher (orçamento de " + budgetMillis + " ms esgotado)");
             }
+        }
+        discardSpills(budgetMillis);
+    }
+
+    /** Para as threads de spill; cada uma fecha os segmentos (sem compactação final) e apaga o próprio diretório. */
+    private void stopSpills() {
+        if (spillSettings == null) {
+            return;
+        }
+        spillsStopped = true;
+        for (NodeBuffer buf : buffers.values()) {
+            NodeSpill spill;
+            buf.lock.lock();
+            try {
+                spill = buf.spill;
+                buf.notFull.signalAll();
+            } finally {
+                buf.lock.unlock();
+            }
+            if (spill != null) {
+                spill.stop(SPILL_STOP_TIMEOUT_MS);
+            }
+        }
+    }
+
+    /**
+     * Conta em {@code samplesFailed}, com {@code SEVERE}, o que sobrou no spill depois do dreno do {@code close()}
+     * (as amostras de gerações substituídas já foram contadas na troca) e apaga a raiz do spill.
+     */
+    private void discardSpills(long budgetMillis) {
+        if (spillSettings == null) {
+            return;
+        }
+        for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
+            long remaining = 0L;
+            for (SeriesRoute route : entry.getValue().spilledRoutes.values()) {
+                route.lock.lock();
+                try {
+                    if (!route.detached) {
+                        remaining += route.spilledPending;
+                    }
+                } finally {
+                    route.lock.unlock();
+                }
+            }
+            if (remaining > 0) {
+                samplesFailedCount.add(remaining);
+                LOGGER.log(Level.SEVERE, remaining + " amostra(s) no spill de " + entry.getKey()
+                        + " descartada(s) ao fechar o dispatcher (orçamento de " + budgetMillis + " ms esgotado)");
+            }
+        }
+        try {
+            NodeSpill.deleteRecursively(spillSettings.root());
+        } catch (IOException e) {
+            LOGGER.log(Level.WARNING, "Falha ao apagar o diretório do spill " + spillSettings.root(), e);
         }
     }
 
@@ -1264,23 +1484,186 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return buf != null && buf.backoffAttempts.get() > 0;
     }
 
-    /** Métricas do buffer de cada nó de destino conhecido ({@link NodeBufferMetrics}); campos do spill zerados. */
+    /** Métricas do buffer e do spill de cada nó de destino conhecido ({@link NodeBufferMetrics}). */
     public Map<String, NodeBufferMetrics> bufferMetrics() {
         Map<String, NodeBufferMetrics> result = new LinkedHashMap<>();
         for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
             NodeBuffer buf = entry.getValue();
             long samples;
+            boolean spilling;
+            NodeSpill spill;
             buf.lock.lock();
             try {
                 samples = buf.queue.size();
+                spilling = buf.spilling;
+                spill = buf.spill;
             } finally {
                 buf.lock.unlock();
             }
+            boolean spillEnabled = spillSettings != null;
             result.put(entry.getKey(), new NodeBufferMetrics(samples,
-                    samples * BufferLimit.ESTIMATED_BYTES_PER_SAMPLE, capacityOf(buf), buf.offeredRate, 0L, 0L,
-                    false, 0L, 0L, 0.0, 0L, 0.0, buf.blockedNanos.sum(), buf.rateFrozenWindows.sum()));
+                    samples * BufferLimit.ESTIMATED_BYTES_PER_SAMPLE, capacityOf(buf), buf.offeredRate,
+                    spill == null ? 0L : spill.liveSamples(), spill == null ? 0L : spill.liveBytes(), spilling,
+                    spill == null ? 0L : spill.fullEpisodes(), buf.pausedRoutes.size(),
+                    spillEnabled ? buf.bytesPerSample : 0.0, spillEnabled ? nodeSpillMax(buf) : 0L,
+                    spillEnabled ? buf.spillCoverageSeconds : 0.0, buf.blockedNanos.sum(),
+                    buf.rateFrozenWindows.sum(), spill == null ? 0L : spill.rotations()));
         }
         return result;
+    }
+
+    /** Segura ({@code true}) ou solta o reabastecimento e a rotação dos spills — visível para testes. */
+    void holdSpillDrain(boolean held) {
+        spillDrainHeld = held;
+    }
+
+    /** Spill do nó, se já foi criado — visível para testes. */
+    NodeSpill nodeSpill(String ownerNodeId) {
+        NodeBuffer buf = buffers.get(ownerNodeId);
+        if (buf == null) {
+            return null;
+        }
+        buf.lock.lock();
+        try {
+            return buf.spill;
+        } finally {
+            buf.lock.unlock();
+        }
+    }
+
+    /** Amostras da série no spill ({@code 0} sem rota) — visível para testes. */
+    long spilledPending(String seriesKey) {
+        SeriesRoute route = routes.get(seriesKey);
+        if (route == null) {
+            return 0L;
+        }
+        route.lock.lock();
+        try {
+            return route.spilledPending;
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
+    /** Teto efetivo do spill do nó: o último recálculo ou, antes dele, o teto inicial. */
+    private long nodeSpillMax(NodeBuffer buf) {
+        long max = buf.spillEffectiveMax;
+        return max > 0 ? max : initialNodeSpillMax;
+    }
+
+    /** Disco disponível para os spills: o espaço utilizável mais o que eles já ocupam (ver {@link SpillSizing}). */
+    private long usableSpillDisk() throws UncheckedIOException {
+        try {
+            return Math.addExact(spillSettings.disk().usableBytes(spillSettings.root()), totalSpillPhysical());
+        } catch (IOException e) {
+            throw new UncheckedIOException("falha ao medir o disco do spill em " + spillSettings.root(), e);
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    private long totalSpillPhysical() {
+        long total = 0L;
+        for (NodeBuffer buf : buffers.values()) {
+            NodeSpill spill = buf.spill;
+            if (spill != null) {
+                total += spill.physicalBytes();
+            }
+        }
+        return total;
+    }
+
+    /** A soma dos spills (físico mais vivo) comporta mais um bloco de {@code incomingBytes} (D29). */
+    private boolean totalSpillAllows(long incomingBytes) {
+        long physical = 0L;
+        long live = 0L;
+        for (NodeBuffer buf : buffers.values()) {
+            NodeSpill spill = buf.spill;
+            if (spill != null) {
+                physical += spill.physicalBytes();
+                live += spill.liveBytes();
+            }
+        }
+        return SpillSizing.admits(physical, live, incomingBytes, spillTotalMax);
+    }
+
+    /**
+     * Recalcula, no máximo a cada minuto por nó, o teto efetivo do spill (D24), a cobertura projetada e o WARN
+     * {@code NGRRD_CLIENT_SPILL_UNDERSIZED} (no máximo um a cada 10 min por nó). O teto e a cobertura ficam
+     * <strong>congelados</strong> enquanto o nó está em backoff, como a taxa ofertada. Chamado pelo
+     * {@code tickLoop}; visível ao pacote para os testes, que controlam o relógio.
+     */
+    void refreshSpillSizing() {
+        if (spillSettings == null) {
+            return;
+        }
+        long now = clock.millis();
+        List<Map.Entry<String, NodeBuffer>> due = new ArrayList<>();
+        for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
+            NodeBuffer buf = entry.getValue();
+            if (buf.lastSizingMs == Long.MIN_VALUE || now - buf.lastSizingMs >= SpillSizing.REFRESH_INTERVAL_MS) {
+                due.add(entry);
+            }
+        }
+        if (due.isEmpty()) {
+            return;
+        }
+        long diskBytes;
+        try {
+            diskBytes = usableSpillDisk();
+        } catch (UncheckedIOException e) {
+            LOGGER.log(Level.FINE, "Falha ao medir o disco do spill; tetos mantidos", e);
+            return;
+        }
+        spillTotalMax = SpillSizing.totalCeiling(spillSettings.maxBytesTotal(), diskBytes);
+        Duration target = spillSettings.coverageTarget();
+        for (Map.Entry<String, NodeBuffer> entry : due) {
+            NodeBuffer buf = entry.getValue();
+            boolean first = buf.lastSizingMs == Long.MIN_VALUE;
+            buf.lastSizingMs = now;
+            if (!first && buf.isRateFrozen()) {
+                continue;
+            }
+            SpillSizing.NodeCeiling ceiling = SpillSizing.nodeCeiling(spillSettings.maxBytesPerNode(),
+                    buf.offeredRate, target, buf.bytesPerSample, diskBytes);
+            buf.spillEffectiveMax = ceiling.bytes();
+            NodeSpill spill = buf.spill;
+            double coverage = SpillSizing.projectedCoverageSeconds(ceiling.bytes(),
+                    spill == null ? 0L : spill.liveBytes(), buf.offeredRate, buf.bytesPerSample);
+            buf.spillCoverageSeconds = coverage;
+            if (coverage < target.toMillis() / 1000.0 && (buf.lastUndersizedWarnMs == Long.MIN_VALUE
+                    || now - buf.lastUndersizedWarnMs >= SpillSizing.UNDERSIZED_WARN_INTERVAL_MS)) {
+                buf.lastUndersizedWarnMs = now;
+                LOGGER.warning(String.format(java.util.Locale.ROOT,
+                        "NGRRD_CLIENT_SPILL_UNDERSIZED nó=%s coberturaSeg=%.0f maintenanceTimeoutSeg=%d motivo=%s",
+                        entry.getKey(), coverage, target.toSeconds(), ceiling.diskLimited() ? "disco" : "teto"));
+            }
+        }
+    }
+
+    /**
+     * Sem spill ativo no nó, a cada minuto codifica um lote de saída num buffer descartável só para medir os bytes
+     * por amostra (§5.3.4); com spill, a medição vem dos blocos gravados.
+     */
+    private void measureBytesPerSample(NodeBuffer buf, List<SeriesWrite> batch) {
+        if (batch.isEmpty()) {
+            return;
+        }
+        NodeSpill spill = buf.spill;
+        if (spill != null && spill.liveSamples() > 0) {
+            return;
+        }
+        long now = clock.millis();
+        if (buf.lastBytesMeasureMs != Long.MIN_VALUE
+                && now - buf.lastBytesMeasureMs < SpillSizing.REFRESH_INTERVAL_MS) {
+            return;
+        }
+        buf.lastBytesMeasureMs = now;
+        List<Sample> samples = new ArrayList<>(batch.size());
+        for (SeriesWrite write : batch) {
+            samples.add(new Sample(write, writerEpochOf(write)));
+        }
+        buf.recordBytesPerSample(SpillBlockCodec.encode(samples).length, samples.size());
     }
 
     private void tickLoop() {
@@ -1293,6 +1676,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 return;
             }
             refreshOfferedRates();
+            try {
+                refreshSpillSizing();
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.WARNING, "Falha ao recalcular o teto do spill", e);
+            }
             for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
                 NodeBuffer buf = entry.getValue();
                 if (hasQueued(buf)) {
@@ -1370,6 +1758,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 if (current != null && Objects.equals(current.generation, write.generationId())) batch.add(write);
             }
             buf.notFull.signalAll();
+            if (buf.spill != null) {
+                // A memória do nó pode ter caído abaixo de 50%: hora de reabastecer.
+                buf.spill.signalWorkLocked();
+            }
             return batch;
         } finally {
             buf.lock.unlock();
@@ -1377,6 +1769,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     private void sendBatch(String owner, NodeBuffer buf, List<SeriesWrite> batch) {
+        if (spillSettings != null) {
+            measureBytesPerSample(buf, batch);
+        }
         WriteBatchResponse response;
         try {
             response = rpc.call(NodeId.of(owner), Commands.WRITE_BATCH, new WriteBatchRequest(batch),
@@ -1578,7 +1973,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         List<SeriesWrite> reordered = new ArrayList<>(frontWrites.size() + extracted.writes().size());
         reordered.addAll(frontWrites);
         reordered.addAll(extracted.writes());
-        NodeBuffer target = buffers.computeIfAbsent(newOwner, id -> new NodeBuffer());
+        NodeBuffer target = buffers.computeIfAbsent(newOwner, NodeBuffer::new);
         long applied;
         target.lock.lock();
         try {
@@ -1588,7 +1983,57 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         } finally { target.lock.unlock(); }
         route.owner = newOwner;
         route.destinations.add(newOwner);
+        applySpillPauseLocked(route, target, newOwner);
         return applied;
+    }
+
+    /**
+     * Redirecionamento com amostras da série no spill de outro nó (D20): a série fica pausada no dono novo por
+     * identidade ({@code route.spillPause}) até o spill dela zerar, e entra nas séries redirecionadas do spill, que a
+     * rotação atende com o nó do spill parado. De volta ao nó do spill, a pausa não é necessária (a memória dele
+     * vem antes do spill). Chamado sob {@code route.lock}.
+     */
+    private void applySpillPauseLocked(SeriesRoute route, NodeBuffer target, String newOwner) {
+        if (spillSettings == null || route.spilledPending == 0) {
+            return;
+        }
+        NodeBuffer spillBuf = buffers.get(route.spillNode);
+        if (newOwner.equals(route.spillNode)) {
+            route.spillPause = null;
+            route.spillPauseBuf = null;
+            if (spillBuf != null) {
+                spillBuf.pausedRoutes.remove(route);
+            }
+            return;
+        }
+        target.lock.lock();
+        try {
+            route.spillPause = target.queue.pause(route.key, Long.MAX_VALUE);
+            route.spillPauseBuf = target;
+        } finally {
+            target.lock.unlock();
+        }
+        if (spillBuf != null) {
+            spillBuf.pausedRoutes.add(route);
+            spillBuf.lock.lock();
+            try {
+                if (spillBuf.spill != null) {
+                    spillBuf.spill.signalWorkLocked();
+                }
+            } finally {
+                spillBuf.lock.unlock();
+            }
+        }
+    }
+
+    /** A rota saiu do mapa (troca de geração): deixa de contar como redirecionada no spill. Sob {@code route.lock}. */
+    private void forgetSpillRedirect(SeriesRoute route) {
+        if (route.spillNode != null) {
+            NodeBuffer spillBuf = buffers.get(route.spillNode);
+            if (spillBuf != null) {
+                spillBuf.pausedRoutes.remove(route);
+            }
+        }
     }
 
     /** Enfileira {@code seriesKey} para a consulta coalescida ao líder e garante uma tarefa de consulta ativa. */
@@ -1712,7 +2157,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             try {
                 String current = route.owner;
-                NodeBuffer currentBuf = buffers.computeIfAbsent(current, id -> new NodeBuffer());
+                NodeBuffer currentBuf = buffers.computeIfAbsent(current, NodeBuffer::new);
                 long backoffMs = retryPolicy.backoffFor(route.redirectAttempts).toMillis();
                 SeriesPlacement placement = failure == null ? found.get(seriesKey) : null;
                 flushOwner = current;
@@ -1840,11 +2285,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * Rota sem escrita em voo e sem falha a reportar: fora do índice de pendentes. {@code BARRIER}: uma falha
+     * Rota sem escrita em voo, sem amostra no spill (nem de geração substituída) e sem falha a reportar: fora do
+     * índice de pendentes e candidata à remoção. {@code BARRIER}: uma falha
      * mantém a rota indexada para sempre; {@code MARKS}: até uma marca colhê-la. Chamado sob {@code route.lock}.
      */
     private boolean isIdle(SeriesRoute route) {
         return route.submitted == route.completed
+                && route.spilledPending == 0
                 && (marksMode ? route.unreportedFailures.isEmpty() : route.firstFailedSequence == Long.MAX_VALUE);
     }
 
@@ -2000,7 +2447,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (writes.isEmpty()) {
             return;
         }
-        NodeBuffer target = buffers.computeIfAbsent(ownerNodeId, id -> new NodeBuffer());
+        NodeBuffer target = buffers.computeIfAbsent(ownerNodeId, NodeBuffer::new);
         requeueFront(target, writes);
     }
 
@@ -2196,6 +2643,18 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
          * Só muda sob {@link #lock}.
          */
         private List<FailedRange> releaseHarvested;
+        /**
+         * Amostras da série no spill de {@link #spillNode} (A4): sobe na admissão ao spill e desce quando a amostra
+         * volta para a memória ou é descartada por geração substituída. Positivo, a rota não está ociosa. Só muda
+         * sob {@link #lock}.
+         */
+        private long spilledPending;
+        /** Nó em cujo spill estão as amostras da série; {@code null} com {@code spilledPending == 0}. */
+        private String spillNode;
+        /** Pausa da série no dono novo enquanto {@code spilledPending > 0}; desfeita por identidade ({@code resume}). */
+        private PendingWrites.Delay spillPause;
+        /** Buffer em que {@link #spillPause} foi aplicada. */
+        private NodeBuffer spillPauseBuf;
 
         SeriesRoute(String key, String owner, String generation, Object holder) {
             this.key = key;
@@ -2587,8 +3046,190 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         void clear() { series.clear(); ready.clear(); paused.clear(); wakeups.clear(); attempts.clear(); size = 0; }
     }
 
+    /**
+     * Lado do dispatcher do spill de um nó: entrega as amostras pela rota atual de cada série, desfaz a pausa do
+     * redirecionamento quando o spill da série zera e confere a volta do nó para {@code MEMORY}. Usado só pela
+     * thread do spill; {@link #toFlush} é confinado a ela.
+     */
+    private final class SpillSink implements NodeSpill.Sink {
+        private final NodeBuffer buf;
+        private final Set<String> toFlush = new HashSet<>();
+
+        SpillSink(NodeBuffer buf) {
+            this.buf = buf;
+        }
+
+        @Override
+        public NodeSpill.Outcome drain(Sample sample, boolean onlyRedirected) {
+            if (spillDrainHeld) {
+                return onlyRedirected ? NodeSpill.Outcome.KEPT : NodeSpill.Outcome.WAIT;
+            }
+            SeriesRoute route = buf.spilledRoutes.get(RouteKey.of(sample));
+            if (route == null) {
+                return NodeSpill.Outcome.DROPPED;
+            }
+            route.lock.lock();
+            try {
+                if (route.spilledPending <= 0) {
+                    return NodeSpill.Outcome.DROPPED;
+                }
+                if (!isCurrent(route)) {
+                    // Geração substituída ou rota removida: o desfecho já foi contado; só decrementa o contador.
+                    releaseSpilledLocked(route);
+                    return NodeSpill.Outcome.DROPPED;
+                }
+                if (onlyRedirected && route.owner.equals(buf.nodeId)) {
+                    return NodeSpill.Outcome.KEPT;
+                }
+                NodeBuffer dest = buffers.computeIfAbsent(route.owner, NodeBuffer::new);
+                dest.lock.lock();
+                try {
+                    // A série pausada no dono novo entra mesmo com a memória dele cheia: só ela libera a pausa, e
+                    // esperar por espaço ali poderia não acabar se a memória estivesse cheia só com ela.
+                    boolean pausedHere = route.spillPause != null && route.spillPauseBuf == dest;
+                    if (!pausedHere && dest.queue.size() >= capacityOf(dest)) {
+                        return NodeSpill.Outcome.WAIT;
+                    }
+                    // T7: o epoch da amostra (sample.writerEpoch()) volta com ela para a memória.
+                    dest.queue.addLast(sample.write());
+                } finally {
+                    dest.lock.unlock();
+                }
+                toFlush.add(route.owner);
+                releaseSpilledLocked(route);
+                return NodeSpill.Outcome.DELIVERED;
+            } finally {
+                route.lock.unlock();
+            }
+        }
+
+        /**
+         * Uma amostra da rota saiu do spill. No zero, libera a série: limpa {@code spillNode}, desfaz só a própria
+         * pausa ({@code resume}, nunca {@code defer}) e, com a rota ainda no mapa, agenda a drenagem dela. Sob
+         * {@code route.lock}.
+         */
+        private void releaseSpilledLocked(SeriesRoute route) {
+            if (--route.spilledPending > 0) {
+                return;
+            }
+            buf.spilledRoutes.remove(routeKey(route), route);
+            buf.pausedRoutes.remove(route);
+            route.spillNode = null;
+            if (route.spillPause != null) {
+                NodeBuffer pauseBuf = route.spillPauseBuf;
+                pauseBuf.lock.lock();
+                try {
+                    pauseBuf.queue.resume(route.key, route.spillPause);
+                } finally {
+                    pauseBuf.lock.unlock();
+                }
+                route.spillPause = null;
+                route.spillPauseBuf = null;
+                if (isCurrent(route)) {
+                    toFlush.add(route.owner);
+                }
+            }
+            if (isIdle(route)) {
+                synchronized (pendingLock) {
+                    pendingRoutes.remove(route);
+                }
+            }
+        }
+
+        @Override
+        public boolean refillable() {
+            if (spillDrainHeld) {
+                return false;
+            }
+            // Só a ocupação decide (§5.3.2): com o nó em backoff ou em manutenção, o reabastecimento enche a memória
+            // até a metade, e daí em diante a rotação atende as séries redirecionadas. Condicionar ao backoff
+            // prenderia o spill de um nó que voltou sem nada em memória para provar o transporte.
+            buf.lock.lock();
+            try {
+                return buf.queue.size() * 2L < capacityOf(buf);
+            } finally {
+                buf.lock.unlock();
+            }
+        }
+
+        @Override
+        public Collection<RouteKey> redirectedRoutes() {
+            if (spillDrainHeld) {
+                return List.of();
+            }
+            List<RouteKey> keys = new ArrayList<>(buf.pausedRoutes.size());
+            for (SeriesRoute route : buf.pausedRoutes) {
+                keys.add(routeKey(route));
+            }
+            return keys;
+        }
+
+        @Override
+        public void lost(RouteKey key, long count) {
+            SeriesRoute route = buf.spilledRoutes.get(key);
+            if (route == null) {
+                return;
+            }
+            boolean retire = false;
+            route.lock.lock();
+            try {
+                long lost = Math.min(count, route.spilledPending);
+                if (lost <= 0) {
+                    return;
+                }
+                route.spilledPending -= lost - 1;
+                if (isCurrent(route)) {
+                    samplesFailedCount.add(lost);
+                    retire = completeWrites(route, (int) lost, "amostras perdidas por falha de I/O no spill de "
+                            + buf.nodeId, SeriesStatus.ERROR);
+                }
+                releaseSpilledLocked(route);
+            } finally {
+                route.lock.unlock();
+            }
+            if (retire) {
+                tryRemove(route);
+            }
+        }
+
+        @Override
+        public long ceilingBytes() {
+            return nodeSpillMax(buf);
+        }
+
+        @Override
+        public boolean totalAllows(long incomingBytes) {
+            return totalSpillAllows(incomingBytes);
+        }
+
+        @Override
+        public void blockWritten(long bytes, long samples) {
+            buf.recordBytesPerSample(bytes, samples);
+        }
+
+        @Override
+        public void afterProgress() {
+            for (String owner : toFlush) {
+                scheduleFlush(owner, buffers.get(owner));
+            }
+            toFlush.clear();
+            buf.lock.lock();
+            try {
+                NodeSpill spill = buf.spill;
+                if (buf.spilling && spill != null && spill.isEmptyLocked()
+                        && buf.queue.size() * 2L < capacityOf(buf)) {
+                    buf.spilling = false;
+                    buf.notFull.signalAll();
+                }
+            } finally {
+                buf.lock.unlock();
+            }
+        }
+    }
+
     /** Buffer FIFO de um nó de destino, com controle de backoff e de flush em voo. */
     private static final class NodeBuffer {
+        private final String nodeId;
         private final PendingWrites queue = new PendingWrites();
         private final ReentrantLock lock = new ReentrantLock();
         private final Condition notFull = lock.newCondition();
@@ -2608,6 +3249,37 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         /** O nó estava congelado na última janela: a próxima medição recomeça do instante da retomada. */
         private boolean resumingMeasurement;
         private final LongAdder rateFrozenWindows = new LongAdder();
+        /** Estado {@code SPILLING} do nó (política {@code SPILL}). Só muda sob {@link #lock}. */
+        private boolean spilling;
+        /** Spill do nó, criado na primeira entrada em {@code SPILLING}. Escrito sob {@link #lock}. */
+        private volatile NodeSpill spill;
+        /** Rotas com amostras no spill deste nó, por {@code (série, geração)}. Muda sob o {@code route.lock} da rota. */
+        private final ConcurrentMap<RouteKey, SeriesRoute> spilledRoutes = new ConcurrentHashMap<>();
+        /** Rotas com amostras no spill deste nó e outro dono (pausadas no dono novo). Muda sob o {@code route.lock}. */
+        private final Set<SeriesRoute> pausedRoutes = ConcurrentHashMap.newKeySet();
+        /** Teto efetivo do spill; {@code 0} até o primeiro recálculo. */
+        private volatile long spillEffectiveMax;
+        private volatile double spillCoverageSeconds = Double.POSITIVE_INFINITY;
+        /** Média móvel de bytes por amostra do codec do spill. */
+        private volatile double bytesPerSample = SpillSizing.DEFAULT_BYTES_PER_SAMPLE;
+        private boolean bytesPerSampleSeeded;
+        private volatile long lastSizingMs = Long.MIN_VALUE;
+        private volatile long lastUndersizedWarnMs = Long.MIN_VALUE;
+        private volatile long lastBytesMeasureMs = Long.MIN_VALUE;
+
+        NodeBuffer(String nodeId) {
+            this.nodeId = nodeId;
+        }
+
+        void recordBytesPerSample(long bytes, long samples) {
+            rateLock.lock();
+            try {
+                bytesPerSample = SpillSizing.updateBytesPerSample(bytesPerSample, bytes, samples, bytesPerSampleSeeded);
+                bytesPerSampleSeeded = samples > 0 || bytesPerSampleSeeded;
+            } finally {
+                rateLock.unlock();
+            }
+        }
 
         /**
          * A taxa ofertada e a capacidade por tempo não são atualizadas enquanto o nó está em backoff de

@@ -27,12 +27,15 @@ package dev.nishisan.utils.oss.cluster.api;
  * @param bufferCapacitySamples        capacidade efetiva do buffer, em amostras (com limite por tempo, o último
  *                                     valor calculado, congelado durante backoff)
  * @param bufferOfferedRate            média móvel (10 s), em amostras por segundo, das tentativas de admissão do nó
- * @param spillSamples                 amostras do nó no spill em disco (política {@code SPILL})
- * @param spillBytes                   bytes do spill em disco
+ * @param spillSamples                 amostras no spill do nó (política {@code SPILL}), em disco e nos blocos ainda em
+ *                                     memória
+ * @param spillBytes                   bytes vivos do spill em disco (gravados menos consumidos; o uso físico, que inclui
+ *                                     o desperdício antes da compactação, pode ser maior)
  * @param spillActive                  {@code true} com o nó em {@code SPILLING}
  * @param spillFullEpisodes            episódios em que o spill ficou cheio e o nó voltou a se comportar como {@code BLOCK}
  * @param spillPausedSeries            séries pausadas por terem amostras no spill de outro nó
- * @param spillBytesPerSample          média móvel dos bytes por amostra efetivamente gravados no spill
+ * @param spillBytesPerSample          média móvel dos bytes por amostra do codec do spill: medida nos blocos gravados
+ *                                     e, sem spill, num lote de saída codificado a cada minuto só para medir
  * @param spillEffectiveMaxBytes       teto efetivo do spill do nó, em bytes
  * @param spillProjectedCoverageSeconds segundos de taxa ofertada que o espaço restante do spill ainda cobre
  * @param bufferBlockedNanos           tempo acumulado, em nanossegundos, que chamadores de {@code write} esperaram
@@ -40,6 +43,8 @@ package dev.nishisan.utils.oss.cluster.api;
  * @param bufferRateFrozenWindows      janelas de medição da taxa ofertada descartadas, desde a conexão, por o nó
  *                                     estar em backoff de transporte; cresce enquanto a taxa e a capacidade por
  *                                     tempo estão congeladas, e para de crescer quando o nó volta
+ * @param spillRotations               rotações do spill (regravação do spill parado para entregar séries
+ *                                     redirecionadas a outro dono)
  */
 public record NodeBufferMetrics(
         long bufferSamples,
@@ -55,7 +60,19 @@ public record NodeBufferMetrics(
         long spillEffectiveMaxBytes,
         double spillProjectedCoverageSeconds,
         long bufferBlockedNanos,
-        long bufferRateFrozenWindows) {
+        long bufferRateFrozenWindows,
+        long spillRotations) {
+
+    /** Construtor sem o contador de rotações do spill ({@code spillRotations = 0}). */
+    public NodeBufferMetrics(long bufferSamples, long bufferEstimatedBytes, long bufferCapacitySamples,
+            double bufferOfferedRate, long spillSamples, long spillBytes, boolean spillActive,
+            long spillFullEpisodes, long spillPausedSeries, double spillBytesPerSample, long spillEffectiveMaxBytes,
+            double spillProjectedCoverageSeconds, long bufferBlockedNanos, long bufferRateFrozenWindows) {
+        this(bufferSamples, bufferEstimatedBytes, bufferCapacitySamples, bufferOfferedRate, spillSamples,
+                spillBytes, spillActive, spillFullEpisodes, spillPausedSeries, spillBytesPerSample,
+                spillEffectiveMaxBytes, spillProjectedCoverageSeconds, bufferBlockedNanos, bufferRateFrozenWindows,
+                0L);
+    }
 
     /** Construtor sem o contador de janelas descartadas ({@code bufferRateFrozenWindows = 0}). */
     public NodeBufferMetrics(long bufferSamples, long bufferEstimatedBytes, long bufferCapacitySamples,
@@ -64,6 +81,6 @@ public record NodeBufferMetrics(
             double spillProjectedCoverageSeconds, long bufferBlockedNanos) {
         this(bufferSamples, bufferEstimatedBytes, bufferCapacitySamples, bufferOfferedRate, spillSamples,
                 spillBytes, spillActive, spillFullEpisodes, spillPausedSeries, spillBytesPerSample,
-                spillEffectiveMaxBytes, spillProjectedCoverageSeconds, bufferBlockedNanos, 0L);
+                spillEffectiveMaxBytes, spillProjectedCoverageSeconds, bufferBlockedNanos, 0L, 0L);
     }
 }

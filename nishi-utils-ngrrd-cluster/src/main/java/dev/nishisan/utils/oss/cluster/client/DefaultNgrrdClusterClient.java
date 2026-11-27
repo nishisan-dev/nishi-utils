@@ -231,7 +231,9 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                         RemoteSeriesHandle handle = handles.get(seriesKey);
                         return handle != null && handle.reopen();
                     }, (seriesKey, newOwner) -> { }, Clock.systemUTC(), cfg.metricsListener(), metricsSupplier,
-                    cfg.writeFailureReporting(), cfg.reopenParallelism());
+                    cfg.writeFailureReporting(), cfg.reopenParallelism(),
+                    cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
+                            ? WriteDispatcher.SpillSettings.of(cfg) : null);
             DefaultNgrrdClusterClient client = new DefaultNgrrdClusterClient(cfg, node, dataDir, temporaryDataDir,
                     rpc, resolver, existence, verifier, dispatcher, handles, capabilities, new DefinitionInterner());
             clientRef.set(client);

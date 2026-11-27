@@ -79,6 +79,12 @@ import java.util.function.Function;
  *                                  padrão {@value #DEFAULT_REOPEN_PARALLELISM}. Reaberturas em massa (restart de
  *                                  um nó com muitas séries) escalam com este valor: a referência medida é de
  *                                  ~880 mil reaberturas em ~7 min com o padrão
+ * @param spillMaxBytesPerNode      teto em disco do spill de cada nó com {@link BufferFullPolicy#SPILL}, em bytes;
+ *                                  {@value #SPILL_MAX_BYTES_AUTO} = {@code auto}: derivado da taxa ofertada do nó, do
+ *                                  prazo de manutenção e dos bytes por amostra medidos, entre 1 GiB e 25% do disco de
+ *                                  {@code dataDir}. O teto vale sobre o uso físico mais a reserva da compactação
+ * @param spillMaxBytesTotal        teto da soma dos spills, em bytes; {@value #SPILL_MAX_BYTES_AUTO} = {@code auto}:
+ *                                  50% do disco de {@code dataDir}
  */
 public record NgrrdClusterConfig(
         String clientId,
@@ -100,7 +106,9 @@ public record NgrrdClusterConfig(
         int catalogLookupBatchSize,
         NgrrdClusterMetricsListener metricsListener,
         WriteFailureReporting writeFailureReporting,
-        int reopenParallelism) {
+        int reopenParallelism,
+        long spillMaxBytesPerNode,
+        long spillMaxBytesTotal) {
 
     /** Menor {@code catalogLookupBatchSize} aceito. */
     public static final int MIN_CATALOG_LOOKUP_BATCH_SIZE = 1;
@@ -111,13 +119,16 @@ public record NgrrdClusterConfig(
     /** Padrão de {@code reopenParallelism}, o tamanho fixo do pool de reabertura anterior à 8.16.0. */
     public static final int DEFAULT_REOPEN_PARALLELISM = 4;
 
+    /** Valor de {@code spillMaxBytesPerNode}/{@code spillMaxBytesTotal} que pede o teto derivado ({@code auto}). */
+    public static final long SPILL_MAX_BYTES_AUTO = 0L;
+
     /** Capacidade padrão do buffer por nó, em amostras. */
     public static final long DEFAULT_MAX_BUFFERED_SAMPLES_PER_NODE = 100_000L;
 
     /**
      * Compatibilidade com a assinatura anterior à 8.16.0: o limite do buffer é só em amostras
-     * ({@link BufferLimit.Samples}) e {@code reopenParallelism} fica no padrão
-     * ({@value #DEFAULT_REOPEN_PARALLELISM}).
+     * ({@link BufferLimit.Samples}), {@code reopenParallelism} fica no padrão
+     * ({@value #DEFAULT_REOPEN_PARALLELISM}) e os tetos do spill ficam em {@code auto}.
      */
     public NgrrdClusterConfig(String clientId, String host, int port, String seed, List<String> peers,
             Path dataDir, int batchMaxSamples, Duration batchMaxDelay, long maxBufferedSamplesPerNode,
@@ -128,7 +139,8 @@ public record NgrrdClusterConfig(
         this(clientId, host, port, seed, peers, dataDir, batchMaxSamples, batchMaxDelay,
                 legacySamples(maxBufferedSamplesPerNode), bufferFullPolicy, requestTimeout, retryTimeout,
                 retryBackoffMin, retryBackoffMax, leaderWaitTimeout, closeTimeout, catalogLookupBatchSize,
-                metricsListener, writeFailureReporting, DEFAULT_REOPEN_PARALLELISM);
+                metricsListener, writeFailureReporting, DEFAULT_REOPEN_PARALLELISM, SPILL_MAX_BYTES_AUTO,
+                SPILL_MAX_BYTES_AUTO);
     }
 
     private static BufferLimit legacySamples(long maxBufferedSamplesPerNode) {
@@ -194,6 +206,16 @@ public record NgrrdClusterConfig(
         if (reopenParallelism < 1) {
             throw new IllegalArgumentException("reopenParallelism deve ser >= 1: " + reopenParallelism);
         }
+        if (spillMaxBytesPerNode < 0) {
+            throw new IllegalArgumentException("spillMaxBytesPerNode deve ser >= 0 (0 = auto): " + spillMaxBytesPerNode);
+        }
+        if (spillMaxBytesTotal < 0) {
+            throw new IllegalArgumentException("spillMaxBytesTotal deve ser >= 0 (0 = auto): " + spillMaxBytesTotal);
+        }
+        if (bufferFullPolicy == BufferFullPolicy.SPILL && dataDir == null) {
+            throw new IllegalArgumentException("bufferFullPolicy=SPILL exige dataDir explícito: o spill grava em "
+                    + "<dataDir>/spill/ e não usa diretório temporário");
+        }
     }
 
     /**
@@ -218,7 +240,16 @@ public record NgrrdClusterConfig(
         /** Bloqueia o chamador de {@code write} até que o flush libere espaço. */
         BLOCK,
         /** Lança {@link NgrrdClusterException} com {@link ErrorCode#BUFFER_FULL} imediatamente. */
-        FAIL
+        FAIL,
+        /**
+         * Transborda para disco, em {@code <dataDir>/spill/<nó>/}, numa thread própria por nó: com a memória do nó
+         * cheia, toda admissão nova do nó vai para o fim do spill (mantendo a ordem por série), e os blocos voltam
+         * para a memória quando ela cai abaixo de 50%. O spill é efêmero (apagado na subida e no {@code close()}) e
+         * exige {@code dataDir} explícito. Atingido o teto em disco ({@code spillMaxBytesPerNode},
+         * {@code spillMaxBytesTotal}) ou numa falha de I/O, o nó se comporta como {@link #BLOCK}. Recomendada para
+         * paradas longas de um nó, como manutenção.
+         */
+        SPILL
     }
 
     /**
@@ -347,6 +378,12 @@ public record NgrrdClusterConfig(
             if (client.catalogLookupBatchSize != null) {
                 builder.catalogLookupBatchSize(client.catalogLookupBatchSize);
             }
+            if (client.spill != null) {
+                applySpillBytes(client.spill.maxBytesPerNode, "client.spill.maxBytesPerNode",
+                        builder::spillMaxBytesPerNode);
+                applySpillBytes(client.spill.maxBytesTotal, "client.spill.maxBytesTotal",
+                        builder::spillMaxBytesTotal);
+            }
             if (client.writeFailureReporting != null && !client.writeFailureReporting.isBlank()) {
                 builder.writeFailureReporting(WriteFailureReporting.valueOf(
                         client.writeFailureReporting.trim().toUpperCase(java.util.Locale.ROOT)));
@@ -383,6 +420,23 @@ public record NgrrdClusterConfig(
             return new BufferLimit.Duration(NgrrdYamlSupport.duration(trimmed, fieldName));
         }
 
+        /** {@code auto} (qualquer caixa) ou um tamanho binário ({@code 4GiB}); ausente mantém o padrão. */
+        private static void applySpillBytes(String raw, String fieldName, java.util.function.LongConsumer setter) {
+            if (raw == null || raw.isBlank()) {
+                return;
+            }
+            String trimmed = raw.trim();
+            if (trimmed.equalsIgnoreCase("auto")) {
+                setter.accept(SPILL_MAX_BYTES_AUTO);
+                return;
+            }
+            long bytes = NgrrdYamlSupport.bytes(trimmed, fieldName);
+            if (bytes <= 0) {
+                throw new IllegalArgumentException(fieldName + " deve ser 'auto' ou um tamanho > 0: '" + raw + "'");
+            }
+            setter.accept(bytes);
+        }
+
         private static void applyDuration(String raw, String fieldName, java.util.function.Consumer<Duration> setter) {
             Duration parsed = NgrrdYamlSupport.duration(raw, fieldName);
             if (parsed != null) {
@@ -411,6 +465,13 @@ public record NgrrdClusterConfig(
         public String leaderWaitTimeout;
         public Integer catalogLookupBatchSize;
         public String writeFailureReporting;
+        public SpillSection spill;
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private static final class SpillSection {
+        public String maxBytesPerNode;
+        public String maxBytesTotal;
     }
 
     private static String defaultClientId() {
@@ -440,6 +501,8 @@ public record NgrrdClusterConfig(
         private NgrrdClusterMetricsListener metricsListener;
         private WriteFailureReporting writeFailureReporting = WriteFailureReporting.BARRIER;
         private int reopenParallelism = DEFAULT_REOPEN_PARALLELISM;
+        private long spillMaxBytesPerNode = SPILL_MAX_BYTES_AUTO;
+        private long spillMaxBytesTotal = SPILL_MAX_BYTES_AUTO;
 
         private Builder() {
         }
@@ -570,11 +633,24 @@ public record NgrrdClusterConfig(
             return this;
         }
 
+        /** Teto em disco do spill de cada nó, em bytes; {@value #SPILL_MAX_BYTES_AUTO} (padrão) = {@code auto}. */
+        public Builder spillMaxBytesPerNode(long spillMaxBytesPerNode) {
+            this.spillMaxBytesPerNode = spillMaxBytesPerNode;
+            return this;
+        }
+
+        /** Teto da soma dos spills, em bytes; {@value #SPILL_MAX_BYTES_AUTO} (padrão) = {@code auto}. */
+        public Builder spillMaxBytesTotal(long spillMaxBytesTotal) {
+            this.spillMaxBytesTotal = spillMaxBytesTotal;
+            return this;
+        }
+
         public NgrrdClusterConfig build() {
             return new NgrrdClusterConfig(clientId, host, port, seed, peers, dataDir, batchMaxSamples,
                     batchMaxDelay, maxBufferedPerNode, bufferFullPolicy, requestTimeout, retryTimeout,
                     retryBackoffMin, retryBackoffMax, leaderWaitTimeout, closeTimeout, catalogLookupBatchSize,
-                    metricsListener, writeFailureReporting, reopenParallelism);
+                    metricsListener, writeFailureReporting, reopenParallelism, spillMaxBytesPerNode,
+                    spillMaxBytesTotal);
         }
     }
 }
