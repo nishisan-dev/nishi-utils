@@ -63,6 +63,10 @@ public final class DefinitionStore implements AutoCloseable {
     private static final int STRIPES = 64;
     // Teto dos conjuntos de "já logado": ao atingir, o conjunto é esvaziado (pode relogar, nunca cresce sem limite).
     private static final int LOGGED_HASHES_LIMIT = 1024;
+    /** Piso do teto de sanidade da leitura ({@link #readLimitBytes}): 8 MiB. */
+    static final long MIN_READ_LIMIT_BYTES = 8L * 1024 * 1024;
+    /** Fator do teto de sanidade da leitura sobre {@code maxYamlBytes}. */
+    static final int READ_LIMIT_FACTOR = 4;
 
     /**
      * Limites do repositório.
@@ -339,11 +343,24 @@ public final class DefinitionStore implements AutoCloseable {
         return readVerified(hash);
     }
 
+    /**
+     * Teto de sanidade da leitura: {@code max(4 × maxYamlBytes, 8 MiB)}. É folgado de propósito: {@code maxYamlBytes}
+     * vale para gravar, e um YAML íntegro guardado antes de uma redução do limite continua legível; o teto só impede
+     * que um arquivo corrompido (ou trocado por fora) muito grande seja lido inteiro para a memória.
+     */
+    long readLimitBytes() {
+        return Math.max((long) READ_LIMIT_FACTOR * settings.maxYamlBytes(), MIN_READ_LIMIT_BYTES);
+    }
+
     private Optional<String> readVerified(String hash) {
         Path file = yamlPath(hash);
         byte[] bytes;
         try {
-            // Sem limite de tamanho na leitura: maxYamlBytes vale para gravar, e o SHA-256 decide a integridade.
+            // O SHA-256 decide a integridade; acima do teto de sanidade, o arquivo é tratado como corrompido.
+            if (Files.size(file) > readLimitBytes()) {
+                corrupt(hash, "tamanho");
+                return Optional.empty();
+            }
             bytes = Files.readAllBytes(file);
         } catch (NoSuchFileException e) {
             return Optional.empty();
@@ -431,18 +448,22 @@ public final class DefinitionStore implements AutoCloseable {
         try {
             DefinitionMeta current = byHash.get(hash);
             if (current == null || current.firstSeenEpochMs() > cutoff || referenced.test(hash)) return false;
-            boolean deleted = false;
+            boolean metaDeleted = false;
+            boolean yamlGone = false;
             try {
-                deleted |= Files.deleteIfExists(metaPath(hash));
-                deleted |= Files.deleteIfExists(yamlPath(hash));
+                metaDeleted = Files.deleteIfExists(metaPath(hash));
+                Files.deleteIfExists(yamlPath(hash));
+                yamlGone = true;
                 forceDirectory();
             } catch (IOException e) {
                 // Inclui ClosedByInterruptException no force: o índice ainda precisa refletir o que foi apagado.
-                LOG.log(Level.WARNING, "NGRRD_DEFINITION_GC_FAILED hash=" + hash + " apagado=" + deleted, e);
+                LOG.log(Level.WARNING, "NGRRD_DEFINITION_GC_FAILED hash=" + hash + " sidecarApagado=" + metaDeleted
+                        + " yamlApagado=" + yamlGone, e);
             }
-            // Com algum arquivo apagado (ou o YAML já ausente), o hash sai do índice mesmo sem o force: senão o
-            // caminho rápido de ensure responderia true sem o arquivo existir.
-            if (!deleted && Files.exists(yamlPath(hash))) return false;
+            // O YAML que não pôde ser apagado continua no disco: o hash fica no índice (o caminho rápido de ensure
+            // continua certo) e a varredura seguinte tenta de novo. Sem o sidecar, uma subida o indexa sem nome, ainda
+            // coletável pela carência. Com o YAML apagado, o hash sai do índice mesmo que o force tenha falhado.
+            if (!yamlGone) return false;
             unindex(hash);
             onRemoved.accept(hash);
             gcRemoved.increment();

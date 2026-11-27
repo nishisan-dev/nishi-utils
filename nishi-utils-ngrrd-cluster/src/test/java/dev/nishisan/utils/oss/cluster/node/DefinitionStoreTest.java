@@ -526,6 +526,58 @@ class DefinitionStoreTest {
         return capture.messages.stream().filter(message -> message.startsWith(prefix)).count();
     }
 
+    @Test
+    void arquivoAcimaDoTetoDeLeituraEAusenteELogadoUmaVez() throws Exception {
+        var store = open(10, 16);
+        assertEquals(DefinitionStore.MIN_READ_LIMIT_BYTES, store.readLimitBytes());
+        assertEquals(16L * 1024 * 1024, open(10, 4 * 1024 * 1024).readLimitBytes());
+        var capture = new LogCapture();
+        Logger logger = Logger.getLogger(DefinitionStore.class.getName());
+        logger.addHandler(capture);
+        try {
+            String yaml = "a: b\n", hash = hash(yaml);
+            assertTrue(store.ensure(hash, yaml, "n", "g"));
+            // Arquivo trocado por fora, acima do teto de sanidade: nunca é lido inteiro para a memória.
+            Files.write(yamlFile(hash), new byte[(int) DefinitionStore.MIN_READ_LIMIT_BYTES + 1]);
+            for (int i = 0; i < 3; i++) assertEquals(Optional.empty(), store.load(hash));
+            assertEquals(1, count(capture, "NGRRD_DEFINITION_CORRUPT hash=" + hash + " motivo=tamanho"));
+            // O ensure seguinte confere, vê o arquivo corrompido e regrava.
+            assertTrue(store.ensure(hash, yaml, "n", "g"));
+            assertEquals(Optional.of(yaml), store.load(hash));
+        } finally {
+            logger.removeHandler(capture);
+        }
+    }
+
+    @Test
+    void falhaAoApagarOYamlDepoisDoSidecarMantemOHashNoIndiceEAVarreduraSeguinteTentaDeNovo() throws Exception {
+        var store = open(10);
+        String yaml = yaml("v1"), hash = hash(yaml);
+        store.ensure(hash, yaml, "n", "g");
+        now += GRACE.toMillis() + 1;
+        // Um diretório não vazio no lugar do YAML faz o delete lançar IOException depois de o sidecar sair.
+        Files.delete(yamlFile(hash));
+        Files.createDirectories(yamlFile(hash));
+        Files.writeString(yamlFile(hash).resolve("child"), "x");
+        List<String> removed = new CopyOnWriteArrayList<>();
+        assertEquals(0, store.collectGarbage(NOTHING_REFERENCED, removed::add));
+        assertFalse(Files.exists(metaFile(hash)));
+        assertTrue(Files.exists(yamlFile(hash)));
+        assertEquals(List.of(), removed);
+        assertTrue(store.meta(hash).isPresent());
+        assertEquals(1, store.stored());
+        assertEquals(0, store.gcRemoved());
+        // Desfeito o impedimento, a varredura seguinte remove e o índice converge com o disco.
+        Files.delete(yamlFile(hash).resolve("child"));
+        Files.delete(yamlFile(hash));
+        Files.writeString(yamlFile(hash), yaml);
+        assertEquals(1, store.collectGarbage(NOTHING_REFERENCED, removed::add));
+        assertEquals(List.of(hash), removed);
+        assertFalse(Files.exists(yamlFile(hash)));
+        assertEquals(Optional.empty(), store.meta(hash));
+        assertEquals(0, store.stored());
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             if (!latch.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("latch timeout");

@@ -2,6 +2,7 @@ package dev.nishisan.utils.oss.cluster.node;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
@@ -20,11 +21,12 @@ import java.util.Objects;
  * {@code OnGeometryChange.FAIL} e {@code createIfMissing=false}.</p>
  *
  * @param definitionHash SHA-256 hex (minúsculo, 64 caracteres) do YAML, como em {@code DefinitionHash.hex}
- * @param durability     durabilidade pedida no OPEN; nulo significa o padrão da definição. A leitura tolera
- *                       valor desconhecido, que vira nulo: por isso {@link Durability} pode ganhar valores em
- *                       versões futuras, ao contrário de {@code SeriesLifecycleJournal.Phase}, que segue
- *                       congelado (D35). Num rollback, um override desconhecido cai no padrão da definição, o
- *                       que pode deixar a durabilidade mais fraca que a pedida.
+ * @param durability     durabilidade pedida no OPEN; nulo significa o padrão do nó ({@code ngrrd.defaultDurability}),
+ *                       o mesmo efeito de um OPEN sem override de durabilidade. A leitura tolera valor
+ *                       desconhecido, que vira nulo: por isso {@link Durability} pode ganhar valores em versões
+ *                       futuras, ao contrário de {@code SeriesLifecycleJournal.Phase}, que segue congelado (D35).
+ *                       Num rollback, um override desconhecido cai no padrão do nó, o que pode deixar a
+ *                       durabilidade mais fraca que a pedida.
  */
 public record DefinitionBinding(
         String definitionHash,
@@ -65,19 +67,37 @@ public record DefinitionBinding(
         void unknown(String value);
     }
 
-    /** Lê {@code durability} tolerando valor desconhecido (vira nulo e é entregue ao sink da leitura). */
+    /**
+     * Lê {@code durability} tolerando valor desconhecido (vira nulo e é entregue ao sink da leitura). Só escalares são
+     * interpretados: um objeto ou array tem os filhos pulados, para que o parser continue alinhado e os campos
+     * seguintes da entrada não sejam corrompidos, e é reportado ao sink como {@value #OBJECT_MARKER} ou
+     * {@value #ARRAY_MARKER}.
+     */
     static final class TolerantDurabilityDeserializer extends JsonDeserializer<Durability> {
+        static final String OBJECT_MARKER = "<objeto>";
+        static final String ARRAY_MARKER = "<array>";
+
         @Override
         public Durability deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+            JsonToken token = parser.currentToken();
+            if (token == JsonToken.START_OBJECT || token == JsonToken.START_ARRAY) {
+                parser.skipChildren();
+                report(context, token == JsonToken.START_OBJECT ? OBJECT_MARKER : ARRAY_MARKER);
+                return null;
+            }
             String raw = parser.getValueAsString();
             if (raw == null) raw = parser.getText();
             try {
                 return Durability.from(raw);
             } catch (IllegalArgumentException e) {
-                if (context.getAttribute(UNKNOWN_DURABILITY_ATTRIBUTE) instanceof UnknownDurabilitySink sink)
-                    sink.unknown(raw);
+                report(context, raw);
                 return null;
             }
+        }
+
+        private static void report(DeserializationContext context, String value) {
+            if (context.getAttribute(UNKNOWN_DURABILITY_ATTRIBUTE) instanceof UnknownDurabilitySink sink)
+                sink.unknown(value);
         }
     }
 }

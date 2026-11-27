@@ -11,9 +11,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -352,6 +352,62 @@ class SeriesLifecycleJournalDefinitionTest {
             }
             assertEquals(Durability.OS_CACHE, journal.get("c").definition().durability());
             assertEquals(List.of("NGRRD_DEFINITION_DURABILITY_UNKNOWN valor=FUTURE_MODE series=2"),
+                    capture.messages.stream().filter(message -> message.startsWith("NGRRD_DEFINITION_DURABILITY_UNKNOWN"))
+                            .map(message -> message.substring(0, message.indexOf(" ação=")))
+                            .toList());
+        } finally {
+            logger.removeHandler(capture);
+        }
+    }
+
+    @Test
+    void durabilidadeEstruturadaEPuladaSemCorromperOsCamposSeguintes() throws Exception {
+        String hash = V1.definitionHash();
+        try (var out = new DataOutputStream(Files.newOutputStream(base.resolve(WAL)))) {
+            writeRaw(out, "{\"key\":\"obj\",\"entry\":{\"generationId\":\"g\",\"receivedThrough\":3600000,"
+                    + "\"phase\":\"ACTIVE\",\"placement\":null,\"definition\":{\"definitionHash\":\"" + hash
+                    + "\",\"durability\":{\"mode\":\"X\",\"nested\":{\"a\":[1,2]}}},\"writerEpoch\":7}}");
+            writeRaw(out, "{\"key\":\"arr\",\"entry\":{\"generationId\":\"g\",\"receivedThrough\":3600000,"
+                    + "\"phase\":\"ACTIVE\",\"placement\":null,\"definition\":{\"definitionHash\":\"" + hash
+                    + "\",\"durability\":[\"FSYNC\",{\"b\":1}]},\"writerEpoch\":9}}");
+        }
+        var capture = new LogCapture();
+        Logger logger = Logger.getLogger(SeriesLifecycleJournal.class.getName());
+        logger.addHandler(capture);
+        try (var journal = new SeriesLifecycleJournal(base)) {
+            assertEquals(new DefinitionBinding(hash, null), journal.get("obj").definition());
+            assertEquals(7L, journal.get("obj").writerEpoch());
+            assertEquals(new DefinitionBinding(hash, null), journal.get("arr").definition());
+            assertEquals(9L, journal.get("arr").writerEpoch());
+            assertEquals(List.of("NGRRD_DEFINITION_DURABILITY_UNKNOWN valor=<array> series=1",
+                            "NGRRD_DEFINITION_DURABILITY_UNKNOWN valor=<objeto> series=1"),
+                    capture.messages.stream().filter(message -> message.startsWith("NGRRD_DEFINITION_DURABILITY_UNKNOWN"))
+                            .map(message -> message.substring(0, message.indexOf(" ação=")))
+                            .toList());
+        } finally {
+            logger.removeHandler(capture);
+        }
+    }
+
+    @Test
+    void ultimoRegistroComDurabilidadeConhecidaTiraASerieDaContagemDoAviso() throws Exception {
+        String hash = V1.definitionHash();
+        try (var out = new DataOutputStream(Files.newOutputStream(base.resolve(WAL)))) {
+            for (String durability : List.of("FUTURE_MODE", "OS_CACHE"))
+                writeRaw(out, "{\"key\":\"a\",\"entry\":{\"generationId\":\"g\",\"receivedThrough\":3600000,"
+                        + "\"phase\":\"ACTIVE\",\"placement\":null,\"definition\":{\"definitionHash\":\"" + hash
+                        + "\",\"durability\":\"" + durability + "\"}}}");
+            writeRaw(out, "{\"key\":\"b\",\"entry\":{\"generationId\":\"g\",\"receivedThrough\":3600000,"
+                    + "\"phase\":\"ACTIVE\",\"placement\":null,\"definition\":{\"definitionHash\":\"" + hash
+                    + "\",\"durability\":\"FUTURE_MODE\"}}}");
+        }
+        var capture = new LogCapture();
+        Logger logger = Logger.getLogger(SeriesLifecycleJournal.class.getName());
+        logger.addHandler(capture);
+        try (var journal = new SeriesLifecycleJournal(base)) {
+            assertEquals(Durability.OS_CACHE, journal.get("a").definition().durability());
+            assertNull(journal.get("b").definition().durability());
+            assertEquals(List.of("NGRRD_DEFINITION_DURABILITY_UNKNOWN valor=FUTURE_MODE series=1"),
                     capture.messages.stream().filter(message -> message.startsWith("NGRRD_DEFINITION_DURABILITY_UNKNOWN"))
                             .map(message -> message.substring(0, message.indexOf(" ação=")))
                             .toList());
