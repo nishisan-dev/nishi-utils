@@ -330,7 +330,14 @@ class CompactionEngine {
         return state;
     }
 
+    /**
+     * Schedules the shutdown compaction unless it was disabled through
+     * {@link NQueue.Options#withShutdownCompaction(boolean)}. Returns {@code true} if scheduled.
+     */
     boolean scheduleShutdownCompaction(long consumerOffset) {
+        if (!options.shutdownCompaction) {
+            return false;
+        }
         if (state == NQueue.CompactionState.IDLE && consumerOffset > 0) {
             NQueue.QueueState snap = snapshotProvider.get();
             state = NQueue.CompactionState.RUNNING;

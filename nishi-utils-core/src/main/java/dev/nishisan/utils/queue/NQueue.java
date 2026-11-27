@@ -1557,6 +1557,7 @@ public class NQueue<T> implements Closeable {
         long retentionTimeNanos = 0;
         long expireAfterWriteNanos = 0; // 0 = desabilitado
         boolean retentionClampToConsumer = false;
+        boolean shutdownCompaction = true;
 
         private Options() {
         }
@@ -1649,6 +1650,7 @@ public class NQueue<T> implements Closeable {
             copy.retentionTimeNanos = this.retentionTimeNanos;
             copy.expireAfterWriteNanos = this.expireAfterWriteNanos;
             copy.retentionClampToConsumer = this.retentionClampToConsumer;
+            copy.shutdownCompaction = this.shutdownCompaction;
             return copy;
         }
 
@@ -1739,6 +1741,22 @@ public class NQueue<T> implements Closeable {
         }
 
         /**
+         * Controls the final compaction scheduled by {@link NQueue#close()}. With the
+         * default ({@code true}), {@code close()} schedules a shutdown compaction whenever
+         * records were consumed and waits up to 10 s for it. With {@code false},
+         * {@code close()} does not schedule it: meant for ephemeral queues whose directory
+         * is deleted right after closing. A compaction already running when
+         * {@code close()} is called is still awaited, with the same bound.
+         *
+         * @param enabled {@code false} to close without the final compaction
+         * @return this options instance for chaining
+         */
+        public Options withShutdownCompaction(boolean enabled) {
+            this.shutdownCompaction = enabled;
+            return this;
+        }
+
+        /**
          * Produces an immutable snapshot of the current options.
          *
          * @return immutable view of the configured values
@@ -1761,6 +1779,7 @@ public class NQueue<T> implements Closeable {
             final long retentionTimeNanos;
             final long expireAfterWriteNanos;
             final boolean retentionClampToConsumer;
+            final boolean shutdownCompaction;
 
             Snapshot(Options o) {
                 this.compactionWasteThreshold = o.compactionWasteThreshold;
@@ -1778,6 +1797,7 @@ public class NQueue<T> implements Closeable {
                 this.retentionTimeNanos = o.retentionTimeNanos;
                 this.expireAfterWriteNanos = o.expireAfterWriteNanos;
                 this.retentionClampToConsumer = o.retentionClampToConsumer;
+                this.shutdownCompaction = o.shutdownCompaction;
             }
         }
     }

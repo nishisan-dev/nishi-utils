@@ -355,6 +355,66 @@ class NQueueCompactionTest {
                 "Compaction should rewrite file even if a prior attempt was aborted due to state changes");
     }
 
+    @Test
+    void closeWithoutShutdownCompactionLeavesLogUntouched() throws Exception {
+        // Threshold and interval out of reach: only the shutdown compaction could rewrite the log.
+        NQueue.Options options = NQueue.Options.defaults()
+                .withCompactionWasteThreshold(1.0d)
+                .withCompactionInterval(Duration.ofHours(1))
+                .withFsync(false)
+                .withShutdownCompaction(false);
+        Path queueDir = tempDir.resolve("no-shutdown-compaction");
+        long preCloseSize;
+        try (NQueue<String> queue = track(NQueue.open(tempDir, "no-shutdown-compaction", options))) {
+            queue.offer("first");
+            queue.offer("second");
+            queue.offer("third");
+            assertEquals("first", queue.poll().orElseThrow());
+            assertEquals("second", queue.poll().orElseThrow());
+            preCloseSize = java.nio.file.Files.size(queueDir.resolve("data.log"));
+        }
+
+        assertEquals(preCloseSize, java.nio.file.Files.size(queueDir.resolve("data.log")),
+                "close() must not compact when shutdown compaction is disabled");
+        assertTrue(NQueueQueueMeta.read(queueDir.resolve("queue.meta")).getConsumerOffset() > 0L,
+                "the consumed prefix must still be in the log");
+        try (NQueue<String> reopened = NQueue.open(tempDir, "no-shutdown-compaction", options)) {
+            assertEquals("third", reopened.poll().orElseThrow());
+        }
+    }
+
+    @Test
+    void closeWithDefaultOptionsStillRunsShutdownCompaction() throws Exception {
+        NQueue.Options options = NQueue.Options.defaults()
+                .withCompactionWasteThreshold(1.0d)
+                .withCompactionInterval(Duration.ofHours(1))
+                .withFsync(false);
+        Path queueDir = tempDir.resolve("default-shutdown-compaction");
+        long preCloseSize;
+        try (NQueue<String> queue = track(NQueue.open(tempDir, "default-shutdown-compaction", options))) {
+            queue.offer("first");
+            queue.offer("second");
+            queue.offer("third");
+            assertEquals("first", queue.poll().orElseThrow());
+            assertEquals("second", queue.poll().orElseThrow());
+            preCloseSize = java.nio.file.Files.size(queueDir.resolve("data.log"));
+        }
+
+        NQueueQueueMeta meta = awaitMeta(queueDir.resolve("queue.meta"), Duration.ofSeconds(5),
+                m -> m.getConsumerOffset() == 0L);
+        assertEquals(0L, meta.getConsumerOffset());
+        assertTrue(java.nio.file.Files.size(queueDir.resolve("data.log")) < preCloseSize,
+                "the default close() keeps compacting the consumed prefix");
+    }
+
+    @Test
+    void shutdownCompactionFlagSurvivesCopyAndSnapshot() {
+        NQueue.Options options = NQueue.Options.defaults().withShutdownCompaction(false);
+        assertTrue(NQueue.Options.defaults().snapshot().shutdownCompaction);
+        assertEquals(false, options.copy().shutdownCompaction);
+        assertEquals(false, options.snapshot().shutdownCompaction);
+    }
+
     private record TestMessage(int value) implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
     }
