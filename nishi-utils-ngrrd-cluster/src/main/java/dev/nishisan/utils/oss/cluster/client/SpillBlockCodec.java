@@ -31,14 +31,19 @@ import java.util.Objects;
  * Codec de um bloco do spill do cliente, com dicionário por bloco (D25, spec 8.16.0, §5.3.2):
  *
  * <pre>
- * u16 versão | varint nSeries | nSeries × (utf8 seriesKey | utf8 generationId | varint writerEpoch)
+ * u16 versão | varint nSeries | nSeries × (utf8 seriesKey | utf8 generationId | varint writerEpoch
+ *                                          | varint routeId | varint seqBase)
  *            | varint nDs     | nDs × utf8 dsName
  *            | i64 tsBase     | varint n
- *            | n × (varint seriesIdx | varint dsIdx | varint zigzag(ts − tsBase) | f64 valor)
+ *            | n × (varint seriesIdx | varint dsIdx | varint zigzag(ts − tsBase) | f64 valor
+ *                   | varint (seq − seqBase))
  * </pre>
  *
  * <p>A entrada do dicionário é por {@code (série, geração, epoch)}: duas amostras da mesma série com epochs
- * diferentes no mesmo bloco viram duas entradas (D31). Cada {@code utf8} é um varint com {@code bytes + 1}
+ * diferentes no mesmo bloco viram duas entradas (D31). A entrada também leva a identidade da rota em memória
+ * ({@code routeId}, que distingue duas rotas da mesma série e geração no mesmo spill) e a base das sequências de
+ * admissão das amostras dela no bloco; cada amostra guarda o delta da sua sequência sobre essa base, para que uma
+ * perda seja atribuída só às sequências perdidas. Cada {@code utf8} é um varint com {@code bytes + 1}
  * seguido dos bytes UTF-8, com {@code 0} para {@code null} (a geração de uma escrita legada pode ser nula).
  * {@code tsBase} é o timestamp da primeira amostra do bloco. Inteiros de tamanho fixo são big-endian.</p>
  *
@@ -54,20 +59,20 @@ final class SpillBlockCodec {
     }
 
     /**
-     * Amostra do spill: a escrita e o epoch do escritor gravado na admissão (D31). Enquanto o fencing do cliente
-     * não existir, o epoch é sempre {@code 0}.
+     * Amostra do spill: a escrita, o epoch do escritor gravado na admissão (D31; enquanto o fencing do cliente não
+     * existir, sempre {@code 0}), a rota em memória que a admitiu e a sequência de admissão nela (1, 2, 3...).
      */
-    record Sample(SeriesWrite write, long writerEpoch) {
+    record Sample(SeriesWrite write, long writerEpoch, long routeId, long sequence) {
         Sample {
             Objects.requireNonNull(write, "write");
-            if (writerEpoch < 0) {
-                throw new IllegalArgumentException("writerEpoch deve ser >= 0: " + writerEpoch);
+            if (writerEpoch < 0 || routeId < 0 || sequence < 0) {
+                throw new IllegalArgumentException("writerEpoch, routeId e sequence devem ser >= 0");
             }
         }
     }
 
-    /** Chave do dicionário de séries: {@code (série, geração, epoch)}. */
-    private record SeriesEntry(String seriesKey, String generationId, long writerEpoch) { }
+    /** Chave do dicionário de séries: {@code (série, geração, epoch)} da rota {@code routeId}. */
+    private record SeriesEntry(String seriesKey, String generationId, long writerEpoch, long routeId) { }
 
     /** Codifica {@code samples} (não vazio) num bloco. */
     static byte[] encode(List<Sample> samples) {
@@ -80,15 +85,20 @@ final class SpillBlockCodec {
         List<String> dsOrder = new ArrayList<>();
         int[] seriesIdx = new int[samples.size()];
         int[] dsIdx = new int[samples.size()];
+        List<Long> seqBase = new ArrayList<>();
         for (int i = 0; i < samples.size(); i++) {
             Sample sample = samples.get(i);
             SeriesWrite write = sample.write();
-            SeriesEntry entry = new SeriesEntry(write.seriesKey(), write.generationId(), sample.writerEpoch());
+            SeriesEntry entry = new SeriesEntry(write.seriesKey(), write.generationId(), sample.writerEpoch(),
+                    sample.routeId());
             Integer si = seriesIndex.get(entry);
             if (si == null) {
                 si = seriesOrder.size();
                 seriesIndex.put(entry, si);
                 seriesOrder.add(entry);
+                seqBase.add(sample.sequence());
+            } else if (sample.sequence() < seqBase.get(si)) {
+                seqBase.set(si, sample.sequence());
             }
             seriesIdx[i] = si;
             Integer di = dsIndex.get(write.dsName());
@@ -102,10 +112,13 @@ final class SpillBlockCodec {
         Out out = new Out(64 + samples.size() * 16);
         out.u16(VERSION);
         out.varint(seriesOrder.size());
-        for (SeriesEntry entry : seriesOrder) {
+        for (int i = 0; i < seriesOrder.size(); i++) {
+            SeriesEntry entry = seriesOrder.get(i);
             out.utf8(entry.seriesKey());
             out.utf8(entry.generationId());
             out.varint(entry.writerEpoch());
+            out.varint(entry.routeId());
+            out.varint(seqBase.get(i));
         }
         out.varint(dsOrder.size());
         for (String ds : dsOrder) {
@@ -121,6 +134,7 @@ final class SpillBlockCodec {
             long delta = write.tsEpochMs() - tsBase;
             out.varint((delta << 1) ^ (delta >> 63));
             out.i64(Double.doubleToRawLongBits(write.value()));
+            out.varint(samples.get(i).sequence() - seqBase.get(seriesIdx[i]));
         }
         return out.toByteArray();
     }
@@ -138,8 +152,10 @@ final class SpillBlockCodec {
         }
         int nSeries = in.count();
         SeriesEntry[] series = new SeriesEntry[nSeries];
+        long[] seqBase = new long[nSeries];
         for (int i = 0; i < nSeries; i++) {
-            series[i] = new SeriesEntry(in.utf8(), in.utf8(), in.varint());
+            series[i] = new SeriesEntry(in.utf8(), in.utf8(), in.varint(), in.varint());
+            seqBase[i] = in.varint();
         }
         int nDs = in.count();
         String[] ds = new String[nDs];
@@ -150,13 +166,15 @@ final class SpillBlockCodec {
         int n = in.count();
         List<Sample> samples = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
-            SeriesEntry entry = series[in.index(nSeries)];
+            int si = in.index(nSeries);
+            SeriesEntry entry = series[si];
             String dsName = ds[in.index(nDs)];
             long zigzag = in.varint();
             long ts = tsBase + ((zigzag >>> 1) ^ -(zigzag & 1));
             double value = Double.longBitsToDouble(in.i64());
+            long sequence = seqBase[si] + in.varint();
             samples.add(new Sample(new SeriesWrite(entry.seriesKey(), dsName, ts, value, entry.generationId()),
-                    entry.writerEpoch()));
+                    entry.writerEpoch(), entry.routeId(), sequence));
         }
         if (in.remaining() != 0) {
             throw new IllegalArgumentException("bloco de spill com " + in.remaining() + " byte(s) sobrando");

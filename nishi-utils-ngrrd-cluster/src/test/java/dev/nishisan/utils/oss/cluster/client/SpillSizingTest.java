@@ -23,6 +23,7 @@ import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Dimensionamento do teto do spill (D24/D29), com o disco simulado por números. */
@@ -114,6 +115,16 @@ class SpillSizingTest {
         assertTrue(writes > 100);
         assertTrue(SpillSizing.exhausted(60_000L, 40_000L, ceiling));
         assertFalse(SpillSizing.exhausted(60_000L, 39_999L, ceiling));
+    }
+
+    @Test
+    void warnDeCoberturaComAutoSoQuandoODiscoCortaEComValorFixoPeloTeto() {
+        assertEquals("disco", SpillSizing.undersizedReason(SpillSizing.AUTO, true, 100.0, 900.0));
+        assertNull(SpillSizing.undersizedReason(SpillSizing.AUTO, false, 100.0, 900.0),
+                "auto sem corte do disco: cobertura menor é só o spill em uso");
+        assertEquals("teto", SpillSizing.undersizedReason(GIB, false, 100.0, 900.0));
+        assertNull(SpillSizing.undersizedReason(GIB, false, 900.0, 900.0));
+        assertNull(SpillSizing.undersizedReason(SpillSizing.AUTO, true, 1_000.0, 900.0));
     }
 
     @Test

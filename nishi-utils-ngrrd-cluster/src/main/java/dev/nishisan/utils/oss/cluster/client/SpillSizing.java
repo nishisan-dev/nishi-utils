@@ -119,6 +119,23 @@ final class SpillSizing {
         return Math.max(0L, effectiveBytes - spillBytes) / perSecond;
     }
 
+    /**
+     * Motivo do WARN de cobertura ({@code NGRRD_CLIENT_SPILL_UNDERSIZED}), ou {@code null} sem WARN. Com valor fixo,
+     * avisa ({@code teto}) que o tamanho configurado não cobre o prazo; com {@code auto}, só quando o disco cortou o
+     * teto ({@code disco}): sem o corte, o próprio {@code auto} já cobre o prazo com folga, e uma cobertura menor é
+     * só o spill em uso.
+     */
+    static String undersizedReason(long configured, boolean diskLimited, double coverageSeconds,
+            double targetSeconds) {
+        if (coverageSeconds >= targetSeconds) {
+            return null;
+        }
+        if (configured != AUTO) {
+            return "teto";
+        }
+        return diskLimited ? "disco" : null;
+    }
+
     /** {@code true} se um bloco de {@code incomingBytes} cabe sob {@code ceiling} pela regra de D29. */
     static boolean admits(long physicalBytes, long liveBytes, long incomingBytes, long ceiling) {
         return physicalBytes + liveBytes + 2 * incomingBytes <= ceiling;

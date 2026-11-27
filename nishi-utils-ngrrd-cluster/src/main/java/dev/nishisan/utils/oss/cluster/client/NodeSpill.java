@@ -21,6 +21,7 @@ import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
 import dev.nishisan.utils.queue.NQueue;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -37,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
@@ -86,6 +88,8 @@ final class NodeSpill {
     private static final long BUSY_WAIT_MS = 20L;
     private static final long IDLE_WAIT_MS = 200L;
     private static final long ERROR_PAUSE_MS = 100L;
+    /** Intervalo mínimo entre dois SEVERE de falha do mesmo spill. */
+    private static final long FAILURE_LOG_INTERVAL_MS = 60_000L;
     /**
      * Bytes por registro que o NQueue grava além do bloco (prefixo, cabeçalho e serialização Java do
      * {@code byte[]}), com folga; somados ao bloco na conta do teto, para o uso físico não passar dele.
@@ -104,13 +108,6 @@ final class NodeSpill {
         WAIT
     }
 
-    /** Identidade de uma rota no spill: série e geração. */
-    record RouteKey(String seriesKey, String generationId) {
-        static RouteKey of(Sample sample) {
-            return new RouteKey(sample.write().seriesKey(), sample.write().generationId());
-        }
-    }
-
     /** Lado do dispatcher. Chamado só pela thread do spill, nunca sob o lock do buffer. */
     interface Sink {
         /**
@@ -122,11 +119,11 @@ final class NodeSpill {
         /** A memória do nó está abaixo de 50% da capacidade. */
         boolean refillable();
 
-        /** Séries com amostras neste spill que hoje têm outro dono (pausadas no dono novo). */
-        Collection<RouteKey> redirectedRoutes();
+        /** Rotas ({@code routeId}) com amostras neste spill que hoje têm outro dono (pausadas no dono novo). */
+        Collection<Long> redirectedRoutes();
 
-        /** {@code count} amostras de {@code key} em disco foram perdidas por falha de I/O. */
-        void lost(RouteKey key, long count);
+        /** As amostras em disco de cada rota ({@code routeId → sequências}) foram perdidas por falha de I/O. */
+        void lost(Map<Long, SequenceRanges> lostByRoute);
 
         /** Teto efetivo do nó, em bytes. */
         long ceilingBytes();
@@ -177,12 +174,16 @@ final class NodeSpill {
     private Segment rotationTarget;
     private int rotationTargetBlocks;
     private boolean rotating;
-    private final Set<RouteKey> keptSeries = new HashSet<>();
+    private final Set<Long> keptSeries = new HashSet<>();
     private final List<Sample> keptForming = new ArrayList<>();
     private List<Sample> inHand;
     private int inHandCursor;
     /** Amostras de cada rota à frente dos blocos selados: em disco, em mão ou regravadas na rotação. */
-    private final Map<RouteKey, Integer> ahead = new HashMap<>();
+    private final Map<Long, Integer> ahead = new HashMap<>();
+    /** Sequências de cada rota gravadas em disco (nos dois segmentos) e ainda não lidas de volta. */
+    private final Map<Long, SequenceRanges> onDisk = new HashMap<>();
+    private long lastFailureLogMs = Long.MIN_VALUE;
+    private long suppressedFailureLogs;
     private int segmentSeq;
     private long lastBlockBytes;
 
@@ -349,10 +350,9 @@ final class NodeSpill {
                     progressed = step();
                     sink.afterProgress();
                 } catch (RuntimeException e) {
-                    // Defeito inesperado: o disco deixa de ser usado e a memória segue sendo reabastecida.
-                    LOGGER.log(Level.SEVERE, "NGRRD_CLIENT_SPILL_FAILURE nó=" + nodeId
-                            + " erro inesperado na thread do spill", e);
-                    failed = true;
+                    // Defeito inesperado: mesmo tratamento de uma falha de I/O, com o disco dado como perdido e
+                    // a memória seguindo para o reabastecimento.
+                    fail("executar a thread do spill", e);
                     sleepQuietly(ERROR_PAUSE_MS);
                     progressed = false;
                 }
@@ -483,7 +483,7 @@ final class NodeSpill {
             return false;
         }
         for (Sample sample : block) {
-            incAhead(RouteKey.of(sample), 1);
+            incAhead(sample.routeId(), 1);
         }
         setInHand(block);
         return true;
@@ -502,7 +502,7 @@ final class NodeSpill {
         boolean moved = false;
         while (inHandCursor < inHand.size()) {
             Sample sample = inHand.get(inHandCursor);
-            RouteKey key = RouteKey.of(sample);
+            long key = sample.routeId();
             if (rotation && keptSeries.contains(key)) {
                 if (!keep(sample)) {
                     return moved;
@@ -536,7 +536,7 @@ final class NodeSpill {
         if (failed || current == null || (currentBlocks == 0 && inHand == null)) {
             return false;
         }
-        for (RouteKey key : sink.redirectedRoutes()) {
+        for (Long key : sink.redirectedRoutes()) {
             if (ahead.getOrDefault(key, 0) > 0) {
                 return true;
             }
@@ -618,6 +618,7 @@ final class NodeSpill {
             return false;
         }
         rotationTargetBlocks++;
+        markOnDisk(keptForming);
         liveBytes += bytes.length;
         lastBlockBytes = bytes.length + RECORD_OVERHEAD_BYTES;
         blocksWritten.incrementAndGet();
@@ -678,11 +679,12 @@ final class NodeSpill {
                 return progressed;
             }
             currentBlocks++;
+            markOnDisk(toWrite);
             liveBytes += bytes.length;
             lastBlockBytes = bytes.length + RECORD_OVERHEAD_BYTES;
             blocksWritten.incrementAndGet();
             for (Sample sample : toWrite) {
-                incAhead(RouteKey.of(sample), 1);
+                incAhead(sample.routeId(), 1);
             }
             removeSealedHead(toWrite);
             sink.blockWritten(bytes.length, toWrite.size());
@@ -694,10 +696,10 @@ final class NodeSpill {
     /** Tira do bloco as amostras entregues direto ao dono novo; as que ficam, na ordem, vão para o disco. */
     private List<Sample> filterRedirected(List<Sample> block) {
         List<Sample> kept = null;
-        Set<RouteKey> keptHere = null;
+        Set<Long> keptHere = null;
         for (int i = 0; i < block.size(); i++) {
             Sample sample = block.get(i);
-            RouteKey key = RouteKey.of(sample);
+            long key = sample.routeId();
             boolean mustKeep = ahead.getOrDefault(key, 0) > 0 || (keptHere != null && keptHere.contains(key));
             Outcome outcome = mustKeep ? Outcome.KEPT : sink.drain(sample, true);
             if (outcome == Outcome.DELIVERED || outcome == Outcome.DROPPED) {
@@ -766,36 +768,31 @@ final class NodeSpill {
             return null;
         }
         currentBlocks--;
+        unmarkOnDisk(block);
         liveBytes -= bytes.length;
         measurePhysical();
         return block;
     }
 
     /**
-     * Falha de I/O: o spill deixa de gravar e de ler o disco. O que estava em disco (nos dois segmentos) é perdido
-     * e reportado por rota; o que está em memória (em mão, regravando e selado) segue para o reabastecimento.
+     * Falha de I/O (ou defeito inesperado na thread): o spill deixa de gravar e de ler o disco. As amostras em
+     * disco (nos dois segmentos) são perdidas e reportadas pelas sequências exatas de cada rota; o que está em
+     * memória (em mão, regravando e selado) segue para o reabastecimento. O SEVERE tem taxa limitada.
      */
     private void fail(String operation, Exception cause) {
-        LOGGER.log(Level.SEVERE, "NGRRD_CLIENT_SPILL_FAILURE nó=" + nodeId + " falha de I/O ao " + operation
-                + "; admissões do nó passam a bloquear (BLOCK)", cause);
+        logFailure(operation, cause);
         failed = true;
-        Map<RouteKey, Integer> inMemory = new HashMap<>();
         List<Sample> rest = new ArrayList<>(keptForming);
         if (inHand != null) {
             rest.addAll(inHand.subList(inHandCursor, inHand.size()));
         }
-        for (Sample sample : rest) {
-            inMemory.merge(RouteKey.of(sample), 1, Integer::sum);
+        Map<Long, SequenceRanges> lost = new HashMap<>(onDisk);
+        onDisk.clear();
+        for (Map.Entry<Long, SequenceRanges> entry : lost.entrySet()) {
+            long count = entry.getValue().count();
+            decAhead(entry.getKey(), (int) Math.min(Integer.MAX_VALUE, count));
+            liveSamples.addAndGet(-count);
         }
-        for (Map.Entry<RouteKey, Integer> entry : ahead.entrySet()) {
-            long lost = entry.getValue() - inMemory.getOrDefault(entry.getKey(), 0);
-            if (lost > 0) {
-                liveSamples.addAndGet(-lost);
-                sink.lost(entry.getKey(), lost);
-            }
-        }
-        ahead.clear();
-        ahead.putAll(inMemory);
         keptForming.clear();
         keptSeries.clear();
         inHand = rest.isEmpty() ? null : rest;
@@ -805,6 +802,9 @@ final class NodeSpill {
         rotationTargetBlocks = 0;
         liveBytes = 0L;
         closeSegments();
+        if (!lost.isEmpty()) {
+            sink.lost(lost);
+        }
         lock.lock();
         try {
             spaceAvailable.signalAll();
@@ -813,18 +813,51 @@ final class NodeSpill {
         }
     }
 
-    private void incAhead(RouteKey key, int count) {
+    private void logFailure(String operation, Exception cause) {
+        long now = clock.millis();
+        if (lastFailureLogMs != Long.MIN_VALUE && now - lastFailureLogMs < FAILURE_LOG_INTERVAL_MS) {
+            suppressedFailureLogs++;
+            LOGGER.log(Level.FINE, "Falha repetida no spill de " + nodeId, cause);
+            return;
+        }
+        lastFailureLogMs = now;
+        long suppressed = suppressedFailureLogs;
+        suppressedFailureLogs = 0;
+        LOGGER.log(Level.SEVERE, "NGRRD_CLIENT_SPILL_FAILURE nó=" + nodeId + " falha ao " + operation
+                + (suppressed > 0 ? " (" + suppressed + " falha(s) anterior(es) suprimida(s))" : "")
+                + "; o disco deixa de ser usado e as admissões do nó passam a bloquear (BLOCK)", cause);
+    }
+
+    private void incAhead(long key, int count) {
         ahead.merge(key, count, Integer::sum);
     }
 
-    private void decAhead(RouteKey key, int count) {
+    private void decAhead(long key, int count) {
         ahead.computeIfPresent(key, (ignored, value) -> value - count <= 0 ? null : value - count);
+    }
+
+    private void markOnDisk(List<Sample> block) {
+        for (Sample sample : block) {
+            onDisk.computeIfAbsent(sample.routeId(), ignored -> new SequenceRanges()).add(sample.sequence());
+        }
+    }
+
+    private void unmarkOnDisk(List<Sample> block) {
+        for (Sample sample : block) {
+            SequenceRanges ranges = onDisk.get(sample.routeId());
+            if (ranges != null) {
+                ranges.remove(sample.sequence());
+                if (ranges.isEmpty()) {
+                    onDisk.remove(sample.routeId());
+                }
+            }
+        }
     }
 
     private void measurePhysical() {
         try {
             physicalBytes = disk.directoryBytes(dir);
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | UncheckedIOException e) {
             LOGGER.log(Level.FINE, "Falha ao medir o diretório do spill " + dir, e);
         }
     }
@@ -921,6 +954,68 @@ final class NodeSpill {
                 threadViolations.incrementAndGet();
                 throw new IllegalStateException("NQueue do spill acessado fora da thread " + thread.getName());
             }
+        }
+    }
+
+    /**
+     * Conjunto de sequências de admissão de uma rota, guardado como faixas {@code [início, fim]} disjuntas. As
+     * sequências de uma rota entram e saem do disco quase sempre pelas pontas, então cabem em uma ou duas faixas.
+     */
+    static final class SequenceRanges {
+        private final TreeMap<Long, Long> ranges = new TreeMap<>();
+        private long count;
+
+        void add(long seq) {
+            Map.Entry<Long, Long> floor = ranges.floorEntry(seq);
+            if (floor != null && floor.getValue() >= seq) {
+                return;
+            }
+            long from = seq;
+            long to = seq;
+            if (floor != null && floor.getValue() == seq - 1) {
+                from = floor.getKey();
+            }
+            Long next = ranges.get(seq + 1);
+            if (next != null) {
+                to = next;
+                ranges.remove(seq + 1);
+            }
+            ranges.put(from, to);
+            count++;
+        }
+
+        void remove(long seq) {
+            Map.Entry<Long, Long> floor = ranges.floorEntry(seq);
+            if (floor == null || floor.getValue() < seq) {
+                return;
+            }
+            long from = floor.getKey();
+            long to = floor.getValue();
+            ranges.remove(from);
+            if (from < seq) {
+                ranges.put(from, seq - 1);
+            }
+            if (seq < to) {
+                ranges.put(seq + 1, to);
+            }
+            count--;
+        }
+
+        boolean isEmpty() {
+            return ranges.isEmpty();
+        }
+
+        long count() {
+            return count;
+        }
+
+        /** Faixas {@code [início, fim]} em ordem crescente. */
+        List<long[]> asList() {
+            List<long[]> list = new ArrayList<>(ranges.size());
+            for (Map.Entry<Long, Long> entry : ranges.entrySet()) {
+                list.add(new long[] {entry.getKey(), entry.getValue()});
+            }
+            return list;
         }
     }
 }
