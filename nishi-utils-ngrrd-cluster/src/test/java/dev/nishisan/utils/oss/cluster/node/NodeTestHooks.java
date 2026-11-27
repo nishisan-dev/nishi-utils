@@ -17,7 +17,9 @@
 
 package dev.nishisan.utils.oss.cluster.node;
 
-/** Acesso dos testes de outros pacotes aos ganchos package-private de {@link NgrrdStorageNode}. */
+/**
+ * Acesso dos testes de outros pacotes aos ganchos package-private de {@link NgrrdStorageNode} e {@link BindingCommitter}.
+ */
 public final class NodeTestHooks {
 
     private NodeTestHooks() {
@@ -26,5 +28,10 @@ public final class NodeTestHooks {
     /** Queda abrupta simulada: ver {@code NgrrdStorageNode#closeAbruptly()}. */
     public static void closeAbruptly(NgrrdStorageNode node) {
         node.closeAbruptly();
+    }
+
+    /** Instala (ou remove, com {@code null}) o gancho que roda antes de cada janela do commit em grupo. */
+    public static void beforeCommitWindow(BindingCommitter committer, Runnable hook) {
+        committer.beforeCommitWindow = hook;
     }
 }

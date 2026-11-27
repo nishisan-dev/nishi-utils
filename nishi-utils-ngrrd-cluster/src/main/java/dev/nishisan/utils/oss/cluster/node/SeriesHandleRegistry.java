@@ -1226,6 +1226,9 @@ public final class SeriesHandleRegistry implements Closeable {
      * <ol>
      *   <li>o vínculo em memória ({@code hashBySeriesKey}), o OPEN mais recente deste processo, mesmo que o commit em
      *       grupo ainda não o tenha gravado;</li>
+     *   <li>o vínculo pendente no {@link BindingCommitter} (por exemplo, de um OPEN cujo commit estourou o prazo e
+     *       cujo vínculo em memória já saiu por um CLOSE): ele é mais novo que o do journal. Uma revogação pendente
+     *       vale como "sem vínculo";</li>
      *   <li>o vínculo da entrada {@code ACTIVE} do journal;</li>
      *   <li>sem vínculo, vazio (os campos do pedido vão nulos).</li>
      * </ol>
@@ -1249,6 +1252,17 @@ public final class SeriesHandleRegistry implements Closeable {
             if (yaml.isPresent()) {
                 return Optional.of(new MigrationDefinition(yaml.get(), bindingDurability(seriesKey, entry, memoryHash)));
             }
+        }
+        Optional<BindingCommitter.PendingDefinition> pending = entry == null ? Optional.empty()
+                : bindingCommitter.pendingDefinition(seriesKey, entry.generationId());
+        if (pending.isPresent()) {
+            DefinitionBinding binding = pending.get().binding();
+            if (binding == null) {
+                return Optional.empty();
+            }
+            // O pendente é o vínculo mais novo: sem o YAML dele, levar o do journal seria levar um vínculo velho.
+            return loadByHash(binding.definitionHash())
+                    .map(yaml -> new MigrationDefinition(yaml, binding.durability()));
         }
         if (persisted != null) {
             Optional<String> yaml = loadByHash(persisted.definitionHash());

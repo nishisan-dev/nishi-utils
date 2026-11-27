@@ -121,6 +121,11 @@ public final class BindingCommitter implements AutoCloseable {
     private volatile boolean closed;
     // Abandono (só testes de queda): a thread sai sem o último commit.
     private volatile boolean abandoned;
+    /**
+     * Gancho <strong>só para teste</strong>: roda em {@link #flushNow}, com o {@code commitLock} tomado e a janela já
+     * montada, logo antes de {@code commitWindow} (simula um {@code fsync} lento com a janela em voo). Nulo em produção.
+     */
+    volatile Runnable beforeCommitWindow;
 
     /**
      * @param journal  journal de lifecycle do volume
@@ -370,6 +375,8 @@ public final class BindingCommitter implements AutoCloseable {
                 pendingLock.unlock();
             }
             try {
+                Runnable hook = beforeCommitWindow;
+                if (hook != null) hook.run();
                 commitWindow(window);
             } finally {
                 // O journal já publicou (ou falhou e nada referencia): a proteção da janela pode sair.

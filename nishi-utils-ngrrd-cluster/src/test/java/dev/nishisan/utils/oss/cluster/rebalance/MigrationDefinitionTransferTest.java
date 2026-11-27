@@ -37,6 +37,7 @@ import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.node.BindingCommitter;
 import dev.nishisan.utils.oss.cluster.node.DefinitionBinding;
 import dev.nishisan.utils.oss.cluster.node.DefinitionStore;
+import dev.nishisan.utils.oss.cluster.node.NodeTestHooks;
 import dev.nishisan.utils.oss.cluster.node.SeriesHandleRegistry;
 import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal;
 import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleService;
@@ -76,8 +77,14 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 
@@ -317,6 +324,8 @@ class MigrationDefinitionTransferTest {
                     "o OPEN cujo vínculo foi descartado nunca recebe OK");
             assertFalse(pendingEpoch.isDone(), "o epoch pendente segue esperando o próximo commit");
             assertEquals(hashY, dst.journal.get(key).definition().definitionHash());
+            assertTrue(dst.journal.get(key).writerEpoch() >= 3L,
+                    "o epoch recebido é gravado na escrita direta, sem esperar o commit em grupo");
         } finally {
             commitLock.unlock();
         }
@@ -402,6 +411,164 @@ class MigrationDefinitionTransferTest {
         assertEquals(DefinitionHash.hex(yaml), dst.journal.get(key).definition().definitionHash());
     }
 
+    @Test
+    void vinculoXJaEmFsyncNoDestinoTerminaOkEAMigracaoGravaYDepoisDele() throws Exception {
+        src = new Side(SRC, "src", FAST_COMMIT, true);
+        dst = new Side(DST, "dst", FAST_COMMIT, true);
+        String key = "x-in-fsync";
+        SeriesPlacement placement = openAtSource(key, null);
+        byte[] image = src.volume.storage().get(objectKey(key)).orElseThrow();
+        seedOldDestinationEntry(key, placement, 0L);
+        String oldHash = DefinitionHash.hex(oldYaml);
+        String x = yaml + "\n# variante X\n";
+        String y = yaml + "\n# variante Y\n";
+        String hashY = DefinitionHash.hex(y);
+        catalog.put(key, SeriesPlacement.migrating(placement, DST.value(), "move", 1L));
+        var commitLock = (ReentrantLock) committerField(dst.committer, "commitLock");
+
+        // O gancho prende a thread do committer com X já na janela (fsync lento), segurando o commitLock.
+        CountDownLatch inWindow = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean armed = new AtomicBoolean(true);
+        NodeTestHooks.beforeCommitWindow(dst.committer, () -> {
+            if (armed.compareAndSet(true, false)) {
+                inWindow.countDown();
+                awaitLatch(release);
+            }
+        });
+        ExecutorService migration = Executors.newSingleThreadExecutor();
+        try {
+            dst.registry.discard(key);
+            dst.registry.open(key, x, Ngrrd.OpenOptions.defaults());
+            CompletableFuture<Void> pendingX = dst.registry.bindDefinition(key, null).orElseThrow(
+                    () -> new AssertionError("troca de hash na mesma geração é síncrona"));
+            assertTrue(inWindow.await(10, TimeUnit.SECONDS), "o committer não pegou a janela com X");
+
+            // Outra thread grava Y pela migração: ela tem de esperar o commitLock da janela em voo.
+            AtomicReference<Thread> migrationThread = new AtomicReference<>();
+            Future<MigrateResponse> committed = migration.submit(() -> {
+                migrationThread.set(Thread.currentThread());
+                return commitDirect(key, "move", image, y, null, 3L);
+            });
+            long deadline = System.nanoTime() + AWAIT_TIMEOUT.toNanos();
+            while (migrationThread.get() == null || !commitLock.hasQueuedThread(migrationThread.get())) {
+                assertFalse(committed.isDone(), "a escrita direta não pode correr com a janela de X em voo");
+                assertTrue(System.nanoTime() < deadline, "a migração não chegou ao commitLock");
+                Thread.onSpinWait();
+            }
+            assertEquals(oldHash, dst.journal.get(key).definition().definitionHash(), "Y ainda não foi gravado");
+
+            release.countDown();
+            assertEquals(MigrateStatus.COMMITTED, committed.get(10, TimeUnit.SECONDS).status());
+            pendingX.get(10, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            NodeTestHooks.beforeCommitWindow(dst.committer, null);
+            migration.shutdownNow();
+        }
+        assertEquals(hashY, dst.journal.get(key).definition().definitionHash(), "a migração é a última escrita");
+        assertEquals(3L, dst.journal.get(key).writerEpoch());
+
+        catalog.put(key, SeriesPlacement.completed(catalog.placementStrong(key).orElseThrow(), 2L));
+        dst.registry.markOwnerConfirmed(key);
+        assertTrue(dst.registry.reopenIfKnown(key).isPresent());
+        assertEquals(Optional.of(y), dst.registry.cachedYaml(key), "a reabertura usa Y");
+
+        // Replay: o journal relido do disco também termina em Y.
+        dst.close();
+        dst = new Side(DST, "dst", FAST_COMMIT, true);
+        assertEquals(hashY, dst.journal.get(key).definition().definitionHash());
+    }
+
+    @Test
+    void vinculoPendenteNaOrigemDepoisDoCloseVaiNoCommitNoLugarDoDuravel() throws Exception {
+        src = new Side(SRC, "src", FAST_COMMIT, true);
+        dst = new Side(DST, "dst", FAST_COMMIT, true);
+        String key = "pending-after-close";
+        SeriesPlacement placement = openAtSource(key, null);
+        awaitTrue("vínculo P durável na origem", () -> src.journal.get(key).definition() != null);
+        String x = yaml + "\n# variante X\n";
+        var commitLock = (ReentrantLock) committerField(src.committer, "commitLock");
+        commitLock.lock();
+        try {
+            // OPEN com X cujo commit não fica pronto (o OK estoura o prazo); depois o CLOSE do cliente tira X da memória.
+            src.registry.discard(key);
+            src.registry.open(key, x, Ngrrd.OpenOptions.defaults());
+            assertTrue(src.registry.bindDefinition(key, null).isPresent());
+            src.registry.close(key);
+            assertEquals(DefinitionHash.hex(yaml), src.journal.get(key).definition().definitionHash());
+
+            assertEquals(MigrateStatus.COMMITTED, migrate(key, placement, "move"));
+        } finally {
+            commitLock.unlock();
+        }
+        assertEquals(x, rpc.onlyCommit().definitionYaml(), "o pendente X é mais novo que o P durável");
+        assertEquals(DefinitionHash.hex(x), dst.journal.get(key).definition().definitionHash());
+    }
+
+    @Test
+    void revogacaoPendenteNaOrigemLevaVinculoNulo() throws Exception {
+        src = new Side(SRC, "src", FAST_COMMIT, true);
+        dst = new Side(DST, "dst", FAST_COMMIT, true);
+        String key = "pending-revoke";
+        SeriesPlacement placement = openAtSource(key, null);
+        awaitTrue("vínculo P durável na origem", () -> src.journal.get(key).definition() != null);
+        String generation = src.journal.get(key).generationId();
+        var commitLock = (ReentrantLock) committerField(src.committer, "commitLock");
+        commitLock.lock();
+        try {
+            src.registry.close(key);
+            src.committer.submit(key, SeriesLifecycleJournal.BindingUpdate.revoke(generation), false);
+            assertEquals(MigrateStatus.COMMITTED, migrate(key, placement, "move"));
+        } finally {
+            commitLock.unlock();
+        }
+        assertNull(rpc.onlyCommit().definitionYaml(), "revogação pendente vale como sem vínculo");
+        assertNull(dst.journal.get(key).definition());
+    }
+
+    @Test
+    void idaEVoltaMaisRapidaQueOReconciliadorEsperaOOpenDoClienteQueLimpaAMarcaEVaiComV2() throws Exception {
+        src = new Side(SRC, "src", FAST_COMMIT, true);
+        dst = new Side(DST, "dst", FAST_COMMIT, true);
+        String key = "fast-round-trip";
+        SeriesPlacement placement = openAtSource(key, null);
+        awaitTrue("vínculo v1 durável em A", () -> src.journal.get(key).definition() != null);
+        assertEquals(MigrateStatus.COMMITTED, migrate(key, placement, "out"));
+        SeriesPlacement onB = SeriesPlacement.completed(catalog.placementStrong(key).orElseThrow(), 2L);
+        catalog.put(key, onB);
+        src.executor.handleLocal(Commands.MIGRATE_FINISH, new MigrateControlRequest(key, "out"));
+        assertTrue(src.registry.isForgotten(key), "A fica com a marca de esquecida depois do FINISH");
+
+        String v2 = yaml.replace("maxLatenessSec: 600", "maxLatenessSec: 300");
+        String v2Hash = DefinitionHash.hex(v2);
+        dst.registry.discard(key);
+        dst.registry.open(key, v2, Ngrrd.OpenOptions.defaults());
+        dst.registry.bindDefinition(key, null).orElseThrow().get(10, TimeUnit.SECONDS);
+
+        // Volta antes de qualquer ciclo do reconciliador: a marca de esquecida de A continua lá.
+        catalog.put(key, SeriesPlacement.migrating(onB, SRC.value(), "back", 3L));
+        MigrateResponse start = (MigrateResponse) dst.executor.handleLocal(Commands.MIGRATE_START,
+                new MigrateStartRequest(key, "back", SRC.value()));
+        assertEquals(MigrateStatus.OK, start.status(), start.message());
+        assertEquals(MigrateStatus.COMMITTED, awaitOutcome(dst.executor, key, "back"));
+        catalog.put(key, SeriesPlacement.completed(catalog.placementStrong(key).orElseThrow(), 4L));
+        assertEquals(v2Hash, src.journal.get(key).definition().definitionHash(), "o vínculo do pedido (v2) é gravado");
+        assertTrue(src.registry.isForgotten(key));
+
+        // A recusa a reabertura automática (a escrita responderia NOT_OPEN), mesmo com o dono confirmado.
+        assertFalse(src.registry.needsOwnerBarrier(key));
+        src.registry.markOwnerConfirmed(key);
+        assertTrue(src.registry.reopenIfKnown(key).isEmpty());
+
+        // O cliente reabre pelo OPEN: a marca sai e v2 vale.
+        assertNotNull(src.registry.open(key, v2, Ngrrd.OpenOptions.defaults()));
+        assertFalse(src.registry.isForgotten(key));
+        assertTrue(src.registry.bindDefinition(key, null).isEmpty(), "mesmo hash do journal: nada a regravar");
+        assertEquals(v2Hash, src.registry.definitionRef(key).orElseThrow().hash());
+        assertEquals(Optional.of(v2), src.registry.cachedYaml(key));
+    }
+
     // ------------------------------------------------------------------ apoio
 
     /** {@code MIGRATE_PREPARE}, {@code MIGRATE_CHUNK} e {@code MIGRATE_COMMIT} direto no destino, na thread do teste. */
@@ -427,6 +594,17 @@ class MigrationDefinitionTransferTest {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (!latch.await(AWAIT_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
+                throw new AssertionError("latch não liberado a tempo");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
         }
     }
 
