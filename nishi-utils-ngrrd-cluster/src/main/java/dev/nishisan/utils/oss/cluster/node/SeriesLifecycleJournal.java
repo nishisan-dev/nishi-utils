@@ -79,15 +79,29 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
     /**
      * Vínculo e/ou epoch a aplicar sobre a entrada {@code ACTIVE} da geração {@code generationId}.
      *
-     * @param definition  vínculo novo; nulo mantém o atual
+     * @param definition  vínculo novo; nulo mantém o atual (a menos que {@code clear})
      * @param writerEpoch epoch visto; o journal guarda o máximo, e {@code 0} não muda nada
+     * @param clear       revoga o vínculo corrente (8.16, B1): usado quando a série foi reaberta com outra definição
+     *                    que não pôde ser guardada; exclui {@code definition}
      */
-    public record BindingUpdate(String generationId, DefinitionBinding definition, long writerEpoch) {
+    public record BindingUpdate(String generationId, DefinitionBinding definition, long writerEpoch, boolean clear) {
         public BindingUpdate {
             Objects.requireNonNull(generationId, "generationId é obrigatório");
             if (writerEpoch < 0) throw new IllegalArgumentException("writerEpoch must not be negative");
-            if (definition == null && writerEpoch == 0)
-                throw new IllegalArgumentException("binding update without definition or writerEpoch");
+            if (clear && definition != null)
+                throw new IllegalArgumentException("binding update cannot clear and set a definition");
+            if (definition == null && writerEpoch == 0 && !clear)
+                throw new IllegalArgumentException("binding update without definition, writerEpoch or clear");
+        }
+
+        /** Atualização sem revogação. */
+        public BindingUpdate(String generationId, DefinitionBinding definition, long writerEpoch) {
+            this(generationId, definition, writerEpoch, false);
+        }
+
+        /** Revogação do vínculo corrente da geração. */
+        public static BindingUpdate revoke(String generationId) {
+            return new BindingUpdate(generationId, null, 0L, true);
         }
     }
 
@@ -278,7 +292,8 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
                     stale.add(key);
                     return;
                 }
-                DefinitionBinding definition = update.definition() != null ? update.definition() : current.definition();
+                DefinitionBinding definition = update.clear() ? null
+                        : update.definition() != null ? update.definition() : current.definition();
                 Entry next = new Entry(current.generationId(), current.receivedThrough(), Phase.ACTIVE,
                         current.placement(), definition, Math.max(current.writerEpoch(), update.writerEpoch()));
                 if (!next.equals(current)) changed.put(key, next);

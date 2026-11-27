@@ -280,6 +280,20 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             .concat(Commands.OWNER_COMMANDS.stream(), Stream.of(Commands.SERIES_EXISTS, Commands.SERIES_EXISTS_BATCH))
             .collect(Collectors.toUnmodifiableSet());
 
+    /** Prazo padrão da espera do OPEN pelo commit síncrono (vínculo ou epoch): o {@code requestTimeout} padrão do nó. */
+    static final Duration DEFAULT_DURABILITY_TIMEOUT = Duration.ofSeconds(20);
+    private volatile Duration durabilityTimeout = DEFAULT_DURABILITY_TIMEOUT;
+
+    /**
+     * Prazo da espera do OPEN, fora do stripe, pelo commit síncrono do vínculo ou do epoch; o nó usa o
+     * {@code requestTimeout}. No estouro, o OPEN responde {@code ERROR}.
+     */
+    public void durabilityTimeout(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("timeout deve ser > 0");
+        this.durabilityTimeout = timeout;
+    }
+
     private GeometryService geometryService;
     /** Enables replicated geometry tracking in a fully wired storage node. */
     public void geometryService(GeometryService service) { this.geometryService = service; }
@@ -1058,9 +1072,17 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             SeriesStatusResponse ok) {
 
         SeriesStatusResponse await() {
+            Duration timeout = owner.durabilityTimeout;
             try {
-                CompletableFuture.allOf(durable.toArray(CompletableFuture[]::new)).get();
+                CompletableFuture.allOf(durable.toArray(CompletableFuture[]::new))
+                        .get(timeout.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
                 return ok;
+            } catch (java.util.concurrent.TimeoutException e) {
+                // O commit segue na fila: se concluir, o vínculo/epoch fica durável sem nenhum OK ter saído (o epoch em
+                // memória só cerca mais). O cliente trata ERROR como falha do OPEN.
+                owner.recordError(SeriesStatus.ERROR);
+                return new SeriesStatusResponse(SeriesStatus.ERROR, owner.self.value(),
+                        "vínculo da definição ou epoch do escritor não ficou durável em " + timeout.toMillis() + " ms");
             } catch (ExecutionException e) {
                 owner.recordError(SeriesStatus.ERROR);
                 Throwable cause = e.getCause() != null ? e.getCause() : e;

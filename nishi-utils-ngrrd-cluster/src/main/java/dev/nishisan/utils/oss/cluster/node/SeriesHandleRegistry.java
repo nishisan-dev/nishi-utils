@@ -192,6 +192,14 @@ public final class SeriesHandleRegistry implements Closeable {
         }
     }
 
+    private static Map<BindFailure, AtomicLong> newBindFailedCounters() {
+        Map<BindFailure, AtomicLong> counters = new EnumMap<>(BindFailure.class);
+        for (BindFailure failure : BindFailure.values()) {
+            counters.put(failure, new AtomicLong());
+        }
+        return counters;
+    }
+
     private static Map<NotOpenCause, AtomicLong> newNotOpenCounters() {
         Map<NotOpenCause, AtomicLong> counters = new EnumMap<>(NotOpenCause.class);
         for (NotOpenCause cause : NotOpenCause.values()) {
@@ -347,6 +355,12 @@ public final class SeriesHandleRegistry implements Closeable {
     private final AtomicLong reopenOwnerConfirmations = new AtomicLong();
     /** Séries recusadas pela barreira de dono, por resposta divergente ou líder indisponível ({@code reopen.ownerRefused}). */
     private final AtomicLong reopenOwnerRefused = new AtomicLong();
+    /** Vínculos que não puderam ser gravados, por causa ({@code definitions.bindFailed.*}). */
+    private final Map<BindFailure, AtomicLong> bindFailedByCause = newBindFailedCounters();
+    /** Falhas de vínculo desde o último WARN agrupado. */
+    private final AtomicLong bindFailedSinceLog = new AtomicLong();
+    /** Instante (relógio do registro) do último WARN agrupado de vínculo não gravado; {@code -1} = nunca. */
+    private final AtomicLong lastBindFailedLogMs = new AtomicLong(-1);
     private final Set<String> migrating = ConcurrentHashMap.newKeySet();
     private final Set<String> copying = ConcurrentHashMap.newKeySet();
     /**
@@ -1006,11 +1020,16 @@ public final class SeriesHandleRegistry implements Closeable {
      * na mesma geração é síncrona, e o future devolvido conclui depois do {@code fsync} — quem chama o espera
      * <strong>fora</strong> do stripe. A guarda do store cobre só o {@code ensure} e o enfileiramento.
      *
-     * <p>Não vincula (e o OPEN não falha) com a persistência desligada, sem entrada {@code ACTIVE} no journal, com o
-     * repositório no teto ou acima de {@code maxYamlBytes}, ou com falha de I/O no repositório (logada).</p>
+     * <p>Não vincula (e o OPEN não falha) com a persistência desligada ou sem entrada {@code ACTIVE} no journal. Com o
+     * repositório no teto, YAML acima de {@code maxYamlBytes} ou falha de I/O no repositório, o vínculo não é gravado
+     * ({@code definitions.bindFailed.ceiling|size|io}, WARN {@code NGRRD_DEFINITION_BIND_FAILED} agrupado por
+     * {@value #BIND_FAILED_LOG_INTERVAL_MS} ms). Se além disso o hash diverge do vinculado na mesma geração (B1), o
+     * vínculo anterior é <strong>revogado</strong>: revogação síncrona no committer, que é a última escrita da série,
+     * e o vínculo em memória sai. O future devolvido conclui depois do {@code fsync} da revogação; se ela falhar, o
+     * OPEN responde {@code ERROR}.</p>
      *
      * @param requestedDurability durabilidade pedida no OPEN; nulo = padrão do nó
-     * @return o future do commit síncrono, se houver
+     * @return o future do commit síncrono (vínculo ou revogação), se houver
      */
     public Optional<CompletableFuture<Void>> bindDefinition(String seriesKey, Durability requestedDurability) {
         Objects.requireNonNull(seriesKey, "seriesKey");
@@ -1026,24 +1045,68 @@ public final class SeriesHandleRegistry implements Closeable {
         DefinitionBinding binding = new DefinitionBinding(hash, requestedDurability);
         BindingCommitter committer = bindingCommitter;
         DefinitionBinding effective = committer.pendingDefinition(seriesKey, entry.generationId())
+                .map(BindingCommitter.PendingDefinition::binding)
                 .orElse(entry.definition());
         if (binding.equals(effective)) {
             return Optional.empty();
         }
         boolean sync = effective != null && !effective.definitionHash().equals(hash);
-        CompletableFuture<Void> commit;
+        BindFailure failure;
         try (var guard = definitionStore.referenceGuard()) {
-            if (!definitionStore.ensure(hash, record.yaml(), record.name(), record.geometryId())) {
-                return Optional.empty();
+            if (definitionStore.ensure(hash, record.yaml(), record.name(), record.geometryId())) {
+                CompletableFuture<Void> commit = committer.submit(seriesKey,
+                        new SeriesLifecycleJournal.BindingUpdate(entry.generationId(), binding, 0L), sync);
+                return sync ? Optional.of(commit) : Optional.empty();
             }
-            commit = committer.submit(seriesKey,
-                    new SeriesLifecycleJournal.BindingUpdate(entry.generationId(), binding, 0L), sync);
+            failure = record.yaml().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                    > definitionStore.maxYamlBytes() ? BindFailure.SIZE : BindFailure.CEILING;
         } catch (java.io.UncheckedIOException | IllegalArgumentException e) {
-            LOGGER.log(Level.WARNING, "NGRRD_DEFINITION_BIND_FAILED série=" + seriesKey + " hash=" + hash
-                    + " ação='série segue aberta, sem vínculo persistido'", e);
+            failure = BindFailure.IO;
+            LOGGER.log(Level.FINE, "Falha de I/O ao guardar a definição " + hash + " da série " + seriesKey, e);
+        }
+        recordBindFailed(seriesKey, hash, failure, sync);
+        if (!sync) {
+            // Sem vínculo efetivo para revogar: a série só fica sem vínculo persistido (comportamento da 8.15).
             return Optional.empty();
         }
-        return sync ? Optional.of(commit) : Optional.empty();
+        // B1: a série foi reaberta com outra definição (a imagem pode ter mudado) e o journal ainda aponta a anterior.
+        // A revogação é síncrona e é a última escrita da série no committer; o vínculo em memória também sai, para que
+        // nenhuma reabertura automática use a definição errada.
+        unbindMemory(seriesKey);
+        return Optional.of(committer.submit(seriesKey, SeriesLifecycleJournal.BindingUpdate.revoke(entry.generationId()),
+                true));
+    }
+
+    /** Causa de um vínculo que não pôde ser gravado ({@code definitions.bindFailed.<causa>}). */
+    enum BindFailure {
+        /** O repositório chegou a {@code maxEntries}. */
+        CEILING("definitions.bindFailed.ceiling"),
+        /** O YAML passa de {@code maxYamlBytes}. */
+        SIZE("definitions.bindFailed.size"),
+        /** Falha de I/O ao guardar o YAML. */
+        IO("definitions.bindFailed.io");
+
+        private final String metricKey;
+
+        BindFailure(String metricKey) {
+            this.metricKey = metricKey;
+        }
+    }
+
+    /** Janela do WARN agrupado de vínculo não gravado: no máximo um a cada 10 minutos. */
+    static final long BIND_FAILED_LOG_INTERVAL_MS = 600_000L;
+
+    private void recordBindFailed(String seriesKey, String hash, BindFailure failure, boolean revoked) {
+        bindFailedByCause.get(failure).incrementAndGet();
+        bindFailedSinceLog.incrementAndGet();
+        long now = clock.millis();
+        long last = lastBindFailedLogMs.get();
+        if ((last < 0 || now - last >= BIND_FAILED_LOG_INTERVAL_MS) && lastBindFailedLogMs.compareAndSet(last, now)) {
+            long count = bindFailedSinceLog.getAndSet(0);
+            LOGGER.warning("NGRRD_DEFINITION_BIND_FAILED série=" + seriesKey + " hash=" + hash + " causa="
+                    + failure.name().toLowerCase(java.util.Locale.ROOT) + " revogado=" + revoked + " falhas="
+                    + count + " ação='série segue aberta, sem vínculo persistido'");
+        }
     }
 
     /**
@@ -1165,6 +1228,9 @@ public final class SeriesHandleRegistry implements Closeable {
         metrics.put("definitions.commitMs", committer == null ? 0L : committer.commitLatency().p99Micros() / 1_000L);
         metrics.put("definitions.gcRemoved", store == null ? 0L : store.gcRemoved());
         metrics.put("definitions.unboundSeries", service == null ? 0L : service.journal().unboundActiveSeries());
+        for (BindFailure failure : BindFailure.values()) {
+            metrics.put(failure.metricKey, bindFailedByCause.get(failure).get());
+        }
         metrics.put("reopen.fromJournal", reopenFromJournal.get());
         metrics.put("reopen.ownerConfirmations", reopenOwnerConfirmations.get());
         metrics.put("reopen.ownerRefused", reopenOwnerRefused.get());

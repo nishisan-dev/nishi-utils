@@ -95,6 +95,11 @@ public final class BindingCommitter implements AutoCloseable {
     private final Map<String, Pending> pending = new ConcurrentHashMap<>();
     // hash → número de chaves pendentes que o referenciam (consulta da coleta de lixo, sem varredura).
     private final Map<String, Integer> pendingByHash = new ConcurrentHashMap<>();
+    // hash → número de pedidos da janela em commit agora. Protege o hash de um pedido substituído por um submit
+    // concorrente ao commit: ele sai de pendingByHash, mas só fica referenciado no journal quando o commit publicar.
+    private final Map<String, Integer> inFlightByHash = new ConcurrentHashMap<>();
+    // Serializa a fusão de um submit com a captura da janela (sem I/O): a janela e as contagens são vistas juntas.
+    private final ReentrantLock pendingLock = new ReentrantLock();
     private final ReentrantLock wakeLock = new ReentrantLock();
     private final Condition wake = wakeLock.newCondition();
     // Serializa os commits (thread própria e flush explícito de teste).
@@ -106,6 +111,8 @@ public final class BindingCommitter implements AutoCloseable {
     private final Thread thread;
     private boolean wakeRequested;
     private volatile boolean closed;
+    // Abandono (só testes de queda): a thread sai sem o último commit.
+    private volatile boolean abandoned;
 
     /**
      * @param journal  journal de lifecycle do volume
@@ -137,6 +144,8 @@ public final class BindingCommitter implements AutoCloseable {
             return waiter;
         }
         List<CompletableFuture<Void>> superseded = new ArrayList<>(0);
+        pendingLock.lock();
+        try {
         pending.compute(seriesKey, (key, current) -> {
             Pending merged;
             if (current == null) {
@@ -145,43 +154,64 @@ public final class BindingCommitter implements AutoCloseable {
                 superseded.addAll(current.waiters);
                 merged = new Pending(update, List.of(waiter));
             } else {
-                var definition = update.definition() != null ? update.definition() : current.update.definition();
+                // A escrita mais recente vence: uma revogação apaga o vínculo pendente, e um vínculo novo a substitui.
+                boolean clear = update.clear() || (update.definition() == null && current.update.clear());
+                var definition = clear ? null
+                        : update.definition() != null ? update.definition() : current.update.definition();
                 long epoch = Math.max(current.update.writerEpoch(), update.writerEpoch());
                 List<CompletableFuture<Void>> waiters = new ArrayList<>(current.waiters.size() + 1);
                 waiters.addAll(current.waiters);
                 waiters.add(waiter);
-                merged = new Pending(new SeriesLifecycleJournal.BindingUpdate(update.generationId(), definition, epoch),
-                        List.copyOf(waiters));
+                merged = new Pending(new SeriesLifecycleJournal.BindingUpdate(update.generationId(), definition, epoch,
+                        clear), List.copyOf(waiters));
             }
             // Conta o hash novo antes de descontar o antigo: a coleta nunca vê o hash pendente sem contagem.
-            incrementHash(merged.hash());
-            if (current != null) decrementHash(current.hash());
+            incrementHash(pendingByHash, merged.hash());
+            if (current != null) decrementHash(pendingByHash, current.hash());
             return merged;
         });
+        } finally {
+            pendingLock.unlock();
+        }
         for (CompletableFuture<Void> old : superseded) {
             old.completeExceptionally(new StaleBindingException("geração substituída antes do commit: " + seriesKey));
         }
         if (sync || pending.size() >= WAKE_THRESHOLD) requestWake();
-        if (closed) {
+        if (closed && !abandoned) {
             // Corrida com o close(): a thread pode já ter feito o último commit; o pedido não fica para trás.
             flushNow();
         }
         return waiter;
     }
 
-    /** Vínculo pendente (ainda não durável) da série na geração dada, se houver. */
-    public Optional<DefinitionBinding> pendingDefinition(String seriesKey, String generationId) {
-        Pending current = pending.get(seriesKey);
-        if (current == null || current.update.definition() == null
-                || !current.update.generationId().equals(generationId)) {
-            return Optional.empty();
-        }
-        return Optional.of(current.update.definition());
+    /**
+     * Vínculo pendente (ainda não durável) que muda o vínculo da série.
+     *
+     * @param binding o vínculo novo; {@code null} quando o pendente é uma revogação
+     */
+    public record PendingDefinition(DefinitionBinding binding) {
     }
 
-    /** Indica se algum pedido pendente referencia o hash. Sem lock e sem varredura. */
+    /** Vínculo pendente da série na geração dada, se algum pedido pendente mudar o vínculo (inclusive revogação). */
+    public Optional<PendingDefinition> pendingDefinition(String seriesKey, String generationId) {
+        Pending current = pending.get(seriesKey);
+        if (current == null || !current.update.generationId().equals(generationId)) {
+            return Optional.empty();
+        }
+        if (current.update.clear()) {
+            return Optional.of(new PendingDefinition(null));
+        }
+        return current.update.definition() == null ? Optional.empty()
+                : Optional.of(new PendingDefinition(current.update.definition()));
+    }
+
+    /**
+     * Indica se algum pedido pendente, ou da janela em commit agora, referencia o hash. Sem lock e sem varredura. Um
+     * hash continua protegido até o journal publicar a referência dele, mesmo que um submit concorrente o substitua.
+     */
     public boolean isPending(String definitionHash) {
-        return definitionHash != null && pendingByHash.containsKey(definitionHash);
+        return definitionHash != null
+                && (pendingByHash.containsKey(definitionHash) || inFlightByHash.containsKey(definitionHash));
     }
 
     /** Pedidos pendentes agora ({@code definitions.bindingsPending}). */
@@ -209,12 +239,16 @@ public final class BindingCommitter implements AutoCloseable {
         return commitLatency.snapshot();
     }
 
-    private void incrementHash(String hash) {
-        if (hash != null) pendingByHash.merge(hash, 1, Integer::sum);
+    private static void incrementHash(Map<String, Integer> counts, String hash) {
+        if (hash != null) counts.merge(hash, 1, Integer::sum);
     }
 
-    private void decrementHash(String hash) {
-        if (hash != null) pendingByHash.computeIfPresent(hash, (h, count) -> count <= 1 ? null : count - 1);
+    private static void decrementHash(Map<String, Integer> counts, String hash) {
+        if (hash != null) counts.computeIfPresent(hash, (h, count) -> count <= 1 ? null : count - 1);
+    }
+
+    private void decrementPending(String hash) {
+        decrementHash(pendingByHash, hash);
     }
 
     private void requestWake() {
@@ -243,6 +277,9 @@ public final class BindingCommitter implements AutoCloseable {
                 wakeLock.unlock();
             }
             boolean stopping = closed || Thread.currentThread().isInterrupted();
+            if (abandoned) {
+                return;
+            }
             try {
                 flushNow();
             } catch (RuntimeException e) {
@@ -250,7 +287,7 @@ public final class BindingCommitter implements AutoCloseable {
                 LOG.log(Level.WARNING, "NGRRD_BINDING_COMMIT_FAILED erro inesperado no committer", e);
             }
             if (stopping) {
-                flushNow();
+                if (!abandoned) flushNow();
                 return;
             }
         }
@@ -263,45 +300,72 @@ public final class BindingCommitter implements AutoCloseable {
         commitLock.lock();
         try {
             if (pending.isEmpty()) return;
-            Map<String, Pending> window = new LinkedHashMap<>(pending);
-            Map<String, SeriesLifecycleJournal.BindingUpdate> updates = new LinkedHashMap<>(window.size() * 2);
-            window.forEach((key, value) -> updates.put(key, value.update));
-            long started = System.nanoTime();
-            Set<String> staleKeys;
+            Map<String, Pending> window;
+            pendingLock.lock();
             try {
-                staleKeys = journal.bindDefinitions(updates);
-            } catch (RuntimeException e) {
-                failedCommits.increment();
-                LOG.log(Level.WARNING, "NGRRD_BINDING_COMMIT_FAILED pedidos=" + window.size(), e);
-                window.forEach((key, value) -> {
-                    if (pending.remove(key, value)) decrementHash(value.hash());
-                    value.waiters.forEach(waiter -> waiter.completeExceptionally(e));
-                });
-                return;
+                window = new LinkedHashMap<>(pending);
+                // Antes de soltar o lock: um submit que substitua um pedido da janela não deixa o hash dele sem proteção.
+                window.values().forEach(value -> incrementHash(inFlightByHash, value.hash()));
+            } finally {
+                pendingLock.unlock();
             }
-            commitLatency.record(System.nanoTime() - started);
-            // Só agora, com a referência já publicada no journal, as chaves saem de pending.
-            window.forEach((key, value) -> {
-                if (pending.remove(key, value)) decrementHash(value.hash());
-                if (staleKeys.contains(key)) {
-                    stale.increment();
-                    StaleBindingException failure = new StaleBindingException(
-                            "entrada fora de ACTIVE ou de outra geração no commit: " + key);
-                    value.waiters.forEach(waiter -> waiter.completeExceptionally(failure));
-                } else {
-                    committed.increment();
-                    value.waiters.forEach(waiter -> waiter.complete(null));
-                }
-            });
+            try {
+                commitWindow(window);
+            } finally {
+                // O journal já publicou (ou falhou e nada referencia): a proteção da janela pode sair.
+                window.values().forEach(value -> decrementHash(inFlightByHash, value.hash()));
+            }
         } finally {
             commitLock.unlock();
         }
+    }
+
+    /** Aplica a janela no journal com um {@code fsync} e conclui os futures. Roda sob {@code commitLock}. */
+    private void commitWindow(Map<String, Pending> window) {
+        Map<String, SeriesLifecycleJournal.BindingUpdate> updates = new LinkedHashMap<>(window.size() * 2);
+        window.forEach((key, value) -> updates.put(key, value.update));
+        long started = System.nanoTime();
+        Set<String> staleKeys;
+        try {
+            staleKeys = journal.bindDefinitions(updates);
+        } catch (RuntimeException e) {
+            failedCommits.increment();
+            LOG.log(Level.WARNING, "NGRRD_BINDING_COMMIT_FAILED pedidos=" + window.size(), e);
+            window.forEach((key, value) -> {
+                if (pending.remove(key, value)) decrementPending(value.hash());
+                value.waiters.forEach(waiter -> waiter.completeExceptionally(e));
+            });
+            return;
+        }
+        commitLatency.record(System.nanoTime() - started);
+        // Só agora, com a referência já publicada no journal, as chaves saem de pending.
+        window.forEach((key, value) -> {
+            if (pending.remove(key, value)) decrementPending(value.hash());
+            if (staleKeys.contains(key)) {
+                stale.increment();
+                StaleBindingException failure = new StaleBindingException(
+                        "entrada fora de ACTIVE ou de outra geração no commit: " + key);
+                value.waiters.forEach(waiter -> waiter.completeExceptionally(failure));
+            } else {
+                committed.increment();
+                value.waiters.forEach(waiter -> waiter.complete(null));
+            }
+        });
     }
 
     /**
      * Para de aceitar pedidos, aplica os pendentes num último commit e encerra a thread. Chamado antes de fechar o
      * journal. Idempotente.
      */
+    /**
+     * Só para testes de queda: para a thread sem o último commit, como se o processo morresse com a janela em curso. Os
+     * pedidos pendentes falham e nada deles chega ao journal (um commit que já estava em voo termina).
+     */
+    void abandon() {
+        abandoned = true;
+        close();
+    }
+
     @Override
     public void close() {
         if (closed) return;
@@ -318,7 +382,7 @@ public final class BindingCommitter implements AutoCloseable {
         // Nada fica pendurado: o que sobrou (commit preso ou pedido tardio) falha.
         IllegalStateException failure = new IllegalStateException("binding committer closed");
         pending.forEach((key, value) -> {
-            if (pending.remove(key, value)) decrementHash(value.hash());
+            if (pending.remove(key, value)) decrementPending(value.hash());
             value.waiters.forEach(waiter -> waiter.completeExceptionally(failure));
         });
     }

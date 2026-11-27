@@ -217,6 +217,54 @@ class StorageRequestHandlerFencingTest {
     }
 
     @Test
+    void retryDepoisDeFalhaDeIoReenviaEmVezDeReaproveitarOFutureFalho() throws Exception {
+        String key = "s-retry-io";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+        ReentrantLock commitLock = commitLock(node.committer);
+        commitLock.lock();
+        Future<SeriesStatusResponse> raising;
+        try {
+            raising = pool.submit(() -> open(key, 9L));
+            awaitPending(node.committer);
+            node.journal.close();
+        } finally {
+            commitLock.unlock();
+        }
+        assertEquals(SeriesStatus.ERROR, raising.get(10, TimeUnit.SECONDS).status());
+        assertEquals(1L, node.committer.failedCommitCount());
+        // O retry com o mesmo epoch não reaproveita o future falho: reenvia (e o journal, ainda indisponível, falha de
+        // novo — sem o reenvio, o OPEN ficaria em ERROR até o fim do processo mesmo com o journal de volta).
+        assertEquals(SeriesStatus.ERROR, open(key, 9L).status());
+        assertEquals(2L, node.committer.failedCommitCount());
+    }
+
+    @Test
+    void openQueEsperaOFsyncAlemDoPrazoRespondeErro() throws Exception {
+        String key = "s-timeout";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+        node.handler.durabilityTimeout(Duration.ofMillis(200));
+        ReentrantLock commitLock = commitLock(node.committer);
+        commitLock.lock();
+        SeriesStatusResponse timedOut;
+        try {
+            timedOut = open(key, 9L);
+        } finally {
+            commitLock.unlock();
+        }
+        assertEquals(SeriesStatus.ERROR, timedOut.status());
+        assertTrue(timedOut.message().contains("200 ms"), timedOut.message());
+        // O commit segue e conclui depois: o retry com o mesmo epoch responde OK sem novo pedido.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (node.journal.get(key).writerEpoch() != 9L) {
+            assertTrue(System.nanoTime() < deadline);
+            Thread.sleep(5);
+        }
+        assertEquals(SeriesStatus.OK, open(key, 9L).status());
+    }
+
+    @Test
     void muitosOpensQueSobemOEpochPagamPoucosFsyncs() throws Exception {
         int series = 40;
         for (int i = 0; i < series; i++) {

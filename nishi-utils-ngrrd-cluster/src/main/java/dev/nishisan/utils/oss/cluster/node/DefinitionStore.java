@@ -395,6 +395,9 @@ public final class DefinitionStore implements AutoCloseable {
         return hashes == null ? Set.of() : Set.copyOf(hashes);
     }
 
+    /** Tamanho máximo de um YAML a gravar, em bytes UTF-8 ({@code ngrrd.definitions.maxYamlBytes}). */
+    public int maxYamlBytes() { return settings.maxYamlBytes(); }
+
     /** Número de hashes guardados ({@code definitions.stored}). */
     public int stored() { return stored.get(); }
 

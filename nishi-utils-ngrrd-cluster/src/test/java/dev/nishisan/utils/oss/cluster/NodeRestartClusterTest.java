@@ -78,8 +78,9 @@ class NodeRestartClusterTest {
     void reinicioDoDonoComMesmoIdPortaEDiretoriosRecuperaRapido(int threads, @TempDir Path base) throws Exception {
         String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
 
-        // Caminho da 8.14 (ngrrd.definitions.persist=false): o restart zera a definição e o cliente reabre. A
-        // reabertura pelo disco da 8.16 é coberta por NodeRestartReopenClusterTest.
+        // Este teste protege o caminho sem persistência (ngrrd.definitions.persist=false, comportamento da 8.14): o
+        // restart zera a definição e o cliente reabre. O caminho ligado (reabertura pelo disco, 8.16) está em
+        // NodeRestartReopenClusterTest.
         harness = NgrrdClusterTestHarness.start(base, 2, builder -> builder.localCheckpoint(
                 new LocalCheckpointSettings(false, LocalCheckpointSettings.DEFAULT_INTERVAL,
                         LocalCheckpointSettings.defaultMaxInFlight(), threads,

@@ -345,6 +345,18 @@ public final class NgrrdClusterTestHarness implements Closeable {
     }
 
     /**
+     * Como {@link #restartStorageNode(int)}, mas parando o nó com {@code stopper} em vez de {@code close()} — por
+     * exemplo, a queda abrupta simulada de {@code NodeTestHooks#closeAbruptly}.
+     */
+    public NgrrdStorageNode restartStorageNodeAfter(int index, java.util.function.Consumer<NgrrdStorageNode> stopper)
+            throws IOException {
+        stopper.accept(storageNodes.get(index));
+        NgrrdStorageNode restarted = NgrrdStorageNode.start(configs.get(index));
+        storageNodes.set(index, restarted);
+        return restarted;
+    }
+
+    /**
      * Espera a malha convergir de verdade do ponto de vista dos storage nodes: o mesmo líder visto por
      * todos eles e a mesma contagem de membros ativos entre si, por {@value #STABLE_CHECKS_REQUIRED}
      * checagens seguidas — não apenas uma vez (mesmo critério de {@code StorageNodeClusterTest.awaitClusterStable},

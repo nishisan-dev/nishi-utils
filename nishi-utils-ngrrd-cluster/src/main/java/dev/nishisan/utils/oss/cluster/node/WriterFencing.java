@@ -139,8 +139,10 @@ public final class WriterFencing {
             return new OpenDecision(false, epoch, null);
         }
         PendingEpoch pending = pendingEpochs.get(seriesKey);
-        if (pending != null && pending.generationId().equals(entry.generationId()) && pending.epoch() == epoch) {
-            // D27: o retry com o epoch pendente espera o mesmo fsync antes de responder.
+        if (pending != null && pending.generationId().equals(entry.generationId()) && pending.epoch() == epoch
+                && !pending.durable().isCompletedExceptionally()) {
+            // D27: o retry com o epoch pendente espera o mesmo fsync antes de responder. Um future já falho (I/O no
+            // commit) não é reaproveitado: o retry reenvia o pedido, e o OK continua dependendo de um fsync novo.
             return new OpenDecision(false, epoch, pending.durable());
         }
         CompletableFuture<Void> durable = committer.submit(seriesKey,

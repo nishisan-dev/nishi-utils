@@ -22,7 +22,9 @@ import dev.nishisan.utils.oss.api.Sample;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterClient;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.node.NgrrdStorageNode;
+import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.format.DefinitionHash;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -45,11 +47,10 @@ import static org.junit.jupiter.api.Assertions.fail;
 /**
  * Cenário 1 de §12.2 da spec 8.16 (R5(a)): 3 storage nodes e um cliente escrevendo em 2.000 séries; o dono de parte
  * delas reinicia (limpo) e volta a receber escritas sem nenhum {@code NOT_OPEN}: cada série é reaberta pelo vínculo do
- * journal, depois de uma confirmação forte de dono no líder.
+ * journal, depois de uma confirmação forte de dono no líder. Um segundo restart sobre as mesmas séries (já reabertas
+ * pelo journal) repete o resultado.
  *
- * <p>As variantes de queda abrupta e de subida sem líder ficam no teste unitário
- * {@code StorageRequestHandlerReopenTest}, onde a queda (commit em grupo pendente perdido) e a ausência de líder são
- * determinísticas.</p>
+ * <p>As variantes de subida sem líder e de queda abrupta estão em {@code NodeRestartReopenVariantsClusterTest}.</p>
  */
 @Timeout(value = 600, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class NodeRestartReopenClusterTest {
@@ -121,6 +122,29 @@ class NodeRestartReopenClusterTest {
         assertEquals(notOpenRetriesBefore,
                 client.metrics().retriesByStatus().getOrDefault(SeriesStatus.NOT_OPEN, 0L),
                 "nenhum OPEN do cliente por NOT_OPEN depois do restart");
+        assertEquals(0L, client.metrics().samplesFailed());
+
+        // Restart #2 sobre séries que já foram reabertas pelo journal: o vínculo sobreviveu às gravações de receipts e
+        // ao fechamento, e elas reabrem de novo sem NOT_OPEN.
+        NgrrdStorageNode second = harness.restartStorageNode(restartedIndex);
+        harness.awaitMeshStable();
+        awaitTrue(restartedId + " com a réplica local do catálogo reconvergida (restart #2)", () ->
+                second.catalog().placementsLocal().size() == SERIES);
+        String expectedHash = DefinitionHash.hex(yaml);
+        for (Map.Entry<String, SeriesPlacement> placement : placements.entrySet()) {
+            if (!placement.getValue().isOwnedBy(restartedId)) continue;
+            SeriesLifecycleJournal.Entry entry = second.registry().lifecycle().journal().get(placement.getKey());
+            assertEquals(expectedHash, entry.definition() == null ? null : entry.definition().definitionHash(),
+                    "vínculo de " + placement.getKey() + " depois de dois restarts");
+        }
+        writeStep(handles, 2);
+        client.flushAll();
+        Map<String, Long> secondLifecycle = second.metricsSnapshot().lifecycleMetrics();
+        assertEquals(0L, secondLifecycle.getOrDefault("notOpen.restart", -1L), "lifecycle=" + secondLifecycle);
+        assertEquals(0L, second.metricsSnapshot().errorsByStatus().getOrDefault(SeriesStatus.NOT_OPEN, 0L));
+        assertEquals(owned, secondLifecycle.get("reopen.fromJournal"), "lifecycle=" + secondLifecycle);
+        assertEquals(notOpenRetriesBefore,
+                client.metrics().retriesByStatus().getOrDefault(SeriesStatus.NOT_OPEN, 0L));
         assertEquals(0L, client.metrics().samplesFailed());
         client.close();
     }

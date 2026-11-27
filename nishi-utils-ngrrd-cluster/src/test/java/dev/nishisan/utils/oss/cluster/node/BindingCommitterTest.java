@@ -163,6 +163,78 @@ class BindingCommitterTest {
     }
 
     @Test
+    void hashSubstituidoDuranteUmCommitEmVooContinuaProtegidoDaColetaAteOJournalPublicar() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        var store = new DefinitionStore(base.resolve("definitions"), new DefinitionStore.Settings(10, 4096, Duration.ZERO),
+                java.time.Clock.systemUTC(), hash -> null);
+        try {
+            try (var guard = store.referenceGuard()) {
+                assertTrue(store.ensure(V1.definitionHash(), "definition: v1", "n", "g"));
+                committer.submit("s", update("g", V1, 0), false);
+            }
+            java.util.function.Predicate<String> referenced = hash -> committer.isPending(hash)
+                    || journal.definitionReferences(hash) > 0;
+            // O commit fica parado dentro de bindDefinitions, antes de o journal publicar a referência de V1.
+            var journalLock = (java.util.concurrent.locks.ReentrantLock) field(journal, "lock");
+            journalLock.lock();
+            Thread flusher = new Thread(committer::flushNow, "test-flusher");
+            try {
+                flusher.start();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!journalLock.hasQueuedThread(flusher)) {
+                    assertTrue(System.nanoTime() < deadline, "o commit não chegou ao journal");
+                    Thread.sleep(5);
+                }
+                // Um submit concorrente substitui V1 na fila: V1 sai de pendingByHash, mas ainda vai ser publicado.
+                committer.submit("s", update("g", V2, 0), false);
+                assertEquals(0, journal.definitionReferences(V1.definitionHash()));
+                assertTrue(committer.isPending(V1.definitionHash()), "V1 continua protegido durante o commit em voo");
+                assertEquals(0, store.collectGarbage(referenced, removed -> { }));
+                assertTrue(store.load(V1.definitionHash()).isPresent());
+            } finally {
+                journalLock.unlock();
+            }
+            flusher.join(10_000);
+            assertEquals(1, journal.definitionReferences(V1.definitionHash()), "o journal publicou V1");
+            assertFalse(committer.isPending(V1.definitionHash()));
+            assertTrue(committer.isPending(V2.definitionHash()));
+            assertEquals(0, store.collectGarbage(referenced, removed -> { }));
+        } finally {
+            store.close();
+        }
+    }
+
+    @Test
+    void revogacaoEAUltimaEscritaEUmVinculoNovoDepoisDelaVence() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        committer.submit("s", update("g", V1, 0), false);
+        committer.flushNow();
+        assertEquals(V1, journal.get("s").definition());
+        committer.submit("s", update("g", null, 3), false);
+        committer.submit("s", SeriesLifecycleJournal.BindingUpdate.revoke("g"), false);
+        assertEquals(new BindingCommitter.PendingDefinition(null), committer.pendingDefinition("s", "g").orElseThrow());
+        committer.submit("s", update("g", null, 4), false);
+        assertEquals(new BindingCommitter.PendingDefinition(null), committer.pendingDefinition("s", "g").orElseThrow(),
+                "um epoch depois da revogação não traz o vínculo de volta");
+        committer.flushNow();
+        assertNull(journal.get("s").definition());
+        assertEquals(4L, journal.get("s").writerEpoch());
+        assertEquals(0, journal.definitionReferences(V1.definitionHash()));
+        committer.submit("s", SeriesLifecycleJournal.BindingUpdate.revoke("g"), false);
+        committer.submit("s", update("g", V2, 0), false);
+        committer.flushNow();
+        assertEquals(V2, journal.get("s").definition());
+    }
+
+    private static Object field(Object target, String name) throws ReflectiveOperationException {
+        var field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
+    }
+
+    @Test
     void muitosPedidosSincronosConcorrentesPagamPoucosFsyncs() throws Exception {
         int series = 200;
         for (int i = 0; i < series; i++) active("s" + i, "g");

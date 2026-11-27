@@ -372,6 +372,7 @@ public final class NgrrdStorageNode implements Closeable {
                 GeometryService geometryService = new GeometryService(node.transport(), catalog, volume, rpc,
                         leaderView, registry, cfg.seriesObjectPrefix(), Clock.systemUTC());
                 storageHandler.geometryService(geometryService);
+                storageHandler.durabilityTimeout(cfg.requestTimeout());
                 MigrationExecutor migrationExecutor = new MigrationExecutor(node.transport(), registry, volume, rpc,
                         catalog, self, cfg.seriesObjectPrefix(), cfg.migrationChunkBytes(), cfg.maxSeriesBytes(),
                         cfg.migrationBytesPerSecond(), Clock.systemUTC(), cfg.quotaMaxSeries(), cfg.quotaMaxBytes());
@@ -633,6 +634,16 @@ public final class NgrrdStorageNode implements Closeable {
         return Optional.ofNullable(forcePool);
     }
 
+    /** Commit em grupo dos vínculos e epochs deste nó (testes). */
+    BindingCommitter bindingCommitter() {
+        return bindingCommitter;
+    }
+
+    /** Repositório local de definições; vazio com {@code ngrrd.definitions.persist=false} (testes). */
+    Optional<DefinitionStore> definitionStore() {
+        return Optional.ofNullable(definitionStore);
+    }
+
     /** Checkpoint local deste nó; vazio com {@code ngrrd.checkpoint.enabled=false} (o padrão). */
     public Optional<LocalCheckpointer> localCheckpointer() {
         return Optional.ofNullable(localCheckpointer);
@@ -662,6 +673,28 @@ public final class NgrrdStorageNode implements Closeable {
      */
     @Override
     public void close() {
+        close(false);
+    }
+
+    /**
+     * <strong>Só para testes</strong> (não faz parte da API): simula a queda abrupta do processo quanto à definição
+     * persistida. Derruba o transporte primeiro, como uma queda de rede, e abandona o {@link BindingCommitter} sem o
+     * último commit: os vínculos da janela em curso se perdem, como numa queda real. O resto fecha como em
+     * {@link #close()}, para liberar o volume e o journal no mesmo processo e permitir subir o nó de novo.
+     */
+    void closeAbruptly() {
+        bindingCommitter.abandon();
+        safely("NGrid node", () -> {
+            try {
+                node.close();
+            } catch (IOException e) {
+                throw new UncheckedIOExceptionOnClose(e);
+            }
+        });
+        close(true);
+    }
+
+    private void close(boolean abrupt) {
         safely("series deletion recovery", deleteHandler::close);
         safely("geometry service", geometryService::close);
         safely("status reporter", statusReporter::close);
@@ -695,7 +728,9 @@ public final class NgrrdStorageNode implements Closeable {
         // 8.16 (D-8.15-9): o committer drena os vínculos pendentes depois de nenhuma requisição nova entrar e antes
         // de o registry fechar o journal; o repositório fecha depois do registry, mesmo que ele lance a exceção
         // agregada de writers abandonados.
-        safely("binding committer", bindingCommitter::close);
+        if (!abrupt) {
+            safely("binding committer", bindingCommitter::close);
+        }
         safely("series handle registry", registry::close);
         if (definitionStore != null) {
             safely("definition store", definitionStore::close);
@@ -705,13 +740,15 @@ public final class NgrrdStorageNode implements Closeable {
         // com Sync pendurado ou writer abandonado (o teto de espera do Shutdown do writer é de 20 s,
         // SHUTDOWN_FORCE_WAIT_SECONDS). O volume fecha por último.
         safely("checkpoint force pool", () -> shutdownForcePool(forcePool, config.nodeId()));
-        safely("NGrid node", () -> {
-            try {
-                node.close();
-            } catch (IOException e) {
-                throw new UncheckedIOExceptionOnClose(e);
-            }
-        });
+        if (!abrupt) {
+            safely("NGrid node", () -> {
+                try {
+                    node.close();
+                } catch (IOException e) {
+                    throw new UncheckedIOExceptionOnClose(e);
+                }
+            });
+        }
         safely("blob volume registry", volumeRegistry::close);
     }
 
