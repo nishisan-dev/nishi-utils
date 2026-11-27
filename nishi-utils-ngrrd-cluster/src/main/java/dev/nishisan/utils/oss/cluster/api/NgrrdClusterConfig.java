@@ -282,7 +282,14 @@ public record NgrrdClusterConfig(
     private static final java.util.regex.Pattern SAMPLES_PATTERN = java.util.regex.Pattern.compile("\\d+");
     /** Inteiro com sufixo que termina em {@code b}/{@code B} (ex.: {@code 5MiB}, {@code 5MB}): é tamanho, válido ou não. */
     private static final java.util.regex.Pattern SIZE_LIKE_PATTERN =
-            java.util.regex.Pattern.compile("\\d+\\s*[kKmMgGtT]?i?[bB]");
+            java.util.regex.Pattern.compile("\\d+(\\.\\d+)?\\s*[kKmMgGtT]?i?[bB]");
+    /**
+     * Sufixo de tamanho sem {@code B} (ex.: {@code 256M}, {@code 1G}, {@code 1Mi}), ambíguo com tempo. Só o
+     * {@code m} minúsculo isolado é duração (minuto, como em {@code 5m}); {@code K}, {@code M}, {@code G},
+     * {@code T}, {@code k}, {@code g}, {@code t} e qualquer sufixo com {@code i} sem {@code B} são recusados.
+     */
+    private static final java.util.regex.Pattern AMBIGUOUS_SIZE_PATTERN =
+            java.util.regex.Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(?:([KMGTkgt])|([kKmMgGtT])i)");
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private static final class YamlModel {
@@ -350,6 +357,8 @@ public record NgrrdClusterConfig(
         /**
          * Interpreta {@code client.maxBufferedPerNode}: inteiro puro = amostras; inteiro com unidade de
          * tamanho ({@code B}, {@code KiB}...) = bytes; qualquer outra coisa é uma duração ({@code 60s}).
+         * Sufixos de tamanho sem {@code B} ({@code 256M}, {@code 1Mi}) são recusados por ambiguidade com tempo;
+         * só {@code m} minúsculo isolado é minuto.
          */
         private static BufferLimit parseBufferLimit(String raw, String fieldName) {
             String trimmed = raw.trim();
@@ -359,6 +368,14 @@ public record NgrrdClusterConfig(
                 } catch (NumberFormatException e) {
                     throw new IllegalArgumentException(fieldName + ": valor fora do intervalo: '" + raw + "'", e);
                 }
+            }
+            java.util.regex.Matcher ambiguous = AMBIGUOUS_SIZE_PATTERN.matcher(trimmed);
+            if (ambiguous.matches()) {
+                String letter = (ambiguous.group(2) != null ? ambiguous.group(2) : ambiguous.group(3))
+                        .toUpperCase(java.util.Locale.ROOT);
+                throw new IllegalArgumentException(fieldName + ": unidade ambígua em '" + trimmed + "': use "
+                        + ambiguous.group(1) + letter + "iB (tamanhos usam unidades binárias KiB/MiB/GiB/TiB; "
+                        + "m minúsculo = minuto só em durações)");
             }
             if (SIZE_LIKE_PATTERN.matcher(trimmed).matches()) {
                 return new BufferLimit.Bytes(NgrrdYamlSupport.bytes(trimmed, fieldName));
@@ -476,7 +493,9 @@ public record NgrrdClusterConfig(
          * Capacidade do buffer por nó em amostras; equivale a {@code maxBufferedPerNode(new Samples(n))}.
          *
          * @throws IllegalArgumentException se {@code maxBufferedSamplesPerNode <= 0}
+         * @deprecated use {@link #maxBufferedPerNode(BufferLimit)}
          */
+        @Deprecated(since = "8.16.0")
         public Builder maxBufferedSamplesPerNode(long maxBufferedSamplesPerNode) {
             this.maxBufferedPerNode = legacySamples(maxBufferedSamplesPerNode);
             return this;

@@ -213,10 +213,10 @@ class WriteDispatcherBufferLimitTest {
     }
 
     @Test
-    void capacidadePorTempoFicaCongeladaEnquantoONoEstaEmBackoffDeTransporte() {
+    void taxaECapacidadePorTempoFicamNoUltimoValorBomDuranteQuedasDoNo() {
         newDispatcher(new BufferLimit.Duration(Duration.ofSeconds(10)), NgrrdClusterConfig.BufferFullPolicy.FAIL, 1,
                 NgrrdClusterConfig.DEFAULT_REOPEN_PARALLELISM, key -> true);
-        AtomicBoolean transportDown = new AtomicBoolean(true);
+        AtomicBoolean transportDown = new AtomicBoolean(false);
         rpc.respondDefault((cmd, body) -> {
             if (transportDown.get()) {
                 throw new NgrrdClusterException(ErrorCode.TIMEOUT, "transporte fora");
@@ -225,19 +225,30 @@ class WriteDispatcherBufferLimitTest {
         });
         enqueue("s1", 0);
         dispatcher.refreshOfferedRates();
-        Await.untilTrue("nó em backoff de transporte", AWAIT_TIMEOUT, () -> dispatcher.isInTransportBackoff(OWNER));
-
-        for (int i = 1; i <= 3_000; i++) {
+        for (int i = 1; i <= 2_000; i++) {
             enqueueIgnoringFull("s1", i);
         }
         clock.advance(1_000L);
         dispatcher.refreshOfferedRates();
+        NodeBufferMetrics good = dispatcher.bufferMetrics().get(OWNER);
+        assertTrue(good.bufferCapacitySamples() > BufferLimit.MIN_TIME_CAPACITY_SAMPLES,
+                "capacidade acompanha a taxa: " + good.bufferCapacitySamples());
+        assertEquals(0L, good.bufferRateFrozenWindows());
 
-        NodeBufferMetrics frozen = dispatcher.bufferMetrics().get(OWNER);
-        assertTrue(frozen.bufferOfferedRate() > 1_000.0, "a taxa continua sendo medida: " + frozen.bufferOfferedRate());
-        assertEquals(BufferLimit.MIN_TIME_CAPACITY_SAMPLES, frozen.bufferCapacitySamples());
+        // Primeira queda: as ofertas durante a queda não entram na EWMA nem na capacidade.
+        transportDown.set(true);
+        dropNode(10_000L);
+        for (int i = 0; i < 3_000; i++) {
+            enqueueIgnoringFull("s1", 20_000L + i);
+        }
+        clock.advance(1_000L);
+        dispatcher.refreshOfferedRates();
+        NodeBufferMetrics firstDrop = dispatcher.bufferMetrics().get(OWNER);
+        assertEquals(good.bufferOfferedRate(), firstDrop.bufferOfferedRate(), 0.0);
+        assertEquals(good.bufferCapacitySamples(), firstDrop.bufferCapacitySamples());
+        assertEquals(1L, firstDrop.bufferRateFrozenWindows());
 
-        // Transporte volta: a capacidade volta a acompanhar a taxa depois do primeiro envio com sucesso.
+        // Volta: a medição recomeça do instante da retomada; a janela da retomada não altera a taxa.
         transportDown.set(false);
         clock.advance(1_000L);
         Await.untilTrue("backoff encerrado após um envio bem-sucedido", AWAIT_TIMEOUT, () -> {
@@ -250,8 +261,29 @@ class WriteDispatcherBufferLimitTest {
         });
         clock.advance(1_000L);
         dispatcher.refreshOfferedRates();
-        assertTrue(dispatcher.bufferMetrics().get(OWNER).bufferCapacitySamples()
-                > BufferLimit.MIN_TIME_CAPACITY_SAMPLES);
+        NodeBufferMetrics resumed = dispatcher.bufferMetrics().get(OWNER);
+        assertEquals(good.bufferOfferedRate(), resumed.bufferOfferedRate(), 0.0);
+        assertEquals(good.bufferCapacitySamples(), resumed.bufferCapacitySamples());
+        assertEquals(1L, resumed.bufferRateFrozenWindows());
+
+        // Nova queda dentro da constante de tempo: a capacidade não cai ao piso.
+        transportDown.set(true);
+        dropNode(40_000L);
+        clock.advance(1_000L);
+        dispatcher.refreshOfferedRates();
+        NodeBufferMetrics secondDrop = dispatcher.bufferMetrics().get(OWNER);
+        assertEquals(good.bufferCapacitySamples(), secondDrop.bufferCapacitySamples());
+        assertEquals(good.bufferOfferedRate(), secondDrop.bufferOfferedRate(), 0.0);
+        assertEquals(2L, secondDrop.bufferRateFrozenWindows());
+    }
+
+    /** Oferece amostras até o nó entrar em backoff de transporte (o envio falha e o lote volta ao buffer). */
+    private void dropNode(long firstTs) {
+        long[] ts = {firstTs};
+        Await.untilTrue("nó em backoff de transporte", AWAIT_TIMEOUT, () -> {
+            enqueueIgnoringFull("s1", ts[0]++);
+            return dispatcher.isInTransportBackoff(OWNER);
+        });
     }
 
     @Test

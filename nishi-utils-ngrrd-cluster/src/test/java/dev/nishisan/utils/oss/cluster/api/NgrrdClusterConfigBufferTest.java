@@ -131,6 +131,22 @@ class NgrrdClusterConfigBufferTest {
     }
 
     @Test
+    void yamlComSufixoAmbiguoSemBERecusadoComMensagemDeTamanho() {
+        for (String ambiguous : List.of("256M", "1G", "256K", "1Mi", "2T")) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> fromYaml("  maxBufferedPerNode: " + ambiguous + "\n"), ambiguous);
+            assertTrue(e.getMessage().contains("unidade ambígua") && e.getMessage().contains("KiB/MiB/GiB/TiB"),
+                    e.getMessage());
+        }
+        IllegalArgumentException decimal = assertThrows(IllegalArgumentException.class,
+                () -> fromYaml("  maxBufferedPerNode: 1.5GiB\n"));
+        assertTrue(decimal.getMessage().contains("tamanho inválido"), decimal.getMessage());
+        assertEquals(new BufferLimit.Duration(Duration.ofMinutes(5)), fromYaml("  maxBufferedPerNode: 5m\n").maxBufferedPerNode());
+        assertEquals(new BufferLimit.Duration(Duration.ofSeconds(30)), fromYaml("  maxBufferedPerNode: 30s\n").maxBufferedPerNode());
+        assertEquals(new BufferLimit.Duration(Duration.ofHours(2)), fromYaml("  maxBufferedPerNode: 2h\n").maxBufferedPerNode());
+    }
+
+    @Test
     void yamlComAsDuasChavesDeBufferEErroNaSubida() {
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> fromYaml("  maxBufferedPerNode: 1000\n  maxBufferedSamplesPerNode: 2000\n"));

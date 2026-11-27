@@ -37,6 +37,9 @@ package dev.nishisan.utils.oss.cluster.api;
  * @param spillProjectedCoverageSeconds segundos de taxa ofertada que o espaço restante do spill ainda cobre
  * @param bufferBlockedNanos           tempo acumulado, em nanossegundos, que chamadores de {@code write} esperaram
  *                                     espaço neste buffer
+ * @param bufferRateFrozenWindows      janelas de medição da taxa ofertada descartadas, desde a conexão, por o nó
+ *                                     estar em backoff de transporte; cresce enquanto a taxa e a capacidade por
+ *                                     tempo estão congeladas, e para de crescer quando o nó volta
  */
 public record NodeBufferMetrics(
         long bufferSamples,
@@ -51,5 +54,16 @@ public record NodeBufferMetrics(
         double spillBytesPerSample,
         long spillEffectiveMaxBytes,
         double spillProjectedCoverageSeconds,
-        long bufferBlockedNanos) {
+        long bufferBlockedNanos,
+        long bufferRateFrozenWindows) {
+
+    /** Construtor sem o contador de janelas descartadas ({@code bufferRateFrozenWindows = 0}). */
+    public NodeBufferMetrics(long bufferSamples, long bufferEstimatedBytes, long bufferCapacitySamples,
+            double bufferOfferedRate, long spillSamples, long spillBytes, boolean spillActive,
+            long spillFullEpisodes, long spillPausedSeries, double spillBytesPerSample, long spillEffectiveMaxBytes,
+            double spillProjectedCoverageSeconds, long bufferBlockedNanos) {
+        this(bufferSamples, bufferEstimatedBytes, bufferCapacitySamples, bufferOfferedRate, spillSamples,
+                spillBytes, spillActive, spillFullEpisodes, spillPausedSeries, spillBytesPerSample,
+                spillEffectiveMaxBytes, spillProjectedCoverageSeconds, bufferBlockedNanos, 0L);
+    }
 }

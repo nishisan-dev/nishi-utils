@@ -135,7 +135,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final RetryPolicy retryPolicy;
     private final int batchMaxSamples;
     private final long batchMaxDelayMillis;
-    private final BufferLimit bufferLimit;
     /** Capacidade fixa (amostras e bytes); {@code 0} com limite por tempo, cuja capacidade vive em {@link NodeBuffer#timeCapacity}. */
     private final long fixedCapacity;
     /** Janela do limite por tempo em segundos; {@code 0} quando o limite não é por tempo. */
@@ -523,7 +522,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             throw new IllegalArgumentException("batchMaxDelay deve ser > 0");
         }
         this.batchMaxDelayMillis = batchMaxDelay.toMillis();
-        this.bufferLimit = Objects.requireNonNull(bufferLimit, "bufferLimit");
+        Objects.requireNonNull(bufferLimit, "bufferLimit");
         switch (bufferLimit) {
             case BufferLimit.Samples samples -> {
                 this.fixedCapacity = samples.max();
@@ -581,7 +580,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             String owner;
             boolean accepted = false;
             boolean triggerFlush = false;
-            long capacity;
             route.lock.lock();
             try {
                 while (route.redirectPending) {
@@ -610,7 +608,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 buf = buffers.computeIfAbsent(owner, id -> new NodeBuffer());
                 buf.lock.lock();
                 try {
-                    capacity = capacityOf(buf);
+                    long capacity = capacityOf(buf);
                     if (!offeredCounted) {
                         // Tentativa de admissão: conta uma vez por amostra, entre ou não no buffer, para a taxa
                         // ofertada não cair só porque o buffer encheu.
@@ -1280,7 +1278,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             result.put(entry.getKey(), new NodeBufferMetrics(samples,
                     samples * BufferLimit.ESTIMATED_BYTES_PER_SAMPLE, capacityOf(buf), buf.offeredRate, 0L, 0L,
-                    false, 0L, 0L, 0.0, 0L, 0.0, buf.blockedNanos.sum()));
+                    false, 0L, 0L, 0.0, 0L, 0.0, buf.blockedNanos.sum(), buf.rateFrozenWindows.sum()));
         }
         return result;
     }
@@ -2607,6 +2605,18 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private long lastRefreshMs = Long.MIN_VALUE;
         private long lastRefreshOffered;
         private boolean rateSeeded;
+        /** O nó estava congelado na última janela: a próxima medição recomeça do instante da retomada. */
+        private boolean resumingMeasurement;
+        private final LongAdder rateFrozenWindows = new LongAdder();
+
+        /**
+         * A taxa ofertada e a capacidade por tempo não são atualizadas enquanto o nó está em backoff de
+         * transporte: a taxa cairia pela própria parada. Ponto único para a manutenção (T9) acrescentar
+         * {@code || maintenance} à mesma condição.
+         */
+        private boolean isRateFrozen() {
+            return backoffAttempts.get() > 0;
+        }
         private final ReentrantLock rateLock = new ReentrantLock();
 
         void refreshRate(long nowMs, double windowSeconds) {
@@ -2622,6 +2632,21 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     return;
                 }
                 long total = offered.sum();
+                if (isRateFrozen()) {
+                    // Janela descartada: a EWMA e a capacidade ficam no último valor bom.
+                    rateFrozenWindows.increment();
+                    resumingMeasurement = true;
+                    lastRefreshMs = nowMs;
+                    lastRefreshOffered = total;
+                    return;
+                }
+                if (resumingMeasurement) {
+                    // Primeira janela depois da volta: mede a partir da retomada, sem o que veio durante a queda.
+                    resumingMeasurement = false;
+                    lastRefreshMs = nowMs;
+                    lastRefreshOffered = total;
+                    return;
+                }
                 double instant = (total - lastRefreshOffered) * 1000.0 / elapsedMs;
                 lastRefreshMs = nowMs;
                 lastRefreshOffered = total;
@@ -2632,7 +2657,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     double alpha = 1.0 - Math.exp(-elapsedMs / OFFERED_RATE_TIME_CONSTANT_MS);
                     offeredRate += alpha * (instant - offeredRate);
                 }
-                if (windowSeconds > 0.0 && backoffAttempts.get() == 0) {
+                if (windowSeconds > 0.0) {
                     double wanted = Math.ceil(offeredRate * windowSeconds);
                     long capacity = wanted >= Long.MAX_VALUE / 2.0 ? Long.MAX_VALUE / 2 : (long) wanted;
                     timeCapacity = Math.max(BufferLimit.MIN_TIME_CAPACITY_SAMPLES, capacity);
