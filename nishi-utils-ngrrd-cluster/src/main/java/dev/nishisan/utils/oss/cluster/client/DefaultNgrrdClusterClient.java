@@ -57,6 +57,8 @@ import dev.nishisan.utils.oss.cluster.protocol.AdminRebalanceResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminStatusResponse;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochAcquireRequest;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochAcquireResponse;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.TransportClusterRpc;
 
@@ -605,6 +607,110 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         return adminTransition(Commands.ADMIN_MAINTENANCE, new AdminMaintenanceRequest(nodeId, enable, reason),
                 "ngrrd.admin.maintenance", leader -> capabilities.require(leader.value(),
                         StorageCapabilities.NODE_MAINTENANCE, config.leaderWaitTimeout()));
+    }
+
+    /** Tamanho máximo de {@code scope} em {@link #acquireWriterEpoch(String)}, em bytes UTF-8. */
+    static final int MAX_WRITER_EPOCH_SCOPE_BYTES = 256;
+
+    @Override
+    public long acquireWriterEpoch(String scope) {
+        ensureOpen();
+        return acquireWriterEpoch(rpc, capabilities,
+                new RetryPolicy(config.retryTimeout(), config.retryBackoffMin(), config.retryBackoffMax()),
+                Clock.systemUTC(), scope);
+    }
+
+    /**
+     * {@code ngrrd.writerEpoch.acquire} ao líder dentro de {@code retry.timeout()}: confere
+     * {@code writer.epoch.provider} em cada líder alvo (inclusive o de uma dica {@code NOT_LEADER}); retenta
+     * {@code NOT_LEADER}, falha de transporte e as recusas transitórias do líder ({@code TIMEOUT}: rodada sem
+     * maioria ou {@code ngrrd.nodes} ainda sincronizando). {@code UNSUPPORTED_BY_NODE} propaga na hora.
+     */
+    static long acquireWriterEpoch(ClusterRpc rpc, NodeCapabilities capabilities, RetryPolicy retry, Clock clock,
+            String scope) {
+        validateWriterEpochScope(scope);
+        String description = "acquireWriterEpoch";
+        long deadline = clock.millis() + retry.timeout().toMillis();
+        NodeId leaderHint = null;
+        NgrrdClusterException lastFailure = null;
+        for (int attempt = 1; ; attempt++) {
+            if (attempt > 1 && clock.millis() >= deadline) {
+                ErrorCode code = lastFailure != null && lastFailure.code() == ErrorCode.NO_LEADER
+                        ? ErrorCode.NO_LEADER : ErrorCode.TIMEOUT;
+                throw new NgrrdClusterException(code, description + " sem sucesso dentro de " + retry.timeout()
+                        + (lastFailure != null ? ": " + lastFailure.getMessage() : ""), lastFailure);
+            }
+            NodeId leader = leaderHint != null ? leaderHint
+                    : LeaderCalls.awaitLeaderOrThrow(rpc, clock, deadline, description);
+            leaderHint = null;
+            capabilities.require(leader.value(), StorageCapabilities.WRITER_EPOCH_PROVIDER,
+                    Duration.ofMillis(Math.max(1L, deadline - clock.millis())));
+            WriterEpochAcquireResponse response;
+            try {
+                response = rpc.call(leader, Commands.WRITER_EPOCH_ACQUIRE, new WriterEpochAcquireRequest(scope),
+                        WriterEpochAcquireResponse.class, Duration.ofMillis(Math.max(1L, deadline - clock.millis())));
+            } catch (NgrrdClusterException e) {
+                if (!TransportRetry.isTransportFailure(e)) {
+                    throw e;
+                }
+                lastFailure = e;
+                TransportRetry.awaitConnectionOrBackoff(rpc, leader, backoffWithin(clock, retry, attempt, deadline));
+                continue;
+            }
+            if (response == null || response.status() == null) {
+                throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "resposta inválida do líder para " + description);
+            }
+            switch (response.status()) {
+                case OK -> {
+                    if (response.epoch() <= 0) {
+                        throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR,
+                                "época inválida do líder: " + response.epoch());
+                    }
+                    if (LOGGER.isLoggable(Level.FINE)) {
+                        LOGGER.fine("acquireWriterEpoch scope=" + scope + " epoch=" + response.epoch()
+                                + " lider=" + response.leaderNodeId());
+                    }
+                    return response.epoch();
+                }
+                case NOT_LEADER -> {
+                    lastFailure = new NgrrdClusterException(ErrorCode.NO_LEADER,
+                            leader.value() + " não é o líder (dica: " + response.leaderNodeId() + ")");
+                    if (response.leaderNodeId() != null) {
+                        leaderHint = NodeId.of(response.leaderNodeId());
+                    }
+                }
+                default -> {
+                    ErrorCode code = response.errorCode() != null ? response.errorCode() : ErrorCode.REMOTE_ERROR;
+                    String message = description + " respondeu " + response.status() + " (" + code + ")"
+                            + (response.message() != null ? ": " + response.message() : "");
+                    if (code != ErrorCode.TIMEOUT && code != ErrorCode.NO_LEADER && code != ErrorCode.CLOSED) {
+                        throw new NgrrdClusterException(code, message);
+                    }
+                    lastFailure = new NgrrdClusterException(ErrorCode.TIMEOUT, message);
+                }
+            }
+            LeaderCalls.sleepQuietly(backoffWithin(clock, retry, attempt, deadline));
+        }
+    }
+
+    /** Backoff da tentativa {@code attempt}, limitado ao tempo restante até {@code deadline} (mínimo de 1 ms). */
+    private static Duration backoffWithin(Clock clock, RetryPolicy retry, int attempt, long deadline) {
+        long remaining = Math.max(1L, deadline - clock.millis());
+        long backoff = retry.backoffFor(attempt).toMillis();
+        return Duration.ofMillis(Math.min(backoff, remaining));
+    }
+
+    /** {@code scope} não nulo, não vazio nem só espaços, com no máximo 256 bytes em UTF-8. */
+    static void validateWriterEpochScope(String scope) {
+        Objects.requireNonNull(scope, "scope");
+        if (scope.isBlank()) {
+            throw new IllegalArgumentException("scope não pode ser vazio");
+        }
+        int bytes = scope.getBytes(StandardCharsets.UTF_8).length;
+        if (bytes > MAX_WRITER_EPOCH_SCOPE_BYTES) {
+            throw new IllegalArgumentException("scope com " + bytes + " bytes em UTF-8; o máximo é "
+                    + MAX_WRITER_EPOCH_SCOPE_BYTES);
+        }
     }
 
     @Override

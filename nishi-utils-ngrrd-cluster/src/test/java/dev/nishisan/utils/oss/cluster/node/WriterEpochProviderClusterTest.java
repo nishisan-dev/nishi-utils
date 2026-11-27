@@ -69,6 +69,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  * histórico inteiro de chamadas: valores distintos e, para quaisquer duas chamadas em que uma terminou antes de a
  * outra começar, a segunda recebeu valor maior.
  *
+ * <p>As chamadas vêm de clientes ({@link NgrrdClusterClient#acquireWriterEpoch}) e, para variar a origem, do
+ * protocolo direto de storage nodes ({@code WRITER_EPOCH_ACQUIRE}).</p>
+ *
  * <p>As partições são simuladas nos pedidos do registrador ({@link WriterEpochAllocator.Hooks#beforePeerCall}),
  * não no transporte do NGrid: a liderança não muda por causa delas, e é isso que permite exercitar um líder sem
  * maioria de votantes. "Dois líderes" são o líder real e um alocador montado à parte num seguidor, sobre os mesmos
@@ -101,12 +104,20 @@ class WriterEpochProviderClusterTest {
         List<NgrrdStorageNode> followers = followersOf(leader);
         History history = new History();
 
-        // Milhares de chamadas, por dois nós diferentes, em paralelo.
+        // Milhares de chamadas de dois clientes em paralelo, pela API pública.
         AtomicInteger failures = new AtomicInteger();
-        burst(List.of(() -> acquireVia(followers.get(0)), () -> acquireVia(followers.get(1))), 8, 150, history,
-                failures, null);
+        NgrrdClusterClient first = connectClient(ACQUIRE_BUDGET);
+        NgrrdClusterClient second = connectClient(ACQUIRE_BUDGET);
+        burst(List.of(() -> first.acquireWriterEpoch("partição-1"), () -> second.acquireWriterEpoch("partição-2")), 8,
+                150, history, failures, null);
         assertEquals(0, failures.get());
         assertEquals(2 * 8 * 150, history.size());
+        history.assertLinearizable();
+
+        // O mesmo pelo protocolo, de dois storage nodes diferentes.
+        burst(List.of(() -> acquireVia(followers.get(0)), () -> acquireVia(followers.get(1))), 8, 50, history,
+                failures, null);
+        assertEquals(0, failures.get());
         history.assertLinearizable();
         var leaderMetrics = leader.writerEpochHandler().allocator().metrics();
         assertTrue(leaderMetrics.get("writerEpoch.rounds") < leaderMetrics.get("writerEpoch.acquired"),
@@ -129,6 +140,8 @@ class WriterEpochProviderClusterTest {
         List<NgrrdStorageNode> followers = followersOf(leader);
         NgrrdStorageNode b = followers.get(0);
         NgrrdStorageNode c = followers.get(1);
+        NgrrdClusterClient patient = connectClient(Duration.ofSeconds(120));
+        NgrrdClusterClient impatient = connectClient(Duration.ofSeconds(8));
         History history = new History();
         AtomicInteger failures = new AtomicInteger();
 
@@ -143,6 +156,9 @@ class WriterEpochProviderClusterTest {
         NgrrdClusterException noMajority = assertThrows(NgrrdClusterException.class,
                 () -> acquireVia(b, Duration.ofSeconds(8)));
         assertEquals(ErrorCode.TIMEOUT, noMajority.code(), noMajority.getMessage());
+        NgrrdClusterException clientTimeout = assertThrows(NgrrdClusterException.class,
+                () -> impatient.acquireWriterEpoch("partição-isolada"));
+        assertEquals(ErrorCode.TIMEOUT, clientTimeout.code(), clientTimeout.getMessage());
         WriterEpochAllocator majoritySide = rogueOn(b);
         burst(List.of(() -> retrying(() -> majoritySide.acquire("maioria", REQUEST_TIMEOUT))), 4, 10, history,
                 failures, null);
@@ -180,7 +196,7 @@ class WriterEpochProviderClusterTest {
         };
         harness.nodes().forEach(node -> node.writerEpochHandler().hooks(pauseAfterQuorum));
         long maxBeforeCrash = history.maxValue();
-        Future<Long> pending = pool.submit(() -> history.record(() -> acquireVia(b, Duration.ofSeconds(120))));
+        Future<Long> pending = pool.submit(() -> history.record(() -> patient.acquireWriterEpoch("partição-pendente")));
         assertTrue(reached.await(30, TimeUnit.SECONDS), "o líder chegou à pausa depois da maioria");
         leader.close();
         release.countDown();
@@ -188,7 +204,8 @@ class WriterEpochProviderClusterTest {
         assertTrue(retried > reservedEnd.get(), "o pedido pendente retenta e recebe um valor novo: " + retried
                 + " reservado=[" + reservedStart.get() + ", " + reservedEnd.get() + "]");
         assertTrue(retried > maxBeforeCrash);
-        burst(List.of(() -> acquireVia(b), () -> acquireVia(c)), 4, 20, history, failures, null);
+        burst(List.of(() -> acquireVia(b), () -> patient.acquireWriterEpoch("depois-da-troca")), 4, 20, history,
+                failures, null);
         assertEquals(0, failures.get());
         history.assertLinearizable();
         for (Op op : history.snapshot()) {
@@ -201,9 +218,11 @@ class WriterEpochProviderClusterTest {
     void perdaDoArquivoNumNoERestartDeTodosOsNos(@TempDir Path base) throws Exception {
         startCluster(base, 3);
         NgrrdStorageNode leader = harness.leaderNode();
+        NgrrdClusterClient client = connectClient(Duration.ofSeconds(120));
         History history = new History();
         AtomicInteger failures = new AtomicInteger();
-        burst(List.of(() -> acquireVia(leader)), 4, 20, history, failures, null);
+        burst(List.of(() -> acquireVia(leader), () -> client.acquireWriterEpoch("antes")), 4, 20, history, failures,
+                null);
 
         // Perda do arquivo de teto num nó (minoria): sem efeito.
         int lostIndex = harness.nodes().indexOf(followersOf(leader).get(0));
@@ -232,7 +251,7 @@ class WriterEpochProviderClusterTest {
         harness.awaitLeader();
         harness.awaitNodeStatuses(3);
         awaitProviders(allIds());
-        long first = history.record(() -> acquireVia(harness.nodes().get(0)));
+        long first = history.record(() -> client.acquireWriterEpoch("depois-do-restart"));
         assertTrue(first > lastBefore, "a primeira época depois do restart é maior que a última de antes");
         burst(List.of(() -> acquireVia(harness.nodes().get(1))), 4, 10, history, failures, null);
         assertEquals(0, failures.get());
@@ -242,10 +261,7 @@ class WriterEpochProviderClusterTest {
     @Test
     void forgetConcorrenteComRajadaEEntradaDeNoNovo(@TempDir Path base) throws Exception {
         startCluster(base, 4);
-        NgrrdClusterClient admin = harness.connectClient(builder -> builder
-                .requestTimeout(REQUEST_TIMEOUT)
-                .retryTimeout(Duration.ofSeconds(20))
-                .closeTimeout(Duration.ofSeconds(10)));
+        NgrrdClusterClient admin = connectClient(ACQUIRE_BUDGET);
         NgrrdStorageNode leader = harness.leaderNode();
         List<NgrrdStorageNode> followers = followersOf(leader);
         NgrrdStorageNode gone = followers.get(0);
@@ -256,8 +272,8 @@ class WriterEpochProviderClusterTest {
 
         gone.close();
         List<AdminForgetResponse> forgot = new ArrayList<>();
-        burst(List.of(() -> acquireVia(alive.get(1)), () -> acquireVia(alive.get(2))), 6, 60, history, failures,
-                () -> forgot.add(forgetWhenAccepted(admin, gone.nodeId())));
+        burst(List.of(() -> acquireVia(alive.get(1)), () -> admin.acquireWriterEpoch("rajada")), 6, 60, history,
+                failures, () -> forgot.add(forgetWhenAccepted(admin, gone.nodeId())));
         assertEquals(0, failures.get());
         assertEquals(SeriesStatus.OK, forgot.get(0).status(), String.valueOf(forgot.get(0)));
         awaitTrue("forget de " + gone.nodeId() + " no catálogo do líder",
@@ -283,6 +299,7 @@ class WriterEpochProviderClusterTest {
         NgrrdStorageNode leader = harness.leaderNode();
         NgrrdStorageNode b = followersOf(leader).get(0);
         int corruptIndex = harness.nodes().indexOf(followersOf(leader).get(1));
+        NgrrdClusterClient client = connectClient(ACQUIRE_BUDGET);
         History history = new History();
         AtomicInteger failures = new AtomicInteger();
         burst(List.of(() -> acquireVia(leader)), 4, 10, history, failures, null);
@@ -303,6 +320,12 @@ class WriterEpochProviderClusterTest {
         NgrrdStorageNode fresh = harness.addStorageNode(builder -> builder.requestTimeout(REQUEST_TIMEOUT));
         assertEquals(freshId, fresh.nodeId());
         isolate(fresh, Set.of(leader.nodeId(), b.nodeId()));
+        // Com o nó novo registrado, V tem 4 nós e só 2 votam (o corrompido e o novo estão fora): sem maioria
+        // possível, o cliente recebe UNSUPPORTED_BY_NODE.
+        awaitTrue("líder vê o nó novo registrado", () -> leader.catalog().nodeStatusLocal(freshId).isPresent());
+        NgrrdClusterException unsupported = assertThrows(NgrrdClusterException.class,
+                () -> client.acquireWriterEpoch("partição"));
+        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, unsupported.code(), unsupported.getMessage());
 
         // Durante a partição o lado do líder aloca enquanto V permitir; o lado do nó novo nunca reúne maioria.
         AtomicInteger partitionFailures = new AtomicInteger();
@@ -325,7 +348,8 @@ class WriterEpochProviderClusterTest {
         assertTrue(corrupt.writerEpochHandler().state().ceiling() >= beforeHeal, "o corrompido não volta a 0");
         assertTrue(fresh.writerEpochHandler().state().ceiling() >= beforeHeal);
         awaitProviders(allIds());
-        burst(List.of(() -> acquireVia(fresh), () -> acquireVia(corrupt)), 4, 20, history, failures, null);
+        burst(List.of(() -> acquireVia(fresh), () -> client.acquireWriterEpoch("depois-da-particao")), 4, 20, history,
+                failures, null);
         assertEquals(0, failures.get());
         history.assertLinearizable();
     }
@@ -337,6 +361,14 @@ class WriterEpochProviderClusterTest {
         harness.awaitLeader();
         harness.awaitNodeStatuses(nodes);
         awaitProviders(allIds());
+    }
+
+    /** Cliente com {@code retryTimeout} explícito (o prazo total de {@code acquireWriterEpoch}). */
+    private NgrrdClusterClient connectClient(Duration retryTimeout) {
+        return harness.connectClient(builder -> builder
+                .requestTimeout(REQUEST_TIMEOUT)
+                .retryTimeout(retryTimeout)
+                .closeTimeout(Duration.ofSeconds(10)));
     }
 
     private Set<String> allIds() {

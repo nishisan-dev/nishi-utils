@@ -386,6 +386,49 @@ public interface NgrrdClusterClient extends Closeable {
     }
 
     /**
+     * Aloca uma época de escritor nova no cluster (8.16.0), para usar como {@code writerEpoch} na abertura das
+     * séries de que este processo passa a ser o escritor.
+     *
+     * <p>O valor é {@code > 0} e estritamente maior que qualquer valor já devolvido por uma chamada que terminou
+     * antes desta começar, em qualquer cliente do cluster (contrato linearizável). Ele vem de um registrador com
+     * quórum dos storage nodes, gravado em disco: não repete nem diminui depois de restart dos nós, troca de líder
+     * ou entrada e saída de nós. Os valores partem de {@code now × 1000} (piso de tempo) e podem ter lacunas. A
+     * chamada custa um RTT até o líder e um fsync numa maioria de storage nodes (alguns milissegundos); pedidos
+     * concorrentes são atendidos juntos.</p>
+     *
+     * <p><b>Uso recomendado:</b> uma chamada a cada troca de posse (assign), nunca no caminho de escrita.</p>
+     * <pre>{@code
+     * long epoch = client.acquireWriterEpoch(scope);   // a cada assign
+     * client.open(yaml, tags, options, WriterOptions.epoch(epoch));
+     * }</pre>
+     * <p>Se a abertura falhar com o código de erro {@code FENCED} (anomalia de relógio ou de liderança), readquira
+     * a época e tente de novo, até 3 vezes. Se esta chamada falhar, a aplicação não deve assumir a posse sem época.</p>
+     *
+     * <p><b>Épocas manuais.</b> Uma época escolhida pelo próprio chamador continua permitida, desde que seja
+     * durável e nunca reinicie (nem com restart da aplicação, nem com recriação de grupos ou tópicos). Não misture
+     * épocas manuais e épocas desta API na mesma série: as desta API partem de {@code now × 1000} (cerca de
+     * 1,7·10¹⁵) e cercariam para sempre um escritor manual de números pequenos. Dois escritores com a mesma época
+     * manual são ambos aceitos: a unicidade dela é do chamador.</p>
+     *
+     * @param scope nome livre do chamador (ex.: {@code "partição-7"}): não vazio nem só espaços, no máximo 256
+     *              bytes em UTF-8. Na 8.16 o scope não separa contadores: o contador é global no cluster e, por isso,
+     *              também monotônico dentro de qualquer scope. Ele só vai para o log em {@code FINE}; o nome fica
+     *              reservado para uma separação futura sem mudar a API
+     * @return época nova, {@code > 0}
+     * @throws NullPointerException     se {@code scope} for nulo
+     * @throws IllegalArgumentException se {@code scope} for vazio, só espaços ou maior que 256 bytes em UTF-8
+     * @throws NgrrdClusterException    {@code UNSUPPORTED_BY_NODE} se o líder não anuncia
+     *                                  {@code writer.epoch.provider} ou se os storage nodes com a capacidade não
+     *                                  chegam à maioria de todos os registrados; {@code NO_LEADER} ou
+     *                                  {@code TIMEOUT} depois de {@code retryTimeout}, com retentativa interna
+     * @throws UnsupportedOperationException numa implementação que não fornece épocas (default desta interface)
+     * @since 8.16.0
+     */
+    default long acquireWriterEpoch(String scope) {
+        throw new UnsupportedOperationException("writer.epoch.provider");
+    }
+
+    /**
      * Esquece um storage node substituído ou desativado ({@code ngrrd.admin.forget}, revisão #178 B9;
      * desde a 8.8.0): o líder remove {@code nodeId} do catálogo e ordena a todos os storages alcançáveis
      * que o esqueçam no transporte do NGrid — ele deixa de contar na maioria de votantes da eleição, que
