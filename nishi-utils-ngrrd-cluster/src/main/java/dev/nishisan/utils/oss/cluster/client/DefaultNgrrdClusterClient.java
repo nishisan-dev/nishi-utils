@@ -50,6 +50,7 @@ import dev.nishisan.utils.oss.cluster.client.DefinitionInterner.InternedDefiniti
 import dev.nishisan.utils.oss.cluster.metrics.LatencySnapshot;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminMaintenanceRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminRebalanceResponse;
@@ -574,12 +575,23 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
 
     @Override
     public StorageNodeStatus drainNode(String nodeId) {
-        return adminTransition(Commands.ADMIN_DRAIN, nodeId, "ngrrd.admin.drain");
+        return adminTransition(Commands.ADMIN_DRAIN, new AdminNodeRequest(Objects.requireNonNull(nodeId, "nodeId"), false), "ngrrd.admin.drain");
     }
 
     @Override
     public StorageNodeStatus activateNode(String nodeId) {
-        return adminTransition(Commands.ADMIN_ACTIVATE, nodeId, "ngrrd.admin.activate");
+        return adminTransition(Commands.ADMIN_ACTIVATE, new AdminNodeRequest(Objects.requireNonNull(nodeId, "nodeId"), false), "ngrrd.admin.activate");
+    }
+
+    @Override
+    public StorageNodeStatus maintenanceNode(String nodeId, boolean enable, String reason) {
+        ensureOpen();
+        Objects.requireNonNull(nodeId, "nodeId");
+        // O líder 8.15 não conhece o comando: exige a capacidade antes de enviar (UNSUPPORTED_BY_NODE).
+        capabilities.require(awaitLeaderIdOrThrow().value(), StorageCapabilities.NODE_MAINTENANCE,
+                config.leaderWaitTimeout());
+        return adminTransition(Commands.ADMIN_MAINTENANCE, new AdminMaintenanceRequest(nodeId, enable, reason),
+                "ngrrd.admin.maintenance");
     }
 
     @Override
@@ -614,18 +626,16 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         }
     }
 
-    /** Implementação comum de {@link #drainNode(String)}/{@link #activateNode(String)}. */
-    private StorageNodeStatus adminTransition(String command, String nodeId, String commandLabel) {
+    /** Implementação comum de {@link #drainNode}/{@link #activateNode}/{@link #maintenanceNode}. */
+    private StorageNodeStatus adminTransition(String command, Object request, String commandLabel) {
         ensureOpen();
-        Objects.requireNonNull(nodeId, "nodeId");
         int attempt = 0;
         NodeId leaderHint = null;
         for (;;) {
             attempt++;
             NodeId leader = leaderHint != null ? leaderHint : awaitLeaderIdOrThrow();
             leaderHint = null;
-            AdminNodeStatusResponse response = rpc.call(leader, command, new AdminNodeRequest(nodeId, false),
-                    AdminNodeStatusResponse.class);
+            AdminNodeStatusResponse response = rpc.call(leader, command, request, AdminNodeStatusResponse.class);
             if (response.status() == SeriesStatus.OK) {
                 return response.nodeStatus();
             }

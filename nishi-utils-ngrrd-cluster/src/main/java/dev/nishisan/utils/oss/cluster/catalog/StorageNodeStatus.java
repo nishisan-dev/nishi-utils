@@ -22,6 +22,7 @@ import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -50,6 +51,13 @@ import java.util.Set;
  * @param placementRulesHash fingerprint das regras de placement carregadas por este nó
  *                         ({@code PlacementRules#fingerprint()}); {@code null} sem regras ou num status
  *                         publicado por uma versão anterior
+ * @param maintenanceSinceEpochMs instante em que o operador marcou o nó em manutenção; {@code null} = fora de
+ *                         manutenção (também num status publicado por uma versão anterior). Só tipos do JDK
+ *                         neste record: o {@code ngrrd.nodes} é persistido com serialização Java e um tipo
+ *                         novo impediria o rollback para a 8.15 (D30). Montado em {@link MaintenanceInfo}
+ *                         por {@link #maintenance()}
+ * @param maintenanceRequestedBy quem marcou a manutenção; {@code null} sem manutenção
+ * @param maintenanceReason motivo informado pelo operador; {@code null} sem manutenção ou sem motivo
  */
 public record StorageNodeStatus(
         String nodeId,
@@ -63,7 +71,9 @@ public record StorageNodeStatus(
         CatalogReplicaStatus catalogReplica,
         long quotaMaxSeries,
         long quotaMaxBytes,
-        String placementRulesHash) implements Serializable {
+        String placementRulesHash,
+        Long maintenanceSinceEpochMs, String maintenanceRequestedBy, String maintenanceReason)
+        implements Serializable {
 
     /** B1 (achado do Debugger): ver Javadoc de {@code SeriesPlacement#serialVersionUID}. */
     private static final long serialVersionUID = 1L;
@@ -89,6 +99,16 @@ public record StorageNodeStatus(
                 reservedBytes, capabilities, null);
     }
 
+    /** Status sem os campos de manutenção — a forma do record da 8.15 (D32). */
+    public StorageNodeStatus(String nodeId, NodeState state, long seriesCount, long usedBytes,
+            long capacityBytes, long reportedAtEpochMs, DistributionMode distributionMode, double weight,
+            long reservedBytes, Set<String> capabilities, CatalogReplicaStatus catalogReplica,
+            long quotaMaxSeries, long quotaMaxBytes, String placementRulesHash) {
+        this(nodeId, state, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs, distributionMode, weight,
+                reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
+                null, null, null);
+    }
+
     /** Status sem cota nem hash de regras — a forma do record da 8.7.0, antes deles existirem. */
     public StorageNodeStatus(String nodeId, NodeState state, long seriesCount, long usedBytes,
             long capacityBytes, long reportedAtEpochMs, DistributionMode distributionMode, double weight,
@@ -110,6 +130,11 @@ public record StorageNodeStatus(
         Objects.requireNonNull(nodeId, "nodeId é obrigatório");
         Objects.requireNonNull(state, "state é obrigatório");
         capabilities = capabilities == null ? Set.of() : Set.copyOf(capabilities);
+        if (maintenanceSinceEpochMs == null) {
+            // Sem instante não há manutenção: os outros dois campos não podem sobrar sozinhos.
+            maintenanceRequestedBy = null;
+            maintenanceReason = null;
+        }
     }
 
     /** Cria o status inicial de um nó recém-ingressado no cluster, sem carga ainda reportada. */
@@ -119,20 +144,44 @@ public record StorageNodeStatus(
 
     /**
      * Atualiza a carga reportada, preservando {@code nodeId}, {@code state}, as capacidades, a réplica do
-     * catálogo, a cota e o hash de regras.
+     * catálogo, a cota, o hash de regras e a manutenção.
      */
     public StorageNodeStatus withLoad(long seriesCount, long usedBytes, long capacityBytes, long now) {
         return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, now, distributionMode, weight,
-                reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash);
+                reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
+                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason);
     }
 
     /**
      * Transiciona o nó para outro {@link NodeState}, preservando a carga reportada, as capacidades, a
-     * réplica do catálogo, a cota e o hash de regras.
+     * réplica do catálogo, a cota, o hash de regras e a manutenção.
      */
     public StorageNodeStatus withState(NodeState newState, long now) {
         return new StorageNodeStatus(nodeId, newState, seriesCount, usedBytes, capacityBytes, now, distributionMode,
-                weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash);
+                weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
+                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason);
+    }
+
+    /**
+     * Marca ({@code info != null}) ou desmarca ({@code null}, limpando os três campos) a manutenção do nó,
+     * preservando o {@code state} e a carga reportada.
+     */
+    public StorageNodeStatus withMaintenance(MaintenanceInfo info, long now) {
+        return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, now, distributionMode,
+                weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
+                info == null ? null : info.sinceEpochMs(), info == null ? null : info.requestedBy(),
+                info == null ? null : info.reason());
+    }
+
+    /** Manutenção marcada pelo operador, montada sob demanda a partir dos campos do JDK; vazio fora dela. */
+    public Optional<MaintenanceInfo> maintenance() {
+        return maintenanceSinceEpochMs == null ? Optional.empty()
+                : Optional.of(new MaintenanceInfo(maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason));
+    }
+
+    /** Se o nó está em manutenção — contrato para as specs que dependem dela (não é um valor de {@link NodeState}). */
+    public boolean inMaintenance() {
+        return maintenanceSinceEpochMs != null;
     }
 
     /**

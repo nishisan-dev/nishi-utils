@@ -74,6 +74,18 @@ class DestinationEligibilityTest {
     }
 
     @Test
+    void nodeInMaintenanceIsRefusedBeforeQuotaAndRules() {
+        StorageNodeStatus node = new StorageNodeStatus("storage-1", NodeState.ACTIVE, 0, 0, 0, 1_000L)
+                .withMaintenance(new dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo(1L, "t", null), 1L);
+
+        assertEquals(Optional.of("maintenance"), DestinationEligibility.maintenanceReason(node));
+        assertEquals(Optional.of("maintenance"),
+                DestinationEligibility.reason(node, 0, 0, 0, RULES, "lab/x", null));
+        assertEquals(Optional.empty(), DestinationEligibility.maintenanceReason(
+                new StorageNodeStatus("storage-1", NodeState.ACTIVE, 0, 0, 0, 1_000L)));
+    }
+
+    @Test
     void semCotaNuncaExclui() {
         StorageNodeStatus node = node("storage-1", 1_000_000, 900_000, 0, 0, null);
 

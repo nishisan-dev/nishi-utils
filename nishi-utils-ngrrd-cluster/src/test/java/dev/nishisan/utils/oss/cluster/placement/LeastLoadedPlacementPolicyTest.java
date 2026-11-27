@@ -17,6 +17,7 @@
 
 package dev.nishisan.utils.oss.cluster.placement;
 
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import org.junit.jupiter.api.Test;
@@ -47,6 +48,41 @@ class LeastLoadedPlacementPolicyTest {
     private static PlacementContext context(List<StorageNodeStatus> nodes, Set<String> reachable,
             Map<String, Long> pending, long now, String preferredOwnerNodeId) {
         return new PlacementContext(nodes, reachable, pending, now, INTERVAL, preferredOwnerNodeId);
+    }
+
+    // ---------------------------------------------------------------- 8.16.0: manutenção
+
+    private static StorageNodeStatus inMaintenance(StorageNodeStatus status) {
+        return status.withMaintenance(new MaintenanceInfo(1_000L, "test", null), status.reportedAtEpochMs());
+    }
+
+    @Test
+    void noEmManutencaoNaoRecebeSerieNovaMesmoSendoOMenosCarregado() {
+        long now = 1_000L;
+        StorageNodeStatus a = inMaintenance(node("node-a", NodeState.ACTIVE, 0, 0, 0, now));
+        StorageNodeStatus b = node("node-b", NodeState.ACTIVE, 50, 0, 0, now);
+
+        assertEquals(Optional.of("node-b"),
+                policy.choose(context(List.of(a, b), Set.of("node-a", "node-b"), Map.of(), now, null)));
+    }
+
+    @Test
+    void donoPreferidoEmManutencaoTambemNaoEhEscolhido() {
+        long now = 1_000L;
+        StorageNodeStatus a = inMaintenance(node("node-a", NodeState.ACTIVE, 0, 0, 0, now));
+        StorageNodeStatus b = node("node-b", NodeState.ACTIVE, 50, 0, 0, now);
+
+        assertEquals(Optional.of("node-b"),
+                policy.choose(context(List.of(a, b), Set.of("node-a", "node-b"), Map.of(), now, "node-a")));
+    }
+
+    @Test
+    void semOutroElegivelAEscolhaFicaVazia() {
+        long now = 1_000L;
+        StorageNodeStatus a = inMaintenance(node("node-a", NodeState.ACTIVE, 0, 0, 0, now));
+
+        assertEquals(Optional.empty(),
+                policy.choose(context(List.of(a), Set.of("node-a"), Map.of(), now, null)));
     }
 
     // ---------------------------------------------------------------- issue #167 (item 3): cota e regras

@@ -52,6 +52,15 @@ class WeightedDistributionTest {
                 reachable, Set.of(), new RebalanceSettings(0, 0, 1000), sizes, Map.of(), Map.of()).isEmpty());
     }
 
+    @Test void nodeInMaintenanceDoesNotCountForTheDistributionMode() {
+        var known = node("a", NodeState.ACTIVE, 0, 1000, DistributionMode.CAPACITY, 1);
+        var unknownInMaintenance = node("b", NodeState.ACTIVE, 0, 0, DistributionMode.CAPACITY, 1)
+                .withMaintenance(new dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo(1L, "t", null), 1L);
+        var weights = DistributionWeights.resolve(List.of(known, unknownInMaintenance), Set.of("a", "b"));
+        assertEquals(DistributionMode.CAPACITY, weights.mode(), "o nó em manutenção sai do conjunto ativo");
+        assertEquals(1.0, weights.weight("a"));
+    }
+
     @Test void capacityFallbackAndConflictingModesAreGlobal() {
         var known = node("a", NodeState.ACTIVE, 0, 1000, DistributionMode.CAPACITY, 1);
         var unknown = node("b", NodeState.ACTIVE, 0, 0, DistributionMode.CAPACITY, 1);

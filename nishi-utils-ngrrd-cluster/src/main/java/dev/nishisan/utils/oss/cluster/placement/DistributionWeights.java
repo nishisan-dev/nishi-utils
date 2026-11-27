@@ -19,7 +19,7 @@ public record DistributionWeights(DistributionMode mode, Map<String, Double> wei
 
     /** Unknown capacity or conflicting modes falls back to equal weights for everyone. */
     public static DistributionWeights resolve(Collection<StorageNodeStatus> nodes, Set<String> reachable) {
-        var active = nodes.stream().filter(n -> n.state() == NodeState.ACTIVE && reachable.contains(n.nodeId())).toList();
+        var active = nodes.stream().filter(n -> n.state() == NodeState.ACTIVE && !n.inMaintenance() && reachable.contains(n.nodeId())).toList();
         DistributionMode mode = active.isEmpty() ? DistributionMode.COUNT : active.getFirst().distributionMode();
         DistributionMode requested = mode;
         if (active.stream().anyMatch(n -> n.distributionMode() != requested)) {

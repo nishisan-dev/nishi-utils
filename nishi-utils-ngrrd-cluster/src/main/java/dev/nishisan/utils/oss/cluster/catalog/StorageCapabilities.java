@@ -48,9 +48,13 @@ public final class StorageCapabilities {
     public static final String SERIES_DELETE = "series.delete";
     /** Explicit reporting/adoption/purging of quarantined series. */
     public static final String RECONCILE = "series.reconcile";
+    /** O líder atende {@code ngrrd.admin.maintenance} (marca e desmarca o nó em manutenção) — exigida pela CLI. */
+    public static final String NODE_MAINTENANCE = "node.maintenance";
+    /** O líder atende {@code ngrrd.node.statusReport} com merge do status — exigida pelo {@code NodeStatusReporter}. */
+    public static final String NODE_STATUS_REPORT = "node.statusReport";
     /** Todas as capacidades anunciadas por um storage node desta versão. */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
-            SERIES_DELETE, RECONCILE);
+            SERIES_DELETE, RECONCILE, NODE_MAINTENANCE, NODE_STATUS_REPORT);
 
     private StorageCapabilities() {
     }

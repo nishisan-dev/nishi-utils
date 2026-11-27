@@ -108,6 +108,14 @@ public interface CatalogView {
      * reais para testes com fake, mesmo padrão dos demais métodos desta interface).
      */
     void putNodeStatus(StorageNodeStatus status);
+
+    /**
+     * Identidade do lock por nó que serializa, no líder, todo escritor do {@link StorageNodeStatus} de
+     * {@code nodeId} (merge de {@code NODE_STATUS_REPORT}, {@code drain}/{@code activate}/manutenção,
+     * {@code forget} e a promoção a {@code DRAINED}); adquira por {@code CoordinationLocks.acquire}. O lock é
+     * local ao líder. O default devolve uma identidade única por catálogo (serve aos fakes).
+     */
+    default Object nodeStatusLock(String nodeId) { return this; }
     /** Whether this catalog persists geometry references. */
     default boolean geometryTrackingEnabled() { return false; }
 

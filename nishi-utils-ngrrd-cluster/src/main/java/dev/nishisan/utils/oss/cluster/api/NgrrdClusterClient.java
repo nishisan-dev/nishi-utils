@@ -371,6 +371,21 @@ public interface NgrrdClusterClient extends Closeable {
     StorageNodeStatus activateNode(String nodeId);
 
     /**
+     * Marca ({@code enable=true}) ou desmarca ({@code false}, o {@code --off} da CLI) {@code nodeId} em
+     * manutenção no líder ({@code ngrrd.admin.maintenance}, 8.16.0), com a mesma re-resolução automática de
+     * {@code NOT_LEADER} de {@link #clusterStatus()}. O {@code NodeState} do nó não muda: um nó
+     * {@code DRAINING} em manutenção continua {@code DRAINING} ao sair. Em manutenção o nó não recebe séries
+     * novas nem participa de migrações. Idempotente.
+     *
+     * @param reason motivo livre, só informativo; pode ser {@code null}
+     * @throws NgrrdClusterException se {@code nodeId} não é conhecido pelo líder, ou
+     *                               {@code UNSUPPORTED_BY_NODE} se o líder não anuncia {@code node.maintenance}
+     */
+    default StorageNodeStatus maintenanceNode(String nodeId, boolean enable, String reason) {
+        throw new UnsupportedOperationException("maintenanceNode");
+    }
+
+    /**
      * Esquece um storage node substituído ou desativado ({@code ngrrd.admin.forget}, revisão #178 B9;
      * desde a 8.8.0): o líder remove {@code nodeId} do catálogo e ordena a todos os storages alcançáveis
      * que o esqueçam no transporte do NGrid — ele deixa de contar na maioria de votantes da eleição, que

@@ -221,7 +221,8 @@ class StorageNodeStatusTest {
         assertEquals("catalog.lookup", StorageCapabilities.CATALOG_LOOKUP);
         assertEquals("open.createIfMissing", StorageCapabilities.OPEN_CREATE_IF_MISSING);
         assertEquals("series.exists.batch", StorageCapabilities.SERIES_EXISTS_BATCH);
-        assertEquals(Set.of("catalog.lookup", "open.createIfMissing", "series.exists.batch", "series.delete", "series.reconcile"), StorageCapabilities.ALL);
+        assertEquals(Set.of("catalog.lookup", "open.createIfMissing", "series.exists.batch", "series.delete", "series.reconcile",
+                "node.maintenance", "node.statusReport"), StorageCapabilities.ALL);
     }
 
     @Test

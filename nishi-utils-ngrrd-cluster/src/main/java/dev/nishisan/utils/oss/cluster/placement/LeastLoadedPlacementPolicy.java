@@ -91,7 +91,7 @@ public final class LeastLoadedPlacementPolicy implements PlacementPolicy {
     public Optional<String> choose(PlacementContext ctx) {
         DistributionWeights weights = DistributionWeights.resolve(ctx.nodes(), ctx.reachableNodeIds());
         List<StorageNodeStatus> withCapacity = ctx.nodes().stream()
-                .filter(node -> node.state() == NodeState.ACTIVE)
+                .filter(node -> node.state() == NodeState.ACTIVE && !node.inMaintenance())
                 .filter(node -> ctx.reachableNodeIds().contains(node.nodeId()))
                 .filter(node -> dev.nishisan.utils.oss.storage.blob.CapacityBudget.fits(node.capacityBytes(),
                         node.usedBytes(), Math.max(node.reservedBytes(), ctx.pendingBytesByNode().getOrDefault(node.nodeId(), 0L)),

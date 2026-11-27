@@ -18,9 +18,11 @@
 package dev.nishisan.utils.oss.cluster.admin;
 
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.rebalance.Rebalancer;
+import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 
 import java.time.Clock;
 import java.util.Objects;
@@ -28,7 +30,9 @@ import java.util.Objects;
 /**
  * Serviço de administração executado só no líder: transições de estado de um storage node
  * ({@link NodeState#DRAINING}/{@link NodeState#ACTIVE}) atendidas por {@code ngrrd.admin.drain}/
- * {@code ngrrd.admin.activate} (ver {@code AdminRequestHandler}).
+ * {@code ngrrd.admin.activate} e a manutenção ({@code ngrrd.admin.maintenance}), ver
+ * {@code AdminRequestHandler}. Todo escritor lê-modifica-grava sob {@code catalog.nodeStatusLock(nodeId)},
+ * o mesmo lock do merge de {@code NODE_STATUS_REPORT} (8.16.0).
  *
  * <p>Ambos os métodos são idempotentes (reescrever o mesmo estado não é um erro) e disparam um ciclo
  * imediato do {@link Rebalancer} — {@code drain} para começar a esvaziar o nó, {@code activate} para
@@ -56,6 +60,8 @@ public final class AdminService {
      * {@code DRAINED}) apenas redispara o ciclo, sem erro.
      *
      * @throws IllegalArgumentException se {@code nodeId} não é conhecido pelo catálogo
+     * @throws IllegalStateException    se o nó está em manutenção (D11): saia dela antes, com
+     *                                  {@code maintenance <nó> --off}
      */
     public StorageNodeStatus drain(String nodeId) {
         return transitionTo(nodeId, NodeState.DRAINING);
@@ -63,7 +69,9 @@ public final class AdminService {
 
     /**
      * Marca {@code nodeId} como {@link NodeState#ACTIVE} novamente — volta a ser candidato a novos
-     * placements e o {@link Rebalancer} pode movê-lo séries de volta. Idempotente.
+     * placements e o {@link Rebalancer} pode movê-lo séries de volta. Idempotente. Também limpa a
+     * manutenção, porque "volta ao normal"; para sair da manutenção sem mexer no {@code state}, use
+     * {@link #maintenance}.
      *
      * @throws IllegalArgumentException se {@code nodeId} não é conhecido pelo catálogo
      */
@@ -71,12 +79,51 @@ public final class AdminService {
         return transitionTo(nodeId, NodeState.ACTIVE);
     }
 
+    /**
+     * Marca ({@code enable}) ou desmarca o nó em manutenção. O {@code state} nunca muda: um nó
+     * {@code DRAINING} em manutenção continua {@code DRAINING} ao sair (M7). Idempotente; marcar um nó já
+     * em manutenção preserva o instante original e atualiza quem pediu e o motivo.
+     *
+     * @param requestedBy quem pediu (gravado em {@link MaintenanceInfo#requestedBy()})
+     * @param reason      motivo livre; ignorado ao desmarcar
+     * @throws IllegalArgumentException se {@code nodeId} não é conhecido pelo catálogo
+     */
+    public StorageNodeStatus maintenance(String nodeId, boolean enable, String requestedBy, String reason) {
+        Objects.requireNonNull(nodeId, "nodeId");
+        StorageNodeStatus updated;
+        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(nodeId))) {
+            StorageNodeStatus current = catalog.nodeStatusLocal(nodeId)
+                    .orElseThrow(() -> new IllegalArgumentException("nó desconhecido pelo catálogo: " + nodeId));
+            long now = clock.millis();
+            MaintenanceInfo info = enable
+                    ? new MaintenanceInfo(current.maintenance().map(MaintenanceInfo::sinceEpochMs).orElse(now),
+                            requestedBy, reason)
+                    : null;
+            updated = current.withMaintenance(info, now);
+            catalog.putNodeStatus(updated);
+        }
+        // Fora do lock: o ciclo (promoteDrainedNodes) toma o mesmo lock. Sair da manutenção retoma as
+        // migrações do nó; entrar nela faz o ciclo seguinte já não o usar.
+        rebalancer.triggerNow();
+        return updated;
+    }
+
     private StorageNodeStatus transitionTo(String nodeId, NodeState newState) {
         Objects.requireNonNull(nodeId, "nodeId");
-        StorageNodeStatus current = catalog.nodeStatusLocal(nodeId)
-                .orElseThrow(() -> new IllegalArgumentException("nó desconhecido pelo catálogo: " + nodeId));
-        StorageNodeStatus updated = current.withState(newState, clock.millis());
-        catalog.putNodeStatus(updated);
+        StorageNodeStatus updated;
+        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(nodeId))) {
+            StorageNodeStatus current = catalog.nodeStatusLocal(nodeId)
+                    .orElseThrow(() -> new IllegalArgumentException("nó desconhecido pelo catálogo: " + nodeId));
+            if (newState == NodeState.DRAINING && current.inMaintenance()) {
+                throw new IllegalStateException("nó " + nodeId + " em manutenção; execute 'maintenance " + nodeId
+                        + " --off' antes de drenar");
+            }
+            updated = current.withState(newState, clock.millis());
+            if (newState == NodeState.ACTIVE) {
+                updated = updated.withMaintenance(null, clock.millis());
+            }
+            catalog.putNodeStatus(updated);
+        }
         // Best-effort: um ciclo de rebalanceamento pode já estar em curso (triggerNow() devolve 0/0
         // nesse caso) — o ciclo em andamento, ou o próximo agendado, ainda vê o novo estado publicado
         // acima e reage a ele.

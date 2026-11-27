@@ -87,6 +87,16 @@ public final class Commands {
     public static final String ADMIN_DRAIN = "ngrrd.admin.drain";
     /** Coordenador (líder): marca um nó como {@code ACTIVE} novamente. */
     public static final String ADMIN_ACTIVATE = "ngrrd.admin.activate";
+    /**
+     * Coordenador (líder): marca ({@code enable=true}) ou desmarca um nó em manutenção, sem mudar o
+     * {@code NodeState} (8.16.0).
+     */
+    public static final String ADMIN_MAINTENANCE = "ngrrd.admin.maintenance";
+    /**
+     * Coordenador (líder): recebe do storage node os campos que ele mede e os mescla ao status do catálogo
+     * sob o lock do nó, preservando {@code state} e manutenção, que pertencem ao admin (8.16.0).
+     */
+    public static final String NODE_STATUS_REPORT = "ngrrd.node.statusReport";
     /** Coordenador (líder): retorna o status geral do cluster. */
     public static final String ADMIN_STATUS = "ngrrd.admin.status";
     /** Qualquer nó: retorna as métricas locais do nó. */
@@ -110,7 +120,8 @@ public final class Commands {
      * qualquer storage node — líder ou não — responde por si mesmo.</p>
      */
     public static final Set<String> LEADER_COMMANDS = Set.of(
-            PLACE, GEOMETRY_UPDATE, CATALOG_LOOKUP, ADMIN_DRAIN, ADMIN_ACTIVATE, ADMIN_STATUS, ADMIN_REBALANCE);
+            PLACE, GEOMETRY_UPDATE, CATALOG_LOOKUP, ADMIN_DRAIN, ADMIN_ACTIVATE, ADMIN_MAINTENANCE, NODE_STATUS_REPORT,
+            ADMIN_STATUS, ADMIN_REBALANCE);
 
     /** Comandos atendidos pelo dono da série. */
     public static final Set<String> OWNER_COMMANDS = Set.of(

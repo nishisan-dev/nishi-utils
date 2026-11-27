@@ -632,8 +632,10 @@ public final class MigrationExecutor extends RequestHandlerSupport {
 
     private boolean destinationActive() {
         var status = catalog.nodeStatusStrong(self.value());
+        // Destino em manutenção recusa também migrações já enfileiradas (§4.3.4): o líder as cura depois.
         return !(catalog.geometryTrackingEnabled() && status.isEmpty())
-                && status.filter(n -> n.state() != dev.nishisan.utils.oss.cluster.catalog.NodeState.ACTIVE).isEmpty();
+                && status.filter(n -> n.state() != dev.nishisan.utils.oss.cluster.catalog.NodeState.ACTIVE
+                        || n.inMaintenance()).isEmpty();
     }
 
     private MigrateResponse failTarget(String seriesKey, String migrationId, String message) {

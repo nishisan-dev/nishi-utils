@@ -29,6 +29,7 @@ import dev.nishisan.utils.oss.cluster.api.RebalanceTrigger;
 import dev.nishisan.utils.oss.cluster.api.SeriesInfo;
 import dev.nishisan.utils.oss.cluster.api.SeriesVerification;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
@@ -62,6 +63,7 @@ import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -285,6 +287,68 @@ class NgrrdClusterAdminCliTest {
     }
 
     @Test
+    void maintenanceMarcaOMotivoEImprimeOEstadoComAManutencao() {
+        ClientFake client = new ClientFake();
+        client.maintenanceResponse = new StorageNodeStatus("storage-2", NodeState.ACTIVE, 3, 100, 1_000, 1L)
+                .withMaintenance(new MaintenanceInfo(1_234L, "cli", "troca de disco"), 1L);
+
+        Capture capture = run(new String[] {"--seed", "127.0.0.1:9000", "maintenance", "storage-2", "--reason",
+                "troca de disco"}, cfg -> client);
+
+        assertEquals(0, capture.exitCode, capture.err);
+        assertEquals("storage-2", client.maintenanceRequestedNodeId);
+        assertTrue(client.maintenanceEnable);
+        assertEquals("troca de disco", client.maintenanceReason);
+        assertTrue(capture.out.contains("maintenance OK"), capture.out);
+        assertTrue(capture.out.contains("ACTIVE (MAINTENANCE)"), capture.out);
+        assertTrue(capture.out.contains("troca de disco"), capture.out);
+    }
+
+    @Test
+    void maintenanceOffDesmarcaSemMotivo() {
+        ClientFake client = new ClientFake();
+        client.maintenanceResponse = new StorageNodeStatus("storage-2", NodeState.DRAINING, 3, 100, 1_000, 1L);
+
+        Capture capture = run(new String[] {"--seed", "127.0.0.1:9000", "maintenance", "storage-2", "--off"},
+                cfg -> client);
+
+        assertEquals(0, capture.exitCode, capture.err);
+        assertFalse(client.maintenanceEnable);
+        assertNull(client.maintenanceReason);
+        assertTrue(capture.out.contains("maintenance --off OK"), capture.out);
+        assertTrue(capture.out.contains("DRAINING"), capture.out);
+        assertFalse(capture.out.contains("MAINTENANCE"), capture.out);
+    }
+
+    @Test
+    void maintenanceExigeNoERecusaOpcoesIncoerentes() {
+        ClientFake client = new ClientFake();
+
+        assertEquals(1, run(new String[] {"--seed", "127.0.0.1:9000", "maintenance"}, cfg -> client).exitCode);
+        Capture both = run(new String[] {"--seed", "127.0.0.1:9000", "maintenance", "storage-2", "--off", "--reason",
+                "x"}, cfg -> client);
+        assertEquals(1, both.exitCode);
+        assertTrue(both.err.contains("--reason"), both.err);
+        Capture misplaced = run(new String[] {"--seed", "127.0.0.1:9000", "drain", "storage-2", "--off"}, cfg -> client);
+        assertEquals(1, misplaced.exitCode);
+        assertNull(client.maintenanceRequestedNodeId);
+    }
+
+    @Test
+    void statusMostraEstadoComMaintenance() {
+        ClientFake client = new ClientFake();
+        StorageNodeStatus inMaintenance = new StorageNodeStatus("storage-9", NodeState.ACTIVE, 3, 100, 1_000, 1L)
+                .withMaintenance(new MaintenanceInfo(1_234L, "cli", null), 1L);
+        client.statusResponse = new AdminStatusResponse(SeriesStatus.OK, "storage-1",
+                List.of(new NodeStatusView(inMaintenance, true)), 0, Map.of());
+
+        Capture capture = run(new String[] {"--seed", "127.0.0.1:9000", "status"}, cfg -> client);
+
+        assertEquals(0, capture.exitCode, capture.err);
+        assertTrue(capture.out.contains("ACTIVE (MAINTENANCE)"), capture.out);
+    }
+
+    @Test
     void activateImprimeNodeIdEEstadoResultante() {
         ClientFake client = new ClientFake();
         client.activateResponse = new StorageNodeStatus("storage-2", NodeState.ACTIVE, 3, 100, 1_000, 1L);
@@ -459,6 +523,10 @@ class NgrrdClusterAdminCliTest {
         NodeMetricsSnapshot metricsResponse;
         StorageNodeStatus drainResponse;
         StorageNodeStatus activateResponse;
+        StorageNodeStatus maintenanceResponse;
+        String maintenanceRequestedNodeId;
+        boolean maintenanceEnable;
+        String maintenanceReason;
         AdminForgetResponse forgetResponse;
         RuntimeException forgetFailure;
         String forgetRequestedNodeId;
@@ -547,6 +615,14 @@ class NgrrdClusterAdminCliTest {
                 throw drainFailure;
             }
             return drainResponse;
+        }
+
+        @Override
+        public StorageNodeStatus maintenanceNode(String nodeId, boolean enable, String reason) {
+            maintenanceRequestedNodeId = nodeId;
+            maintenanceEnable = enable;
+            maintenanceReason = reason;
+            return maintenanceResponse;
         }
 
         @Override

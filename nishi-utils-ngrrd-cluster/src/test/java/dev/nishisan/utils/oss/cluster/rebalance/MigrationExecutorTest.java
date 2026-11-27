@@ -1099,6 +1099,35 @@ class MigrationExecutorTest {
     }
 
     @Test
+    void destinationInMaintenanceRejectsPrepareAndReleasesNothing() {
+        String key = "maintenance-target";
+        writeAndCheckpointSeries(key);
+        publishMigration(key, "maintenance-move");
+        dstCatalog.status = new StorageNodeStatus(DST.value(), NodeState.ACTIVE, 0, 0, 0, 0)
+                .withMaintenance(new dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo(1L, "test", null), 1L);
+
+        assertEquals(MigrateStatus.ERROR, prepare(key, "maintenance-move", 4096).status());
+
+        assertEquals(0, dstVolume.storage().reservedBytes());
+        assertFalse(dstVolume.storage().exists(objectKey(key)));
+    }
+
+    @Test
+    void destinationEnteringMaintenanceAfterPreparationRejectsCommit() {
+        String key = "maintenance-commit";
+        byte[] original = writeAndCheckpointSeries(key);
+        publishMigration(key, "maintenance-commit-move");
+        assertEquals(MigrateStatus.OK, chunk(key, "maintenance-commit-move", original).status());
+        dstCatalog.status = new StorageNodeStatus(DST.value(), NodeState.ACTIVE, 0, 0, 0, 0)
+                .withMaintenance(new dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo(1L, "test", null), 1L);
+
+        assertEquals(MigrateStatus.ERROR, commit(key, "maintenance-commit-move", original).status());
+
+        assertEquals(0, dstVolume.storage().reservedBytes());
+        assertArrayEquals(original, srcVolume.storage().get(objectKey(key)).orElseThrow());
+    }
+
+    @Test
     void reservationBlocksOtherAllocationsAndAbortReleasesIt() {
         String key = "reserved";
         publishMigration(key, "reservation");
