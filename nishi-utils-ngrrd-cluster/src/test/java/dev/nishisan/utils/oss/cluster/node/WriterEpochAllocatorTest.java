@@ -1,0 +1,368 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+
+package dev.nishisan.utils.oss.cluster.node;
+
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.node.WriterEpochFixtures.FakeVoters;
+import dev.nishisan.utils.oss.cluster.node.WriterEpochFixtures.History;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Alocador de época do líder (8.16.0, §3.3.6, §12.1 "Época (nó)"). O relógio fica parado na época Unix, o que
+ * zera o piso de tempo: a garantia testada aqui é só a do protocolo, sem a ajuda do piso.
+ */
+@Timeout(value = 120, unit = TimeUnit.SECONDS)
+class WriterEpochAllocatorTest {
+
+    private static final Clock FROZEN = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC);
+    private static final Duration TIMEOUT = Duration.ofSeconds(2);
+
+    private final List<WriterEpochAllocator> allocators = new ArrayList<>();
+
+    @AfterEach
+    void tearDown() {
+        allocators.forEach(WriterEpochAllocator::close);
+    }
+
+    private WriterEpochAllocator allocator(FakeVoters voters, Set<String> registered) {
+        return allocator(voters, () -> registered);
+    }
+
+    private WriterEpochAllocator allocator(FakeVoters voters, java.util.function.Supplier<Set<String>> registered) {
+        WriterEpochAllocator allocator = new WriterEpochAllocator(voters,
+                WriterEpochFixtures.membership(registered, voters), FROZEN, TIMEOUT);
+        allocators.add(allocator);
+        return allocator;
+    }
+
+    @Test
+    void commitEmGrupoDevolveValoresDistintosECrescentesEmPoucasRodadas() throws Exception {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c");
+        voters.maxDelayMicros = 3_000;
+        WriterEpochAllocator allocator = allocator(voters, Set.of("a", "b", "c"));
+        History history = new History();
+        int callers = 32;
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        List<Future<?>> futures = new ArrayList<>();
+        for (int i = 0; i < callers; i++) {
+            futures.add(pool.submit(() -> {
+                start.await();
+                return history.record(() -> allocator.acquire("p", TIMEOUT));
+            }));
+        }
+        start.countDown();
+        for (Future<?> future : futures) {
+            future.get(30, TimeUnit.SECONDS);
+        }
+        pool.shutdown();
+
+        assertEquals(callers, history.size());
+        history.assertLinearizable();
+        long rounds = allocator.metrics().get("writerEpoch.rounds");
+        assertTrue(rounds < callers, "commit em grupo: " + rounds + " rodadas para " + callers + " pedidos");
+        assertEquals(callers, allocator.metrics().get("writerEpoch.acquired"));
+    }
+
+    @Test
+    void recusaCorrigeMaxSeenERepeteARodada() {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c");
+        WriterEpochAllocator first = allocator(voters, Set.of("a", "b", "c"));
+        WriterEpochAllocator second = allocator(voters, Set.of("a", "b", "c"));
+
+        long v1 = first.acquire("p", TIMEOUT);
+        long v2 = second.acquire("p", TIMEOUT);
+        long v3 = second.acquire("p", TIMEOUT);
+        // first já leu a maioria e não relê (V igual, mesma liderança): propõe acima do seu maxSeen e é recusado.
+        long v4 = first.acquire("p", TIMEOUT);
+
+        assertTrue(v1 < v2 && v2 < v3 && v3 < v4, v1 + " " + v2 + " " + v3 + " " + v4);
+        assertEquals(1L, first.metrics().get("writerEpoch.rejectedRounds"));
+        assertEquals(3L, first.metrics().get("writerEpoch.rounds"), "1 rodada na primeira chamada e 2 na última");
+    }
+
+    @Test
+    void semMaioriaRespondeTimeout() {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c");
+        WriterEpochAllocator allocator = allocator(voters, Set.of("a", "b", "c"));
+        long before = allocator.acquire("p", TIMEOUT);
+        voters.down.addAll(Set.of("b", "c"));
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class,
+                () -> allocator.acquire("p", TIMEOUT));
+        assertEquals(ErrorCode.TIMEOUT, failure.code());
+        assertEquals(1L, allocator.metrics().get("writerEpoch.timeouts"));
+
+        voters.down.clear();
+        assertTrue(allocator.acquire("p", TIMEOUT) > before);
+    }
+
+    @Test
+    void votantesAbaixoDaMaioriaDeVRespondemUnsupported() {
+        // V tem 5 nós; 3 com arquivo corrompido (ou ainda na 8.15) não votam, mas contam no denominador.
+        FakeVoters voters = FakeVoters.ready("a", "b");
+        voters.states.put("c", WriterEpochFixtures.memoryState(WriterEpochState.Kind.CORRUPT, 0));
+        voters.states.put("d", WriterEpochFixtures.memoryState(WriterEpochState.Kind.CORRUPT, 0));
+        WriterEpochAllocator allocator = allocator(voters, Set.of("a", "b", "c", "d", "e"));
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class,
+                () -> allocator.acquire("p", TIMEOUT));
+        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, failure.code());
+        assertEquals(0L, voters.promises.get(), "nenhum PROMISE com votantes abaixo da maioria");
+    }
+
+    @Test
+    void releMaioriaQuandoVMudaOuALiderancaTroca() {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c", "d");
+        Set<String> registered = new CopyOnWriteArraySet<>(List.of("a", "b", "c"));
+        WriterEpochAllocator allocator = allocator(voters, () -> Set.copyOf(registered));
+
+        allocator.acquire("p", TIMEOUT);
+        long readsAfterFirst = voters.reads.get();
+        assertTrue(readsAfterFirst >= 2, "primeira rodada lê a maioria");
+        allocator.acquire("p", TIMEOUT);
+        assertEquals(readsAfterFirst, voters.reads.get(), "V igual: sem releitura");
+
+        registered.add("d");
+        allocator.acquire("p", TIMEOUT);
+        long readsAfterJoin = voters.reads.get();
+        assertTrue(readsAfterJoin > readsAfterFirst, "V mudou: releitura de maioria");
+
+        allocator.onLeadershipChanged();
+        allocator.acquire("p", TIMEOUT);
+        assertTrue(voters.reads.get() > readsAfterJoin, "liderança nova: releitura de maioria");
+    }
+
+    @Test
+    void quedaEntreAGravacaoEARespostaNuncaFazOValorReaparecer() {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c");
+        WriterEpochAllocator leader = allocator(voters, Set.of("a", "b", "c"));
+        leader.acquire("p", TIMEOUT);
+        // Todos gravam o intervalo e as respostas se perdem: o líder não devolve nada.
+        voters.dropReplyAfterApply.addAll(Set.of("a", "b", "c"));
+        assertThrows(NgrrdClusterException.class, () -> leader.acquire("p", TIMEOUT));
+        long lostRangeEnd = voters.state("a").ceiling();
+        voters.dropReplyAfterApply.clear();
+
+        WriterEpochAllocator nextLeader = allocator(voters, Set.of("a", "b", "c"));
+        assertTrue(nextLeader.acquire("p", TIMEOUT) > lostRangeEnd, "o próximo líder propõe acima do intervalo perdido");
+        assertTrue(leader.acquire("p", TIMEOUT) > lostRangeEnd, "o mesmo líder também");
+    }
+
+    @Test
+    void restartDeTodosOsNosSemPisoDeTempoContinuaMonotonico() {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c");
+        WriterEpochAllocator before = allocator(voters, Set.of("a", "b", "c"));
+        long last = 0;
+        for (int i = 0; i < 10; i++) {
+            last = before.acquire("p", TIMEOUT);
+        }
+        before.close();
+
+        WriterEpochAllocator after = allocator(voters, Set.of("a", "b", "c"));
+        assertTrue(after.acquire("p", TIMEOUT) > last);
+    }
+
+    @Test
+    void doisAlocadoresConcorrentesComCommitEmGrupoEFalhasNuncaRepetemValor() throws Exception {
+        int[][] shapes = {{3, 0}, {3, 1}, {5, 0}, {5, 2}, {4, 1}};
+        for (int[] shape : shapes) {
+            int nodes = shape[0];
+            String[] ids = new String[nodes];
+            for (int i = 0; i < nodes; i++) {
+                ids[i] = "n" + i;
+            }
+            FakeVoters voters = FakeVoters.ready(ids);
+            voters.lossProbability = 0.05;
+            voters.maxDelayMicros = 400;
+            for (int i = 0; i < shape[1]; i++) {
+                voters.dropReplyAfterApply.add(ids[i]);
+            }
+            Set<String> registered = Set.of(ids);
+            History history = new History();
+            AtomicInteger failures = new AtomicInteger();
+            List<WriterEpochAllocator> leaders = List.of(allocator(voters, registered), allocator(voters, registered));
+            runConcurrently(leaders, 4, 30, history, failures, () -> { });
+
+            history.assertLinearizable();
+            assertTrue(history.size() > 48, "progresso com " + nodes + " nós e " + shape[1]
+                    + " respostas perdidas: " + history.size() + " sucessos, " + failures.get() + " falhas");
+        }
+    }
+
+    @Test
+    void forgetEmClusterConvergidoConcluiPeloSync() {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c", "d");
+        for (String node : List.of("a", "b", "c", "d")) {
+            voters.state(node).sync(500);
+        }
+        Set<String> registered = new CopyOnWriteArraySet<>(List.of("a", "b", "c", "d"));
+        WriterEpochAllocator allocator = allocator(voters, () -> Set.copyOf(registered));
+        voters.down.add("d");
+
+        AtomicBoolean removed = new AtomicBoolean();
+        String result = allocator.forget("d", () -> {
+            removed.set(registered.remove("d"));
+            return "ok";
+        }, TIMEOUT);
+
+        assertEquals("ok", result);
+        assertTrue(removed.get());
+        assertTrue(voters.syncs.get() >= 2, "SYNC à maioria de V'");
+        assertTrue(allocator.acquire("p", TIMEOUT) > 500);
+    }
+
+    @Test
+    void forgetSemMaioriaNaoTiraONoDoCatalogo() {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c", "d");
+        WriterEpochAllocator allocator = allocator(voters, Set.of("a", "b", "c", "d"));
+        voters.down.addAll(Set.of("c", "d"));
+
+        AtomicBoolean ran = new AtomicBoolean();
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class,
+                () -> allocator.forget("d", () -> {
+                    ran.set(true);
+                    return null;
+                }, TIMEOUT));
+        assertEquals(ErrorCode.TIMEOUT, failure.code());
+        assertFalse(ran.get(), "o nó só sai do catálogo depois do SYNC");
+    }
+
+    @Test
+    void forgetSemNenhumVotanteRodaDireto() {
+        FakeVoters voters = new FakeVoters();
+        voters.states.put("a", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        WriterEpochAllocator allocator = allocator(voters, Set.of("a", "b"));
+
+        assertEquals("ok", allocator.forget("b", () -> "ok", TIMEOUT));
+        assertEquals(0L, voters.reads.get() + voters.syncs.get());
+    }
+
+    @Test
+    void forgetConcorrenteComAcquireEmRajadaNaoRepeteNemSaiDeOrdem() throws Exception {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c", "d", "e");
+        voters.maxDelayMicros = 300;
+        voters.down.add("e");
+        Set<String> registered = new CopyOnWriteArraySet<>(List.of("a", "b", "c", "d", "e"));
+        WriterEpochAllocator leader = allocator(voters, () -> Set.copyOf(registered));
+        History history = new History();
+        AtomicInteger failures = new AtomicInteger();
+        AtomicBoolean forgot = new AtomicBoolean();
+
+        runConcurrently(List.of(leader), 8, 40, history, failures, () -> {
+            leader.forget("e", () -> registered.remove("e"), Duration.ofSeconds(10));
+            forgot.set(true);
+        });
+
+        assertTrue(forgot.get());
+        assertEquals(new TreeSet<>(List.of("a", "b", "c", "d")), new TreeSet<>(registered));
+        history.assertLinearizable();
+        assertEquals(8 * 40, history.size() + failures.get());
+        assertTrue(history.size() > 8 * 40 / 2, "a maioria das chamadas conclui: " + history.size());
+    }
+
+    @Test
+    void escopoNaoSeparaContadores() {
+        FakeVoters voters = FakeVoters.ready("a", "b", "c");
+        WriterEpochAllocator allocator = allocator(voters, Set.of("a", "b", "c"));
+        long x = allocator.acquire("partição-1", TIMEOUT);
+        long y = allocator.acquire("partição-2", TIMEOUT);
+        long z = allocator.acquire("partição-1", TIMEOUT);
+        assertTrue(x < y && y < z);
+    }
+
+    @Test
+    void pisoDeTempoPartePertoDeNowVezesMil() {
+        FakeVoters voters = FakeVoters.ready("a");
+        Clock clock = Clock.fixed(Instant.ofEpochMilli(1_700_000_000_000L), ZoneOffset.UTC);
+        WriterEpochAllocator allocator = new WriterEpochAllocator(voters,
+                WriterEpochFixtures.membership(() -> Set.of("a"), voters), clock, TIMEOUT);
+        allocators.add(allocator);
+        assertEquals(1_700_000_000_000_000L, allocator.acquire("p", TIMEOUT));
+        assertEquals(1_700_000_000_000_001L, allocator.acquire("p", TIMEOUT));
+    }
+
+    /**
+     * {@code threads} chamadores por alocador, cada um com {@code calls} chamadas, e {@code concurrently} rodando
+     * no meio; falhas contadas, sucessos no histórico.
+     */
+    private static void runConcurrently(List<WriterEpochAllocator> leaders, int threads, int calls, History history,
+            AtomicInteger failures, ThrowingRunnable concurrently) throws Exception {
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicLong done = new AtomicLong();
+        List<Future<?>> futures = new ArrayList<>();
+        for (WriterEpochAllocator leader : leaders) {
+            for (int t = 0; t < threads; t++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    for (int i = 0; i < calls; i++) {
+                        try {
+                            history.record(() -> leader.acquire("p", TIMEOUT));
+                        } catch (NgrrdClusterException e) {
+                            failures.incrementAndGet();
+                        }
+                        done.incrementAndGet();
+                    }
+                    return null;
+                }));
+            }
+        }
+        start.countDown();
+        // A ação concorrente roda com a rajada já em curso.
+        while (done.get() < (long) leaders.size() * threads * calls / 4) {
+            Thread.sleep(1);
+        }
+        concurrently.run();
+        for (Future<?> future : futures) {
+            future.get(60, TimeUnit.SECONDS);
+        }
+        pool.shutdown();
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+}

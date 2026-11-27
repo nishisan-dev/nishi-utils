@@ -52,6 +52,13 @@ public final class StorageCapabilities {
     public static final String NODE_MAINTENANCE = "node.maintenance";
     /** O líder atende {@code ngrrd.node.statusReport} com merge do status — exigida pelo {@code NodeStatusReporter}. */
     public static final String NODE_STATUS_REPORT = "node.statusReport";
+    /**
+     * O nó participa do registrador de época do escritor ({@code PROMISE}/{@code READ}/{@code SYNC}) e, como
+     * líder, atende {@code ngrrd.writerEpoch.acquire} — exigida por {@code acquireWriterEpoch} no líder
+     * (8.16.0). Anunciada só depois de o nó ter um teto de época válido (arquivo legível ou bootstrap pelos
+     * pares); por isso fica fora de {@link #ALL}, que lista as capacidades fixas.
+     */
+    public static final String WRITER_EPOCH_PROVIDER = "writer.epoch.provider";
     /** Todas as capacidades anunciadas por um storage node desta versão. */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
             SERIES_DELETE, RECONCILE, NODE_MAINTENANCE, NODE_STATUS_REPORT);

@@ -40,11 +40,13 @@ import dev.nishisan.utils.oss.metrics.BlobVolumeStats;
 import java.io.Closeable;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -179,6 +181,36 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     private volatile BlobVolumeMetrics volumeMetrics;
     /** Faixa de fill sobre a capacidade declarada; só acessada pela thread do tick (publishMetrics). */
     private final VolumeFillBands fillBands = new VolumeFillBands();
+
+    /**
+     * Capacidades que dependem do estado do nó, somadas a {@link StorageCapabilities#ALL} a cada status
+     * (8.16.0: {@code writer.epoch.provider} só depois do bootstrap do teto de época); {@code null} = nenhuma.
+     */
+    private volatile Supplier<Set<String>> dynamicCapabilities;
+    /** Métricas do registrador de época ({@code writerEpoch.*}, 8.16.0); {@code null} = não configurado. */
+    private volatile Supplier<Map<String, Long>> writerEpochMetrics;
+
+    /** Configura as capacidades dinâmicas (ver {@link #dynamicCapabilities}). */
+    public void dynamicCapabilities(Supplier<Set<String>> supplier) {
+        this.dynamicCapabilities = supplier;
+    }
+
+    /** Configura a fonte das métricas do registrador de época, mescladas em {@code lifecycleMetrics}. */
+    public void writerEpochMetrics(Supplier<Map<String, Long>> supplier) {
+        this.writerEpochMetrics = supplier;
+    }
+
+    /** {@link StorageCapabilities#ALL} mais as capacidades dinâmicas do momento. */
+    private Set<String> currentCapabilities() {
+        Supplier<Set<String>> supplier = dynamicCapabilities;
+        Set<String> extra = supplier != null ? supplier.get() : Set.of();
+        if (extra == null || extra.isEmpty()) {
+            return StorageCapabilities.ALL;
+        }
+        Set<String> all = new HashSet<>(StorageCapabilities.ALL);
+        all.addAll(extra);
+        return Set.copyOf(all);
+    }
 
     /** Configura a fonte das métricas do checkpoint local; {@code null} volta ao "desligado". */
     public void localCheckpointMetrics(Supplier<Map<String, Long>> supplier) {
@@ -456,6 +488,10 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
         merged.putAll(volumeMetrics());
         Supplier<Map<String, Long>> checkpointMetrics = localCheckpointMetrics;
         merged.putAll(checkpointMetrics != null ? checkpointMetrics.get() : LocalCheckpointer.disabledMetrics(registry));
+        Supplier<Map<String, Long>> epochMetrics = writerEpochMetrics;
+        if (epochMetrics != null) {
+            merged.putAll(epochMetrics.get());
+        }
         return merged;
     }
 
@@ -575,7 +611,7 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
             long usedBytes = sum(stats.shardUsedBytes());
             StorageNodeStatus measured = new StorageNodeStatus(nodeId, NodeState.ACTIVE, seriesCount, usedBytes,
                     capacityBytes, now, distributionMode, weight, volume.storage().reservedBytes(),
-                    StorageCapabilities.ALL, safeCatalogReplica(), quotaMaxSeries, quotaMaxBytes, placementRulesHash);
+                    currentCapabilities(), safeCatalogReplica(), quotaMaxSeries, quotaMaxBytes, placementRulesHash);
             if (reportToLeader(measured)) {
                 return;
             }
