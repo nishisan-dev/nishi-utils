@@ -622,9 +622,11 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
 
     /**
      * {@code ngrrd.writerEpoch.acquire} ao líder dentro de {@code retry.timeout()}: confere
-     * {@code writer.epoch.provider} em cada líder alvo (inclusive o de uma dica {@code NOT_LEADER}); retenta
+     * {@code writer.epoch.acquire} (fixa da versão) em cada líder alvo, inclusive o de uma dica {@code NOT_LEADER},
+     * e por isso não desiste de um líder 8.16 que ainda faz o bootstrap do próprio teto. Retenta
      * {@code NOT_LEADER}, falha de transporte e as recusas transitórias do líder ({@code TIMEOUT}: rodada sem
-     * maioria ou {@code ngrrd.nodes} ainda sincronizando). {@code UNSUPPORTED_BY_NODE} propaga na hora.
+     * maioria, votantes em bootstrap ou {@code ngrrd.nodes} ainda sincronizando). {@code UNSUPPORTED_BY_NODE}, que
+     * o líder só manda para ausência estável, propaga na hora com o motivo dele.
      */
     static long acquireWriterEpoch(ClusterRpc rpc, NodeCapabilities capabilities, RetryPolicy retry, Clock clock,
             String scope) {
@@ -643,7 +645,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             NodeId leader = leaderHint != null ? leaderHint
                     : LeaderCalls.awaitLeaderOrThrow(rpc, clock, deadline, description);
             leaderHint = null;
-            capabilities.require(leader.value(), StorageCapabilities.WRITER_EPOCH_PROVIDER,
+            capabilities.require(leader.value(), StorageCapabilities.WRITER_EPOCH_ACQUIRE,
                     Duration.ofMillis(Math.max(1L, deadline - clock.millis())));
             WriterEpochAcquireResponse response;
             try {

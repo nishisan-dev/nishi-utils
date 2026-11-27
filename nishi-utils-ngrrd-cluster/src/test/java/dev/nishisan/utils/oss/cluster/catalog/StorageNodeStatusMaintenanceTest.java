@@ -189,6 +189,12 @@ class StorageNodeStatusMaintenanceTest {
         assertEquals("storage-b", fromLegacy.nodeId());
         assertEquals(NodeState.DRAINING, fromLegacy.state());
         assertFalse(fromLegacy.inMaintenance());
+        assertFalse(fromLegacy.writerEpochVoter(), "registro antigo sem o votante de época volta com o campo nulo");
+
+        // 8.16 com o votante de época pegajoso também é lido pela classe da 8.15.
+        StorageNodeStatus voter = new StorageNodeStatus("storage-c", NodeState.ACTIVE, 1, 2, 3, 4L,
+                DistributionMode.COUNT, 1.0, 0L, StorageCapabilities.ALL, null, 0L, 0L, null, null, null, null, 4L);
+        assertEquals("storage-c", legacyClass.getMethod("nodeId").invoke(javaRoundTrip(voter, legacyLoader)));
     }
 
     // ---------------------------------------------------------------- apoio

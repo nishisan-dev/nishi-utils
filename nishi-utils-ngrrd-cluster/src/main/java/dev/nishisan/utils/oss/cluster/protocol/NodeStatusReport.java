@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.protocol;
 
 import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 
@@ -75,16 +76,23 @@ public record NodeStatusReport(
     }
 
     /**
-     * Aplica os campos medidos sobre {@code current}, preservando o {@code state} e a manutenção dele. Sem
-     * status anterior (nó que nunca reportou nada) o nó entra {@link NodeState#ACTIVE} e fora de manutenção.
+     * Aplica os campos medidos sobre {@code current}, preservando o {@code state}, a manutenção e o votante de
+     * época ({@code writerEpochVoterSince}) dele. Sem status anterior (nó que nunca reportou nada) o nó entra
+     * {@link NodeState#ACTIVE} e fora de manutenção. O votante de época só é gravado quando ainda não existe e o
+     * report anuncia {@code writer.epoch.provider}; nunca é limpo aqui.
      */
     public StorageNodeStatus mergeInto(Optional<StorageNodeStatus> current) {
         NodeState state = current.map(StorageNodeStatus::state).orElse(NodeState.ACTIVE);
         Long since = current.map(StorageNodeStatus::maintenanceSinceEpochMs).orElse(null);
         String requestedBy = current.map(StorageNodeStatus::maintenanceRequestedBy).orElse(null);
         String reason = current.map(StorageNodeStatus::maintenanceReason).orElse(null);
+        // Votante de época pegajoso (8.16.0): nunca é limpo nem trocado pelo merge, mesmo com um report sem a
+        // capacidade (teto perdido, corrompido ou nó de versão anterior); só é gravado na primeira vez em que o
+        // nó anuncia writer.epoch.provider.
+        Long voterSince = current.map(StorageNodeStatus::writerEpochVoterSince)
+                .orElse(capabilities.contains(StorageCapabilities.WRITER_EPOCH_PROVIDER) ? reportedAtEpochMs : null);
         return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs,
                 distributionMode, weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries,
-                quotaMaxBytes, placementRulesHash, since, requestedBy, reason);
+                quotaMaxBytes, placementRulesHash, since, requestedBy, reason, voterSince);
     }
 }

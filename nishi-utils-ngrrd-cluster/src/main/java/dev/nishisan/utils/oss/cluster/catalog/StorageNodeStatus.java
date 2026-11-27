@@ -58,6 +58,9 @@ import java.util.Set;
  *                         por {@link #maintenance()}
  * @param maintenanceRequestedBy quem marcou a manutenção; {@code null} sem manutenção
  * @param maintenanceReason motivo informado pelo operador; {@code null} sem manutenção ou sem motivo
+ * @param writerEpochVoterSince instante do primeiro status mesclado no líder em que o nó anunciou
+ *                         {@code writer.epoch.provider} (8.16.0); {@code null} = nunca anunciou. Campo pegajoso:
+ *                         o merge preserva o valor anterior e só o {@code forget-node} o remove
  */
 public record StorageNodeStatus(
         String nodeId,
@@ -72,7 +75,8 @@ public record StorageNodeStatus(
         long quotaMaxSeries,
         long quotaMaxBytes,
         String placementRulesHash,
-        Long maintenanceSinceEpochMs, String maintenanceRequestedBy, String maintenanceReason)
+        Long maintenanceSinceEpochMs, String maintenanceRequestedBy, String maintenanceReason,
+        Long writerEpochVoterSince)
         implements Serializable {
 
     /** B1 (achado do Debugger): ver Javadoc de {@code SeriesPlacement#serialVersionUID}. */
@@ -110,6 +114,19 @@ public record StorageNodeStatus(
     }
 
     /** Status sem cota nem hash de regras — a forma do record da 8.7.0, antes deles existirem. */
+    /**
+     * Construtor na assinatura anterior à 8.16.0 com manutenção (D32): {@code writerEpochVoterSince} nulo.
+     */
+    public StorageNodeStatus(String nodeId, NodeState state, long seriesCount, long usedBytes,
+            long capacityBytes, long reportedAtEpochMs, DistributionMode distributionMode, double weight,
+            long reservedBytes, Set<String> capabilities, CatalogReplicaStatus catalogReplica,
+            long quotaMaxSeries, long quotaMaxBytes, String placementRulesHash,
+            Long maintenanceSinceEpochMs, String maintenanceRequestedBy, String maintenanceReason) {
+        this(nodeId, state, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs, distributionMode, weight,
+                reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
+                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, null);
+    }
+
     public StorageNodeStatus(String nodeId, NodeState state, long seriesCount, long usedBytes,
             long capacityBytes, long reportedAtEpochMs, DistributionMode distributionMode, double weight,
             long reservedBytes, Set<String> capabilities, CatalogReplicaStatus catalogReplica) {
@@ -149,7 +166,7 @@ public record StorageNodeStatus(
     public StorageNodeStatus withLoad(long seriesCount, long usedBytes, long capacityBytes, long now) {
         return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, now, distributionMode, weight,
                 reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
-                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason);
+                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, writerEpochVoterSince);
     }
 
     /**
@@ -159,7 +176,7 @@ public record StorageNodeStatus(
     public StorageNodeStatus withState(NodeState newState, long now) {
         return new StorageNodeStatus(nodeId, newState, seriesCount, usedBytes, capacityBytes, now, distributionMode,
                 weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
-                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason);
+                maintenanceSinceEpochMs, maintenanceRequestedBy, maintenanceReason, writerEpochVoterSince);
     }
 
     /**
@@ -170,7 +187,7 @@ public record StorageNodeStatus(
         return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, now, distributionMode,
                 weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes, placementRulesHash,
                 info == null ? null : info.sinceEpochMs(), info == null ? null : info.requestedBy(),
-                info == null ? null : info.reason());
+                info == null ? null : info.reason(), writerEpochVoterSince);
     }
 
     /** Manutenção marcada pelo operador, montada sob demanda a partir dos campos do JDK; vazio fora dela. */
@@ -182,6 +199,16 @@ public record StorageNodeStatus(
     /** Se o nó está em manutenção — contrato para as specs que dependem dela (não é um valor de {@link NodeState}). */
     public boolean inMaintenance() {
         return maintenanceSinceEpochMs != null;
+    }
+
+    /**
+     * Se o nó já anunciou {@code writer.epoch.provider} alguma vez (8.16.0): o campo
+     * {@code writerEpochVoterSince} é gravado pelo líder no merge do status e nunca é limpo nem diminuído por
+     * ele; só o {@code forget-node} o remove, junto com o status. Diz se o nó pode ter votado no registrador de
+     * época, mesmo que hoje não anuncie a capacidade (teto perdido ou corrompido).
+     */
+    public boolean writerEpochVoter() {
+        return writerEpochVoterSince != null;
     }
 
     /**

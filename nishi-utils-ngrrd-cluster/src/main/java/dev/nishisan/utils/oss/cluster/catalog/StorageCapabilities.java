@@ -63,16 +63,29 @@ public final class StorageCapabilities {
     /** O líder atende {@code ngrrd.node.statusReport} com merge do status — exigida pelo {@code NodeStatusReporter}. */
     public static final String NODE_STATUS_REPORT = "node.statusReport";
     /**
-     * O nó participa do registrador de época do escritor ({@code PROMISE}/{@code READ}/{@code SYNC}) e, como
-     * líder, atende {@code ngrrd.writerEpoch.acquire} — exigida por {@code acquireWriterEpoch} no líder
-     * (8.16.0). Anunciada só depois de o nó ter um teto de época válido (arquivo legível ou bootstrap pelos
-     * pares); por isso fica fora de {@link #ALL}, que lista as capacidades fixas.
+     * O nó participa do registrador de época do escritor como votante ({@code PROMISE}/{@code READ}/{@code SYNC}),
+     * com teto de época válido (arquivo legível ou bootstrap pelos pares) (8.16.0). Dinâmica: fica fora de
+     * {@link #ALL}. O líder só manda {@code PROMISE} a quem a anuncia.
      */
     public static final String WRITER_EPOCH_PROVIDER = "writer.epoch.provider";
+    /**
+     * Marcador, não capacidade: o teto de época deste nó está ilegível e ainda não foi reparado pelo bootstrap
+     * (8.16.0). O líder e o cliente o usam só para explicar o {@code UNSUPPORTED_BY_NODE} ("teto de época
+     * corrompido, sem pares para bootstrap"). Fica fora de {@link #ALL}.
+     */
+    public static final String WRITER_EPOCH_STATE_CORRUPT = "writer.epoch.stateCorrupt";
+    /** Motivo mostrado quando um nó com teto de época ilegível impede a alocação. */
+    public static final String WRITER_EPOCH_CORRUPT_REASON = "teto de época corrompido, sem pares para bootstrap";
+    /**
+     * O nó atende {@code ngrrd.writerEpoch.acquire} quando líder (8.16.0) — exigida por {@code acquireWriterEpoch}
+     * no líder. É fixa da versão: separa um líder de versão anterior ({@code UNSUPPORTED_BY_NODE} na hora) de um
+     * líder 8.16 que ainda faz o bootstrap do próprio teto, que responde com recusa retentável.
+     */
+    public static final String WRITER_EPOCH_ACQUIRE = "writer.epoch.acquire";
     /** Todas as capacidades anunciadas por um storage node desta versão. */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
             SERIES_DELETE, RECONCILE, SERIES_DEFINITION_PERSISTED, WRITE_FENCING, NODE_MAINTENANCE,
-            NODE_STATUS_REPORT);
+            NODE_STATUS_REPORT, WRITER_EPOCH_ACQUIRE);
 
     private StorageCapabilities() {
     }

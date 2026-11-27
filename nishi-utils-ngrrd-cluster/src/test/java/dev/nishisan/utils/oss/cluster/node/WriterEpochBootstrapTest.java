@@ -44,6 +44,11 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -181,6 +186,164 @@ class WriterEpochBootstrapTest {
     }
 
     @Test
+    void parCorrompidoBloqueiaAVisaoCompleta() {
+        // Todos responderam, mas b tem teto ilegível: o valor que ele guardava se perdeu, e só a maioria durável
+        // pode reparar. a sozinho (1 de 2 exigidos) não basta.
+        FakeVoters peers = FakeVoters.ready("a");
+        peers.states.put("b", WriterEpochFixtures.memoryState(WriterEpochState.Kind.CORRUPT, 0));
+        assertFalse(handler(WriterEpochState.Kind.ABSENT, peers, new Views(Set.of("a", "b", "x"))).tryBootstrap());
+
+        FakeVoters noValid = new FakeVoters();
+        noValid.states.put("a", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        noValid.states.put("b", WriterEpochFixtures.memoryState(WriterEpochState.Kind.CORRUPT, 0));
+        assertFalse(handler(WriterEpochState.Kind.ABSENT, noValid, new Views(Set.of("a", "b", "x"))).tryBootstrap());
+    }
+
+    @Test
+    void oProprioNoCorrompidoNaoEntraPelaVisaoCompleta() {
+        // Contraexemplo da revisão: V = {x, a}, x corrompido, a sem arquivo. x nunca volta com teto 0.
+        FakeVoters peers = new FakeVoters();
+        peers.states.put("a", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        WriterEpochRequestHandler corrupt = handler(WriterEpochState.Kind.CORRUPT, peers, new Views(Set.of("a", "x")));
+        assertFalse(corrupt.tryBootstrap());
+        assertEquals(WriterEpochState.Kind.CORRUPT, corrupt.state().kind());
+        assertEquals(Set.of(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT), corrupt.capabilities(),
+                "o corrompido anuncia o marcador que explica o UNSUPPORTED_BY_NODE");
+
+        // Com o par válido, o mesmo nó entra pelo quórum de leitura (|V| = 2 exige 1 par válido).
+        FakeVoters valid = FakeVoters.ready("a");
+        valid.state("a").sync(40);
+        WriterEpochRequestHandler repaired = handler(WriterEpochState.Kind.CORRUPT, valid, new Views(Set.of("a", "x")));
+        assertTrue(repaired.tryBootstrap());
+        assertEquals(40, repaired.state().ceiling());
+    }
+
+    @Test
+    void quorumDeLeituraExigeTresValidosEmVDeQuatro() {
+        // V = {a, b, n} com M1 = {a, n} (só eles guardam 100). x entra (|V| = 4) e n perde o arquivo. Com x fora,
+        // n lê só a e b: 2 tetos válidos não bastam (exige min(3, 3) = 3) nem há visão completa.
+        FakeVoters peers = FakeVoters.ready("a", "b", "x");
+        peers.state("a").sync(100);
+        peers.state("b").sync(50);
+        peers.state("x").sync(50);
+        peers.down.add("x");
+        NodeId n = NodeId.of("n");
+        Views views = new Views(Set.of("a", "b", "n", "x"));
+        WriterEpochRequestHandler lost = handler(n, WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0),
+                peers, views, new LeaderView());
+        assertFalse(lost.tryBootstrap(), "2 leituras válidas em V de 4 não passam");
+
+        peers.down.clear();
+        assertTrue(lost.tryBootstrap(), "3 leituras válidas passam");
+        assertEquals(100, lost.state().ceiling(), "adota o máximo, que cobre M1");
+    }
+
+    @Test
+    void tresNosSemArquivoFazendoBootstrapEmParaleloConvergem() throws Exception {
+        FakeVoters cluster = new FakeVoters();
+        List<String> ids = List.of("p", "q", "r");
+        for (String id : ids) {
+            cluster.states.put(id, WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        }
+        cluster.maxDelayMicros = 500;
+        Views views = new Views(Set.copyOf(ids));
+        List<WriterEpochRequestHandler> group = ids.stream()
+                .map(id -> handler(NodeId.of(id), cluster.state(id), cluster, views, new LeaderView()))
+                .toList();
+
+        runRounds(group, 20);
+
+        for (WriterEpochRequestHandler member : group) {
+            assertTrue(member.state().isReady(), "sem deadlock: todos entram");
+            assertEquals(Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER), member.capabilities());
+        }
+    }
+
+    @Test
+    void comUmNoDeVForaNinguemAnuncia() throws Exception {
+        FakeVoters cluster = new FakeVoters();
+        List<String> ids = List.of("p", "q", "r");
+        for (String id : ids) {
+            cluster.states.put(id, WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        }
+        cluster.down.add("r");
+        Views views = new Views(Set.copyOf(ids));
+        List<WriterEpochRequestHandler> alive = ids.stream().filter(id -> !id.equals("r"))
+                .map(id -> handler(NodeId.of(id), cluster.state(id), cluster, views, new LeaderView()))
+                .toList();
+
+        runRounds(alive, 10);
+        for (WriterEpochRequestHandler member : alive) {
+            assertFalse(member.state().isReady(), "sem visão completa nem quórum, ninguém anuncia");
+            assertTrue(member.capabilities().isEmpty());
+        }
+
+        cluster.down.clear();
+        runRounds(alive, 5);
+        assertTrue(alive.stream().allMatch(member -> member.state().isReady()));
+    }
+
+    @Test
+    void liderEmBootstrapRespondeRecusaRetentavelEDepoisAloca() {
+        FakeVoters cluster = new FakeVoters();
+        List<String> ids = List.of("x", "a", "b");
+        for (String id : ids) {
+            cluster.states.put(id, WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        }
+        Views views = new Views(Set.copyOf(ids));
+        WriterEpochRequestHandler leader = handler(SELF, cluster.state("x"), cluster, views, new LeaderView());
+
+        WriterEpochAcquireResponse pending = (WriterEpochAcquireResponse) leader.handleLocal(
+                Commands.WRITER_EPOCH_ACQUIRE, new WriterEpochAcquireRequest("p"));
+        assertEquals(SeriesStatus.ERROR, pending.status());
+        assertEquals(ErrorCode.TIMEOUT, pending.errorCode(), "bootstrap em andamento não é UNSUPPORTED_BY_NODE: "
+                + pending.message());
+
+        assertTrue(leader.tryBootstrap());
+        for (String id : List.of("a", "b")) {
+            assertTrue(handler(NodeId.of(id), cluster.state(id), cluster, views, new LeaderView()).tryBootstrap());
+        }
+        WriterEpochAcquireResponse ok = (WriterEpochAcquireResponse) leader.handleLocal(
+                Commands.WRITER_EPOCH_ACQUIRE, new WriterEpochAcquireRequest("p"));
+        assertEquals(SeriesStatus.OK, ok.status(), ok.message());
+        assertTrue(ok.epoch() > 0);
+    }
+
+    @Test
+    void noUnicoCorrompidoRespondeUnsupportedComOMotivo() {
+        WriterEpochRequestHandler solo = handler(WriterEpochState.Kind.CORRUPT, new FakeVoters(),
+                new Views(Set.of("x")));
+        assertFalse(solo.tryBootstrap());
+        WriterEpochAcquireResponse response = (WriterEpochAcquireResponse) solo.handleLocal(
+                Commands.WRITER_EPOCH_ACQUIRE, new WriterEpochAcquireRequest("p"));
+        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, response.errorCode());
+        assertTrue(response.message().contains(StorageCapabilities.WRITER_EPOCH_CORRUPT_REASON), response.message());
+    }
+
+    /** {@code rounds} rodadas de {@code tryBootstrap} em paralelo, uma thread por handler. */
+    private static void runRounds(List<WriterEpochRequestHandler> group, int rounds) throws Exception {
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            for (int round = 0; round < rounds; round++) {
+                CountDownLatch start = new CountDownLatch(1);
+                List<Future<Boolean>> results = new ArrayList<>();
+                for (WriterEpochRequestHandler member : group) {
+                    results.add(pool.submit(() -> {
+                        start.await();
+                        return member.tryBootstrap();
+                    }));
+                }
+                start.countDown();
+                for (Future<Boolean> result : results) {
+                    result.get(10, TimeUnit.SECONDS);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void comandosDoRegistradorAtendemPeloTetoLocal() {
         WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.READY, new FakeVoters(),
                 new Views(Set.of("x")));
@@ -222,8 +385,17 @@ class WriterEpochBootstrapTest {
 
     private WriterEpochRequestHandler handler(WriterEpochState.Kind kind, FakeVoters peers, Views views,
             LeaderView leaderView) {
-        WriterEpochState state = WriterEpochFixtures.memoryState(kind, 0);
+        return handler(SELF, WriterEpochFixtures.memoryState(kind, 0), peers, views, leaderView);
+    }
+
+    /** Handler de {@code self} com o teto {@code state}; os pares são os estados de {@code peers}. */
+    private WriterEpochRequestHandler handler(NodeId self, WriterEpochState state, FakeVoters peers, Views views,
+            LeaderView leaderView) {
         WriterEpochAllocator.Membership membership = new WriterEpochAllocator.Membership() {
+            private WriterEpochState of(String nodeId) {
+                return nodeId.equals(self.value()) ? state : peers.state(nodeId);
+            }
+
             @Override
             public Set<String> registered() {
                 return views.registered;
@@ -231,10 +403,7 @@ class WriterEpochBootstrapTest {
 
             @Override
             public boolean votes(String nodeId) {
-                if (nodeId.equals(SELF.value())) {
-                    return state.isReady();
-                }
-                WriterEpochState peer = peers.state(nodeId);
+                WriterEpochState peer = of(nodeId);
                 return peer != null && peer.isReady();
             }
 
@@ -242,8 +411,20 @@ class WriterEpochBootstrapTest {
             public boolean caughtUp() {
                 return views.caughtUp;
             }
+
+            @Override
+            public boolean corrupt(String nodeId) {
+                WriterEpochState peer = of(nodeId);
+                return peer != null && peer.kind() == WriterEpochState.Kind.CORRUPT;
+            }
+
+            @Override
+            public boolean bootstrapPending(String nodeId) {
+                WriterEpochState peer = of(nodeId);
+                return peer != null && peer.kind() == WriterEpochState.Kind.ABSENT;
+            }
         };
-        WriterEpochRequestHandler handler = new WriterEpochRequestHandler(new FakeTransport(SELF), SELF, state,
+        WriterEpochRequestHandler handler = new WriterEpochRequestHandler(new FakeTransport(self), self, state,
                 new VotersRpc(peers), leaderView, membership, views, TIMEOUT);
         handlers.add(handler);
         return handler;

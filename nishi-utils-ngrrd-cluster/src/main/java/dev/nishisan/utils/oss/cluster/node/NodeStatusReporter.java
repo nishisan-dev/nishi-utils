@@ -631,9 +631,11 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     /**
      * Envia ao líder o {@code NODE_STATUS_REPORT} com os campos medidos, para ele mesclar sob o lock do nó
      * (8.16.0, §4.3.2). Devolve {@code false} — e o chamador cai no caminho antigo — quando o envio não está
-     * configurado ({@link #leaderReporting}), não há líder conhecido ou o líder não anuncia
-     * {@link StorageCapabilities#NODE_STATUS_REPORT} na réplica local de {@code ngrrd.nodes} (líder 8.15 ou
-     * status dele ainda não visto). Uma recusa do líder (catch-up de {@code ngrrd.nodes}, troca de líder)
+     * configurado ({@link #leaderReporting}), não há líder conhecido ou o status do líder, confirmado no próprio
+     * líder quando a réplica local não o mostra com a capacidade, não anuncia
+     * {@link StorageCapabilities#NODE_STATUS_REPORT} (líder 8.15). Sem status do líder em lugar nenhum, o tick
+     * falha e vai para o backoff: o put direto nunca roda com um líder 8.16, cujo merge serializa o registro de
+     * nó novo com o alocador de época. Uma recusa do líder (catch-up de {@code ngrrd.nodes}, troca de líder)
      * <b>propaga</b> para o backoff de {@link #reportWithRetry}.
      */
     private boolean reportToLeader(StorageNodeStatus measured) {
@@ -642,8 +644,22 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
             return false;
         }
         Optional<NodeId> leader = rpc.leaderId();
-        if (leader.isEmpty() || !catalog.nodeStatusLocal(leader.get().value())
-                .map(status -> status.advertises(StorageCapabilities.NODE_STATUS_REPORT)).orElse(false)) {
+        if (leader.isEmpty()) {
+            return false;
+        }
+        String leaderId = leader.get().value();
+        boolean merges = leaderId.equals(nodeId) || catalog.nodeStatusLocal(leaderId)
+                .map(status -> status.advertises(StorageCapabilities.NODE_STATUS_REPORT)).orElse(false);
+        if (!merges) {
+            // A réplica local não basta para concluir que o líder é de versão anterior: um nó novo ainda sem a
+            // réplica em dia veria um líder 8.16 "sem" a capacidade e registraria o próprio status por put direto,
+            // fora do lock do alocador de época. Só o status do líder lido no próprio líder decide; sem ele, o
+            // tick falha e o backoff tenta de novo.
+            StorageNodeStatus strongLeader = catalog.nodeStatusStrong(leaderId).orElseThrow(() ->
+                    new IllegalStateException("status do líder " + leaderId + " ainda não publicado"));
+            merges = strongLeader.advertises(StorageCapabilities.NODE_STATUS_REPORT);
+        }
+        if (!merges) {
             return false;
         }
         AdminNodeStatusResponse response = rpc.call(leader.get(), Commands.NODE_STATUS_REPORT,
