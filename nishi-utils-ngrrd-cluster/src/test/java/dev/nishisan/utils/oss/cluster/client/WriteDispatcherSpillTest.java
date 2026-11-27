@@ -1616,6 +1616,151 @@ class WriteDispatcherSpillTest {
         }
     }
 
+    /**
+     * x tem prefixo na memória de A e o resto no spill de A; A fica parado (y em MIGRATING segura a memória acima da
+     * metade). Com {@code failSpill}, o spill de A falha (defeito na medição) com x31..x39 ainda nos blocos em
+     * memória. x é redirecionada para B, saudável. Devolve a thread que admite x40.
+     */
+    private Thread redirectAfterSpillFailure(boolean failSpill) throws Exception {
+        RecordingDisk probe = new RecordingDisk(1);
+        newDispatcher(10, 1, 64 * MIB, probe, key -> true);
+        cluster.down.add(A);
+        open("x", "gx", A);
+        open("y", "gy", A);
+        for (long ts = 0; ts < 4; ts++) {
+            write("x", ts);
+        }
+        for (long ts = 0; ts < 6; ts++) {
+            write("y", ts);
+        }
+        for (long ts = 4; ts < 30; ts++) {
+            write("x", ts);
+        }
+        awaitSpilledOnDisk(A, 36);
+        // Segura a próxima medição (a do próximo bloco gravado) e, com failSpill, faz ela lançar.
+        CountDownLatch gate = new CountDownLatch(1);
+        probe.gate = gate;
+        if (failSpill) {
+            probe.failAtCall = probe.calls.get() + 1;
+        }
+        Thread writer = Thread.ofPlatform().daemon(true).start(() -> {
+            for (long ts = 30; ts < 40; ts++) {
+                write("x", ts);
+            }
+        });
+        assertTrue(probe.gateEntered.await(30, TimeUnit.SECONDS), "medição segurada");
+        writer.join(AWAIT.toMillis());
+        assertFalse(writer.isAlive(), "x31..x39 nos blocos em memória do spill");
+        gate.countDown();
+        if (failSpill) {
+            Await.untilTrue("spill de A em falha", AWAIT, () -> dispatcher.nodeSpill(A).isFailed());
+        }
+        cluster.owner.put("x", B);
+        cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
+        cluster.down.remove(A);
+        return Thread.ofPlatform().daemon(true).start(() -> write("x", 40));
+    }
+
+    /**
+     * R1: com o spill de A em falha e A parado, x (redirecionada para B, saudável) segue para B com o que está em
+     * memória, como no BLOCK puro: os blocos de x em memória são entregues, a pausa em B cai e a admissão de x40
+     * conclui. O que estava no disco de A foi perdido e contado; o resto chega em ordem.
+     */
+    @Test
+    void spillEmFalhaNaoPrendeSerieRedirecionadaParaDonoSaudavel() throws Exception {
+        Thread admission = redirectAfterSpillFailure(true);
+        admission.join(10_000);
+        assertFalse(admission.isAlive(), "admissão de x40 presa; x entregues=" + cluster.delivered("x", "gx"));
+        Await.untilTrue("x com desfecho", AWAIT,
+                () -> cluster.delivered("x", "gx").size() + dispatcher.samplesFailed() == 41);
+        List<Long> delivered = cluster.delivered("x", "gx");
+        for (int i = 1; i < delivered.size(); i++) {
+            assertTrue(delivered.get(i) > delivered.get(i - 1), "fora de ordem ou duplicada: " + delivered);
+        }
+        assertTrue(delivered.containsAll(List.of(0L, 1L, 2L, 3L, 31L, 39L, 40L)), "x entregues: " + delivered);
+        assertTrue(dispatcher.samplesFailed() > 0, "o disco de A foi perdido e contado");
+    }
+
+    /** Controle do R1: sem a falha, a rotação entrega x a B e a admissão de x40 conclui. */
+    @Test
+    void semFalhaARotacaoSoltaASerieRedirecionada() throws Exception {
+        Thread admission = redirectAfterSpillFailure(false);
+        admission.join(10_000);
+        assertFalse(admission.isAlive(), "admissão de x40 presa; x entregues=" + cluster.delivered("x", "gx"));
+        Await.untilTrue("x entregue", AWAIT, () -> cluster.delivered("x", "gx").size() == 41);
+        assertInOrder(cluster.delivered("x", "gx"), 0, 40);
+    }
+
+    /**
+     * R2: o estado do A1 com a reserva que não cabe e w transbordando em B, mas o spill só é solto depois que o close()
+     * começou (o tick já parou). A liberação K1 do laço de dreno do close() solta B, e w é entregue no orçamento.
+     */
+    @Test
+    void closeSoltaPrefixosPausadosSemOTick() throws Exception {
+        pauseThreeSeriesOnB(16 * 1024L);
+        cluster.owner.put("w", B);
+        open("w", "gw", B);
+        for (long ts = 0; ts < 20; ts++) {
+            write("w", ts);
+        }
+        assertTrue(metrics(B).spillActive(), "B transborda w");
+        Thread closer = Thread.ofPlatform().start(() -> dispatcher.close(Duration.ofSeconds(3)));
+        Thread.sleep(200);
+        dispatcher.holdSpillDrain(false);
+        closer.join();
+        assertEquals(20, cluster.delivered("w", "gw").size(),
+                "w entregue no close; falhas=" + dispatcher.samplesFailed());
+        assertInOrder(cluster.delivered("w", "gw"), 0, 19);
+    }
+
+    /**
+     * R3: um reabastecimento encerra o episódio de rotação adiada. Rotação de x adiada (reserva não cabe), duas
+     * amostras de y passam, A cai abaixo da metade e reabastece (x vai a B, y volta à memória de A), y volta a
+     * MIGRATING e a rotação é adiada de novo: dois episódios.
+     */
+    @Test
+    void reabastecimentoEncerraOEpisodioDeRotacaoAdiada() {
+        newDispatcher(10, 1, 16 * 1024L, new RecordingDisk(1), key -> true);
+        cluster.down.add(A);
+        open("x", "gx", A);
+        open("y", "gy", A);
+        for (long ts = 0; ts < 4; ts++) {
+            write("x", ts);
+        }
+        for (long ts = 0; ts < 6; ts++) {
+            write("y", ts);
+        }
+        for (long ts = 4; ts < 30; ts++) {
+            write("x", ts);
+            write("y", ts + 2);
+        }
+        awaitSpilledOnDisk(A, 62);
+        cluster.owner.put("x", B);
+        cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
+        cluster.down.remove(A);
+        Await.untilTrue("primeiro episódio", AWAIT, () -> metrics(A).spillRotationDeferred() == 1L);
+        sleepQuietlyUnchecked(300);
+        assertEquals(1L, metrics(A).spillRotationDeferred(), "um episódio conta uma vez");
+
+        // Duas amostras de y com OK: A cai a 4 de 10 e reabastece até voltar à metade. Cada nova tentativa de y em
+        // MIGRATING tira um lote da memória por um instante e pode render outro reabastecimento e outro episódio.
+        cluster.scripted.put(A + "/y", new ArrayDeque<>(List.of(SeriesStatus.OK, SeriesStatus.OK)));
+        Await.untilTrue("segundo episódio depois do reabastecimento", AWAIT,
+                () -> metrics(A).spillRotationDeferred() >= 2L);
+
+        cluster.forced.remove(A + "/y");
+        Await.untilTrue("x entregue", AWAIT, () -> cluster.delivered("x", "gx").size() == 30);
+        assertInOrder(cluster.delivered("x", "gx"), 0, 29);
+    }
+
+    private static void sleepQuietlyUnchecked(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     // ------------------------------------------------------------------ apoio
 
     /** Cluster simulado: dono por série, nós fora do ar e status forçados por {@code nó/série}. */

@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -457,7 +458,12 @@ final class NodeSpill {
                 progressed |= rotateStep();
             }
         } else if (refill) {
+            // Reabastecer encerra o episódio de rotação adiada (ver rotationDeferred).
+            rotationDeferring = false;
             progressed |= refillStep();
+        } else if (failed) {
+            rotationDeferring = false;
+            progressed |= redirectFromMemory();
         } else if (rotationWanted()) {
             progressed |= startRotation();
         } else {
@@ -848,7 +854,7 @@ final class NodeSpill {
             if (refill && !rotating && inHand == null && sealedCount < SEALED_CAPACITY / 2) {
                 return progressed;
             }
-            List<Sample> toWrite = refill ? head : filterRedirected(head);
+            List<Sample> toWrite = refill ? head : filterRedirected(head, new HashSet<>());
             if (toWrite.isEmpty()) {
                 removeSealedHead(head);
                 progressed = true;
@@ -893,13 +899,12 @@ final class NodeSpill {
     }
 
     /** Tira do bloco as amostras entregues direto ao dono novo; as que ficam, na ordem, vão para o disco. */
-    private List<Sample> filterRedirected(List<Sample> block) {
+    private List<Sample> filterRedirected(List<Sample> block, Set<Long> keptHere) {
         List<Sample> kept = null;
-        Set<Long> keptHere = null;
         for (int i = 0; i < block.size(); i++) {
             Sample sample = block.get(i);
             long key = sample.routeId();
-            boolean mustKeep = ahead.getOrDefault(key, 0) > 0 || (keptHere != null && keptHere.contains(key));
+            boolean mustKeep = ahead.getOrDefault(key, 0) > 0 || keptHere.contains(key);
             Outcome outcome = mustKeep ? Outcome.KEPT : sink.drain(sample, true);
             if (outcome == Outcome.DELIVERED || outcome == Outcome.DROPPED) {
                 liveSamples.decrementAndGet();
@@ -909,15 +914,86 @@ final class NodeSpill {
                 continue;
             }
             // KEPT ou WAIT: fica no bloco, e as amostras seguintes da série também.
-            if (keptHere == null) {
-                keptHere = new HashSet<>();
-            }
             keptHere.add(key);
             if (kept != null) {
                 kept.add(sample);
             }
         }
         return kept == null ? block : kept;
+    }
+
+    /**
+     * Spill em falha com o nó parado (R1): o disco não é mais usado, mas o que está em memória (em mão e selado)
+     * continua indo para o dono novo das séries redirecionadas, como no {@code BLOCK} puro, em que a série seguiria
+     * com o backlog. Mesma regra de ordem do filtro de gravação: uma amostra de série redirecionada só sai se nenhuma
+     * outra da mesma série ficou à frente dela (em mão ou num bloco anterior); as que ficam, e as seguintes da série,
+     * esperam o reabastecimento. Devolve {@code true} se entregou algo.
+     */
+    private boolean redirectFromMemory() {
+        if (sink.redirectedRoutes().isEmpty()) {
+            return false;
+        }
+        boolean progressed = false;
+        Set<Long> blocked = new HashSet<>();
+        if (inHand != null) {
+            List<Sample> rest = new ArrayList<>();
+            boolean changed = false;
+            for (int i = inHandCursor; i < inHand.size(); i++) {
+                Sample sample = inHand.get(i);
+                long key = sample.routeId();
+                Outcome outcome = blocked.contains(key) ? Outcome.KEPT : sink.drain(sample, true);
+                if (outcome == Outcome.DELIVERED || outcome == Outcome.DROPPED) {
+                    decAhead(key, 1);
+                    liveSamples.decrementAndGet();
+                    changed = true;
+                } else {
+                    blocked.add(key);
+                    rest.add(sample);
+                }
+            }
+            if (changed) {
+                progressed = true;
+                if (rest.isEmpty()) {
+                    inHand = null;
+                    inHandCursor = 0;
+                } else {
+                    setInHand(rest, inHandTsBase);
+                }
+            }
+        }
+        List<List<Sample>> snapshot;
+        lock.lock();
+        try {
+            snapshot = new ArrayList<>(sealed);
+        } finally {
+            lock.unlock();
+        }
+        Map<List<Sample>, List<Sample>> replaced = new IdentityHashMap<>();
+        for (List<Sample> block : snapshot) {
+            List<Sample> kept = filterRedirected(block, blocked);
+            if (kept != block) {
+                replaced.put(block, kept);
+            }
+        }
+        if (!replaced.isEmpty()) {
+            progressed = true;
+            lock.lock();
+            try {
+                // Só a thread do spill tira blocos da fila; as admissões só acrescentam no fim.
+                List<List<Sample>> current = new ArrayList<>(sealed);
+                sealed.clear();
+                for (List<Sample> block : current) {
+                    List<Sample> replacement = replaced.getOrDefault(block, block);
+                    if (!replacement.isEmpty()) {
+                        sealed.addLast(replacement);
+                    }
+                }
+                spaceAvailable.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+        return progressed;
     }
 
     private void removeSealedHead(List<Sample> expected) {

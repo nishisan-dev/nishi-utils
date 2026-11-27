@@ -1285,6 +1285,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         long budgetMillis = Math.max(0L, budget.toMillis());
         long deadline = clock.millis() + budgetMillis;
         while (clock.millis() < deadline && hasOutstandingWrites()) {
+            // O tick já parou: a liberação K1 periódica segue aqui, senão um destino cheio só de prefixos pausados
+            // não drena durante o close() (R2).
+            releaseStuckSpillPauses();
             for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
                 scheduleFlush(entry.getKey(), entry.getValue());
             }

@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -96,5 +97,55 @@ class SpillCopyCostTest {
             assertEquals(kept.get(i).routeId(), decoded.get(i).routeId());
             assertEquals(kept.get(i).sequence(), decoded.get(i).sequence());
         }
+    }
+
+    /**
+     * Propriedade: blocos com muitas entradas e DS, bases de sequência e de timestamp grandes, deltas negativos,
+     * epochs e gerações variadas (inclusive nulas); qualquer subsequência regravada na ordem do dicionário de origem
+     * fica em no máximo 13/12 da origem, cabe no custo de cópia e volta igual.
+     */
+    @Test
+    void subconjuntoAleatorioCabeEmTrezeDozeAvos() {
+        Random random = new Random(0x5EEDL);
+        StringBuilder report = new StringBuilder();
+        for (int round = 0; round < 500; round++) {
+            int entries = 1 + random.nextInt(random.nextBoolean() ? 4 : 400);
+            int dss = 1 + random.nextInt(random.nextBoolean() ? 2 : 300);
+            int n = 1 + random.nextInt(random.nextBoolean() ? 50 : 3_000);
+            long tsOrigin = random.nextLong() >>> 2;
+            long[] seq = new long[entries];
+            for (int e = 0; e < entries; e++) {
+                seq[e] = random.nextBoolean() ? 1 + random.nextInt(100) : (random.nextLong() >>> (2 + random.nextInt(40)));
+            }
+            List<Sample> original = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                int e = random.nextInt(entries);
+                String ds = "d" + random.nextInt(dss);
+                long ts = tsOrigin + (random.nextBoolean() ? random.nextInt(1_000) : (random.nextLong() >> 20));
+                seq[e] += random.nextBoolean() ? 1 : 1 + random.nextInt(1 << random.nextInt(30));
+                original.add(new Sample(new SeriesWrite("s" + e, e % 3 == 0 ? null : ds, ts, random.nextDouble(),
+                        e % 3 == 0 ? null : "g" + e), e % 5, 1 + e, seq[e]));
+            }
+            long tsBase = original.get(0).write().tsEpochMs();
+            byte[] source = SpillBlockCodec.encode(original, tsBase);
+            List<Sample> kept = new ArrayList<>();
+            double keep = random.nextDouble();
+            for (Sample sample : original) {
+                if (random.nextDouble() < keep) {
+                    kept.add(sample);
+                }
+            }
+            if (kept.isEmpty()) {
+                kept.add(original.get(random.nextInt(n)));
+            }
+            byte[] rewritten = SpillBlockCodec.encode(kept, tsBase, original);
+            if (rewritten.length * 12L > source.length * 13L
+                    || rewritten.length + NodeSpill.RECORD_OVERHEAD_BYTES > copyCost(source.length)) {
+                report.append("round=").append(round).append(" n=").append(n).append(" kept=").append(kept.size())
+                        .append(" b=").append(source.length).append(" regravado=").append(rewritten.length).append('\n');
+            }
+            assertEquals(kept, SpillBlockCodec.decode(rewritten), "round " + round);
+        }
+        assertTrue(report.isEmpty(), "acima de 13/12 ou do custo de cópia:\n" + report);
     }
 }
