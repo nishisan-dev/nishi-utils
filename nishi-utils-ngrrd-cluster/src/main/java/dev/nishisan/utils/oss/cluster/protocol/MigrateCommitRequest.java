@@ -17,21 +17,41 @@
 
 package dev.nishisan.utils.oss.cluster.protocol;
 
+import dev.nishisan.utils.oss.api.Durability;
+
 /**
  * Pedido ao destino para confirmar a integridade dos bytes recebidos e ativar
  * a cópia migrada.
  *
- * @param seriesKey   chave lógica da série
- * @param migrationId identificador único da migração
- * @param sha256Hex   hash SHA-256, em hexadecimal, do arquivo completo
- * @param totalBytes  tamanho total esperado, em bytes
- * @param storageKey  chave física do objeto no {@code BlobStorage} (ex.: {@code series/<seriesKey>.ngrr},
- *                    conforme o {@code ObjectNaming} da definição) — resolvida pela ORIGEM (que tem a
- *                    definição YAML em cache, por já servir a série) e repassada ao destino, que nunca
- *                    viu essa definição antes de receber a migração
+ * <p>Os campos {@code definitionYaml}, {@code durability} e {@code writerEpoch} são da 8.16 e opcionais na rede: uma
+ * origem 8.15 não os envia (chegam nulos), e um destino 8.15 os ignora.</p>
+ *
+ * @param seriesKey       chave lógica da série
+ * @param migrationId     identificador único da migração
+ * @param sha256Hex       hash SHA-256, em hexadecimal, do arquivo completo
+ * @param totalBytes      tamanho total esperado, em bytes
+ * @param storageKey      chave física do objeto no {@code BlobStorage} (ex.: {@code series/<seriesKey>.ngrr},
+ *                        conforme o {@code ObjectNaming} da definição) — resolvida pela ORIGEM (que tem a
+ *                        definição YAML em cache, por já servir a série) e repassada ao destino, que nunca
+ *                        viu essa definição antes de receber a migração
+ * @param receivedThrough limite superior das amostras já recebidas pela origem; {@code null} = origem sem journal
+ * @param definitionYaml  YAML do vínculo corrente da série na origem; {@code null} = origem sem vínculo (ou 8.15). É a
+ *                        fonte de verdade do vínculo no destino (D28): nulo grava vínculo nulo, sem herdar o de uma
+ *                        entrada antiga do destino
+ * @param durability      durabilidade do vínculo da origem; {@code null} = padrão do nó. Ignorada sem
+ *                        {@code definitionYaml}
+ * @param writerEpoch     epoch do escritor da série na origem; {@code null} ou {@code <= 0} = sem epoch. O destino
+ *                        grava o máximo entre o dele e o recebido, na mesma geração
  */
 public record MigrateCommitRequest(String seriesKey, String migrationId, String sha256Hex, long totalBytes,
-        String storageKey, Long receivedThrough) {
+        String storageKey, Long receivedThrough, String definitionYaml, Durability durability, Long writerEpoch) {
+
+    /** Construtor de compatibilidade com a assinatura da 8.15 (6 argumentos), sem vínculo nem epoch. */
+    public MigrateCommitRequest(String seriesKey, String migrationId, String sha256Hex, long totalBytes,
+            String storageKey, Long receivedThrough) {
+        this(seriesKey, migrationId, sha256Hex, totalBytes, storageKey, receivedThrough, null, null, null);
+    }
+
     public MigrateCommitRequest(String seriesKey, String migrationId, String sha256Hex, long totalBytes, String storageKey) {
         this(seriesKey, migrationId, sha256Hex, totalBytes, storageKey, null);
     }

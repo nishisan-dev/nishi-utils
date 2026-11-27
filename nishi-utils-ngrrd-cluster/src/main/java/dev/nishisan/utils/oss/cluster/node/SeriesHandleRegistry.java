@@ -1217,6 +1217,115 @@ public final class SeriesHandleRegistry implements Closeable {
         return Optional.ofNullable(cachedYamlByHash(hash));
     }
 
+    // ---------------------------------------------------------------- migração (8.16, §2.3.6)
+
+    /**
+     * Origem da migração: o vínculo corrente da série, para o {@code MIGRATE_COMMIT}. A ordem é a de §2.3.6:
+     * <ol>
+     *   <li>o vínculo em memória ({@code hashBySeriesKey}), o OPEN mais recente deste processo, mesmo que o commit em
+     *       grupo ainda não o tenha gravado;</li>
+     *   <li>o vínculo da entrada {@code ACTIVE} do journal;</li>
+     *   <li>sem vínculo, vazio (os campos do pedido vão nulos).</li>
+     * </ol>
+     * O YAML vem de {@code definitionByHash} e, se faltar, do {@link DefinitionStore}. A durabilidade é a do vínculo
+     * (pendente no {@link BindingCommitter} ou durável no journal) com o mesmo hash; sem ela, nula (padrão do nó).
+     *
+     * <p>Com a definição persistida desligada ({@code ngrrd.definitions.persist=false}), devolve vazio: o nó volta ao
+     * comportamento da 8.14 também como origem. Pode fazer I/O no repositório: não chame sob o stripe da série.</p>
+     */
+    public Optional<MigrationDefinition> migrationDefinition(String seriesKey) {
+        Objects.requireNonNull(seriesKey, "seriesKey");
+        if (!definitionsEnabled()) {
+            return Optional.empty();
+        }
+        SeriesLifecycleJournal.Entry entry = lifecycle.journal().get(seriesKey);
+        DefinitionBinding persisted = entry != null && entry.phase() == SeriesLifecycleJournal.Phase.ACTIVE
+                ? entry.definition() : null;
+        String memoryHash = hashBySeriesKey.get(seriesKey);
+        if (memoryHash != null) {
+            Optional<String> yaml = loadByHash(memoryHash);
+            if (yaml.isPresent()) {
+                return Optional.of(new MigrationDefinition(yaml.get(), bindingDurability(seriesKey, entry, memoryHash)));
+            }
+        }
+        if (persisted != null) {
+            Optional<String> yaml = loadByHash(persisted.definitionHash());
+            if (yaml.isPresent()) {
+                return Optional.of(new MigrationDefinition(yaml.get(), persisted.durability()));
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Durabilidade do vínculo da série com o hash dado: o pendente no committer, senão o do journal, senão nula. */
+    private Durability bindingDurability(String seriesKey, SeriesLifecycleJournal.Entry entry, String hash) {
+        if (entry == null) {
+            return null;
+        }
+        Optional<DefinitionBinding> pending = bindingCommitter.pendingDefinition(seriesKey, entry.generationId());
+        if (pending.isPresent() && pending.get().definitionHash().equals(hash)) {
+            return pending.get().durability();
+        }
+        DefinitionBinding persisted = entry.definition();
+        return persisted != null && persisted.definitionHash().equals(hash) ? persisted.durability() : null;
+    }
+
+    /**
+     * Destino da migração ({@code MIGRATE_COMMIT}): grava a entrada do journal com o vínculo do pedido, que é a fonte de
+     * verdade (D28). Com {@code definitionYaml} nulo (origem 8.15 ou sem vínculo), o vínculo fica nulo de forma
+     * explícita, sem a herança D3 de uma entrada antiga deste nó (ida e volta {@code A → B → A}). O epoch de
+     * {@code entry} é gravado como o máximo com o local, na mesma geração.
+     *
+     * <p>Com YAML, o {@link DefinitionStore#ensure ensure} e o {@code put} rodam sob o lock de leitura do store
+     * ({@link DefinitionStore#referenceGuard()}), para que a coleta de lixo não remova um YAML antigo entre os dois
+     * passos (§2.3.8). Com o repositório no teto, YAML acima de {@code maxYamlBytes} ou falha de I/O no repositório
+     * (logada), a série é gravada sem vínculo e o cliente a reabre pelo OPEN, como na 8.15.</p>
+     *
+     * <p>O vínculo em memória da série neste nó sai: a reabertura no destino vem do journal e passa pela barreira de
+     * dono (§2.3.3), que só confirma o destino depois do {@code MIGRATE_FINISH}.</p>
+     *
+     * @param entry          entrada {@code ACTIVE} do destino, com o epoch recebido; o vínculo dela é ignorado
+     * @param definitionYaml YAML do pedido; nulo = sem vínculo
+     * @param durability     durabilidade do vínculo do pedido; nulo = padrão do nó
+     * @return o vínculo gravado, ou {@code null}
+     * @throws IllegalStateException sem journal de lifecycle
+     */
+    public DefinitionBinding commitMigratedEntry(String seriesKey, SeriesLifecycleJournal.Entry entry,
+            String definitionYaml, Durability durability) {
+        Objects.requireNonNull(seriesKey, "seriesKey");
+        Objects.requireNonNull(entry, "entry");
+        SeriesLifecycleService service = lifecycle;
+        if (service == null) {
+            throw new IllegalStateException("lifecycle journal not configured");
+        }
+        unbindMemory(seriesKey);
+        if (definitionYaml == null || !definitionsEnabled()) {
+            service.journal().putWithDefinition(seriesKey, entry.withDefinition(null));
+            return null;
+        }
+        String hash = DefinitionHash.hex(definitionYaml);
+        DefinitionRecord cached = definitionByHash.get(hash);
+        DefinitionRecord record = cached != null ? cached : newRecord(definitionYaml,
+                Ngrrd.OpenOptions.of(durability, OnGeometryChange.FAIL).withCreateIfMissing(false));
+        DefinitionStore store = definitionStore;
+        try (var guard = store.referenceGuard()) {
+            DefinitionBinding binding = null;
+            try {
+                if (store.ensure(hash, definitionYaml, record.name(), record.geometryId())) {
+                    binding = new DefinitionBinding(hash, durability);
+                }
+            } catch (java.io.UncheckedIOException e) {
+                LOGGER.log(Level.WARNING, "NGRRD_DEFINITION_BIND_FAILED série=" + seriesKey + " hash=" + hash
+                        + " origem=migração ação='série migrada sem vínculo persistido'", e);
+            }
+            service.journal().putWithDefinition(seriesKey, entry.withDefinition(binding));
+            if (binding != null) {
+                definitionByHash.putIfAbsent(hash, record);
+            }
+            return binding;
+        }
+    }
+
     /**
      * Métricas da definição persistida ({@code definitions.*}) e da reabertura ({@code reopen.*}), em
      * {@link #handleMetrics()}. {@code definitions.commitMs} é o p99 da duração dos commits em grupo, em ms.
@@ -2043,6 +2152,18 @@ public final class SeriesHandleRegistry implements Closeable {
     public record DefinitionRef(String hash, String definitionName, String geometryId) {
         public DefinitionRef {
             Objects.requireNonNull(hash, "hash");
+        }
+    }
+
+    /**
+     * Vínculo corrente de uma série, levado pela origem no {@code MIGRATE_COMMIT} (§2.3.6).
+     *
+     * @param yaml       YAML da definição vinculada
+     * @param durability durabilidade do vínculo; nulo = padrão do nó
+     */
+    public record MigrationDefinition(String yaml, Durability durability) {
+        public MigrationDefinition {
+            Objects.requireNonNull(yaml, "yaml");
         }
     }
 

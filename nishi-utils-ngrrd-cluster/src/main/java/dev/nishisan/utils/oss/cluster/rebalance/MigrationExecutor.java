@@ -27,6 +27,9 @@ import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.node.SeriesHandleRegistry;
+import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal;
+import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleService;
+import dev.nishisan.utils.oss.cluster.node.WriterFencing;
 import dev.nishisan.utils.oss.definition.ObjectNaming;
 import dev.nishisan.utils.oss.storage.StorageKey;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
@@ -372,13 +375,18 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             return;
         }
         if (!transferActive(migrationId)) { return; }
+        MigrateCommitRequest commitRequest;
+        try {
+            commitRequest = commitRequest(seriesKey, migrationId, sha256Hex, bytes.length, storageKey);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.WARNING, "Falha ao montar o commit da série " + seriesKey + " (migração " + migrationId
+                    + "): vínculo ou epoch da origem ilegível", e);
+            updatePhase(migrationId, MigratePhase.FAILED, "falha ao ler o vínculo da origem: " + describe(e));
+            return;
+        }
         MigrateResponse commitResponse;
         try {
-            commitResponse = rpc.call(target, Commands.MIGRATE_COMMIT,
-                    new MigrateCommitRequest(seriesKey, migrationId, sha256Hex, bytes.length, storageKey,
-                            registry.lifecycle() == null || registry.lifecycle().journal().get(seriesKey) == null ? null
-                                    : registry.lifecycle().journal().get(seriesKey).receivedThrough()),
-                    MigrateResponse.class);
+            commitResponse = rpc.call(target, Commands.MIGRATE_COMMIT, commitRequest, MigrateResponse.class);
         } catch (NgrrdClusterException e) {
             LOGGER.log(Level.WARNING, "Falha de transporte no commit da série " + seriesKey
                     + " (migração " + migrationId + ") em " + targetNodeId, e);
@@ -392,6 +400,29 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                     "commit recusado pelo destino: " + commitResponse.status()
                             + (commitResponse.message() != null ? " (" + commitResponse.message() + ")" : ""));
         }
+    }
+
+    /**
+     * Monta o {@code MIGRATE_COMMIT} depois do corte: com a série congelada ({@code markMigrating}), nenhum OPEN muda o
+     * vínculo nem o epoch até aqui. Leva {@code receivedThrough}, o vínculo corrente (memória primeiro, depois o
+     * journal, §2.3.6) e o epoch do escritor (o maior entre o durável e o pendente, que só cerca mais). Roda fora do
+     * lock da série: o YAML pode vir do disco.
+     */
+    private MigrateCommitRequest commitRequest(String seriesKey, String migrationId, String sha256Hex, long totalBytes,
+            String storageKey) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        SeriesLifecycleJournal.Entry entry = lifecycle == null ? null : lifecycle.journal().get(seriesKey);
+        Long receivedThrough = entry == null ? null : entry.receivedThrough();
+        long epoch = 0L;
+        if (lifecycle != null) {
+            WriterFencing fencing = lifecycle.fencing();
+            epoch = fencing != null ? fencing.currentEpoch(seriesKey) : entry == null ? 0L : entry.writerEpoch();
+        }
+        Optional<SeriesHandleRegistry.MigrationDefinition> definition = registry.migrationDefinition(seriesKey);
+        return new MigrateCommitRequest(seriesKey, migrationId, sha256Hex, totalBytes, storageKey, receivedThrough,
+                definition.map(SeriesHandleRegistry.MigrationDefinition::yaml).orElse(null),
+                definition.map(SeriesHandleRegistry.MigrationDefinition::durability).orElse(null),
+                epoch > 0L ? epoch : null);
     }
 
     private byte[] snapshotWhileCopying(String key, String migrationId, String storageKey) {
@@ -817,11 +848,15 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             if (registry.lifecycle() != null) {
                 var placement = catalog.placementStrong(request.seriesKey()).orElseThrow();
                 long upper = request.receivedThrough() != null ? request.receivedThrough()
-                        : dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.upperBound(clock.millis(), 3_600_000L);
-                // D28: o vínculo do pedido é a fonte de verdade; sem definição no pedido, o vínculo fica nulo, sem
-                // herdar o de uma entrada antiga deste nó (ida e volta A → B → A). O epoch continua no máximo.
-                registry.lifecycle().journal().putWithDefinition(request.seriesKey(), new dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Entry(
-                        placement.generationId(), upper, dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.ACTIVE, placement));
+                        : SeriesLifecycleJournal.upperBound(clock.millis(), 3_600_000L);
+                long epoch = request.writerEpoch() != null && request.writerEpoch() > 0L ? request.writerEpoch() : 0L;
+                // D28: o vínculo do pedido é a fonte de verdade; sem definição no pedido (origem 8.15 ou sem
+                // vínculo), o vínculo fica nulo, sem herdar o de uma entrada antiga deste nó (ida e volta A → B → A).
+                // O epoch fica no máximo entre o local e o recebido, na mesma geração. YAML e entrada vão juntos, sob
+                // o lock de leitura do repositório de definições.
+                registry.commitMigratedEntry(request.seriesKey(), new SeriesLifecycleJournal.Entry(
+                        placement.generationId(), upper, SeriesLifecycleJournal.Phase.ACTIVE, placement, null, epoch),
+                        request.definitionYaml(), request.durability());
             }
         } catch (RuntimeException e) {
             return failTarget(request.seriesKey(), request.migrationId(), describe(e));

@@ -382,6 +382,44 @@ class ProtocolCodecTest {
     }
 
     @Test
+    void migrateCommitRequestComVinculoEEpochSobreviveAoRoundTrip() throws IOException {
+        MigrateCommitRequest original = new MigrateCommitRequest("series-1", "migration-1",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", 1_677_721L,
+                "series/series-1.ngrr", 42L, "apiVersion: ngrrd/v1\n", Durability.FSYNC, 7L);
+        assertEquals(original, roundTripRequestBody(Commands.MIGRATE_COMMIT, original));
+    }
+
+    @Test
+    void migrateCommitRequestDeOrigem815SemCamposNovosChegaSemVinculoNemEpoch() throws Exception {
+        // Origem 8.15 -> destino 8.16: os campos novos ausentes chegam nulos (D28: vínculo nulo no destino).
+        MigrateCommitRequest legacy = JacksonMessageCodec.createDefaultMapper().readValue(
+                "{\"seriesKey\":\"s\",\"migrationId\":\"m\",\"sha256Hex\":\"h\",\"totalBytes\":4096,"
+                        + "\"storageKey\":\"series/s.ngrr\",\"receivedThrough\":9}",
+                MigrateCommitRequest.class);
+        assertEquals(new MigrateCommitRequest("s", "m", "h", 4096L, "series/s.ngrr", 9L), legacy);
+        assertNull(legacy.definitionYaml());
+        assertNull(legacy.durability());
+        assertNull(legacy.writerEpoch());
+    }
+
+    /** Forma do {@code MigrateCommitRequest} da 8.15, sem vínculo nem epoch. */
+    private record LegacyMigrateCommitRequest(String seriesKey, String migrationId, String sha256Hex, long totalBytes,
+            String storageKey, Long receivedThrough) {
+    }
+
+    @Test
+    void migrateCommitRequestNovoELidoPorDestino815QueIgnoraOsCamposNovos() throws Exception {
+        // Origem 8.16 -> destino 8.15: o mapper tolerante ignora definitionYaml, durability e writerEpoch.
+        var mapper = JacksonMessageCodec.createDefaultMapper();
+        String json = mapper.writeValueAsString(new MigrateCommitRequest("s", "m", "h", 4096L, "series/s.ngrr", 9L,
+                "apiVersion: ngrrd/v1\n", Durability.FSYNC, 7L));
+
+        LegacyMigrateCommitRequest legacy = mapper.readValue(json, LegacyMigrateCommitRequest.class);
+
+        assertEquals(new LegacyMigrateCommitRequest("s", "m", "h", 4096L, "series/s.ngrr", 9L), legacy);
+    }
+
+    @Test
     void migrateControlRequestSobreviveAoRoundTrip() throws IOException {
         MigrateControlRequest original = new MigrateControlRequest("series-1", "migration-1");
         assertEquals(original, roundTripRequestBody(Commands.MIGRATE_ABORT, original));
