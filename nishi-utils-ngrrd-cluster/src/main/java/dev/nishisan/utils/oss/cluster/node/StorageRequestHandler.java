@@ -1084,8 +1084,16 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 return new SeriesStatusResponse(SeriesStatus.ERROR, owner.self.value(),
                         "vínculo da definição ou epoch do escritor não ficou durável em " + timeout.toMillis() + " ms");
             } catch (ExecutionException e) {
-                owner.recordError(SeriesStatus.ERROR);
                 Throwable cause = e.getCause() != null ? e.getCause() : e;
+                if (cause instanceof BindingCommitter.StaleBindingException) {
+                    // O vínculo deste OPEN foi descartado (escrita direta no journal, como uma revogação ou um vínculo
+                    // recebido por migração, ou geração substituída): nunca OK. MIGRATING leva o cliente a repetir o
+                    // OPEN; NOT_OPEN num OPEN é tratado como erro remoto pelo cliente 8.15.
+                    owner.recordError(SeriesStatus.MIGRATING);
+                    return new SeriesStatusResponse(SeriesStatus.MIGRATING, owner.self.value(),
+                            "vínculo substituído antes do commit; repita o OPEN: " + describe(cause));
+                }
+                owner.recordError(SeriesStatus.ERROR);
                 return new SeriesStatusResponse(SeriesStatus.ERROR, owner.self.value(),
                         "vínculo da definição ou epoch do escritor não ficou durável: " + describe(cause));
             } catch (InterruptedException e) {

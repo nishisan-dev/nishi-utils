@@ -1070,11 +1070,18 @@ public final class SeriesHandleRegistry implements Closeable {
             return Optional.empty();
         }
         // B1: a série foi reaberta com outra definição (a imagem pode ter mudado) e o journal ainda aponta a anterior.
-        // A revogação é síncrona e é a última escrita da série no committer; o vínculo em memória também sai, para que
-        // nenhuma reabertura automática use a definição errada.
+        // A revogação vai direto ao journal pela primitiva do committer, que descarta o vínculo pendente da série
+        // (os OPENs que esperavam por ele não recebem OK) e garante que ela é a última escrita aplicada; o vínculo em
+        // memória também sai. Roda sob o stripe: é um caminho raro, e assim nenhum OPEN da série se intercala.
         unbindMemory(seriesKey);
-        return Optional.of(committer.submit(seriesKey, SeriesLifecycleJournal.BindingUpdate.revoke(entry.generationId()),
-                true));
+        SeriesLifecycleJournal journal = lifecycle.journal();
+        try {
+            committer.supersedeDefinition(seriesKey, () -> journal.bindDefinitions(
+                    Map.of(seriesKey, SeriesLifecycleJournal.BindingUpdate.revoke(entry.generationId()))));
+            return Optional.of(CompletableFuture.completedFuture(null));
+        } catch (RuntimeException e) {
+            return Optional.of(CompletableFuture.failedFuture(e));
+        }
     }
 
     /** Causa de um vínculo que não pôde ser gravado ({@code definitions.bindFailed.<causa>}). */

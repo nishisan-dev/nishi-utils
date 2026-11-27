@@ -228,6 +228,49 @@ class BindingCommitterTest {
         assertEquals(V2, journal.get("s").definition());
     }
 
+    @Test
+    void supersedeDefinitionDescartaOVinculoPendenteMantemOEpochEAplicaAEscritaDireta() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        CompletableFuture<Void> binding = committer.submit("s", update("g", V1, 0), false);
+        CompletableFuture<Void> epoch = committer.submit("s", update("g", null, 7), false);
+        assertTrue(committer.isPending(V1.definitionHash()));
+
+        committer.supersedeDefinition("s", () -> journal.putWithDefinition("s",
+                new SeriesLifecycleJournal.Entry("g", 1L, ACTIVE, null, V2, 0L)));
+
+        ExecutionException stale = assertThrows(ExecutionException.class, () -> binding.get(1, TimeUnit.SECONDS));
+        assertInstanceOf(BindingCommitter.StaleBindingException.class, stale.getCause());
+        assertFalse(epoch.isDone(), "o waiter do epoch segue esperando o próximo commit");
+        assertTrue(committer.pendingDefinition("s", "g").isEmpty());
+        assertFalse(committer.isPending(V1.definitionHash()));
+        assertEquals(V2, journal.get("s").definition());
+        assertEquals(1, committer.pendingCount(), "o pedido fica só com o epoch");
+
+        committer.flushNow();
+        epoch.get(1, TimeUnit.SECONDS);
+        assertEquals(V2, journal.get("s").definition(), "o commit seguinte não aplica V1 por cima da escrita direta");
+        assertEquals(7L, journal.get("s").writerEpoch());
+    }
+
+    @Test
+    void supersedeDefinitionSemPendenteSoAplicaAEscritaEEsperaOCommitEmVoo() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        committer.supersedeDefinition("s", () -> journal.putWithDefinition("s",
+                new SeriesLifecycleJournal.Entry("g", 1L, ACTIVE, null, V1, 0L)));
+        assertEquals(V1, journal.get("s").definition());
+        assertEquals(0, committer.pendingCount());
+        // Epoch puro pendente: a primitiva não mexe nele.
+        committer.submit("s", update("g", null, 3), false);
+        committer.supersedeDefinition("s", () -> journal.putWithDefinition("s",
+                new SeriesLifecycleJournal.Entry("g", 1L, ACTIVE, null, V2, 0L)));
+        assertEquals(1, committer.pendingCount());
+        committer.flushNow();
+        assertEquals(V2, journal.get("s").definition());
+        assertEquals(3L, journal.get("s").writerEpoch());
+    }
+
     private static Object field(Object target, String name) throws ReflectiveOperationException {
         var field = target.getClass().getDeclaredField(name);
         field.setAccessible(true);

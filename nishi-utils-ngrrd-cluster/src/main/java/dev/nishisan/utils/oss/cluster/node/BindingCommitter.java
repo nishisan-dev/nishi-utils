@@ -79,10 +79,18 @@ public final class BindingCommitter implements AutoCloseable {
     private static final class Pending {
         private final SeriesLifecycleJournal.BindingUpdate update;
         private final List<CompletableFuture<Void>> waiters;
+        // Subconjunto de waiters vindos de pedidos que mudam o vínculo (definição ou revogação).
+        private final List<CompletableFuture<Void>> definitionWaiters;
 
-        private Pending(SeriesLifecycleJournal.BindingUpdate update, List<CompletableFuture<Void>> waiters) {
+        private Pending(SeriesLifecycleJournal.BindingUpdate update, List<CompletableFuture<Void>> waiters,
+                List<CompletableFuture<Void>> definitionWaiters) {
             this.update = update;
             this.waiters = waiters;
+            this.definitionWaiters = definitionWaiters;
+        }
+
+        private static boolean changesDefinition(SeriesLifecycleJournal.BindingUpdate update) {
+            return update.definition() != null || update.clear();
         }
 
         private String hash() {
@@ -148,11 +156,12 @@ public final class BindingCommitter implements AutoCloseable {
         try {
         pending.compute(seriesKey, (key, current) -> {
             Pending merged;
+            List<CompletableFuture<Void>> own = Pending.changesDefinition(update) ? List.of(waiter) : List.of();
             if (current == null) {
-                merged = new Pending(update, List.of(waiter));
+                merged = new Pending(update, List.of(waiter), own);
             } else if (!current.update.generationId().equals(update.generationId())) {
                 superseded.addAll(current.waiters);
-                merged = new Pending(update, List.of(waiter));
+                merged = new Pending(update, List.of(waiter), own);
             } else {
                 // A escrita mais recente vence: uma revogação apaga o vínculo pendente, e um vínculo novo a substitui.
                 boolean clear = update.clear() || (update.definition() == null && current.update.clear());
@@ -162,8 +171,10 @@ public final class BindingCommitter implements AutoCloseable {
                 List<CompletableFuture<Void>> waiters = new ArrayList<>(current.waiters.size() + 1);
                 waiters.addAll(current.waiters);
                 waiters.add(waiter);
+                List<CompletableFuture<Void>> definitionWaiters = new ArrayList<>(current.definitionWaiters);
+                definitionWaiters.addAll(own);
                 merged = new Pending(new SeriesLifecycleJournal.BindingUpdate(update.generationId(), definition, epoch,
-                        clear), List.copyOf(waiters));
+                        clear), List.copyOf(waiters), List.copyOf(definitionWaiters));
             }
             // Conta o hash novo antes de descontar o antigo: a coleta nunca vê o hash pendente sem contagem.
             incrementHash(pendingByHash, merged.hash());
@@ -203,6 +214,55 @@ public final class BindingCommitter implements AutoCloseable {
         }
         return current.update.definition() == null ? Optional.empty()
                 : Optional.of(new PendingDefinition(current.update.definition()));
+    }
+
+    /**
+     * Substitui o vínculo de definição pendente da série por uma escrita direta no journal (B1: revogação; T4: vínculo
+     * recebido numa migração). Sob {@code commitLock} — nenhum commit em grupo corre ao mesmo tempo — tira do pedido
+     * pendente da série a parte do vínculo: se houver epoch pendente, o pedido fica só com ele (os waiters de epoch
+     * seguem esperando o próximo commit); os waiters do vínculo removido concluem com {@link StaleBindingException}.
+     * Ainda sob o lock, roda {@code journalWrite}, que vira a última escrita de vínculo aplicada à série: um commit em
+     * grupo seguinte não aplica mais o vínculo descartado por cima dela.
+     *
+     * <p>Ordem de locks: quem chama pode segurar o lock de leitura do {@link DefinitionStore}; daqui se toma
+     * {@code commitLock} e depois o lock do journal (dentro de {@code journalWrite}), a mesma ordem de {@link #flushNow}.
+     * A coleta de lixo toma o lock de escrita do store sem {@code commitLock}, e nenhum caminho toma {@code commitLock}
+     * e depois o store.</p>
+     *
+     * @param journalWrite escrita no journal; uma exceção dela volta ao chamador (o pendente já foi ajustado)
+     */
+    public void supersedeDefinition(String seriesKey, Runnable journalWrite) {
+        Objects.requireNonNull(seriesKey, "seriesKey");
+        Objects.requireNonNull(journalWrite, "journalWrite");
+        List<CompletableFuture<Void>> dropped = new ArrayList<>(0);
+        commitLock.lock();
+        try {
+            pendingLock.lock();
+            try {
+                pending.computeIfPresent(seriesKey, (key, current) -> {
+                    if (!Pending.changesDefinition(current.update)) {
+                        return current;
+                    }
+                    dropped.addAll(current.definitionWaiters);
+                    decrementPending(current.hash());
+                    if (current.update.writerEpoch() == 0) {
+                        return null;
+                    }
+                    List<CompletableFuture<Void>> remaining = new ArrayList<>(current.waiters);
+                    remaining.removeAll(current.definitionWaiters);
+                    return new Pending(new SeriesLifecycleJournal.BindingUpdate(current.update.generationId(), null,
+                            current.update.writerEpoch()), List.copyOf(remaining), List.of());
+                });
+            } finally {
+                pendingLock.unlock();
+            }
+            StaleBindingException failure = new StaleBindingException(
+                    "vínculo pendente substituído por uma escrita direta no journal: " + seriesKey);
+            dropped.forEach(waiter -> waiter.completeExceptionally(failure));
+            journalWrite.run();
+        } finally {
+            commitLock.unlock();
+        }
     }
 
     /**
