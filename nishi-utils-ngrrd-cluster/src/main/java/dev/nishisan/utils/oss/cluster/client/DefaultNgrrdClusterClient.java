@@ -226,12 +226,12 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             // de segundos) em TODO close()/flushAllSync(), truncando o dreno bem antes do que o
             // cliente anuncia via NgrrdClusterConfig#closeTimeout().
             WriteDispatcher dispatcher = new WriteDispatcher(rpc, resolver, opRetry, cfg.batchMaxSamples(),
-                    cfg.batchMaxDelay(), cfg.maxBufferedSamplesPerNode(), cfg.bufferFullPolicy(),
+                    cfg.batchMaxDelay(), cfg.maxBufferedPerNode(), cfg.bufferFullPolicy(),
                     cfg.closeTimeout(), seriesKey -> {
                         RemoteSeriesHandle handle = handles.get(seriesKey);
                         return handle != null && handle.reopen();
                     }, (seriesKey, newOwner) -> { }, Clock.systemUTC(), cfg.metricsListener(), metricsSupplier,
-                    cfg.writeFailureReporting());
+                    cfg.writeFailureReporting(), cfg.reopenParallelism());
             DefaultNgrrdClusterClient client = new DefaultNgrrdClusterClient(cfg, node, dataDir, temporaryDataDir,
                     rpc, resolver, existence, verifier, dispatcher, handles, capabilities, new DefinitionInterner());
             clientRef.set(client);
@@ -501,7 +501,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 dispatcher.samplesFailed(), dispatcher.batchesSent(), dispatcher.retriesByStatus(),
                 dispatcher.bufferedSamples(), handles.size(), metricsRpc.latencySnapshot(), metricsRpc.placeCount(),
                 dispatcher.ownerLookups(), dispatcher.redirectCycles(), metricsRpc.latencySnapshotByCommand(),
-                dispatcher.routes(), dispatcher.routesRemoved(), interner.size());
+                dispatcher.routes(), dispatcher.routesRemoved(), interner.size(), dispatcher.bufferMetrics());
     }
 
     @Override

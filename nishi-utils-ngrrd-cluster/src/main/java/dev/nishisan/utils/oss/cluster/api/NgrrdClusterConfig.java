@@ -48,7 +48,10 @@ import java.util.function.Function;
  *                                  temporário por {@code connect()}, e apagado no {@code close()} do cliente
  * @param batchMaxSamples           tamanho máximo de um lote de escrita por nó antes do flush automático
  * @param batchMaxDelay             tempo máximo de espera antes do flush automático de um nó com pendências
- * @param maxBufferedSamplesPerNode capacidade do buffer de escrita de cada nó de destino
+ * @param maxBufferedPerNode        limite do buffer de escrita de cada nó de destino, em amostras, bytes ou
+ *                                  tempo (ver {@link BufferLimit}); padrão {@code Samples(100000)}. O acessor
+ *                                  {@link #maxBufferedSamplesPerNode()}, da assinatura anterior, continua
+ *                                  existindo e está obsoleto
  * @param bufferFullPolicy          política aplicada quando o buffer de um nó atinge a capacidade
  * @param requestTimeout            prazo de espera por resposta a um RPC síncrono do cluster
  * @param retryTimeout              prazo total de retentativa das operações síncronas (abertura, reabertura,
@@ -72,6 +75,10 @@ import java.util.function.Function;
  *                                  {@code null} = nenhuma
  * @param writeFailureReporting     como falhas de escrita chegam ao chamador (ver {@link WriteFailureReporting});
  *                                  default {@link WriteFailureReporting#BARRIER}
+ * @param reopenParallelism         threads do pool de reabertura de séries ({@code NOT_OPEN}) do cliente;
+ *                                  padrão {@value #DEFAULT_REOPEN_PARALLELISM}. Reaberturas em massa (restart de
+ *                                  um nó com muitas séries) escalam com este valor: a referência medida é de
+ *                                  ~880 mil reaberturas em ~7 min com o padrão
  */
 public record NgrrdClusterConfig(
         String clientId,
@@ -82,7 +89,7 @@ public record NgrrdClusterConfig(
         Path dataDir,
         int batchMaxSamples,
         Duration batchMaxDelay,
-        long maxBufferedSamplesPerNode,
+        BufferLimit maxBufferedPerNode,
         BufferFullPolicy bufferFullPolicy,
         Duration requestTimeout,
         Duration retryTimeout,
@@ -92,13 +99,44 @@ public record NgrrdClusterConfig(
         Duration closeTimeout,
         int catalogLookupBatchSize,
         NgrrdClusterMetricsListener metricsListener,
-        WriteFailureReporting writeFailureReporting) {
+        WriteFailureReporting writeFailureReporting,
+        int reopenParallelism) {
 
     /** Menor {@code catalogLookupBatchSize} aceito. */
     public static final int MIN_CATALOG_LOOKUP_BATCH_SIZE = 1;
 
     /** Maior {@code catalogLookupBatchSize} aceito — mesmo teto de {@code CatalogLookupRequest#MAX_KEYS}. */
     public static final int MAX_CATALOG_LOOKUP_BATCH_SIZE = 10_000;
+
+    /** Padrão de {@code reopenParallelism}, o tamanho fixo do pool de reabertura anterior à 8.16.0. */
+    public static final int DEFAULT_REOPEN_PARALLELISM = 4;
+
+    /** Capacidade padrão do buffer por nó, em amostras. */
+    public static final long DEFAULT_MAX_BUFFERED_SAMPLES_PER_NODE = 100_000L;
+
+    /**
+     * Compatibilidade com a assinatura anterior à 8.16.0: o limite do buffer é só em amostras
+     * ({@link BufferLimit.Samples}) e {@code reopenParallelism} fica no padrão
+     * ({@value #DEFAULT_REOPEN_PARALLELISM}).
+     */
+    public NgrrdClusterConfig(String clientId, String host, int port, String seed, List<String> peers,
+            Path dataDir, int batchMaxSamples, Duration batchMaxDelay, long maxBufferedSamplesPerNode,
+            BufferFullPolicy bufferFullPolicy, Duration requestTimeout, Duration retryTimeout,
+            Duration retryBackoffMin, Duration retryBackoffMax, Duration leaderWaitTimeout, Duration closeTimeout,
+            int catalogLookupBatchSize, NgrrdClusterMetricsListener metricsListener,
+            WriteFailureReporting writeFailureReporting) {
+        this(clientId, host, port, seed, peers, dataDir, batchMaxSamples, batchMaxDelay,
+                legacySamples(maxBufferedSamplesPerNode), bufferFullPolicy, requestTimeout, retryTimeout,
+                retryBackoffMin, retryBackoffMax, leaderWaitTimeout, closeTimeout, catalogLookupBatchSize,
+                metricsListener, writeFailureReporting, DEFAULT_REOPEN_PARALLELISM);
+    }
+
+    private static BufferLimit legacySamples(long maxBufferedSamplesPerNode) {
+        if (maxBufferedSamplesPerNode <= 0) {
+            throw new IllegalArgumentException("maxBufferedSamplesPerNode deve ser > 0: " + maxBufferedSamplesPerNode);
+        }
+        return new BufferLimit.Samples(maxBufferedSamplesPerNode);
+    }
 
     public NgrrdClusterConfig {
         Objects.requireNonNull(clientId, "clientId é obrigatório");
@@ -120,9 +158,7 @@ public record NgrrdClusterConfig(
         if (batchMaxDelay.isNegative() || batchMaxDelay.isZero()) {
             throw new IllegalArgumentException("batchMaxDelay deve ser > 0");
         }
-        if (maxBufferedSamplesPerNode <= 0) {
-            throw new IllegalArgumentException("maxBufferedSamplesPerNode deve ser > 0: " + maxBufferedSamplesPerNode);
-        }
+        Objects.requireNonNull(maxBufferedPerNode, "maxBufferedPerNode é obrigatório");
         Objects.requireNonNull(bufferFullPolicy, "bufferFullPolicy é obrigatório");
         Objects.requireNonNull(requestTimeout, "requestTimeout é obrigatório");
         if (requestTimeout.isNegative() || requestTimeout.isZero()) {
@@ -155,6 +191,26 @@ public record NgrrdClusterConfig(
                     + catalogLookupBatchSize);
         }
         Objects.requireNonNull(writeFailureReporting, "writeFailureReporting é obrigatório");
+        if (reopenParallelism < 1) {
+            throw new IllegalArgumentException("reopenParallelism deve ser >= 1: " + reopenParallelism);
+        }
+    }
+
+    /**
+     * Capacidade do buffer por nó em amostras, na semântica anterior à 8.16.0: {@code max} com
+     * {@link BufferLimit.Samples}, {@code max / 64} com {@link BufferLimit.Bytes} (piso de 1) e o piso de
+     * {@value BufferLimit#MIN_TIME_CAPACITY_SAMPLES} amostras com {@link BufferLimit.Duration}, cuja capacidade
+     * real depende da taxa medida em execução.
+     *
+     * @deprecated use {@link #maxBufferedPerNode()}, que não perde a unidade do limite
+     */
+    @Deprecated(since = "8.16.0")
+    public long maxBufferedSamplesPerNode() {
+        return switch (maxBufferedPerNode) {
+            case BufferLimit.Samples samples -> samples.max();
+            case BufferLimit.Bytes bytes -> Math.max(1L, bytes.max() / BufferLimit.ESTIMATED_BYTES_PER_SAMPLE);
+            case BufferLimit.Duration ignored -> BufferLimit.MIN_TIME_CAPACITY_SAMPLES;
+        };
     }
 
     /** Política aplicada quando o buffer de escrita de um nó atinge a capacidade configurada. */
@@ -223,6 +279,11 @@ public record NgrrdClusterConfig(
 
     // ---------------------------------------------------------------- YAML DTOs (fromYaml)
 
+    private static final java.util.regex.Pattern SAMPLES_PATTERN = java.util.regex.Pattern.compile("\\d+");
+    /** Inteiro com sufixo que termina em {@code b}/{@code B} (ex.: {@code 5MiB}, {@code 5MB}): é tamanho, válido ou não. */
+    private static final java.util.regex.Pattern SIZE_LIKE_PATTERN =
+            java.util.regex.Pattern.compile("\\d+\\s*[kKmMgGtT]?i?[bB]");
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private static final class YamlModel {
         public ClientSection client;
@@ -254,8 +315,19 @@ public record NgrrdClusterConfig(
                 builder.batchMaxSamples(client.batchMaxSamples);
             }
             applyDuration(client.batchMaxDelay, "client.batchMaxDelay", builder::batchMaxDelay);
+            if (client.maxBufferedSamplesPerNode != null && client.maxBufferedPerNode != null
+                    && !client.maxBufferedPerNode.isBlank()) {
+                throw new IllegalArgumentException("client.maxBufferedPerNode e client.maxBufferedSamplesPerNode "
+                        + "são mutuamente exclusivos; use só client.maxBufferedPerNode");
+            }
             if (client.maxBufferedSamplesPerNode != null) {
                 builder.maxBufferedSamplesPerNode(client.maxBufferedSamplesPerNode);
+            }
+            if (client.maxBufferedPerNode != null && !client.maxBufferedPerNode.isBlank()) {
+                builder.maxBufferedPerNode(parseBufferLimit(client.maxBufferedPerNode, "client.maxBufferedPerNode"));
+            }
+            if (client.reopenParallelism != null) {
+                builder.reopenParallelism(client.reopenParallelism);
             }
             if (client.bufferFullPolicy != null && !client.bufferFullPolicy.isBlank()) {
                 builder.bufferFullPolicy(BufferFullPolicy.valueOf(
@@ -273,6 +345,25 @@ public record NgrrdClusterConfig(
                         client.writeFailureReporting.trim().toUpperCase(java.util.Locale.ROOT)));
             }
             return builder.build();
+        }
+
+        /**
+         * Interpreta {@code client.maxBufferedPerNode}: inteiro puro = amostras; inteiro com unidade de
+         * tamanho ({@code B}, {@code KiB}...) = bytes; qualquer outra coisa é uma duração ({@code 60s}).
+         */
+        private static BufferLimit parseBufferLimit(String raw, String fieldName) {
+            String trimmed = raw.trim();
+            if (SAMPLES_PATTERN.matcher(trimmed).matches()) {
+                try {
+                    return new BufferLimit.Samples(Long.parseLong(trimmed));
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException(fieldName + ": valor fora do intervalo: '" + raw + "'", e);
+                }
+            }
+            if (SIZE_LIKE_PATTERN.matcher(trimmed).matches()) {
+                return new BufferLimit.Bytes(NgrrdYamlSupport.bytes(trimmed, fieldName));
+            }
+            return new BufferLimit.Duration(NgrrdYamlSupport.duration(trimmed, fieldName));
         }
 
         private static void applyDuration(String raw, String fieldName, java.util.function.Consumer<Duration> setter) {
@@ -294,6 +385,8 @@ public record NgrrdClusterConfig(
         public Integer batchMaxSamples;
         public String batchMaxDelay;
         public Long maxBufferedSamplesPerNode;
+        public String maxBufferedPerNode;
+        public Integer reopenParallelism;
         public String bufferFullPolicy;
         public String requestTimeout;
         public String retryTimeout;
@@ -318,7 +411,7 @@ public record NgrrdClusterConfig(
         private Path dataDir;
         private int batchMaxSamples = 500;
         private Duration batchMaxDelay = Duration.ofMillis(200);
-        private long maxBufferedSamplesPerNode = 100_000L;
+        private BufferLimit maxBufferedPerNode = new BufferLimit.Samples(DEFAULT_MAX_BUFFERED_SAMPLES_PER_NODE);
         private BufferFullPolicy bufferFullPolicy = BufferFullPolicy.BLOCK;
         private Duration requestTimeout = Duration.ofSeconds(20);
         private Duration retryTimeout = Duration.ofMinutes(5);
@@ -329,6 +422,7 @@ public record NgrrdClusterConfig(
         private int catalogLookupBatchSize = 2_000;
         private NgrrdClusterMetricsListener metricsListener;
         private WriteFailureReporting writeFailureReporting = WriteFailureReporting.BARRIER;
+        private int reopenParallelism = DEFAULT_REOPEN_PARALLELISM;
 
         private Builder() {
         }
@@ -378,8 +472,25 @@ public record NgrrdClusterConfig(
             return this;
         }
 
+        /**
+         * Capacidade do buffer por nó em amostras; equivale a {@code maxBufferedPerNode(new Samples(n))}.
+         *
+         * @throws IllegalArgumentException se {@code maxBufferedSamplesPerNode <= 0}
+         */
         public Builder maxBufferedSamplesPerNode(long maxBufferedSamplesPerNode) {
-            this.maxBufferedSamplesPerNode = maxBufferedSamplesPerNode;
+            this.maxBufferedPerNode = legacySamples(maxBufferedSamplesPerNode);
+            return this;
+        }
+
+        /** Limite do buffer por nó em amostras, bytes ou tempo; padrão {@code Samples(100000)}. */
+        public Builder maxBufferedPerNode(BufferLimit maxBufferedPerNode) {
+            this.maxBufferedPerNode = maxBufferedPerNode;
+            return this;
+        }
+
+        /** Tamanho do pool de reabertura de séries; padrão {@value #DEFAULT_REOPEN_PARALLELISM}, mínimo 1. */
+        public Builder reopenParallelism(int reopenParallelism) {
+            this.reopenParallelism = reopenParallelism;
             return this;
         }
 
@@ -442,9 +553,9 @@ public record NgrrdClusterConfig(
 
         public NgrrdClusterConfig build() {
             return new NgrrdClusterConfig(clientId, host, port, seed, peers, dataDir, batchMaxSamples,
-                    batchMaxDelay, maxBufferedSamplesPerNode, bufferFullPolicy, requestTimeout, retryTimeout,
+                    batchMaxDelay, maxBufferedPerNode, bufferFullPolicy, requestTimeout, retryTimeout,
                     retryBackoffMin, retryBackoffMax, leaderWaitTimeout, closeTimeout, catalogLookupBatchSize,
-                    metricsListener, writeFailureReporting);
+                    metricsListener, writeFailureReporting, reopenParallelism);
         }
     }
 }

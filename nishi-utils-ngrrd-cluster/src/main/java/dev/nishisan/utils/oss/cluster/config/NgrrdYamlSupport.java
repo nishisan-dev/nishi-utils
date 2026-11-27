@@ -40,6 +40,9 @@ public final class NgrrdYamlSupport {
 
     private static final Pattern SUFFIX_PATTERN = Pattern.compile("(\\d+)\\s*(ms|s|m|h|d)");
 
+    private static final Pattern BYTES_PATTERN = Pattern.compile("(\\d+)\\s*(B|KiB|MiB|GiB|TiB)");
+    private static final Pattern SI_BYTES_PATTERN = Pattern.compile("(\\d+)\\s*([kKmMgGtT][bB])");
+
     private static final ObjectMapper MAPPER;
 
     static {
@@ -92,6 +95,47 @@ public final class NgrrdYamlSupport {
         } catch (DateTimeParseException e) {
             throw new IllegalArgumentException(fieldName + ": duração inválida: '" + raw
                     + "' (use algo como '10s', '500ms', '5m', '2h' ou ISO-8601 'PT10S')", e);
+        }
+    }
+
+    /**
+     * Converte um tamanho textual em bytes: inteiro seguido de {@code B}, {@code KiB}, {@code MiB},
+     * {@code GiB} ou {@code TiB}, com essa caixa exata (ex.: {@code 256MiB}, {@code 4 GiB}). Unidades SI
+     * ({@code KB}, {@code MB}, {@code GB}, {@code TB}) são recusadas, para não haver ambiguidade de
+     * potência de 1000 contra 1024. Um inteiro sem unidade também é recusado: quem aceita "amostras" como
+     * alternativa (ex.: {@code client.maxBufferedPerNode}) decide isso antes de chamar este método.
+     * {@code null}/vazio devolve {@code null} (o chamador decide o default).
+     *
+     * @throws IllegalArgumentException se {@code raw} não é vazio nem um tamanho reconhecido, ou se excede
+     *                                  {@link Long#MAX_VALUE} bytes
+     */
+    public static Long bytes(String raw, String fieldName) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        Matcher matcher = BYTES_PATTERN.matcher(trimmed);
+        if (!matcher.matches()) {
+            if (SI_BYTES_PATTERN.matcher(trimmed).matches()) {
+                throw new IllegalArgumentException(fieldName + ": unidade SI não é aceita em '" + raw
+                        + "'; use unidades binárias (KiB, MiB, GiB, TiB)");
+            }
+            throw new IllegalArgumentException(fieldName + ": tamanho inválido: '" + raw
+                    + "' (use um inteiro com unidade B, KiB, MiB, GiB ou TiB, como '256MiB')");
+        }
+        long unit = switch (matcher.group(2)) {
+            case "B" -> 1L;
+            case "KiB" -> 1L << 10;
+            case "MiB" -> 1L << 20;
+            case "GiB" -> 1L << 30;
+            case "TiB" -> 1L << 40;
+            default -> throw new IllegalArgumentException(fieldName + ": unidade de tamanho desconhecida em '"
+                    + raw + "'");
+        };
+        try {
+            return Math.multiplyExact(Long.parseLong(matcher.group(1)), unit);
+        } catch (ArithmeticException | NumberFormatException e) {
+            throw new IllegalArgumentException(fieldName + ": tamanho fora do intervalo: '" + raw + "'", e);
         }
     }
 }

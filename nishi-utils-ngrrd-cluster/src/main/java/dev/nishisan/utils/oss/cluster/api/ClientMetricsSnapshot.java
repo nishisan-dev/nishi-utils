@@ -51,6 +51,8 @@ import java.util.Objects;
  *                        com escrita ainda sem desfecho
  * @param routesRemoved   rotas de escrita removidas desde a conexão, por ficarem sem handle e ociosas
  * @param internedDefinitions definições (YAML) internadas pelo cliente agora (gauge)
+ * @param bufferByNode    métricas do buffer de escrita por nó de destino, por {@code nodeId} (ver
+ *                        {@link NodeBufferMetrics}); vazio na assinatura anterior à 8.16.0
  */
 public record ClientMetricsSnapshot(
         long samplesEnqueued,
@@ -67,13 +69,26 @@ public record ClientMetricsSnapshot(
         Map<String, LatencySnapshot> rpcLatencyByCommand,
         int routes,
         long routesRemoved,
-        int internedDefinitions) {
+        int internedDefinitions,
+        Map<String, NodeBufferMetrics> bufferByNode) {
 
     public ClientMetricsSnapshot {
         retriesByStatus = Map.copyOf(Objects.requireNonNullElse(retriesByStatus, Map.of()));
         bufferedSamples = Map.copyOf(Objects.requireNonNullElse(bufferedSamples, Map.of()));
         rpcLatency = Objects.requireNonNullElse(rpcLatency, LatencySnapshot.EMPTY);
         rpcLatencyByCommand = Map.copyOf(Objects.requireNonNullElse(rpcLatencyByCommand, Map.of()));
+        bufferByNode = Map.copyOf(Objects.requireNonNullElse(bufferByNode, Map.of()));
+    }
+
+    /** Compatibilidade com a assinatura da 8.15.0: sem as métricas do buffer por nó. */
+    public ClientMetricsSnapshot(long samplesEnqueued, long samplesSent, long samplesFailed, long batchesSent,
+            Map<SeriesStatus, Long> retriesByStatus, Map<String, Long> bufferedSamples, int openHandles,
+            LatencySnapshot rpcLatency, long placeCount, long ownerLookups, long redirectCycles,
+            Map<String, LatencySnapshot> rpcLatencyByCommand, int routes, long routesRemoved,
+            int internedDefinitions) {
+        this(samplesEnqueued, samplesSent, samplesFailed, batchesSent, retriesByStatus, bufferedSamples, openHandles,
+                rpcLatency, placeCount, ownerLookups, redirectCycles, rpcLatencyByCommand, routes, routesRemoved,
+                internedDefinitions, Map.of());
     }
 
     /** Compatibilidade com a assinatura anterior à 8.15.0: sem latência por comando. */
@@ -81,7 +96,7 @@ public record ClientMetricsSnapshot(
             Map<SeriesStatus, Long> retriesByStatus, Map<String, Long> bufferedSamples, int openHandles,
             LatencySnapshot rpcLatency, long placeCount, long ownerLookups, long redirectCycles) {
         this(samplesEnqueued, samplesSent, samplesFailed, batchesSent, retriesByStatus, bufferedSamples, openHandles,
-                rpcLatency, placeCount, ownerLookups, redirectCycles, Map.of(), 0, 0L, 0);
+                rpcLatency, placeCount, ownerLookups, redirectCycles, Map.of(), 0, 0L, 0, Map.of());
     }
 
     /** Compatibilidade com a assinatura anterior à 8.7.0: {@code ownerLookups} e {@code redirectCycles} zerados. */
@@ -89,6 +104,6 @@ public record ClientMetricsSnapshot(
             Map<SeriesStatus, Long> retriesByStatus, Map<String, Long> bufferedSamples, int openHandles,
             LatencySnapshot rpcLatency, long placeCount) {
         this(samplesEnqueued, samplesSent, samplesFailed, batchesSent, retriesByStatus, bufferedSamples, openHandles,
-                rpcLatency, placeCount, 0L, 0L, Map.of(), 0, 0L, 0);
+                rpcLatency, placeCount, 0L, 0L, Map.of(), 0, 0L, 0, Map.of());
     }
 }

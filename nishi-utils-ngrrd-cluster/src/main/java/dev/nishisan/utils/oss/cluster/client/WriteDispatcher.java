@@ -18,10 +18,12 @@
 package dev.nishisan.utils.oss.cluster.client;
 
 import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.oss.cluster.api.BufferLimit;
 import dev.nishisan.utils.oss.cluster.api.ClientMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.api.NodeBufferMetrics;
 import dev.nishisan.utils.oss.cluster.api.WriteMark;
 import dev.nishisan.utils.oss.cluster.api.WriteMarkResult;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
@@ -84,7 +86,7 @@ import java.util.stream.Collectors;
  * {@code NOT_OPEN} e {@code MIGRATING}.
  *
  * <p>Cada nó de destino tem seu próprio buffer limitado, com FIFO por série
- * ({@code maxBufferedSamplesPerNode}); ao encher, {@link #enqueue} bloqueia
+ * ({@link BufferLimit}: amostras, bytes estimados ou tempo); ao encher, {@link #enqueue} bloqueia
  * ({@link NgrrdClusterConfig.BufferFullPolicy#BLOCK}) ou lança
  * {@link ErrorCode#BUFFER_FULL} ({@link NgrrdClusterConfig.BufferFullPolicy#FAIL}).</p>
  *
@@ -133,7 +135,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final RetryPolicy retryPolicy;
     private final int batchMaxSamples;
     private final long batchMaxDelayMillis;
-    private final long maxBufferedSamplesPerNode;
+    private final BufferLimit bufferLimit;
+    /** Capacidade fixa (amostras e bytes); {@code 0} com limite por tempo, cuja capacidade vive em {@link NodeBuffer#timeCapacity}. */
+    private final long fixedCapacity;
+    /** Janela do limite por tempo em segundos; {@code 0} quando o limite não é por tempo. */
+    private final double timeWindowSeconds;
     private final NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy;
     private final long closeTimeoutMillis;
     private final Function<String, Boolean> reopener;
@@ -163,8 +169,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final Set<SeriesRoute> pendingRoutes = new LinkedHashSet<>();
     private final ExecutorService flushPool;
     // Bound OPEN traffic independently of WRITE_BATCH; mass cold starts must not flood the leader.
-    private final ExecutorService recoveryPool = Executors.newFixedThreadPool(4,
-            Thread.ofPlatform().daemon(true).name("ngrrd-write-reopen-", 0).factory());
+    private final ExecutorService recoveryPool;
     /**
      * Consultas ao líder para dicas de dono contraditórias: uma tarefa por vez ({@link #ownerLookupRunning}),
      * que drena {@link #ownerLookupQueue} em lotes. Executor próprio, não o {@link #recoveryPool}: cada
@@ -424,6 +429,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /** Marca de tempo do último log de retry por série, para o rate limit de {@link #logRetryRateLimited}. */
     private final ConcurrentMap<String, Long> lastRetryLogMs = new ConcurrentHashMap<>();
     private static final long RETRY_LOG_INTERVAL_MS = 10_000L;
+    /** Intervalo mínimo entre recálculos da taxa ofertada e da capacidade por tempo de um nó. */
+    private static final long RATE_REFRESH_INTERVAL_MS = 1_000L;
+    /** Constante de tempo da média móvel exponencial da taxa ofertada. */
+    private static final double OFFERED_RATE_TIME_CONSTANT_MS = 10_000.0;
 
     public WriteDispatcher(ClusterRpc rpc, PlacementLookup placementLookup, RetryPolicy retryPolicy,
             int batchMaxSamples, Duration batchMaxDelay, long maxBufferedSamplesPerNode,
@@ -476,6 +485,30 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             Function<String, Boolean> reopener, BiConsumer<String, String> ownerChanged, Clock clock,
             NgrrdClusterMetricsListener metricsListener, Supplier<ClientMetricsSnapshot> metricsSupplier,
             NgrrdClusterConfig.WriteFailureReporting failureReporting) {
+        this(rpc, placementLookup, retryPolicy, batchMaxSamples, batchMaxDelay,
+                legacySamples(maxBufferedSamplesPerNode), bufferFullPolicy, closeTimeout, reopener, ownerChanged,
+                clock, metricsListener, metricsSupplier, failureReporting,
+                NgrrdClusterConfig.DEFAULT_REOPEN_PARALLELISM);
+    }
+
+    private static BufferLimit legacySamples(long maxBufferedSamplesPerNode) {
+        if (maxBufferedSamplesPerNode <= 0) {
+            throw new IllegalArgumentException("maxBufferedSamplesPerNode deve ser > 0: " + maxBufferedSamplesPerNode);
+        }
+        return new BufferLimit.Samples(maxBufferedSamplesPerNode);
+    }
+
+    /**
+     * Variante completa da 8.16.0: o limite do buffer por nó é um {@link BufferLimit} (amostras, bytes estimados
+     * ou tempo) e o pool de reabertura tem {@code reopenParallelism} threads — usada por
+     * {@code DefaultNgrrdClusterClient} a partir de {@link NgrrdClusterConfig}.
+     */
+    public WriteDispatcher(ClusterRpc rpc, PlacementLookup placementLookup, RetryPolicy retryPolicy,
+            int batchMaxSamples, Duration batchMaxDelay, BufferLimit bufferLimit,
+            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout,
+            Function<String, Boolean> reopener, BiConsumer<String, String> ownerChanged, Clock clock,
+            NgrrdClusterMetricsListener metricsListener, Supplier<ClientMetricsSnapshot> metricsSupplier,
+            NgrrdClusterConfig.WriteFailureReporting failureReporting, int reopenParallelism) {
         this.marksMode = Objects.requireNonNull(failureReporting, "failureReporting")
                 == NgrrdClusterConfig.WriteFailureReporting.MARKS;
         this.rpc = Objects.requireNonNull(rpc, "rpc");
@@ -490,10 +523,26 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             throw new IllegalArgumentException("batchMaxDelay deve ser > 0");
         }
         this.batchMaxDelayMillis = batchMaxDelay.toMillis();
-        if (maxBufferedSamplesPerNode <= 0) {
-            throw new IllegalArgumentException("maxBufferedSamplesPerNode deve ser > 0: " + maxBufferedSamplesPerNode);
+        this.bufferLimit = Objects.requireNonNull(bufferLimit, "bufferLimit");
+        switch (bufferLimit) {
+            case BufferLimit.Samples samples -> {
+                this.fixedCapacity = samples.max();
+                this.timeWindowSeconds = 0.0;
+            }
+            case BufferLimit.Bytes bytes -> {
+                this.fixedCapacity = Math.max(1L, bytes.max() / BufferLimit.ESTIMATED_BYTES_PER_SAMPLE);
+                this.timeWindowSeconds = 0.0;
+            }
+            case BufferLimit.Duration duration -> {
+                this.fixedCapacity = 0L;
+                this.timeWindowSeconds = duration.window().toMillis() / 1000.0;
+            }
         }
-        this.maxBufferedSamplesPerNode = maxBufferedSamplesPerNode;
+        if (reopenParallelism < 1) {
+            throw new IllegalArgumentException("reopenParallelism deve ser >= 1: " + reopenParallelism);
+        }
+        this.recoveryPool = Executors.newFixedThreadPool(reopenParallelism,
+                Thread.ofPlatform().daemon(true).name("ngrrd-write-reopen-", 0).factory());
         this.bufferFullPolicy = Objects.requireNonNull(bufferFullPolicy, "bufferFullPolicy");
         Objects.requireNonNull(closeTimeout, "closeTimeout");
         if (closeTimeout.isNegative() || closeTimeout.isZero()) {
@@ -526,11 +575,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             throw closedRoute(write.seriesKey());
         }
+        boolean offeredCounted = false;
         for (;;) {
             NodeBuffer buf;
             String owner;
             boolean accepted = false;
             boolean triggerFlush = false;
+            long capacity;
             route.lock.lock();
             try {
                 while (route.redirectPending) {
@@ -559,7 +610,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 buf = buffers.computeIfAbsent(owner, id -> new NodeBuffer());
                 buf.lock.lock();
                 try {
-                    if (buf.queue.size() < maxBufferedSamplesPerNode) {
+                    capacity = capacityOf(buf);
+                    if (!offeredCounted) {
+                        // Tentativa de admissão: conta uma vez por amostra, entre ou não no buffer, para a taxa
+                        // ofertada não cair só porque o buffer encheu.
+                        offeredCounted = true;
+                        buf.offered.increment();
+                    }
+                    if (buf.queue.size() < capacity) {
                         buf.queue.addLast(write);
                         if (isIdle(route)) {
                             synchronized (pendingLock) {
@@ -590,8 +648,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             // this very series and free capacity. Re-read the route after every wake-up.
             buf.lock.lock();
             try {
-                if (!closed && buf.queue.size() >= maxBufferedSamplesPerNode) {
-                    buf.notFull.await(ENQUEUE_WAIT_POLL_MS, TimeUnit.MILLISECONDS);
+                if (!closed && buf.queue.size() >= capacityOf(buf)) {
+                    long waitStartNanos = System.nanoTime();
+                    try {
+                        buf.notFull.await(ENQUEUE_WAIT_POLL_MS, TimeUnit.MILLISECONDS);
+                    } finally {
+                        buf.blockedNanos.add(System.nanoTime() - waitStartNanos);
+                    }
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -1174,6 +1237,54 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return result;
     }
 
+    /**
+     * Capacidade atual do buffer do nó, em amostras: fixa para {@link BufferLimit.Samples} e
+     * {@link BufferLimit.Bytes}; para {@link BufferLimit.Duration}, o último valor calculado por
+     * {@link #refreshOfferedRates()}.
+     */
+    private long capacityOf(NodeBuffer buf) {
+        return fixedCapacity > 0 ? fixedCapacity : buf.timeCapacity;
+    }
+
+    /**
+     * Recalcula, no máximo uma vez por segundo por nó, a média móvel exponencial (constante de tempo de 10 s) da
+     * taxa ofertada e, com limite por tempo, a capacidade {@code ceil(taxa × janela)} com piso de
+     * {@link BufferLimit#MIN_TIME_CAPACITY_SAMPLES}. A capacidade fica <strong>congelada</strong> no último valor
+     * enquanto o nó está em backoff de transporte, para a taxa ofertada não ser contaminada pela parada. Chamado
+     * pelo {@code tickLoop}; visível ao pacote para os testes, que controlam o relógio.
+     */
+    void refreshOfferedRates() {
+        long now = clock.millis();
+        for (NodeBuffer buf : buffers.values()) {
+            buf.refreshRate(now, timeWindowSeconds);
+        }
+    }
+
+    /** {@code true} se o nó está em backoff de transporte (houve falha de envio sem sucesso depois). Visível ao pacote para os testes. */
+    boolean isInTransportBackoff(String ownerNodeId) {
+        NodeBuffer buf = buffers.get(ownerNodeId);
+        return buf != null && buf.backoffAttempts.get() > 0;
+    }
+
+    /** Métricas do buffer de cada nó de destino conhecido ({@link NodeBufferMetrics}); campos do spill zerados. */
+    public Map<String, NodeBufferMetrics> bufferMetrics() {
+        Map<String, NodeBufferMetrics> result = new LinkedHashMap<>();
+        for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
+            NodeBuffer buf = entry.getValue();
+            long samples;
+            buf.lock.lock();
+            try {
+                samples = buf.queue.size();
+            } finally {
+                buf.lock.unlock();
+            }
+            result.put(entry.getKey(), new NodeBufferMetrics(samples,
+                    samples * BufferLimit.ESTIMATED_BYTES_PER_SAMPLE, capacityOf(buf), buf.offeredRate, 0L, 0L,
+                    false, 0L, 0L, 0.0, 0L, 0.0, buf.blockedNanos.sum()));
+        }
+        return result;
+    }
+
     private void tickLoop() {
         long tickCount = 0L;
         while (!closed) {
@@ -1183,6 +1294,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 Thread.currentThread().interrupt();
                 return;
             }
+            refreshOfferedRates();
             for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
                 NodeBuffer buf = entry.getValue();
                 if (hasQueued(buf)) {
@@ -2485,6 +2597,50 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private final AtomicBoolean inFlight = new AtomicBoolean(false);
         private final AtomicInteger backoffAttempts = new AtomicInteger(0);
         private volatile long backoffUntilMs = 0L;
+        /** Tentativas de admissão acumuladas (amostras que entraram, bloquearam ou falharam por buffer cheio). */
+        private final LongAdder offered = new LongAdder();
+        private final LongAdder blockedNanos = new LongAdder();
+        /** EWMA da taxa ofertada, em amostras/s; escrita só por {@link #refreshRate}, lida por qualquer thread. */
+        private volatile double offeredRate;
+        /** Capacidade do limite por tempo; começa no piso e só muda fora do backoff. */
+        private volatile long timeCapacity = BufferLimit.MIN_TIME_CAPACITY_SAMPLES;
+        private long lastRefreshMs = Long.MIN_VALUE;
+        private long lastRefreshOffered;
+        private boolean rateSeeded;
+        private final ReentrantLock rateLock = new ReentrantLock();
+
+        void refreshRate(long nowMs, double windowSeconds) {
+            rateLock.lock();
+            try {
+                if (lastRefreshMs == Long.MIN_VALUE) {
+                    lastRefreshMs = nowMs;
+                    lastRefreshOffered = offered.sum();
+                    return;
+                }
+                long elapsedMs = nowMs - lastRefreshMs;
+                if (elapsedMs < RATE_REFRESH_INTERVAL_MS) {
+                    return;
+                }
+                long total = offered.sum();
+                double instant = (total - lastRefreshOffered) * 1000.0 / elapsedMs;
+                lastRefreshMs = nowMs;
+                lastRefreshOffered = total;
+                if (!rateSeeded) {
+                    offeredRate = instant;
+                    rateSeeded = true;
+                } else {
+                    double alpha = 1.0 - Math.exp(-elapsedMs / OFFERED_RATE_TIME_CONSTANT_MS);
+                    offeredRate += alpha * (instant - offeredRate);
+                }
+                if (windowSeconds > 0.0 && backoffAttempts.get() == 0) {
+                    double wanted = Math.ceil(offeredRate * windowSeconds);
+                    long capacity = wanted >= Long.MAX_VALUE / 2.0 ? Long.MAX_VALUE / 2 : (long) wanted;
+                    timeCapacity = Math.max(BufferLimit.MIN_TIME_CAPACITY_SAMPLES, capacity);
+                }
+            } finally {
+                rateLock.unlock();
+            }
+        }
 
         int nextBackoffAttempt() {
             return backoffAttempts.incrementAndGet();
