@@ -79,7 +79,7 @@ public final class BindingCommitter implements AutoCloseable {
     private static final class Pending {
         private final SeriesLifecycleJournal.BindingUpdate update;
         private final List<CompletableFuture<Void>> waiters;
-        // Subconjunto de waiters vindos de pedidos que mudam o vínculo (definição ou revogação).
+        // Subconjunto de waiters vindos de pedidos que trazem um vínculo de definição.
         private final List<CompletableFuture<Void>> definitionWaiters;
 
         private Pending(SeriesLifecycleJournal.BindingUpdate update, List<CompletableFuture<Void>> waiters,
@@ -90,7 +90,7 @@ public final class BindingCommitter implements AutoCloseable {
         }
 
         private static boolean changesDefinition(SeriesLifecycleJournal.BindingUpdate update) {
-            return update.definition() != null || update.clear();
+            return update.definition() != null;
         }
 
         private String hash() {
@@ -151,6 +151,9 @@ public final class BindingCommitter implements AutoCloseable {
     public CompletableFuture<Void> submit(String seriesKey, SeriesLifecycleJournal.BindingUpdate update, boolean sync) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         Objects.requireNonNull(update, "update");
+        if (update.clear()) {
+            throw new IllegalArgumentException("revocation goes through supersedeDefinition, not submit: " + seriesKey);
+        }
         CompletableFuture<Void> waiter = new CompletableFuture<>();
         if (closed) {
             waiter.completeExceptionally(new IllegalStateException("binding committer closed"));
@@ -168,18 +171,16 @@ public final class BindingCommitter implements AutoCloseable {
                 superseded.addAll(current.waiters);
                 merged = new Pending(update, List.of(waiter), own);
             } else {
-                // A escrita mais recente vence: uma revogação apaga o vínculo pendente, e um vínculo novo a substitui.
-                boolean clear = update.clear() || (update.definition() == null && current.update.clear());
-                var definition = clear ? null
-                        : update.definition() != null ? update.definition() : current.update.definition();
+                // A escrita mais recente vence: um vínculo novo substitui o pendente; um epoch sozinho o preserva.
+                var definition = update.definition() != null ? update.definition() : current.update.definition();
                 long epoch = Math.max(current.update.writerEpoch(), update.writerEpoch());
                 List<CompletableFuture<Void>> waiters = new ArrayList<>(current.waiters.size() + 1);
                 waiters.addAll(current.waiters);
                 waiters.add(waiter);
                 List<CompletableFuture<Void>> definitionWaiters = new ArrayList<>(current.definitionWaiters);
                 definitionWaiters.addAll(own);
-                merged = new Pending(new SeriesLifecycleJournal.BindingUpdate(update.generationId(), definition, epoch,
-                        clear), List.copyOf(waiters), List.copyOf(definitionWaiters));
+                merged = new Pending(new SeriesLifecycleJournal.BindingUpdate(update.generationId(), definition, epoch),
+                        List.copyOf(waiters), List.copyOf(definitionWaiters));
             }
             // Conta o hash novo antes de descontar o antigo: a coleta nunca vê o hash pendente sem contagem.
             incrementHash(pendingByHash, merged.hash());
@@ -203,19 +204,16 @@ public final class BindingCommitter implements AutoCloseable {
     /**
      * Vínculo pendente (ainda não durável) que muda o vínculo da série.
      *
-     * @param binding o vínculo novo; {@code null} quando o pendente é uma revogação
+     * @param binding o vínculo novo
      */
     public record PendingDefinition(DefinitionBinding binding) {
     }
 
-    /** Vínculo pendente da série na geração dada, se algum pedido pendente mudar o vínculo (inclusive revogação). */
+    /** Vínculo pendente da série na geração dada, se algum pedido pendente trouxer um vínculo. */
     public Optional<PendingDefinition> pendingDefinition(String seriesKey, String generationId) {
         Pending current = pending.get(seriesKey);
         if (current == null || !current.update.generationId().equals(generationId)) {
             return Optional.empty();
-        }
-        if (current.update.clear()) {
-            return Optional.of(new PendingDefinition(null));
         }
         return current.update.definition() == null ? Optional.empty()
                 : Optional.of(new PendingDefinition(current.update.definition()));
@@ -421,10 +419,6 @@ public final class BindingCommitter implements AutoCloseable {
     }
 
     /**
-     * Para de aceitar pedidos, aplica os pendentes num último commit e encerra a thread. Chamado antes de fechar o
-     * journal. Idempotente.
-     */
-    /**
      * Só para testes de queda: para a thread sem o último commit, como se o processo morresse com a janela em curso. Os
      * pedidos pendentes falham e nada deles chega ao journal (um commit que já estava em voo termina).
      */
@@ -433,6 +427,10 @@ public final class BindingCommitter implements AutoCloseable {
         close();
     }
 
+    /**
+     * Para de aceitar pedidos, aplica os pendentes num último commit e encerra a thread. Chamado antes de fechar o
+     * journal. Idempotente.
+     */
     @Override
     public void close() {
         if (closed) return;

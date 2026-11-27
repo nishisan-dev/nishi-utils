@@ -206,26 +206,12 @@ class BindingCommitterTest {
     }
 
     @Test
-    void revogacaoEAUltimaEscritaEUmVinculoNovoDepoisDelaVence() throws Exception {
+    void submitRecusaRevogacaoQueVaiPelaPrimitivaDeSubstituicao() throws Exception {
         active("s", "g");
         var committer = committer(Duration.ofHours(1));
-        committer.submit("s", update("g", V1, 0), false);
-        committer.flushNow();
-        assertEquals(V1, journal.get("s").definition());
-        committer.submit("s", update("g", null, 3), false);
-        committer.submit("s", SeriesLifecycleJournal.BindingUpdate.revoke("g"), false);
-        assertEquals(new BindingCommitter.PendingDefinition(null), committer.pendingDefinition("s", "g").orElseThrow());
-        committer.submit("s", update("g", null, 4), false);
-        assertEquals(new BindingCommitter.PendingDefinition(null), committer.pendingDefinition("s", "g").orElseThrow(),
-                "um epoch depois da revogação não traz o vínculo de volta");
-        committer.flushNow();
-        assertNull(journal.get("s").definition());
-        assertEquals(4L, journal.get("s").writerEpoch());
-        assertEquals(0, journal.definitionReferences(V1.definitionHash()));
-        committer.submit("s", SeriesLifecycleJournal.BindingUpdate.revoke("g"), false);
-        committer.submit("s", update("g", V2, 0), false);
-        committer.flushNow();
-        assertEquals(V2, journal.get("s").definition());
+        assertThrows(IllegalArgumentException.class,
+                () -> committer.submit("s", SeriesLifecycleJournal.BindingUpdate.revoke("g"), false));
+        assertTrue(committer.pendingDefinition("s", "g").isEmpty());
     }
 
     @Test

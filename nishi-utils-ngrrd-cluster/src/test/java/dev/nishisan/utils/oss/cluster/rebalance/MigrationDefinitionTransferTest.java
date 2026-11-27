@@ -507,24 +507,35 @@ class MigrationDefinitionTransferTest {
     }
 
     @Test
-    void revogacaoPendenteNaOrigemLevaVinculoNulo() throws Exception {
+    void yamlIlegivelDoVinculoEmMemoriaLevaVinculoNuloSemCairNoDoJournal() throws Exception {
         src = new Side(SRC, "src", FAST_COMMIT, true);
         dst = new Side(DST, "dst", FAST_COMMIT, true);
-        String key = "pending-revoke";
+        String key = "unreadable-memory-yaml";
         SeriesPlacement placement = openAtSource(key, null);
-        awaitTrue("vínculo P durável na origem", () -> src.journal.get(key).definition() != null);
-        String generation = src.journal.get(key).generationId();
-        var commitLock = (ReentrantLock) committerField(src.committer, "commitLock");
-        commitLock.lock();
-        try {
-            src.registry.close(key);
-            src.committer.submit(key, SeriesLifecycleJournal.BindingUpdate.revoke(generation), false);
-            assertEquals(MigrateStatus.COMMITTED, migrate(key, placement, "move"));
-        } finally {
-            commitLock.unlock();
-        }
-        assertNull(rpc.onlyCommit().definitionYaml(), "revogação pendente vale como sem vínculo");
-        assertNull(dst.journal.get(key).definition());
+        awaitTrue("vínculo da memória durável na origem", () -> src.journal.get(key).definition() != null);
+        String memoryHash = DefinitionHash.hex(yaml);
+        assertEquals(memoryHash, src.registry.definitionRef(key).orElseThrow().hash());
+        // O journal aponta para um P mais velho e legível; nenhum vínculo fica pendente no committer.
+        String oldHash = DefinitionHash.hex(oldYaml);
+        assertTrue(src.store.ensure(oldHash, oldYaml, null, null));
+        SeriesLifecycleJournal.Entry current = src.journal.get(key);
+        src.journal.put(key, new SeriesLifecycleJournal.Entry(current.generationId(), current.receivedThrough(),
+                SeriesLifecycleJournal.Phase.ACTIVE, current.placement(), new DefinitionBinding(oldHash, null),
+                current.writerEpoch()));
+        assertTrue(src.committer.pendingDefinition(key, current.generationId()).isEmpty());
+        // O YAML do vínculo em memória some do cache do registry e do repositório de definições.
+        Field byHash = SeriesHandleRegistry.class.getDeclaredField("definitionByHash");
+        byHash.setAccessible(true);
+        ((Map<?, ?>) byHash.get(src.registry)).remove(memoryHash);
+        Files.delete(base.resolve("src").resolve("definitions").resolve(memoryHash + ".yaml"));
+        assertTrue(src.store.load(memoryHash).isEmpty());
+        assertTrue(src.store.load(oldHash).isPresent(), "o P do journal continua legível");
+
+        assertEquals(MigrateStatus.COMMITTED, migrate(key, placement, "move"));
+
+        assertNull(rpc.onlyCommit().definitionYaml(), "YAML da memória ilegível: modo seguro, sem vínculo");
+        assertNull(rpc.onlyCommit().durability());
+        assertNull(dst.journal.get(key).definition(), "o destino não herda o P velho do journal");
     }
 
     @Test

@@ -1227,12 +1227,13 @@ public final class SeriesHandleRegistry implements Closeable {
      *   <li>o vínculo em memória ({@code hashBySeriesKey}), o OPEN mais recente deste processo, mesmo que o commit em
      *       grupo ainda não o tenha gravado;</li>
      *   <li>o vínculo pendente no {@link BindingCommitter} (por exemplo, de um OPEN cujo commit estourou o prazo e
-     *       cujo vínculo em memória já saiu por um CLOSE): ele é mais novo que o do journal. Uma revogação pendente
-     *       vale como "sem vínculo";</li>
+     *       cujo vínculo em memória já saiu por um CLOSE): ele é mais novo que o do journal;</li>
      *   <li>o vínculo da entrada {@code ACTIVE} do journal;</li>
      *   <li>sem vínculo, vazio (os campos do pedido vão nulos).</li>
      * </ol>
-     * O YAML vem de {@code definitionByHash} e, se faltar, do {@link DefinitionStore}. A durabilidade é a do vínculo
+     * O YAML vem de {@code definitionByHash} e, se faltar, do {@link DefinitionStore}. Se o YAML do vínculo em memória
+     * ou do pendente não puder ser lido, o resultado é vazio (modo seguro: o destino grava sem vínculo e o cliente
+     * reabre pelo OPEN), nunca um vínculo mais velho do journal. A durabilidade é a do vínculo
      * (pendente no {@link BindingCommitter} ou durável no journal) com o mesmo hash; sem ela, nula (padrão do nó).
      *
      * <p>Com a definição persistida desligada ({@code ngrrd.definitions.persist=false}), devolve vazio: o nó volta ao
@@ -1248,18 +1249,14 @@ public final class SeriesHandleRegistry implements Closeable {
                 ? entry.definition() : null;
         String memoryHash = hashBySeriesKey.get(seriesKey);
         if (memoryHash != null) {
-            Optional<String> yaml = loadByHash(memoryHash);
-            if (yaml.isPresent()) {
-                return Optional.of(new MigrationDefinition(yaml.get(), bindingDurability(seriesKey, entry, memoryHash)));
-            }
+            // O vínculo em memória é o mais novo: sem o YAML dele, levar o pendente ou o do journal seria levar um velho.
+            return loadByHash(memoryHash)
+                    .map(yaml -> new MigrationDefinition(yaml, bindingDurability(seriesKey, entry, memoryHash)));
         }
         Optional<BindingCommitter.PendingDefinition> pending = entry == null ? Optional.empty()
                 : bindingCommitter.pendingDefinition(seriesKey, entry.generationId());
         if (pending.isPresent()) {
             DefinitionBinding binding = pending.get().binding();
-            if (binding == null) {
-                return Optional.empty();
-            }
             // O pendente é o vínculo mais novo: sem o YAML dele, levar o do journal seria levar um vínculo velho.
             return loadByHash(binding.definitionHash())
                     .map(yaml -> new MigrationDefinition(yaml, binding.durability()));
