@@ -250,8 +250,11 @@ class WriteDispatcherBufferLimitTest {
 
         // Volta: a medição recomeça do instante da retomada; a janela da retomada não altera a taxa.
         transportDown.set(false);
-        clock.advance(1_000L);
         Await.untilTrue("backoff encerrado após um envio bem-sucedido", AWAIT_TIMEOUT, () -> {
+            // Um envio que começou com o transporte fora pode falhar depois da retomada e reabrir o backoff a
+            // partir do relógio parado: avançar a cada tentativa garante que o backoff vence. Sem tick no teste
+            // (batchMaxDelay de 30 s), ninguém recalcula a taxa nesse meio tempo.
+            clock.advance(1_000L);
             try {
                 dispatcher.flushNodeSync(OWNER, Duration.ofMillis(200));
             } catch (NgrrdClusterException e) {
