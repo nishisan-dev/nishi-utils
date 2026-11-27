@@ -98,11 +98,11 @@ import java.util.stream.Stream;
  * {@code flush}, {@code read} e {@code readPreset} — passam por
  * {@link #withHandleSelfHealing}, que se auto-cura de um fechamento por
  * ociosidade/LRU tentando {@link SeriesHandleRegistry#reopenIfKnown} antes de
- * desistir. Isso não reabre uma série fechada por {@code CLOSE} explícito: essa
- * semântica ({@code NOT_OPEN} até um novo {@code open}) já é garantida pelo
- * próprio registro — {@link SeriesHandleRegistry#close(String)} descarta a
- * definição em cache e {@link SeriesHandleRegistry#reopenIfKnown} não reabre
- * sem ela, então a auto-cura aqui só se aplica ao caso de ociosidade/LRU.</p>
+ * desistir. Desde a 8.16, com a definição persistida ligada, a auto-cura também
+ * reabre pelo vínculo do journal — depois de um restart ou de um {@code CLOSE}
+ * explícito (D4) —, sempre depois da barreira de dono no líder
+ * ({@link #ownerBarrier}); sem vínculo persistido, um {@code CLOSE} continua
+ * levando a {@code NOT_OPEN} até um novo {@code open}.</p>
  *
  * <p><b>Escopo de lock do {@code checkpoint}/{@code flush} (8.14.0).</b> O gate de lifecycle, a
  * checagem de dono, a auto-cura e o <em>enfileiramento</em> do checkpoint
@@ -354,7 +354,8 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
 
     @Override
     protected Object handle(String command, Object body, NodeId source) {
-        if (command.equals(Commands.OPEN)) return handleOpen((OpenRequest) body);
+        // OPEN: o stripe já foi solto quando handleOpen devolve; um commit síncrono do vínculo é esperado só agora.
+        if (command.equals(Commands.OPEN)) return awaitIfPending(handleOpen((OpenRequest) body));
         if (command.equals(Commands.WRITE_BATCH)) return handleWriteBatch((WriteBatchRequest) body);
         String key = body instanceof SeriesCommandRequest r ? r.seriesKey()
                 : body instanceof ReadRequest r ? r.seriesKey() : body instanceof ReadPresetRequest r ? r.seriesKey() : null;
@@ -378,7 +379,9 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
     }
 
     private static Object awaitIfPending(Object result) {
-        return result instanceof PendingCheckpoint pending ? pending.await() : result;
+        if (result instanceof PendingCheckpoint pending) return pending.await();
+        if (result instanceof PendingOpen pending) return pending.await();
+        return result;
     }
 
     private Object dispatch(String command, Object body) {
@@ -439,7 +442,11 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 redirectConfirmationFailuresCount.sum(), redirectCacheHitsCount.sum());
     }
 
-    private SeriesStatusResponse handleOpen(OpenRequest request) {
+    /**
+     * Sob o stripe da série. Devolve a resposta, ou um {@link PendingOpen} quando o OK depende de um commit síncrono
+     * do vínculo (troca de hash na mesma geração, §2.3.2), esperado por {@link #handle} depois de soltar o stripe.
+     */
+    private Object handleOpen(OpenRequest request) {
         try (var guard = CoordinationLocks.acquire(registry.operationLock(request.seriesKey()))) {
             if (registry.lifecycle() != null) {
                 String generation = request.placementHint() == null ? null : request.placementHint().generationId();
@@ -457,7 +464,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         }
     }
 
-    private SeriesStatusResponse openWithMetadata(OpenRequest request) {
+    private Object openWithMetadata(OpenRequest request) {
         Ownership ownership = ownership(request.seriesKey(), request.placementHint());
         if (ownership.status() != SeriesStatus.OK) {
             recordError(ownership.status());
@@ -505,10 +512,14 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             registry.open(request.seriesKey(), request.yaml(), Ngrrd.OpenOptions.of(durability, onGeometryChange)
                     .withCreateIfMissing(request.createIfMissingOrDefault()));
             if (geometryService != null) { geometryService.afterOpen(request.seriesKey()); }
+            // 8.16: YAML durável e vínculo no journal; a troca de hash na mesma geração devolve o commit síncrono.
+            Optional<CompletableFuture<Void>> durableBinding = registry.bindDefinition(request.seriesKey(),
+                    request.durability());
             // Confirma ao cliente que um OPEN sem criar foi honrado — um storage anterior responderia OK
             // sem este campo, e o cliente saberia que o createIfMissing=false pode ter sido ignorado.
-            return new SeriesStatusResponse(SeriesStatus.OK, self.value(), null,
+            SeriesStatusResponse ok = new SeriesStatusResponse(SeriesStatus.OK, self.value(), null,
                     request.createIfMissingOrDefault() ? null : Boolean.TRUE);
+            return durableBinding.<Object>map(future -> new PendingOpen(this, future, ok)).orElse(ok);
         } catch (SeriesNotFoundException e) {
             // Defesa em profundidade: o objeto sumiu entre a checagem acima e o open() propriamente dito
             // (corrida com uma limpeza externa, por exemplo) — o writer recusa criar e sinaliza aqui.
@@ -620,6 +631,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         // líder saem numa única consulta (issue #177).
         Map<String, Ownership> ownerships = ownershipBatch(writesBySeries.keySet(), null);
         Map<String, SeriesStatus> gates = new LinkedHashMap<>();
+        Map<String, Ownership> barrierRefusals = new LinkedHashMap<>();
         if (registry.lifecycle() != null) {
             for (var series : writesBySeries.entrySet()) {
                 SeriesStatus blocked = null;
@@ -629,8 +641,12 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 }
                 if (blocked != null) gates.put(series.getKey(), blocked);
             }
-            var admitted = writesBySeries.keySet().stream().filter(key -> !gates.containsKey(key)
+            var candidates = writesBySeries.keySet().stream().filter(key -> !gates.containsKey(key)
                     && ownerships.get(key).status() == SeriesStatus.OK).toList();
+            // D26: a barreira de dono da reabertura vinda do journal roda antes de receipts(), numa consulta só;
+            // uma série recusada nunca avança receivedThrough.
+            barrierRefusals.putAll(ownerBarrier(candidates));
+            var admitted = candidates.stream().filter(key -> !barrierRefusals.containsKey(key)).toList();
             try {
                 registry.lifecycle().receipts(admitted);
                 // A legacy writer may have had no local journal yet. Check its tokens against
@@ -654,6 +670,15 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 samplesFailedCount.add(entry.getValue().size());
                 continue;
             }
+            Ownership refusal = barrierRefusals.get(seriesKey);
+            if (refusal != null) {
+                statusBySeries.put(seriesKey, refusal.status());
+                if (refusal.owner() != null) {
+                    ownerBySeries.put(seriesKey, refusal.owner());
+                }
+                recordRefusal(seriesKey, refusal.status());
+                continue;
+            }
             Ownership ownership = ownerships.get(seriesKey);
             if (ownership.status() != SeriesStatus.OK) {
                 statusBySeries.put(seriesKey, ownership.status());
@@ -669,7 +694,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             long[] writtenSoFar = {0L};
             long startNanos = System.nanoTime();
             try {
-                Optional<Long> written = withSeriesSelfHealing(seriesKey, access -> {
+                ReopenOutcome<Long> written = withSeriesSelfHealing(seriesKey, access -> {
                     NgrrdHandle handle = access.handle();
                     for (SeriesWrite write : entry.getValue()) {
                         handle.write(write.dsName(), new Sample(write.tsEpochMs(), write.value()));
@@ -680,11 +705,14 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                     return writtenSoFar[0];
                 });
                 writeBatchLatency.record(System.nanoTime() - startNanos);
-                if (written.isEmpty()) {
-                    statusBySeries.put(seriesKey, SeriesStatus.NOT_OPEN);
-                    recordNotOpen(seriesKey);
+                if (!written.isOk()) {
+                    statusBySeries.put(seriesKey, written.status());
+                    if (written.ownerNodeId() != null) {
+                        ownerBySeries.put(seriesKey, written.ownerNodeId());
+                    }
+                    recordRefusal(seriesKey, written.status());
                 } else {
-                    samplesWrittenCount.add(written.get());
+                    samplesWrittenCount.add(written.value());
                     statusBySeries.put(seriesKey, SeriesStatus.OK);
                 }
             } catch (RuntimeException e) {
@@ -733,16 +761,17 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         try {
             // O primeiro checkpoint depois do abandono do writer falha, mesmo com a série reaberta pela autocura:
             // amostras confirmadas antes do abandono podem ter sido perdidas. A marca é conferida sob o lock da série.
-            Optional<CompletableFuture<Void>> pending = withSeriesSelfHealing(seriesKey,
+            // Uma reabertura recusada (barreira de dono, NOT_OPEN) não roda a função e não consome a marca.
+            ReopenOutcome<CompletableFuture<Void>> pending = withSeriesSelfHealing(seriesKey,
                     access -> registry.consumeAbandonedCheckpoint(seriesKey)
                             ? CompletableFuture.<Void>failedFuture(abandonedWriterFailure(seriesKey))
                             : access.checkpointAsync());
-            if (pending.isEmpty()) {
+            if (!pending.isOk()) {
                 recordLatency(latency, startNanos);
-                recordNotOpen(seriesKey);
-                return new SeriesStatusResponse(SeriesStatus.NOT_OPEN, self.value(), null);
+                recordRefusal(seriesKey, pending.status());
+                return new SeriesStatusResponse(pending.status(), ownerOf(pending), null);
             }
-            return new PendingCheckpoint(this, pending.get(), startNanos, latency, successes);
+            return new PendingCheckpoint(this, pending.value(), startNanos, latency, successes);
         } catch (RuntimeException e) {
             recordLatency(latency, startNanos);
             recordError(SeriesStatus.ERROR);
@@ -804,16 +833,16 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         readsCount.increment();
         long startNanos = System.nanoTime();
         try {
-            Optional<SeriesResult> result = withHandleSelfHealing(request.seriesKey(), handle ->
+            ReopenOutcome<SeriesResult> result = withHandleSelfHealing(request.seriesKey(), handle ->
                     request.endExclusiveEpochMs() != null
                             ? handle.read(request.dsName(), request.toViewQuery(), request.endExclusiveEpochMs())
                             : handle.read(request.dsName(), request.toViewQuery()));
             readLatency.record(System.nanoTime() - startNanos);
-            if (result.isEmpty()) {
-                recordNotOpen(request.seriesKey());
-                return new ReadResponse(SeriesStatus.NOT_OPEN, self.value(), null, null);
+            if (!result.isOk()) {
+                recordRefusal(request.seriesKey(), result.status());
+                return new ReadResponse(result.status(), ownerOf(result), null, null);
             }
-            return new ReadResponse(SeriesStatus.OK, self.value(), result.get(), null);
+            return new ReadResponse(SeriesStatus.OK, self.value(), result.value(), null);
         } catch (RuntimeException e) {
             readLatency.record(System.nanoTime() - startNanos);
             recordError(SeriesStatus.ERROR);
@@ -831,16 +860,16 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         readsCount.increment();
         long startNanos = System.nanoTime();
         try {
-            Optional<Map<String, SeriesResult>> results = withHandleSelfHealing(request.seriesKey(), handle ->
+            ReopenOutcome<Map<String, SeriesResult>> results = withHandleSelfHealing(request.seriesKey(), handle ->
                     request.endExclusiveEpochMs() != null
                             ? handle.read(request.presetName(), request.endExclusiveEpochMs())
                             : handle.read(request.presetName()));
             readLatency.record(System.nanoTime() - startNanos);
-            if (results.isEmpty()) {
-                recordNotOpen(request.seriesKey());
-                return new ReadPresetResponse(SeriesStatus.NOT_OPEN, self.value(), null, null);
+            if (!results.isOk()) {
+                recordRefusal(request.seriesKey(), results.status());
+                return new ReadPresetResponse(results.status(), ownerOf(results), null, null);
             }
-            return new ReadPresetResponse(SeriesStatus.OK, self.value(), results.get(), null);
+            return new ReadPresetResponse(SeriesStatus.OK, self.value(), results.value(), null);
         } catch (RuntimeException e) {
             readLatency.record(System.nanoTime() - startNanos);
             recordError(SeriesStatus.ERROR);
@@ -855,26 +884,139 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
 
     /**
      * {@link SeriesHandleRegistry#withHandle}; se a série não estiver aberta,
-     * tenta {@link SeriesHandleRegistry#reopenIfKnown} (reabre pelo cache de
-     * definição) e tenta de novo — a operação em si sempre roda dentro do lock
+     * tenta {@link SeriesHandleRegistry#reopenIfKnown} (reabre pela definição
+     * conhecida) e tenta de novo — a operação em si sempre roda dentro do lock
      * de {@code withHandle}, nunca sobre o {@link NgrrdHandle} bruto devolvido
      * por {@code reopenIfKnown}.
      */
-    private <R> Optional<R> withHandleSelfHealing(String seriesKey, Function<NgrrdHandle, R> fn) {
+    private <R> ReopenOutcome<R> withHandleSelfHealing(String seriesKey, Function<NgrrdHandle, R> fn) {
         return withSeriesSelfHealing(seriesKey, access -> fn.apply(access.handle()));
     }
 
-    /** Como {@link #withHandleSelfHealing}, entregando o {@link SeriesHandleRegistry.SeriesAccess}. */
-    private <R> Optional<R> withSeriesSelfHealing(String seriesKey,
+    /**
+     * Como {@link #withHandleSelfHealing}, entregando o {@link SeriesHandleRegistry.SeriesAccess}. Se a reabertura
+     * dependeria do vínculo do journal sem posse confirmada neste processo, passa antes pela barreira de dono no líder
+     * ({@link #ownerBarrier}, uma consulta por série). Uma recusa volta com o status e a dica de dono, sem rodar
+     * {@code fn} (D26).
+     */
+    private <R> ReopenOutcome<R> withSeriesSelfHealing(String seriesKey,
             Function<SeriesHandleRegistry.SeriesAccess, R> fn) {
         Optional<R> result = registry.withSeries(seriesKey, fn);
         if (result.isPresent()) {
-            return result;
+            return ReopenOutcome.ok(result.get());
+        }
+        Ownership refusal = ownerBarrier(List.of(seriesKey)).get(seriesKey);
+        if (refusal != null) {
+            return ReopenOutcome.refused(refusal.status(), refusal.owner());
         }
         if (registry.reopenIfKnown(seriesKey).isEmpty()) {
-            return Optional.empty();
+            return ReopenOutcome.notOpen();
         }
-        return registry.withSeries(seriesKey, fn);
+        return registry.withSeries(seriesKey, fn).map(ReopenOutcome::ok).orElseGet(ReopenOutcome::notOpen);
+    }
+
+    /**
+     * Barreira de dono da reabertura vinda do journal (§2.3.3, D18/D26). Para as séries de {@code seriesKeys} cuja
+     * reabertura dependeria do vínculo persistido sem posse confirmada neste processo
+     * ({@link SeriesHandleRegistry#needsOwnerBarrier}), consulta o líder numa única chamada a
+     * {@link PlacementLookup#placementsAtLeader} e exige {@code ACTIVE(self)}, sem {@code deletion} e com a geração do
+     * journal. Caminho próprio e <strong>fail-closed</strong>: não passa pelo cooldown nem pela sonda dos
+     * redirecionamentos, e sem líder ou com falha da consulta recusa com {@code NOT_OPEN}, nunca com a réplica local.
+     * Roda sob os stripes das séries.
+     *
+     * @return as recusas, por série; as confirmadas ficam marcadas no registro e não voltam a consultar
+     */
+    private Map<String, Ownership> ownerBarrier(Collection<String> seriesKeys) {
+        List<String> needing = seriesKeys.stream().filter(registry::needsOwnerBarrier).toList();
+        if (needing.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Ownership> refusals = new LinkedHashMap<>();
+        Map<String, SeriesPlacement> atLeader;
+        try {
+            if (!placementLookup.leaderKnown()) {
+                throw new IllegalStateException("nenhum líder conhecido");
+            }
+            atLeader = placementLookup.placementsAtLeader(needing, OWNER_CONFIRMATION_TIMEOUT);
+            if (atLeader == null) {
+                throw new IllegalStateException("consulta ao líder devolveu null");
+            }
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, e, () -> "NGRRD_REOPEN_OWNER_UNCONFIRMED séries=" + needing.size()
+                    + " motivo=líder indisponível; respondendo NOT_OPEN");
+            for (String seriesKey : needing) {
+                refusals.put(seriesKey, Ownership.leader(SeriesStatus.NOT_OPEN, null));
+            }
+            registry.recordOwnerRefused(needing.size());
+            return refusals;
+        }
+        for (String seriesKey : needing) {
+            Ownership refusal = barrierRefusal(atLeader.get(seriesKey), registry.journalGeneration(seriesKey));
+            if (refusal == null) {
+                registry.markOwnerConfirmed(seriesKey);
+            } else {
+                refusals.put(seriesKey, refusal);
+            }
+        }
+        if (!refusals.isEmpty()) {
+            registry.recordOwnerRefused(refusals.size());
+        }
+        return refusals;
+    }
+
+    /** Recusa da barreira de dono para o placement do líder, ou {@code null} se ele confirma a reabertura. */
+    private Ownership barrierRefusal(SeriesPlacement atLeader, String journalGeneration) {
+        if (atLeader == null) {
+            return Ownership.leader(SeriesStatus.WRONG_OWNER, null);
+        }
+        if (atLeader.deletion() != null || atLeader.state() == PlacementState.MIGRATING) {
+            return Ownership.leader(SeriesStatus.MIGRATING, atLeader.ownerNodeId());
+        }
+        if (!atLeader.isOwnedBy(self.value())) {
+            return Ownership.leader(SeriesStatus.WRONG_OWNER, atLeader.ownerNodeId());
+        }
+        if (journalGeneration == null || !journalGeneration.equals(atLeader.generationId())) {
+            return Ownership.leader(SeriesStatus.SERIES_DELETED, atLeader.ownerNodeId());
+        }
+        return null;
+    }
+
+    /** Dono a informar numa recusa: o da barreira, ou este nó para {@code NOT_OPEN}. */
+    private String ownerOf(ReopenOutcome<?> outcome) {
+        return outcome.status() == SeriesStatus.NOT_OPEN ? self.value() : outcome.ownerNodeId();
+    }
+
+    /** Conta a recusa de uma operação: {@code NOT_OPEN} por causa, os demais por status. */
+    private void recordRefusal(String seriesKey, SeriesStatus status) {
+        if (status == SeriesStatus.NOT_OPEN) {
+            recordNotOpen(seriesKey);
+        } else {
+            recordError(status);
+        }
+    }
+
+    /**
+     * OPEN aberto sob o stripe cujo OK depende de um commit síncrono do vínculo; {@link #handle} o conclui fora do
+     * stripe. Falha do commit vira {@link SeriesStatus#ERROR}.
+     */
+    private record PendingOpen(StorageRequestHandler owner, CompletableFuture<Void> durable,
+            SeriesStatusResponse ok) {
+
+        SeriesStatusResponse await() {
+            try {
+                durable.get();
+                return ok;
+            } catch (ExecutionException e) {
+                owner.recordError(SeriesStatus.ERROR);
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                return new SeriesStatusResponse(SeriesStatus.ERROR, owner.self.value(),
+                        "vínculo da definição não ficou durável: " + describe(cause));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                owner.recordError(SeriesStatus.ERROR);
+                return new SeriesStatusResponse(SeriesStatus.ERROR, owner.self.value(), describe(e));
+            }
+        }
     }
 
     private Ownership ownership(String seriesKey, SeriesPlacement placementHint) {

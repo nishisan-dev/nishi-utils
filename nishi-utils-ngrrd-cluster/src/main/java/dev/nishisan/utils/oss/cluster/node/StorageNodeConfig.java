@@ -189,6 +189,9 @@ import java.util.function.Function;
  *                                 cada série é {@code max(handleIdleTtl, k × baseStepSec)}, o que evita fechar
  *                                 e reabrir uma série escrita no ritmo do seu passo. {@code 0} desliga a extensão
  *                                 (só {@code handleIdleTtl}). Ver {@link IdleTtlPolicy}
+ * @param definitions              definição persistida e reabertura pelo disco ({@code ngrrd.definitions}, 8.16):
+ *                                 {@code persist}, {@code bindingCommitInterval}, {@code maxEntries},
+ *                                 {@code maxYamlBytes}, {@code gcGrace}. Default {@link DefinitionSettings#defaults()}
  */
 public record StorageNodeConfig(
         String nodeId,
@@ -238,13 +241,77 @@ public record StorageNodeConfig(
         Duration placementInspectTimeout,
         VolumeWriteMode volumeWriteMode,
         LocalCheckpointSettings localCheckpoint,
-        int handleIdleTtlStepFactor) {
+        int handleIdleTtlStepFactor,
+        DefinitionSettings definitions) {
 
     /** Default de {@link #handleIdleTtlStepFactor()}. */
     public static final int DEFAULT_HANDLE_IDLE_TTL_STEP_FACTOR = 2;
 
     /** Default de {@link #placementInspectTimeout()}. */
     public static final Duration DEFAULT_PLACEMENT_INSPECT_TIMEOUT = Duration.ofSeconds(2);
+
+    /** Construtor de compatibilidade (forma da 8.15.0), com {@code definitions} no padrão ({@link DefinitionSettings#defaults()}). */
+    public StorageNodeConfig(
+        String nodeId,
+        String host,
+        int port,
+        String seed,
+        List<String> peers,
+        Path dataDir,
+        int priority,
+        Path volumeDir,
+        String volumeName,
+        int shardCount,
+        long segmentBytes,
+        long initialShardCapacityBytes,
+        long capacityBytes,
+        Duration statusReportInterval,
+        Duration nodeStatusStaleAfter,
+        Duration handleIdleTtl,
+        int maxOpenHandles,
+        Duration requestTimeout,
+        Durability defaultDurability,
+        OnGeometryChange defaultOnGeometryChange,
+        NgrrdClusterMetricsListener metricsListener,
+        Duration bootDiscoveryWindow,
+        boolean affinityHandbackMode,
+        Duration placementGraceAfterLeadership,
+        boolean rebalanceEnabled,
+        Duration rebalanceInterval,
+        long rebalanceMinDelta,
+        double rebalanceTolerance,
+        int maxConcurrentMigrations,
+        int maxMovesPerCycle,
+        Duration migrationTimeout,
+        long migrationChunkBytes,
+        long maxSeriesBytes,
+        Duration migrationStatusPollInterval,
+        Duration reconcileInterval,
+        Duration orphanGrace,
+        String seriesObjectPrefix,
+        DistributionMode distributionMode,
+        double weight,
+        long migrationBytesPerSecond,
+        long maxDestinationCatalogLag,
+        long quotaMaxSeries,
+        long quotaMaxBytes,
+        PlacementRules placementRules,
+        Duration placementInspectTimeout,
+        VolumeWriteMode volumeWriteMode,
+        LocalCheckpointSettings localCheckpoint,
+        int handleIdleTtlStepFactor) {
+        this(nodeId, host, port, seed, peers, dataDir, priority, volumeDir, volumeName, shardCount,
+                segmentBytes, initialShardCapacityBytes, capacityBytes, statusReportInterval,
+                nodeStatusStaleAfter, handleIdleTtl, maxOpenHandles, requestTimeout, defaultDurability,
+                defaultOnGeometryChange, metricsListener, bootDiscoveryWindow, affinityHandbackMode,
+                placementGraceAfterLeadership, rebalanceEnabled, rebalanceInterval, rebalanceMinDelta,
+                rebalanceTolerance, maxConcurrentMigrations, maxMovesPerCycle, migrationTimeout,
+                migrationChunkBytes, maxSeriesBytes, migrationStatusPollInterval, reconcileInterval,
+                orphanGrace, seriesObjectPrefix, distributionMode, weight, migrationBytesPerSecond,
+                maxDestinationCatalogLag, quotaMaxSeries, quotaMaxBytes, placementRules,
+                placementInspectTimeout, volumeWriteMode, localCheckpoint, handleIdleTtlStepFactor,
+                DefinitionSettings.defaults());
+    }
 
     /** Construtor de compatibilidade (forma da 8.14.0 sem o fator), com {@code handleIdleTtlStepFactor} no default. */
     public StorageNodeConfig(
@@ -708,6 +775,7 @@ public record StorageNodeConfig(
         placementRules = Objects.requireNonNullElse(placementRules, PlacementRules.NONE);
         Objects.requireNonNull(volumeWriteMode, "volumeWriteMode é obrigatório");
         Objects.requireNonNull(localCheckpoint, "localCheckpoint é obrigatório");
+        definitions = Objects.requireNonNullElseGet(definitions, DefinitionSettings::defaults);
         Objects.requireNonNull(placementInspectTimeout, "placementInspectTimeout é obrigatório");
         if (placementInspectTimeout.isNegative() || placementInspectTimeout.isZero()) {
             throw new IllegalArgumentException("ngrrd.placement.inspectTimeout deve ser > 0: " + placementInspectTimeout);
@@ -991,6 +1059,9 @@ public record StorageNodeConfig(
             if (ngrrd.checkpoint != null) {
                 builder.localCheckpoint(parseCheckpoint(ngrrd.checkpoint));
             }
+            if (ngrrd.definitions != null) {
+                builder.definitions(parseDefinitions(ngrrd.definitions));
+            }
             return builder.build();
         }
 
@@ -1008,6 +1079,22 @@ public record StorageNodeConfig(
                     : defaults.spreadFraction();
             return new LocalCheckpointSettings(enabled, interval != null ? interval : defaults.interval(), maxInFlight,
                     threads, spreadFraction);
+        }
+
+        /**
+         * Converte {@code ngrrd.definitions}; campos ausentes ficam no padrão de {@link DefinitionSettings#defaults()}.
+         * Valor inválido falha o boot com o campo na mensagem.
+         */
+        private static DefinitionSettings parseDefinitions(DefinitionsSection section) {
+            DefinitionSettings defaults = DefinitionSettings.defaults();
+            Duration interval = NgrrdYamlSupport.duration(section.bindingCommitInterval,
+                    "ngrrd.definitions.bindingCommitInterval");
+            Duration gcGrace = NgrrdYamlSupport.duration(section.gcGrace, "ngrrd.definitions.gcGrace");
+            return new DefinitionSettings(section.persist != null ? section.persist : defaults.persist(),
+                    interval != null ? interval : defaults.bindingCommitInterval(),
+                    section.maxEntries != null ? section.maxEntries : defaults.maxEntries(),
+                    section.maxYamlBytes != null ? section.maxYamlBytes : defaults.maxYamlBytes(),
+                    gcGrace != null ? gcGrace : defaults.gcGrace());
         }
 
         private static void applyDuration(String raw, String fieldName, java.util.function.Consumer<Duration> setter) {
@@ -1081,6 +1168,16 @@ public record StorageNodeConfig(
         public QuotaSection quota;
         public PlacementSection placement;
         public CheckpointSection checkpoint;
+        public DefinitionsSection definitions;
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private static final class DefinitionsSection {
+        public Boolean persist;
+        public String bindingCommitInterval;
+        public Integer maxEntries;
+        public Integer maxYamlBytes;
+        public String gcGrace;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -1174,6 +1271,7 @@ public record StorageNodeConfig(
         private Duration placementInspectTimeout = DEFAULT_PLACEMENT_INSPECT_TIMEOUT;
         private VolumeWriteMode volumeWriteMode = VolumeWriteMode.MMAP;
         private LocalCheckpointSettings localCheckpoint = LocalCheckpointSettings.disabled();
+        private DefinitionSettings definitions = DefinitionSettings.defaults();
         private Duration statusReportInterval = Duration.ofSeconds(10);
         /** {@code null} = calculado em {@link #build()} a partir de {@link #statusReportInterval}. */
         private Duration nodeStatusStaleAfter;
@@ -1481,6 +1579,15 @@ public record StorageNodeConfig(
             return this;
         }
 
+        /**
+         * Definição persistida e reabertura pelo disco ({@code ngrrd.definitions}); default
+         * {@link DefinitionSettings#defaults()}.
+         */
+        public Builder definitions(DefinitionSettings definitions) {
+            this.definitions = definitions;
+            return this;
+        }
+
         public StorageNodeConfig build() {
             Duration resolvedStaleAfter = nodeStatusStaleAfter != null
                     ? nodeStatusStaleAfter
@@ -1495,7 +1602,7 @@ public record StorageNodeConfig(
                     maxSeriesBytes, migrationStatusPollInterval, reconcileInterval, orphanGrace,
                     seriesObjectPrefix, distributionMode, weight, migrationBytesPerSecond, maxDestinationCatalogLag,
                     quotaMaxSeries, quotaMaxBytes, placementRules, placementInspectTimeout, volumeWriteMode,
-                    localCheckpoint, handleIdleTtlStepFactor);
+                    localCheckpoint, handleIdleTtlStepFactor, definitions);
         }
 
         private static Duration maxDuration(Duration a, Duration b) {

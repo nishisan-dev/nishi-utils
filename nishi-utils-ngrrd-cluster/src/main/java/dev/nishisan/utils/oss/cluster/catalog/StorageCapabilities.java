@@ -48,9 +48,14 @@ public final class StorageCapabilities {
     public static final String SERIES_DELETE = "series.delete";
     /** Explicit reporting/adoption/purging of quarantined series. */
     public static final String RECONCILE = "series.reconcile";
+    /**
+     * O nó vincula a série à definição no journal e a reabre pelo disco depois de um restart (8.16). Informativa na
+     * 8.16.
+     */
+    public static final String SERIES_DEFINITION_PERSISTED = "series.definition.persisted";
     /** Todas as capacidades anunciadas por um storage node desta versão. */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
-            SERIES_DELETE, RECONCILE);
+            SERIES_DELETE, RECONCILE, SERIES_DEFINITION_PERSISTED);
 
     private StorageCapabilities() {
     }

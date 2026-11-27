@@ -615,6 +615,27 @@ class StorageNodeConfigYamlTest {
         assertTrue(negative.getMessage().contains("handleIdleTtlStepFactor"), negative.getMessage());
     }
 
+    @Test
+    void definicoesPersistidasTemPadraoELeemOYaml() {
+        assertEquals(DefinitionSettings.defaults(), StorageNodeConfig.fromYaml(CHECKPOINT_BASE, NO_ENV).definitions());
+        StorageNodeConfig config = StorageNodeConfig.fromYaml(CHECKPOINT_BASE + """
+                  definitions:
+                    persist: false
+                    bindingCommitInterval: 50ms
+                    maxEntries: 7
+                    maxYamlBytes: 1024
+                    gcGrace: 2h
+                """, NO_ENV);
+        assertEquals(new DefinitionSettings(false, Duration.ofMillis(50), 7, 1024, Duration.ofHours(2)),
+                config.definitions());
+        IllegalArgumentException zero = assertThrows(IllegalArgumentException.class,
+                () -> StorageNodeConfig.fromYaml(CHECKPOINT_BASE + """
+                          definitions:
+                            maxEntries: 0
+                        """, NO_ENV));
+        assertTrue(zero.getMessage().contains("ngrrd.definitions.maxEntries"), zero.getMessage());
+    }
+
     private static final String CHECKPOINT_BASE = """
             node:
               id: storage-0

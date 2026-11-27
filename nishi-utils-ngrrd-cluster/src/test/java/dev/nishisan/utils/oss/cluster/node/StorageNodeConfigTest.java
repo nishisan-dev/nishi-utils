@@ -205,4 +205,24 @@ class StorageNodeConfigTest {
         assertEquals(c.volumeWriteMode(), legacy.volumeWriteMode());
         assertEquals(c.nodeId(), legacy.nodeId());
     }
+
+    @Test
+    void construtorDeCompatibilidadeDa8150DeixaADefinicaoPersistidaNoPadrao(@TempDir Path base) {
+        StorageNodeConfig c = minimal(base).definitions(DefinitionSettings.disabled()).build();
+        StorageNodeConfig legacy = new StorageNodeConfig(c.nodeId(), c.host(), c.port(), c.seed(), c.peers(),
+                c.dataDir(), c.priority(), c.volumeDir(), c.volumeName(), c.shardCount(), c.segmentBytes(),
+                c.initialShardCapacityBytes(), c.capacityBytes(), c.statusReportInterval(), c.nodeStatusStaleAfter(),
+                c.handleIdleTtl(), c.maxOpenHandles(), c.requestTimeout(), c.defaultDurability(),
+                c.defaultOnGeometryChange(), c.metricsListener(), c.bootDiscoveryWindow(), c.affinityHandbackMode(),
+                c.placementGraceAfterLeadership(), c.rebalanceEnabled(), c.rebalanceInterval(), c.rebalanceMinDelta(),
+                c.rebalanceTolerance(), c.maxConcurrentMigrations(), c.maxMovesPerCycle(), c.migrationTimeout(),
+                c.migrationChunkBytes(), c.maxSeriesBytes(), c.migrationStatusPollInterval(), c.reconcileInterval(),
+                c.orphanGrace(), c.seriesObjectPrefix(), c.distributionMode(), c.weight(), c.migrationBytesPerSecond(),
+                c.maxDestinationCatalogLag(), c.quotaMaxSeries(), c.quotaMaxBytes(), c.placementRules(),
+                c.placementInspectTimeout(), c.volumeWriteMode(), c.localCheckpoint(), c.handleIdleTtlStepFactor());
+
+        assertEquals(DefinitionSettings.defaults(), legacy.definitions());
+        assertEquals(DefinitionSettings.defaults(), minimal(base).build().definitions());
+        assertEquals(c.handleIdleTtlStepFactor(), legacy.handleIdleTtlStepFactor());
+    }
 }

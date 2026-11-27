@@ -1,0 +1,190 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+
+package dev.nishisan.utils.oss.cluster.node;
+
+import dev.nishisan.utils.oss.format.DefinitionHash;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+
+import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.ACTIVE;
+import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.DELETED;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@Timeout(value = 60, unit = TimeUnit.SECONDS)
+class BindingCommitterTest {
+    private static final DefinitionBinding V1 = new DefinitionBinding(DefinitionHash.hex("definition: v1"), null);
+    private static final DefinitionBinding V2 = new DefinitionBinding(DefinitionHash.hex("definition: v2"), null);
+
+    @TempDir Path base;
+    private SeriesLifecycleJournal journal;
+    private final List<BindingCommitter> committers = new ArrayList<>();
+
+    @BeforeEach
+    void setUp() throws Exception {
+        journal = new SeriesLifecycleJournal(base);
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        committers.forEach(BindingCommitter::close);
+        journal.close();
+    }
+
+    private BindingCommitter committer(Duration interval) {
+        var committer = new BindingCommitter(journal, interval);
+        committers.add(committer);
+        return committer;
+    }
+
+    private void active(String key, String generation) {
+        journal.put(key, new SeriesLifecycleJournal.Entry(generation, 1L, ACTIVE, null));
+    }
+
+    private static SeriesLifecycleJournal.BindingUpdate update(String generation, DefinitionBinding binding, long epoch) {
+        return new SeriesLifecycleJournal.BindingUpdate(generation, binding, epoch);
+    }
+
+    @Test
+    void pedidosAssincronosSaemJuntosNumFsyncSoNaJanela() throws Exception {
+        for (int i = 0; i < 50; i++) active("s" + i, "g");
+        var committer = committer(Duration.ofHours(1));
+        long before = journal.fsyncCount();
+        for (int i = 0; i < 50; i++) committer.submit("s" + i, update("g", V1, 0), false);
+        assertEquals(50, committer.pendingCount());
+        assertNull(journal.get("s0").definition(), "assíncrono não grava antes da janela");
+        assertTrue(committer.isPending(V1.definitionHash()));
+        committer.flushNow();
+        assertEquals(before + 1, journal.fsyncCount());
+        assertEquals(50, journal.definitionReferences(V1.definitionHash()));
+        assertFalse(committer.isPending(V1.definitionHash()));
+        assertEquals(50L, committer.committedCount());
+    }
+
+    @Test
+    void pedidoSincronoAcordaOCommitterEConcluiDepoisDoFsync() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        CompletableFuture<Void> durable = committer.submit("s", update("g", V1, 0), true);
+        durable.get(10, TimeUnit.SECONDS);
+        assertEquals(V1, journal.get("s").definition());
+        assertEquals(0, committer.pendingCount());
+    }
+
+    @Test
+    void pedidosDaMesmaSerieSeFundemComOVinculoMaisRecenteEOEpochMaximo() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        CompletableFuture<Void> first = committer.submit("s", update("g", V1, 9), false);
+        CompletableFuture<Void> second = committer.submit("s", update("g", V2, 3), false);
+        assertEquals(1, committer.pendingCount());
+        assertTrue(committer.isPending(V2.definitionHash()));
+        assertFalse(committer.isPending(V1.definitionHash()));
+        committer.flushNow();
+        first.get(1, TimeUnit.SECONDS);
+        second.get(1, TimeUnit.SECONDS);
+        assertEquals(V2, journal.get("s").definition());
+        assertEquals(9L, journal.get("s").writerEpoch());
+    }
+
+    @Test
+    void pedidoDeOutraGeracaoOuDescartadoPeloJournalFalhaComoStale() throws Exception {
+        active("s", "g1");
+        journal.put("deleted", new SeriesLifecycleJournal.Entry("g", 1L, DELETED, null));
+        var committer = committer(Duration.ofHours(1));
+        CompletableFuture<Void> old = committer.submit("s", update("g0", V1, 0), false);
+        CompletableFuture<Void> current = committer.submit("s", update("g1", V2, 0), false);
+        ExecutionException superseded = assertThrows(ExecutionException.class, () -> old.get(1, TimeUnit.SECONDS));
+        assertInstanceOf(BindingCommitter.StaleBindingException.class, superseded.getCause());
+        CompletableFuture<Void> stale = committer.submit("deleted", update("g", V1, 0), true);
+        ExecutionException discarded = assertThrows(ExecutionException.class, () -> stale.get(10, TimeUnit.SECONDS));
+        assertInstanceOf(BindingCommitter.StaleBindingException.class, discarded.getCause());
+        current.get(10, TimeUnit.SECONDS);
+        assertEquals(V2, journal.get("s").definition());
+        assertEquals(1L, committer.staleCount());
+    }
+
+    @Test
+    void falhaDeIoNoCommitFalhaOsFuturesDaJanela() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        CompletableFuture<Void> pending = committer.submit("s", update("g", V1, 0), false);
+        journal.close();
+        committer.flushNow();
+        assertThrows(ExecutionException.class, () -> pending.get(1, TimeUnit.SECONDS));
+        assertEquals(1L, committer.failedCommitCount());
+        assertEquals(0, committer.pendingCount());
+        assertFalse(committer.isPending(V1.definitionHash()));
+        journal = new SeriesLifecycleJournal(base);
+    }
+
+    @Test
+    void closeDrenaOsPendentesAntesDeEncerrar() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        CompletableFuture<Void> pending = committer.submit("s", update("g", V1, 4), false);
+        committer.close();
+        pending.get(1, TimeUnit.SECONDS);
+        assertEquals(V1, journal.get("s").definition());
+        assertEquals(4L, journal.get("s").writerEpoch());
+        // Depois do close, nada fica pendurado.
+        CompletableFuture<Void> late = committer.submit("s", update("g", V2, 0), true);
+        assertThrows(ExecutionException.class, () -> late.get(1, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void muitosPedidosSincronosConcorrentesPagamPoucosFsyncs() throws Exception {
+        int series = 200;
+        for (int i = 0; i < series; i++) active("s" + i, "g");
+        var committer = committer(Duration.ofHours(1));
+        long before = journal.fsyncCount();
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        List<Thread> threads = new ArrayList<>();
+        for (int t = 0; t < 8; t++) {
+            int offset = t;
+            Thread thread = new Thread(() -> {
+                for (int i = offset; i < series; i += 8) {
+                    var future = committer.submit("s" + i, update("g", null, 10 + i), true);
+                    synchronized (futures) { futures.add(future); }
+                }
+            });
+            threads.add(thread);
+            thread.start();
+        }
+        for (Thread thread : threads) thread.join();
+        for (var future : futures) future.get(10, TimeUnit.SECONDS);
+        long fsyncs = journal.fsyncCount() - before;
+        assertTrue(fsyncs < series, "commit em grupo: " + fsyncs + " fsyncs para " + series + " pedidos síncronos");
+        for (int i = 0; i < series; i++) assertEquals(10L + i, journal.get("s" + i).writerEpoch());
+    }
+}

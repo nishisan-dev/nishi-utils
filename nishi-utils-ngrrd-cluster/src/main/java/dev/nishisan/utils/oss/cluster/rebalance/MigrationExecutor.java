@@ -818,7 +818,9 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                 var placement = catalog.placementStrong(request.seriesKey()).orElseThrow();
                 long upper = request.receivedThrough() != null ? request.receivedThrough()
                         : dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.upperBound(clock.millis(), 3_600_000L);
-                registry.lifecycle().journal().put(request.seriesKey(), new dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Entry(
+                // D28: o vínculo do pedido é a fonte de verdade; sem definição no pedido, o vínculo fica nulo, sem
+                // herdar o de uma entrada antiga deste nó (ida e volta A → B → A). O epoch continua no máximo.
+                registry.lifecycle().journal().putWithDefinition(request.seriesKey(), new dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Entry(
                         placement.generationId(), upper, dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.ACTIVE, placement));
             }
         } catch (RuntimeException e) {

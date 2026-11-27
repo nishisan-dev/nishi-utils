@@ -1,5 +1,6 @@
 package dev.nishisan.utils.oss.cluster.node;
 
+import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.Ngrrd;
 import dev.nishisan.utils.oss.api.Sample;
 import dev.nishisan.utils.oss.blob.BlobVolume;
@@ -10,7 +11,10 @@ import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesDeletion;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.protocol.DeleteControlRequest;
+import dev.nishisan.utils.oss.cluster.protocol.PlaceResponse;
 import dev.nishisan.utils.oss.cluster.protocol.ReconcileRequest;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.format.DefinitionHash;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -159,6 +163,28 @@ class SeriesLifecycleJournalTransitionTest {
         assertFalse(volume.storage().exists("series/s.ngrr"));
         assertInherited("s", DELETED);
         assertEquals(1, journal.definitionReferences(BINDING.definitionHash()));
+    }
+
+    @Test
+    void adocaoSemPlacementCriaGeracaoNovaEZeraVinculoEEpoch() {
+        boundSeries("s", now - HOUR);
+        placements.clear();
+        assertTrue(service.inspect("s").quarantined());
+        var placed = SeriesPlacement.active("owner", now);
+        ClusterRpc rpc = (ClusterRpc) Proxy.newProxyInstance(ClusterRpc.class.getClassLoader(),
+                new Class<?>[]{ClusterRpc.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "leaderId" -> Optional.of(NodeId.of("leader"));
+                    case "call" -> new PlaceResponse(SeriesStatus.OK, placed, null, "leader");
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        var adopted = service.reconcile(new ReconcileRequest(ReconcileRequest.Action.ADOPT, "s"), rpc);
+        assertEquals("ADOPTED", adopted.results().get("s"));
+        var entry = journal.get("s");
+        assertEquals(ACTIVE, entry.phase());
+        assertEquals(placed.generationId(), entry.generationId());
+        assertNull(entry.definition(), "o PLACE cria outra geração: o vínculo não é herdado");
+        assertEquals(0L, entry.writerEpoch());
+        assertEquals(0, journal.definitionReferences(BINDING.definitionHash()));
     }
 
     @Test

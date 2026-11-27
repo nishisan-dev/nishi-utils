@@ -368,7 +368,8 @@ class StorageNodeClusterTest {
         assertEquals(secondPlace.placement(), clientRpc.call(currentLeaderId, Commands.PLACE,
                 new PlaceRequest(someSeries, "hash-original", null), PlaceResponse.class).placement());
 
-        // READ de série nunca aberta no dono (após CLOSE) -> NOT_OPEN; novo OPEN restaura o funcionamento.
+        // READ depois do CLOSE: desde a 8.16 (D4) o vínculo persistido no journal (gravado em grupo logo depois do
+        // OPEN, muito antes daqui) faz o dono reabrir a série sozinho, depois da barreira de dono; um novo OPEN segue OK.
         NodeId someOwner = NodeId.of(somePlacement.ownerNodeId());
         SeriesStatusResponse closeResponse = clientRpc.call(someOwner, Commands.CLOSE,
                 new SeriesCommandRequest(someSeries), SeriesStatusResponse.class);
@@ -376,8 +377,8 @@ class StorageNodeClusterTest {
 
         ReadRequest readAfterClose = new ReadRequest(someSeries, "in_bps", Duration.ofDays(1).toMillis(), 300,
                 ConsolidationFunction.AVERAGE, 500, alignedBase(someSeries) + SAMPLES_PER_SERIES * BASE_STEP_MS);
-        ReadResponse notOpenResponse = clientRpc.call(someOwner, Commands.READ, readAfterClose, ReadResponse.class);
-        assertEquals(SeriesStatus.NOT_OPEN, notOpenResponse.status());
+        ReadResponse reopenedResponse = clientRpc.call(someOwner, Commands.READ, readAfterClose, ReadResponse.class);
+        assertEquals(SeriesStatus.OK, reopenedResponse.status());
 
         OpenRequest reopenRequest = new OpenRequest(someSeries, yaml, Map.of(), null, null, somePlacement);
         SeriesStatusResponse reopenResponse = clientRpc.call(someOwner, Commands.OPEN, reopenRequest, SeriesStatusResponse.class);

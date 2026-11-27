@@ -331,6 +331,20 @@ public final class NgrrdClusterTestHarness implements Closeable {
     }
 
     /**
+     * Como {@link #restartStorageNode(int)}, mas rodando {@code whileStopped} com o nó parado (recebe a configuração
+     * dele, para mexer nos diretórios) e decorando o {@link StorageRequestHandler.PlacementLookup} do processo novo —
+     * simula, por exemplo, uma cópia local que sobreviveu à queda e a réplica do catálogo atrasada depois do restart.
+     */
+    public NgrrdStorageNode restartStorageNode(int index, java.util.function.Consumer<StorageNodeConfig> whileStopped,
+            UnaryOperator<StorageRequestHandler.PlacementLookup> lookupDecorator) throws IOException {
+        storageNodes.get(index).close();
+        whileStopped.accept(configs.get(index));
+        NgrrdStorageNode restarted = NgrrdStorageNode.start(configs.get(index), NO_OP_MIGRATION_HOOKS, lookupDecorator);
+        storageNodes.set(index, restarted);
+        return restarted;
+    }
+
+    /**
      * Espera a malha convergir de verdade do ponto de vista dos storage nodes: o mesmo líder visto por
      * todos eles e a mesma contagem de membros ativos entre si, por {@value #STABLE_CHECKS_REQUIRED}
      * checagens seguidas — não apenas uma vez (mesmo critério de {@code StorageNodeClusterTest.awaitClusterStable},

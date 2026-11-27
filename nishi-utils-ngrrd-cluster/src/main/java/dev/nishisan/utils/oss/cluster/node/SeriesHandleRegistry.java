@@ -20,11 +20,17 @@ package dev.nishisan.utils.oss.cluster.node;
 import dev.nishisan.utils.oss.Ngrrd;
 import dev.nishisan.utils.oss.NgrrdHandle;
 import dev.nishisan.utils.oss.NgrrdHandle.CheckpointTiming;
+import dev.nishisan.utils.oss.api.Durability;
+import dev.nishisan.utils.oss.api.OnGeometryChange;
 import dev.nishisan.utils.oss.api.SeriesNotFoundException;
 import dev.nishisan.utils.oss.blob.BlobVolume;
 import dev.nishisan.utils.oss.blob.NgrrdUri;
+import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
 import dev.nishisan.utils.oss.config.NgrrdYamlLoader;
+import dev.nishisan.utils.oss.definition.NgrrdDefinition;
 import dev.nishisan.utils.oss.format.DefinitionHash;
+import dev.nishisan.utils.oss.format.SeriesGeometry;
+import dev.nishisan.utils.oss.migration.NgrrdGeometryChangeException;
 import dev.nishisan.utils.oss.writer.WriterAbandonedException;
 
 import java.io.Closeable;
@@ -305,14 +311,42 @@ public final class SeriesHandleRegistry implements Closeable {
     private volatile boolean dirtyIndexTracked;
     /**
      * Definição (hash do YAML) de cada série aberta neste processo e ainda não fechada pelo cliente nem
-     * esquecida — é o que permite a {@link #reopenIfKnown} reabrir sem o cliente reenviar o YAML. A
-     * PRESENÇA da chave aqui é também a autorização de reabertura automática: {@link #close(String)} e
-     * {@link #forget(String)} removem a chave, e só um novo {@link #open} a devolve. Assim o fechamento
-     * explícito não deixa marca nenhuma por série (issue #174: um conjunto de "fechadas pelo cliente"
-     * crescia sem limite).
+     * esquecida — é o que permite a {@link #reopenIfKnown} reabrir sem o cliente reenviar o YAML.
+     * {@link #close(String)} e {@link #forget(String)} removem a chave, e só um novo {@link #open} (ou uma
+     * reabertura pelo journal já confirmada no líder) a devolve. Desde a 8.16, com a definição persistida
+     * ligada, a ausência da chave não basta para bloquear a reabertura: o vínculo do journal vale depois da
+     * barreira de dono (D4, {@link #needsOwnerBarrier}); {@link #forget} continua bloqueando pela marca
+     * {@code forgotten}. Escrita só por {@code bindMemory}/{@code unbindMemory}, que mantêm a contagem reversa.
      */
     private final ConcurrentMap<String, String> hashBySeriesKey = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, DefinitionRecord> definitionByHash = new ConcurrentHashMap<>();
+    /**
+     * Contagem reversa de {@link #hashBySeriesKey}: hash → número de séries que o referenciam em memória. Serve à
+     * coleta de lixo do {@link DefinitionStore} sem varrer o mapa. Sobe antes do {@code put} e desce depois do
+     * {@code remove}: pode contar a mais por um instante, nunca a menos.
+     */
+    private final ConcurrentMap<String, Integer> memoryRefsByHash = new ConcurrentHashMap<>();
+    /**
+     * Séries cuja posse já foi confirmada no líder neste processo, depois de um restart, pela barreira de dono
+     * da reabertura vinda do journal (§2.3.3, D18). Limpo por {@link #fireOwnershipChange}.
+     */
+    private final Set<String> confirmedAfterRestart = ConcurrentHashMap.newKeySet();
+    /** Repositório local de definições; {@code null} com {@code ngrrd.definitions.persist=false}. */
+    private volatile DefinitionStore definitionStore;
+    /** Commit em grupo dos vínculos; {@code null} com {@code ngrrd.definitions.persist=false}. */
+    private volatile BindingCommitter bindingCommitter;
+    /** Durabilidade do nó, usada quando o vínculo persistido não traz uma. */
+    private volatile Durability defaultDurability;
+    /** Reaberturas automáticas a partir do vínculo do journal ({@code reopen.fromJournal}). */
+    private final AtomicLong reopenFromJournal = new AtomicLong();
+    /** Reaberturas recusadas porque o YAML do hash não foi achado ({@code reopen.missingDefinition}). */
+    private final AtomicLong reopenMissingDefinition = new AtomicLong();
+    /** Reaberturas recusadas por geometria divergente ({@code reopen.geometryMismatch}). */
+    private final AtomicLong reopenGeometryMismatch = new AtomicLong();
+    /** Séries confirmadas pela barreira de dono ({@code reopen.ownerConfirmations}). */
+    private final AtomicLong reopenOwnerConfirmations = new AtomicLong();
+    /** Séries recusadas pela barreira de dono, por resposta divergente ou líder indisponível ({@code reopen.ownerRefused}). */
+    private final AtomicLong reopenOwnerRefused = new AtomicLong();
     private final Set<String> migrating = ConcurrentHashMap.newKeySet();
     private final Set<String> copying = ConcurrentHashMap.newKeySet();
     /**
@@ -394,6 +428,7 @@ public final class SeriesHandleRegistry implements Closeable {
     }
 
     private void fireOwnershipChange(String seriesKey) {
+        confirmedAfterRestart.remove(seriesKey);
         for (Consumer<String> listener : ownershipChangeListeners) {
             try {
                 listener.accept(seriesKey);
@@ -731,31 +766,35 @@ public final class SeriesHandleRegistry implements Closeable {
     }
 
     /**
-     * Reabre a série se o cache de definições ainda conhece seu YAML/opções
-     * (foi aberta antes e fechada por ociosidade/LRU) — dispensa o chamador de
-     * reenviar a definição. {@link Optional#empty()} se a série nunca foi
-     * aberta neste processo, está {@link #markMigrating migrating}, ou foi
-     * {@link #close fechada explicitamente pelo cliente} (essa só volta com um
-     * novo {@link #open}).
+     * Reabre a série a partir da definição conhecida, sem o cliente reenviar o YAML. A definição é resolvida nesta
+     * ordem (§2.3.3):
+     * <ol>
+     *   <li>o vínculo em memória ({@code hashBySeriesKey}), que veio de um OPEN (ou de uma reabertura já confirmada)
+     *       deste processo;</li>
+     *   <li>com a definição persistida ligada, o vínculo da entrada {@code ACTIVE} do journal, <strong>só</strong> se a
+     *       posse já foi confirmada no líder neste processo ({@link #markOwnerConfirmed}); quem chama faz a barreira
+     *       de dono antes (ver {@link #needsOwnerBarrier}).</li>
+     * </ol>
+     * O YAML vem de {@code definitionByHash} e, se faltar, do {@link DefinitionStore} ({@link #loadDefinition}, com
+     * uma nova tentativa se o hash mudar no meio).
      *
-     * <p><strong>Reabertura automática NUNCA cria.</strong> O {@link DefinitionRecord} cacheado é
-     * compartilhado por hash da definição YAML, não por {@code seriesKey} — duas séries com o mesmo
-     * YAML dividem a mesma entrada em {@code definitionByHash}, então {@code createIfMissing} do
-     * {@link DefinitionRecord} reflete apenas a ÚLTIMA série que passou por {@link #open} com aquele
-     * YAML, não necessariamente esta. Por isso a reabertura aqui sempre força
-     * {@code definition.options().withCreateIfMissing(false)}, ignorando o valor cacheado: se o objeto
-     * físico sumiu entre o fechamento por ociosidade/LRU e esta tentativa de auto-cura, {@code
-     * Ngrrd.open} lança {@link SeriesNotFoundException}, tratada aqui como {@link Optional#empty()}
-     * (o chamador em {@code StorageRequestHandler} responde {@code NOT_OPEN}) em vez de propagada —
-     * só um novo {@link #open} explícito do cliente, que decide {@code createIfMissing} por si,
-     * recria a série.</p>
+     * <p><strong>A reabertura automática nunca cria, nunca migra e nunca recria</strong> (D17): sempre
+     * {@code createIfMissing=false} e {@link OnGeometryChange#FAIL}, venha o vínculo da memória ou do journal. Objeto
+     * ausente ({@link SeriesNotFoundException}), geometria divergente ({@link NgrrdGeometryChangeException}, contada
+     * em {@code reopen.geometryMismatch}) ou YAML não encontrado ({@code reopen.missingDefinition}) devolvem
+     * {@link Optional#empty()}, e o chamador responde {@code NOT_OPEN}: só um OPEN explícito do cliente, que escolhe
+     * a política, muda a imagem. Uma série {@link #forget esquecida} nunca reabre por aqui.</p>
+     *
+     * <p>Uma reabertura vinda do journal popula o vínculo em memória e calcula o TTL por série a partir do YAML
+     * resolvido, como o OPEN.</p>
      */
     public Optional<NgrrdHandle> reopenIfKnown(String seriesKey) {
         Objects.requireNonNull(seriesKey, "seriesKey");
-        if (isMigrationFrozen(seriesKey)) {
+        if (isMigrationFrozen(seriesKey) || forgotten.contains(seriesKey)) {
             return Optional.empty();
         }
-        if (!hashBySeriesKey.containsKey(seriesKey) && !entries.containsKey(seriesKey)) {
+        if (!hashBySeriesKey.containsKey(seriesKey) && !entries.containsKey(seriesKey)
+                && !(confirmedAfterRestart.contains(seriesKey) && persistedBinding(seriesKey) != null)) {
             return Optional.empty();
         }
 
@@ -769,43 +808,50 @@ public final class SeriesHandleRegistry implements Closeable {
                 if (entries.get(seriesKey) != entry) {
                     continue;
                 }
-                // A definição é lida sob o lock: um close()/forget() concorrente a remove ANTES de
-                // procurar a entrada, então ou ele já a removeu (e aqui não se reabre) ou ainda vai achar
-                // e fechar a entrada que este método abrir — a série nunca termina aberta depois dele. Ler
-                // aqui (e não antes do laço) também garante reabrir com a definição corrente, não com a
-                // de um open() anterior substituída no meio do caminho por outro YAML.
-                String hash = hashBySeriesKey.get(seriesKey);
-                if (isMigrationFrozen(seriesKey) || hash == null) {
-                    // Só remove se ainda vazia E ainda a corrente — nunca apaga um handle que outra
-                    // thread já tenha aberto de verdade nesta mesma entrada nesse meio-tempo (o bug
-                    // que o Refuter pegou: remover incondicionalmente fora do lock podia derrubar do
-                    // mapa uma entrada que um open() concorrente acabara de popular, vazando o handle).
+                if (isMigrationFrozen(seriesKey)) {
                     if (entry.handle == null) {
                         removeEntry(seriesKey, entry);
                     }
                     return Optional.empty();
                 }
                 if (entry.handle == null) {
-                    DefinitionRecord definition = definitionByHash.get(hash);
-                    if (definition == null) {
+                    // A definição é lida sob o lock: um close()/forget() concorrente a remove ANTES de procurar a
+                    // entrada, então ou ele já a removeu (e aqui não se reabre) ou ainda vai achar e fechar a entrada
+                    // que este método abrir.
+                    Resolved resolved = forgotten.contains(seriesKey) ? null : resolveForReopen(seriesKey);
+                    if (resolved == null) {
+                        // Só remove se ainda vazia E ainda a corrente — nunca apaga um handle que outra thread já
+                        // tenha aberto de verdade nesta mesma entrada nesse meio-tempo.
                         removeEntry(seriesKey, entry);
                         return Optional.empty();
                     }
+                    Ngrrd.OpenOptions options = Ngrrd.OpenOptions.of(resolved.durability(), OnGeometryChange.FAIL)
+                            .withCreateIfMissing(false);
                     try {
-                        entry.handle = Ngrrd.open(volume, NgrrdUri.of(volumeName, seriesKey),
-                                definition.yaml(), definition.options().withCreateIfMissing(false));
-                        applyIdleTtl(entry, definition);
-                        selfHealed.incrementAndGet();
+                        entry.handle = Ngrrd.open(volume, NgrrdUri.of(volumeName, seriesKey), resolved.record().yaml(),
+                                options);
                     } catch (SeriesNotFoundException e) {
-                        // Reabertura automática nunca cria: o objeto sumiu entre o fechamento por
-                        // ociosidade/LRU e esta tentativa de auto-cura — devolve vazio (o chamador decide
-                        // NOT_OPEN) em vez de propagar; só um novo open() explícito do cliente recria.
+                        // Reabertura automática nunca cria: o objeto sumiu — o chamador decide NOT_OPEN.
                         removeEntry(seriesKey, entry);
                         return Optional.empty();
                     } catch (RuntimeException e) {
                         removeEntry(seriesKey, entry);
+                        if (isGeometryChange(e)) {
+                            // D17: a imagem tem outra geometria (ex.: vínculo v1 com imagem v2); a imagem fica intacta.
+                            reopenGeometryMismatch.incrementAndGet();
+                            LOGGER.log(Level.FINE, "Reabertura automática de " + seriesKey
+                                    + " recusada: geometria divergente da definição " + resolved.hash(), e);
+                            return Optional.empty();
+                        }
                         throw e;
                     }
+                    applyIdleTtl(entry, resolved.record());
+                    if (resolved.fromJournal()) {
+                        bindMemory(seriesKey, resolved.hash());
+                        recentlyClosedByClient.remove(seriesKey);
+                        reopenFromJournal.incrementAndGet();
+                    }
+                    selfHealed.incrementAndGet();
                 }
                 entry.touch(clock.millis());
                 handle = entry.handle;
@@ -818,16 +864,328 @@ public final class SeriesHandleRegistry implements Closeable {
         return Optional.of(handle);
     }
 
+    /** Definição resolvida para uma reabertura automática. */
+    private record Resolved(String hash, DefinitionRecord record, Durability durability, boolean fromJournal) {
+    }
+
     /**
-     * Libera a referência local da série (CLOSE do cliente): descarta a
-     * definição em cache — {@link #reopenIfKnown} deixa de reabri-la sozinha,
-     * mesmo que o handle já tenha sido fechado antes por ociosidade/LRU — e faz
-     * checkpoint+close do handle, se aberto. Idempotente.
+     * Resolve a definição de uma reabertura (memória, depois journal confirmado), ou {@code null}. Roda sob o lock da
+     * entrada; o {@code load} em disco é o mesmo de {@link #loadDefinition}.
+     */
+    private Resolved resolveForReopen(String seriesKey) {
+        String hash = hashBySeriesKey.get(seriesKey);
+        boolean fromJournal = false;
+        DefinitionBinding persisted = null;
+        if (hash == null) {
+            if (!confirmedAfterRestart.contains(seriesKey)) {
+                return null;
+            }
+            persisted = persistedBinding(seriesKey);
+            if (persisted == null) {
+                return null;
+            }
+            hash = persisted.definitionHash();
+            fromJournal = true;
+        }
+        DefinitionRecord record = definitionByHash.get(hash);
+        if (record == null) {
+            Optional<String> yaml = loadDefinition(seriesKey, hash);
+            if (yaml.isEmpty()) {
+                reopenMissingDefinition.incrementAndGet();
+                return null;
+            }
+            String loaded = yaml.get();
+            // O hash pode ter mudado na nova tentativa de loadDefinition: o registro é sempre o do YAML carregado.
+            hash = DefinitionHash.hex(loaded);
+            Ngrrd.OpenOptions options = Ngrrd.OpenOptions.of(persisted != null ? persisted.durability() : null,
+                    OnGeometryChange.FAIL).withCreateIfMissing(false);
+            record = definitionByHash.computeIfAbsent(hash, h -> newRecord(loaded, options));
+        }
+        Durability durability;
+        if (fromJournal) {
+            durability = persisted.durability() != null ? persisted.durability() : defaultDurability;
+        } else {
+            durability = record.options().durability() != null ? record.options().durability() : defaultDurability;
+        }
+        return new Resolved(hash, record, durability, fromJournal);
+    }
+
+    private static boolean isGeometryChange(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof NgrrdGeometryChangeException) {
+                return true;
+            }
+            if (cause.getCause() == cause) {
+                break;
+            }
+        }
+        return false;
+    }
+
+    // ---------------------------------------------------------------- definição persistida (8.16)
+
+    /**
+     * Liga a definição persistida ({@code ngrrd.definitions.persist}): o repositório local de YAMLs, o commit em grupo
+     * dos vínculos e a durabilidade padrão do nó (usada quando o vínculo não traz uma). Chamado na montagem do nó,
+     * antes da primeira abertura; sem esta chamada (ou com {@code null}), o registro se comporta como na 8.15.
+     */
+    public void definitions(DefinitionStore store, BindingCommitter committer, Durability nodeDefaultDurability) {
+        this.definitionStore = store;
+        this.bindingCommitter = committer;
+        this.defaultDurability = nodeDefaultDurability;
+    }
+
+    /** Indica se a definição persistida está ligada (repositório, committer e journal presentes). */
+    public boolean definitionsEnabled() {
+        return definitionStore != null && bindingCommitter != null && lifecycle != null;
+    }
+
+    /** YAML de {@code definitionByHash} para o hash, ou {@code null}: a consulta à memória do {@link DefinitionStore}. */
+    public String cachedYamlByHash(String hash) {
+        DefinitionRecord record = hash == null ? null : definitionByHash.get(hash);
+        return record == null ? null : record.yaml();
+    }
+
+    /**
+     * Predicado da coleta de lixo do {@link DefinitionStore}: o hash é referenciado por alguma entrada do journal (em
+     * qualquer fase), por alguma série em memória ({@code hashBySeriesKey}, pela contagem reversa) ou por um commit
+     * pendente. Sem varredura e sem o lock do store.
+     */
+    public boolean isDefinitionReferenced(String hash) {
+        if (memoryRefsByHash.containsKey(hash)) {
+            return true;
+        }
+        BindingCommitter committer = bindingCommitter;
+        if (committer != null && committer.isPending(hash)) {
+            return true;
+        }
+        SeriesLifecycleService service = lifecycle;
+        return service != null && service.journal().definitionReferences(hash) > 0;
+    }
+
+    /** Chamado pela coleta sob o lock de escrita do store: o hash sai de {@code definitionByHash}. */
+    public void onDefinitionCollected(String hash) {
+        // Um OPEN concorrente pode ter acabado de cachear o hash; nesse caso o registro fica (o ensure regrava o YAML).
+        if (!memoryRefsByHash.containsKey(hash)) {
+            definitionByHash.remove(hash);
+        }
+    }
+
+    private void bindMemory(String seriesKey, String hash) {
+        memoryRefsByHash.merge(hash, 1, Integer::sum);
+        String previous = hashBySeriesKey.put(seriesKey, hash);
+        if (previous != null) {
+            decrementMemoryRef(previous);
+        }
+    }
+
+    private void unbindMemory(String seriesKey) {
+        String previous = hashBySeriesKey.remove(seriesKey);
+        if (previous != null) {
+            decrementMemoryRef(previous);
+        }
+    }
+
+    private void decrementMemoryRef(String hash) {
+        memoryRefsByHash.computeIfPresent(hash, (h, count) -> count <= 1 ? null : count - 1);
+    }
+
+    /** Vínculo persistido da entrada {@code ACTIVE} do journal, ou {@code null} (outra fase, sem vínculo, desligado). */
+    private DefinitionBinding persistedBinding(String seriesKey) {
+        if (!definitionsEnabled()) {
+            return null;
+        }
+        SeriesLifecycleJournal.Entry entry = lifecycle.journal().get(seriesKey);
+        return entry != null && entry.phase() == SeriesLifecycleJournal.Phase.ACTIVE ? entry.definition() : null;
+    }
+
+    /**
+     * Grava o vínculo da série com a definição com que ela está aberta agora (§2.3.2). Chamado pelo OPEN, sob o stripe,
+     * logo depois de {@link #open}: o YAML fica durável no {@link DefinitionStore} antes da referência, e o vínculo vai
+     * ao {@link BindingCommitter}. Vínculo novo (sem vínculo efetivo) ou com o mesmo hash é assíncrono; troca de hash
+     * na mesma geração é síncrona, e o future devolvido conclui depois do {@code fsync} — quem chama o espera
+     * <strong>fora</strong> do stripe. A guarda do store cobre só o {@code ensure} e o enfileiramento.
+     *
+     * <p>Não vincula (e o OPEN não falha) com a persistência desligada, sem entrada {@code ACTIVE} no journal, com o
+     * repositório no teto ou acima de {@code maxYamlBytes}, ou com falha de I/O no repositório (logada).</p>
+     *
+     * @param requestedDurability durabilidade pedida no OPEN; nulo = padrão do nó
+     * @return o future do commit síncrono, se houver
+     */
+    public Optional<CompletableFuture<Void>> bindDefinition(String seriesKey, Durability requestedDurability) {
+        Objects.requireNonNull(seriesKey, "seriesKey");
+        if (!definitionsEnabled()) {
+            return Optional.empty();
+        }
+        String hash = hashBySeriesKey.get(seriesKey);
+        DefinitionRecord record = hash == null ? null : definitionByHash.get(hash);
+        SeriesLifecycleJournal.Entry entry = lifecycle.journal().get(seriesKey);
+        if (record == null || entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE) {
+            return Optional.empty();
+        }
+        DefinitionBinding binding = new DefinitionBinding(hash, requestedDurability);
+        BindingCommitter committer = bindingCommitter;
+        DefinitionBinding effective = committer.pendingDefinition(seriesKey, entry.generationId())
+                .orElse(entry.definition());
+        if (binding.equals(effective)) {
+            return Optional.empty();
+        }
+        boolean sync = effective != null && !effective.definitionHash().equals(hash);
+        CompletableFuture<Void> commit;
+        try (var guard = definitionStore.referenceGuard()) {
+            if (!definitionStore.ensure(hash, record.yaml(), record.name(), record.geometryId())) {
+                return Optional.empty();
+            }
+            commit = committer.submit(seriesKey,
+                    new SeriesLifecycleJournal.BindingUpdate(entry.generationId(), binding, 0L), sync);
+        } catch (java.io.UncheckedIOException | IllegalArgumentException e) {
+            LOGGER.log(Level.WARNING, "NGRRD_DEFINITION_BIND_FAILED série=" + seriesKey + " hash=" + hash
+                    + " ação='série segue aberta, sem vínculo persistido'", e);
+            return Optional.empty();
+        }
+        return sync ? Optional.of(commit) : Optional.empty();
+    }
+
+    /**
+     * Indica se uma reabertura automática da série dependeria do vínculo do journal sem confirmação de dono neste
+     * processo: sem vínculo em memória, com vínculo persistido em entrada {@code ACTIVE}, e ainda fora de
+     * {@code confirmedAfterRestart}. Quem chama faz a barreira de dono no líder antes de reabrir (D18).
+     */
+    public boolean needsOwnerBarrier(String seriesKey) {
+        return !hashBySeriesKey.containsKey(seriesKey) && !confirmedAfterRestart.contains(seriesKey)
+                && !forgotten.contains(seriesKey) && !isMigrationFrozen(seriesKey)
+                && persistedBinding(seriesKey) != null;
+    }
+
+    /** Geração da entrada do journal da série, ou {@code null}. */
+    public String journalGeneration(String seriesKey) {
+        SeriesLifecycleService service = lifecycle;
+        SeriesLifecycleJournal.Entry entry = service == null ? null : service.journal().get(seriesKey);
+        return entry == null ? null : entry.generationId();
+    }
+
+    /** Registra a posse confirmada no líder pela barreira de dono (uma vez por série por processo). */
+    public void markOwnerConfirmed(String seriesKey) {
+        confirmedAfterRestart.add(seriesKey);
+        reopenOwnerConfirmations.incrementAndGet();
+    }
+
+    /** Conta séries recusadas pela barreira de dono (resposta divergente ou líder indisponível). */
+    public void recordOwnerRefused(int series) {
+        reopenOwnerRefused.addAndGet(series);
+    }
+
+    /**
+     * Fase 1 da resolução em duas fases (D34): o hash da definição da série, só em memória — {@code hashBySeriesKey} e,
+     * se não houver, a entrada {@code ACTIVE} do journal. Sem I/O, sem o lock da série e sem o lock do store; nome e
+     * geometria vêm do índice em memória do {@link DefinitionStore} (ou do registro em memória).
+     */
+    public Optional<DefinitionRef> definitionRef(String seriesKey) {
+        Objects.requireNonNull(seriesKey, "seriesKey");
+        String hash = hashBySeriesKey.get(seriesKey);
+        if (hash == null) {
+            DefinitionBinding persisted = persistedBinding(seriesKey);
+            hash = persisted == null ? null : persisted.definitionHash();
+        }
+        return hash == null ? Optional.empty() : Optional.of(refOf(hash));
+    }
+
+    /**
+     * Como {@link #definitionRef}, com um fallback <strong>só para leitura</strong> (D22): sem vínculo, usa o par
+     * {@code definitionName} + {@code geometryId} (vindo do placement que o chamador já leu), se exatamente um hash do
+     * {@link DefinitionStore} tiver o mesmo par. Com vínculo, o par é ignorado. Nunca use para reabrir uma série para
+     * escrita.
+     */
+    public Optional<DefinitionRef> definitionRefForRead(String seriesKey, String definitionName, String geometryId) {
+        Optional<DefinitionRef> bound = definitionRef(seriesKey);
+        if (bound.isPresent()) {
+            return bound;
+        }
+        DefinitionStore store = definitionStore;
+        if (store == null) {
+            return Optional.empty();
+        }
+        Set<String> candidates = store.hashesFor(definitionName, geometryId);
+        return candidates.size() == 1 ? Optional.of(refOf(candidates.iterator().next())) : Optional.empty();
+    }
+
+    private DefinitionRef refOf(String hash) {
+        DefinitionStore store = definitionStore;
+        Optional<DefinitionStore.DefinitionMeta> meta = store == null ? Optional.empty() : store.meta(hash);
+        if (meta.isPresent() && meta.get().name() != null) {
+            return new DefinitionRef(hash, meta.get().name(), meta.get().geometryId());
+        }
+        DefinitionRecord record = definitionByHash.get(hash);
+        return record == null ? new DefinitionRef(hash, null, null)
+                : new DefinitionRef(hash, record.name(), record.geometryId());
+    }
+
+    /**
+     * Fase 2 da resolução (D34): o YAML do hash, pela memória e depois pelo {@link DefinitionStore} (I/O, conferência
+     * de SHA-256, sem o lock do store). Se vier vazio — o hash pode ter sido coletado depois de a série trocar de
+     * definição —, refaz {@link #definitionRef} uma vez e, se o hash mudou, carrega o novo.
+     *
+     * @param hash o hash obtido na fase 1
+     */
+    public Optional<String> loadDefinition(String seriesKey, String hash) {
+        Optional<String> yaml = loadByHash(hash);
+        if (yaml.isPresent()) {
+            return yaml;
+        }
+        Optional<DefinitionRef> again = definitionRef(seriesKey);
+        if (again.isEmpty() || again.get().hash().equals(hash)) {
+            return Optional.empty();
+        }
+        return loadByHash(again.get().hash());
+    }
+
+    private Optional<String> loadByHash(String hash) {
+        DefinitionStore store = definitionStore;
+        if (store != null) {
+            return store.load(hash);
+        }
+        return Optional.ofNullable(cachedYamlByHash(hash));
+    }
+
+    /**
+     * Métricas da definição persistida ({@code definitions.*}) e da reabertura ({@code reopen.*}), em
+     * {@link #handleMetrics()}. {@code definitions.commitMs} é o p99 da duração dos commits em grupo, em ms.
+     */
+    private Map<String, Long> definitionMetrics() {
+        Map<String, Long> metrics = new LinkedHashMap<>();
+        DefinitionStore store = definitionStore;
+        BindingCommitter committer = bindingCommitter;
+        SeriesLifecycleService service = lifecycle;
+        metrics.put("definitions.stored", store == null ? 0L : store.stored());
+        metrics.put("definitions.referenced", service == null ? 0L : service.journal().referencedDefinitions());
+        metrics.put("definitions.full", store == null ? 0L : store.full());
+        metrics.put("definitions.bindingsPending", committer == null ? 0L : committer.pendingCount());
+        metrics.put("definitions.bindingsCommitted", committer == null ? 0L : committer.committedCount());
+        metrics.put("definitions.bindingsStale", service == null ? 0L : service.journal().staleBindings());
+        metrics.put("definitions.commitMs", committer == null ? 0L : committer.commitLatency().p99Micros() / 1_000L);
+        metrics.put("definitions.gcRemoved", store == null ? 0L : store.gcRemoved());
+        metrics.put("definitions.unboundSeries", service == null ? 0L : service.journal().unboundActiveSeries());
+        metrics.put("reopen.fromJournal", reopenFromJournal.get());
+        metrics.put("reopen.ownerConfirmations", reopenOwnerConfirmations.get());
+        metrics.put("reopen.ownerRefused", reopenOwnerRefused.get());
+        metrics.put("reopen.missingDefinition", reopenMissingDefinition.get());
+        metrics.put("reopen.geometryMismatch", reopenGeometryMismatch.get());
+        return metrics;
+    }
+
+    /**
+     * Libera a referência local da série (CLOSE do cliente): descarta a definição em memória e faz checkpoint+close
+     * do handle, se aberto. Idempotente.
+     *
+     * <p><strong>D4 (8.16).</strong> O vínculo persistido no journal é mantido: com a definição persistida ligada, a
+     * série volta a ser reaberta automaticamente pelo journal, depois da barreira de dono no líder. Sem vínculo
+     * persistido (persistência desligada, ou vínculo ainda não gravado), {@link #reopenIfKnown} não a reabre, como na
+     * 8.15.</p>
      */
     public void close(String seriesKey) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         // Primeiro a definição, depois a entrada: ver a reconferência sob o lock em reopenIfKnown.
-        hashBySeriesKey.remove(seriesKey);
+        unbindMemory(seriesKey);
         recentlyClosedByClient.add(seriesKey);
         discard(seriesKey);
     }
@@ -855,10 +1213,12 @@ public final class SeriesHandleRegistry implements Closeable {
         if (forgotten.contains(seriesKey) || recentlyMigratedIn.contains(seriesKey)) {
             return NotOpenCause.MIGRATED;
         }
-        if (recentlyClosedByClient.contains(seriesKey)) {
+        // D4: um CLOSE com vínculo persistido não impede a reabertura; o NOT_OPEN dele é falha de reabertura.
+        boolean persisted = persistedBinding(seriesKey) != null;
+        if (recentlyClosedByClient.contains(seriesKey) && !persisted) {
             return NotOpenCause.CLIENT_CLOSED;
         }
-        if (hashBySeriesKey.containsKey(seriesKey)) {
+        if (hashBySeriesKey.containsKey(seriesKey) || persisted) {
             return NotOpenCause.REOPEN_FAILED;
         }
         return NotOpenCause.RESTART;
@@ -957,7 +1317,7 @@ public final class SeriesHandleRegistry implements Closeable {
                 pruneIndex(seriesKey);
             }
         }
-        hashBySeriesKey.remove(seriesKey);
+        unbindMemory(seriesKey);
         // A série apagada não tem mais amostras a proteger: uma recriação com a mesma chave não herda a recusa.
         abandonedSinceCheckpoint.remove(seriesKey);
         forgotten.add(seriesKey);
@@ -975,7 +1335,7 @@ public final class SeriesHandleRegistry implements Closeable {
         // reconferida DENTRO do lock por reopenIfKnown, então nenhuma reabertura concorrente escapa.
         // Só o vínculo série→hash sai — definitionByHash é compartilhado por todas as séries do mesmo
         // YAML e nunca pode ser removido por uma delas.
-        hashBySeriesKey.remove(seriesKey);
+        unbindMemory(seriesKey);
         discard(seriesKey);
     }
 
@@ -1348,29 +1708,37 @@ public final class SeriesHandleRegistry implements Closeable {
      */
     private DefinitionRecord cacheDefinition(String seriesKey, String yaml, Ngrrd.OpenOptions options) {
         String hash = DefinitionHash.hex(yaml);
-        hashBySeriesKey.put(seriesKey, hash);
-        DefinitionRecord record = definitionByHash.computeIfAbsent(hash,
-                h -> new DefinitionRecord(yaml, options, parseBaseStepSec(yaml)));
+        bindMemory(seriesKey, hash);
+        DefinitionRecord record = definitionByHash.computeIfAbsent(hash, h -> newRecord(yaml, options));
         if (!record.options().equals(options)) {
             record = definitionByHash.compute(hash, (h, current) -> current == null
-                    ? new DefinitionRecord(yaml, options, parseBaseStepSec(yaml))
-                    : new DefinitionRecord(current.yaml(), options, current.baseStepSec()));
+                    ? newRecord(yaml, options)
+                    : current.withOptions(options));
         }
         return record;
     }
 
     /**
-     * {@code spec.time.baseStepSec} da definição, ou {@code 0} se não puder ser lido (sem extensão do TTL). O YAML
-     * já foi aceito por {@link Ngrrd#open}, então a falha aqui não é esperada.
+     * Registro novo do hash, com um único parse do YAML: {@code spec.time.baseStepSec} (ou {@code 0}, sem extensão do
+     * TTL), {@code metadata.name} e o id da geometria (ou nulos). O YAML já foi aceito por {@link Ngrrd#open} ou veio
+     * de um vínculo conferido por SHA-256, então a falha aqui não é esperada.
      */
-    private int parseBaseStepSec(String yaml) {
+    private DefinitionRecord newRecord(String yaml, Ngrrd.OpenOptions options) {
         baseStepParses.incrementAndGet();
         try {
-            return NgrrdYamlLoader.parse(yaml, System::getenv).spec().time().baseStepSec();
+            NgrrdDefinition definition = NgrrdYamlLoader.parse(yaml, System::getenv);
+            String geometryId = null;
+            try {
+                geometryId = GeometryDescriptor.from(new SeriesGeometry(definition)).id();
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.FINE, "Não foi possível derivar a geometria da definição para o repositório local", e);
+            }
+            return new DefinitionRecord(yaml, options, definition.spec().time().baseStepSec(),
+                    definition.metadata().name(), geometryId);
         } catch (RuntimeException e) {
             LOGGER.log(Level.WARNING,
                     "Não foi possível ler spec.time.baseStepSec; o TTL de ociosidade fica no global", e);
-            return 0;
+            return new DefinitionRecord(yaml, options, 0, null, null);
         }
     }
 
@@ -1424,6 +1792,7 @@ public final class SeriesHandleRegistry implements Closeable {
         for (NotOpenCause cause : NotOpenCause.values()) {
             metrics.put(cause.metricKey(), notOpenByCause.get(cause).get());
         }
+        metrics.putAll(definitionMetrics());
         return metrics;
     }
 
@@ -1579,8 +1948,29 @@ public final class SeriesHandleRegistry implements Closeable {
         }
     }
 
-    /** Definição cacheada (YAML + opções de abertura) para reabertura via {@link #reopenIfKnown}. */
-    private record DefinitionRecord(String yaml, Ngrrd.OpenOptions options, int baseStepSec) {
+    /**
+     * Definição cacheada (YAML + opções de abertura) para reabertura via {@link #reopenIfKnown}, com o que o parse
+     * único do YAML rende: {@code baseStepSec} (TTL por série), {@code name} e {@code geometryId} (sidecar do
+     * {@link DefinitionStore}; podem ser nulos).
+     */
+    private record DefinitionRecord(String yaml, Ngrrd.OpenOptions options, int baseStepSec, String name,
+            String geometryId) {
+        DefinitionRecord withOptions(Ngrrd.OpenOptions next) {
+            return new DefinitionRecord(yaml, next, baseStepSec, name, geometryId);
+        }
+    }
+
+    /**
+     * Referência à definição de uma série, resolvida só em memória (D34).
+     *
+     * @param hash           SHA-256 hex do YAML
+     * @param definitionName {@code metadata.name}, pelo índice do repositório (pode ser nulo)
+     * @param geometryId     id da geometria, pelo índice do repositório (pode ser nulo)
+     */
+    public record DefinitionRef(String hash, String definitionName, String geometryId) {
+        public DefinitionRef {
+            Objects.requireNonNull(hash, "hash");
+        }
     }
 
     /**

@@ -112,6 +112,13 @@ public final class NgrrdStorageNode implements Closeable {
      * {@code threads=0} (o padrão: force inline no writer). Só termina depois do {@code registry.close()}.
      */
     private final ThreadPoolExecutor forcePool;
+    /** Commit em grupo dos vínculos; {@code null} com {@code ngrrd.definitions.persist=false}. */
+    private final BindingCommitter bindingCommitter;
+    /** Repositório local de definições; {@code null} com {@code ngrrd.definitions.persist=false}. */
+    private final DefinitionStore definitionStore;
+
+    /** Intervalo da coleta de lixo do {@link DefinitionStore} (§2.3.8). */
+    private static final Duration DEFINITION_GC_INTERVAL = Duration.ofHours(1);
 
     private NgrrdStorageNode(StorageNodeConfig config, BlobVolumeRegistry volumeRegistry, BlobVolume volume,
             NGridNode node, CatalogService catalog, TransportClusterRpc rpc, SeriesHandleRegistry registry,
@@ -119,7 +126,8 @@ public final class NgrrdStorageNode implements Closeable {
             NodeStatusReporter statusReporter, AdminRequestHandler adminHandler,
             MigrationExecutor migrationExecutor, MigrationCoordinator migrationCoordinator, Rebalancer rebalancer,
             LocalReconciler localReconciler, GeometryService geometryService, SeriesDeleteHandler deleteHandler,
-            LocalCheckpointer localCheckpointer, ThreadPoolExecutor forcePool) {
+            LocalCheckpointer localCheckpointer, ThreadPoolExecutor forcePool, BindingCommitter bindingCommitter,
+            DefinitionStore definitionStore) {
         this.config = config;
         this.volumeRegistry = volumeRegistry;
         this.volume = volume;
@@ -139,6 +147,8 @@ public final class NgrrdStorageNode implements Closeable {
         this.deleteHandler = deleteHandler;
         this.localCheckpointer = localCheckpointer;
         this.forcePool = forcePool;
+        this.bindingCommitter = bindingCommitter;
+        this.definitionStore = definitionStore;
     }
 
     /** Prazo de espera pelos forces em voo ao encerrar o pool de force. */
@@ -278,6 +288,8 @@ public final class NgrrdStorageNode implements Closeable {
             SeriesHandleRegistry startupRegistry = null;
             SeriesDeleteHandler startupDeleteHandler = null;
             LocalCheckpointer startupCheckpointer = null;
+            BindingCommitter startupCommitter = null;
+            DefinitionStore startupStore = null;
             try {
                 CatalogService catalog = CatalogService.from(node);
                 TransportClusterRpc rpc = new TransportClusterRpc(node.transport(), node.coordinator(),
@@ -296,6 +308,20 @@ public final class NgrrdStorageNode implements Closeable {
                 var lifecycle = new SeriesLifecycleService(lifecycleJournal, volume, catalog, registry, cfg.nodeId(),
                         cfg.seriesObjectPrefix(), Clock.systemUTC(), Long.getLong("ngrrd.series.receiptIntervalMillis", 3_600_000L));
                 registry.lifecycle(lifecycle);
+                // 8.16: definição persistida (vínculo no journal + YAML por hash) e reabertura pelo disco.
+                BindingCommitter bindingCommitter = null;
+                DefinitionStore definitionStore = null;
+                if (cfg.definitions().persist()) {
+                    definitionStore = new DefinitionStore(
+                            cfg.volumeDir().resolve(cfg.volumeName()).resolve("definitions"),
+                            cfg.definitions().storeSettings(), Clock.systemUTC(), registry::cachedYamlByHash);
+                    startupStore = definitionStore;
+                    bindingCommitter = new BindingCommitter(lifecycleJournal, cfg.definitions().bindingCommitInterval());
+                    startupCommitter = bindingCommitter;
+                    registry.definitions(definitionStore, bindingCommitter, cfg.defaultDurability());
+                    definitionStore.startCollector(DEFINITION_GC_INTERVAL, registry::isDefinitionReferenced,
+                            registry::onDefinitionCollected);
+                }
                 NodeId self = node.transport().local().nodeId();
                 // Adaptador em vez de método de referência: StorageRequestHandler.PlacementLookup agora
                 // também exige placementStrong (round-trip ao líder), usado quando a réplica local do
@@ -442,10 +468,12 @@ public final class NgrrdStorageNode implements Closeable {
                 return new NgrrdStorageNode(cfg, volumeRegistry, volume, node, catalog, rpc, registry,
                         storageHandler, placementHandler, statusReporter, adminHandler, migrationExecutor,
                         migrationCoordinator, rebalancer, localReconciler, geometryService, deleteHandler,
-                        localCheckpointer, forcePool);
+                        localCheckpointer, forcePool, bindingCommitter, definitionStore);
             } catch (IOException | RuntimeException e) {
                 if (startupCheckpointer != null) startupCheckpointer.close();
                 if (startupDeleteHandler != null) startupDeleteHandler.close();
+                if (startupCommitter != null) startupCommitter.close();
+                if (startupStore != null) startupStore.close();
                 try {
                     if (startupRegistry != null) startupRegistry.close();
                     if (startupJournal != null) startupJournal.close();
@@ -662,7 +690,16 @@ public final class NgrrdStorageNode implements Closeable {
             rpc.unregisterLocalHandler(adminHandler);
             rpc.unregisterLocalHandler(migrationExecutor);
         });
+        // 8.16 (D-8.15-9): o committer drena os vínculos pendentes depois de nenhuma requisição nova entrar e antes
+        // de o registry fechar o journal; o repositório fecha depois do registry, mesmo que ele lance a exceção
+        // agregada de writers abandonados.
+        if (bindingCommitter != null) {
+            safely("binding committer", bindingCommitter::close);
+        }
         safely("series handle registry", registry::close);
+        if (definitionStore != null) {
+            safely("definition store", definitionStore::close);
+        }
         // Só agora: o registry.close() espera os forces em voo de cada writer, e esses forces rodam neste
         // pool. Encerrá-lo antes faria o shutdownNow descartar as fases B (force) de writers ainda abertos,
         // com Sync pendurado ou writer abandonado (o teto de espera do Shutdown do writer é de 20 s,

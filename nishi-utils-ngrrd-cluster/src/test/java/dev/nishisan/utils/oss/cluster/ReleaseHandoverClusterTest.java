@@ -57,8 +57,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Entrega de séries entre dois clientes com {@code release(seriesKeys)}: 3 storages, o cliente A escreve, libera as
  * séries e o cliente B as abre e continua a escrita. Confere que nenhuma amostra se perde na entrega, que o padrão
  * ({@code closeOnNode=false}) não gera {@code NOT_OPEN} no nó e que A fica sem rota de escrita. A variação com
- * {@code closeOnNode=true} mostra o custo que motivou o padrão: o {@code CLOSE} descarta a definição no nó, e B paga um
- * {@code NOT_OPEN} (absorvido por reabertura, sem falha de escrita).
+ * {@code closeOnNode=true} descarta a definição em memória no nó; desde a 8.16 (D4) o vínculo persistido no journal
+ * continua valendo, e o nó reabre a série sozinho para B, depois da barreira de dono, sem {@code NOT_OPEN}.
  */
 @Timeout(value = 600, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class ReleaseHandoverClusterTest {
@@ -123,7 +123,7 @@ class ReleaseHandoverClusterTest {
     }
 
     @Test
-    void releaseComCloseOnNodeCustaUmNotOpenAoClienteQueJaAbriu(@TempDir Path base) throws Exception {
+    void releaseComCloseOnNodeReabrePeloVinculoPersistidoSemNotOpen(@TempDir Path base) throws Exception {
         int seriesCount = 20;
         int stepsByA = 5;
         startCluster(base);
@@ -149,14 +149,17 @@ class ReleaseHandoverClusterTest {
                 ReleaseOptions.defaults().withCloseOnNode(true)).join();
         assertTrue(released.allReleased(), "não liberadas: " + released.notReleased());
 
-        // O CLOSE descartou a definição no nó: a escrita seguinte de B recebe NOT_OPEN e reabre.
+        // D4: o CLOSE descartou só a definição em memória; o vínculo do journal (gravado muito antes, nos OPENs) faz o
+        // nó reabrir a série sozinho para B, depois da barreira de dono no líder.
+        long notOpenBefore = notOpenOnNodes(clientB);
         for (NgrrdHandle handle : handlesB.values()) {
             writeStep(handle, stepsByA + 1);
         }
         clientB.flushAll();
 
-        assertTrue(clientB.metrics().retriesByStatus().getOrDefault(SeriesStatus.NOT_OPEN, 0L) >= 1,
+        assertEquals(0L, clientB.metrics().retriesByStatus().getOrDefault(SeriesStatus.NOT_OPEN, 0L),
                 "retentativas de B: " + clientB.metrics().retriesByStatus());
+        assertEquals(0L, notOpenOnNodes(clientB) - notOpenBefore, "nenhum NOT_OPEN no nó depois do CLOSE (D4)");
         assertEquals(0L, clientB.metrics().samplesFailed());
         assertNoSampleLost(clientB, handlesB, stepsByA + 2);
     }

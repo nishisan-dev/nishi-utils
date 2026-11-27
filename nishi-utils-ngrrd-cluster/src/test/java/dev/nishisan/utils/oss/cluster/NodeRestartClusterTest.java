@@ -23,6 +23,7 @@ import dev.nishisan.utils.oss.cluster.api.NgrrdClusterClient;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.node.DefinitionSettings;
 import dev.nishisan.utils.oss.cluster.node.LocalCheckpointSettings;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Timeout;
@@ -77,10 +78,13 @@ class NodeRestartClusterTest {
     void reinicioDoDonoComMesmoIdPortaEDiretoriosRecuperaRapido(int threads, @TempDir Path base) throws Exception {
         String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
 
+        // Caminho da 8.14 (ngrrd.definitions.persist=false): o restart zera a definição e o cliente reabre. A
+        // reabertura pelo disco da 8.16 é coberta por NodeRestartReopenClusterTest.
         harness = NgrrdClusterTestHarness.start(base, 2, builder -> builder.localCheckpoint(
                 new LocalCheckpointSettings(false, LocalCheckpointSettings.DEFAULT_INTERVAL,
                         LocalCheckpointSettings.defaultMaxInFlight(), threads,
-                        LocalCheckpointSettings.DEFAULT_SPREAD_FRACTION)));
+                        LocalCheckpointSettings.DEFAULT_SPREAD_FRACTION))
+                .definitions(DefinitionSettings.disabled()));
         harness.awaitLeader();
         harness.awaitNodeStatuses(2);
 
