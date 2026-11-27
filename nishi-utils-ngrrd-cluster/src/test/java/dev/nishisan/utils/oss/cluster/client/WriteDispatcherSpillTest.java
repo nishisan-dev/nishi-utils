@@ -34,6 +34,7 @@ import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
 import dev.nishisan.utils.queue.NQueue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -51,6 +52,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
@@ -71,6 +73,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Política {@code SPILL} do {@link WriteDispatcher} (T11, spec 8.16.0, §5.3.2 e §12.1): transbordo com o nó
@@ -99,8 +102,10 @@ class WriteDispatcherSpillTest {
     void tearDown() {
         if (dispatcher != null) {
             long violations = dispatcher.spillOrderViolations();
+            long reserveViolations = dispatcher.spillReserveViolations();
             dispatcher.close(Duration.ofSeconds(2));
             assertEquals(0L, violations, "invariante de ordem do spill violado");
+            assertEquals(0L, reserveViolations, "invariante da reserva da rotação violado");
         }
     }
 
@@ -122,12 +127,18 @@ class WriteDispatcherSpillTest {
     private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, RecordingDisk probe,
             Function<String, Boolean> reopener, NgrrdClusterConfig.WriteFailureReporting reporting,
             Duration batchMaxDelay) {
+        return newDispatcher(capacity, batch, maxBytesPerNode, 1L << 30, probe, reopener, reporting, batchMaxDelay);
+    }
+
+    private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, long maxBytesTotal,
+            RecordingDisk probe, Function<String, Boolean> reopener,
+            NgrrdClusterConfig.WriteFailureReporting reporting, Duration batchMaxDelay) {
         cluster = new FakeCluster();
         disk = probe;
         RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         rpc.respondByTarget(cluster::respond);
         WriteDispatcher.SpillSettings settings = new WriteDispatcher.SpillSettings(spillRoot(), maxBytesPerNode,
-                1L << 30, Duration.ofMinutes(15), probe);
+                maxBytesTotal, Duration.ofMinutes(15), probe);
         dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, batch, batchMaxDelay,
                 new BufferLimit.Samples(capacity), NgrrdClusterConfig.BufferFullPolicy.SPILL, Duration.ofSeconds(5),
                 reopener, (key, owner) -> { }, Clock.systemUTC(), null, null, reporting, 2, settings);
@@ -1253,6 +1264,232 @@ class WriteDispatcherSpillTest {
         assertEquals(failedAtClose, dispatcher.samplesFailed(), "perda contada de novo depois do descarte");
         assertEquals(50L, delivered + failedAtClose);
         dispatcher = null;
+    }
+
+    /**
+     * F1: com o spill cheio, a rotação não começa (não cabe a reserva), x fica pausada em B e y presa em MIGRATING
+     * segura a memória de A. Quando y volta a drenar, a memória de A esvazia, o spill reabastece até zero e o
+     * escritor, bloqueado pelo spill cheio, termina.
+     */
+    @Test
+    void spillCheioNaoPrendeOReabastecimentoQuandoONoVolta() throws Exception {
+        newDispatcher(10, 2, 32 * 1024L, new RecordingDisk(1), key -> true);
+        cluster.down.add(A);
+        open("x", "gx", A);
+        open("y", "gy", A);
+        write("x", 0);
+        for (long ts = 0; ts < 9; ts++) {
+            write("y", ts);
+        }
+        AtomicLong written = new AtomicLong();
+        Thread writer = Thread.ofPlatform().start(() -> {
+            long y = 9;
+            for (long x = 1; x < 300; x++) {
+                write("x", x);
+                for (int i = 0; i < 9; i++) {
+                    write("y", y++);
+                }
+                written.incrementAndGet();
+            }
+        });
+        Await.untilTrue("spill cheio", AWAIT, () -> metrics(A) != null && metrics(A).spillFullEpisodes() >= 1);
+        cluster.owner.put("x", B);
+        cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
+        cluster.down.remove(A);
+        Await.untilTrue("x pausada em B", AWAIT, () -> metrics(A).spillPausedSeries() == 1L);
+        sleepQuietly(1_000);
+        cluster.forced.remove(A + "/y");
+
+        writer.join(60_000L);
+        assertFalse(writer.isAlive(), "escritor preso: o spill de A não drenou com A de volta");
+        Await.untilTrue("spill de A vazio", AWAIT, () -> dispatcher.nodeSpill(A).liveSamples() == 0L);
+        Await.untilTrue("tudo entregue", AWAIT, () -> cluster.delivered("x", "gx").size() == 300
+                && cluster.delivered("y", "gy").size() == 2_700);
+        assertInOrder(cluster.delivered("x", "gx"), 0, 299);
+        assertInOrder(cluster.delivered("y", "gy"), 0, 2_699);
+    }
+
+    /** F1: a rotação começa com espaço e termina com admissões contínuas de x e y durante ela. */
+    @Test
+    void rotacaoTerminaComAdmissoesContinuasDuranteEla() throws Exception {
+        rotateWithContinuousAdmissions(true);
+    }
+
+    /**
+     * F1: o invariante da reserva ({@code físico + vivo + 2·L_antigo ≤ teto}) é conferido a cada passo da rotação,
+     * com admissões contínuas e a compactação dos segmentos desligada.
+     */
+    @Test
+    void invarianteDaReservaValeACadaPassoSemCompactacao() throws Exception {
+        rotateWithContinuousAdmissions(false);
+    }
+
+    private void rotateWithContinuousAdmissions(boolean compaction) throws Exception {
+        newDispatcher(10, 2, 8L << 20, new RecordingDisk(1), key -> true);
+        dispatcher.spillCompactionForTest(compaction);
+        cluster.down.add(A);
+        open("x", "gx", A);
+        open("y", "gy", A);
+        write("x", 0);
+        for (long ts = 0; ts < 9; ts++) {
+            write("y", ts);
+        }
+        AtomicLong round = new AtomicLong(1);
+        AtomicLong yNext = new AtomicLong(9);
+        // Antes da rotação: x e y no disco de A (~5 mil blocos de 2 amostras).
+        for (; round.get() < 2_000; round.incrementAndGet()) {
+            write("x", round.get());
+            for (int i = 0; i < 4; i++) {
+                write("y", yNext.getAndIncrement());
+            }
+        }
+        Await.untilTrue("spill gravado", AWAIT, () -> dispatcher.nodeSpill(A).samplesInMemory() == 0
+                && dispatcher.nodeSpill(A).liveBytes() > 0);
+        cluster.owner.put("x", B);
+        cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
+        AtomicInteger stop = new AtomicInteger();
+        // Escritor com taxa limitada (~5 mil amostras/s), como uma carga real, durante toda a rotação.
+        Thread writer = Thread.ofPlatform().start(() -> {
+            while (stop.get() == 0 && round.get() < 40_000) {
+                write("x", round.get());
+                for (int i = 0; i < 4; i++) {
+                    write("y", yNext.getAndIncrement());
+                }
+                round.incrementAndGet();
+                try {
+                    Thread.sleep(1L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        });
+        cluster.down.remove(A);
+        Await.untilTrue("rotação em curso", Duration.ofSeconds(60), () -> dispatcher.nodeSpill(A).isRotating()
+                || metrics(A).spillRotations() >= 1);
+        long roundAtStart = round.get();
+        Await.untilTrue("rotação concluída com admissões contínuas", Duration.ofSeconds(60),
+                () -> metrics(A).spillRotations() >= 1);
+        assertTrue(round.get() > roundAtStart, "houve admissões durante a rotação");
+        stop.set(1);
+        // y volta a drenar antes de esperar o escritor: com o spill cheio, ele pode estar bloqueado.
+        cluster.forced.remove(A + "/y");
+        writer.join(AWAIT.toMillis());
+        assertFalse(writer.isAlive());
+        long xTotal = round.get();
+        long yTotal = yNext.get();
+        Await.untilTrue("tudo entregue", Duration.ofSeconds(60), () -> cluster.delivered("x", "gx").size() == xTotal
+                && cluster.delivered("y", "gy").size() == yTotal);
+        assertInOrder(cluster.delivered("x", "gx"), 0, xTotal - 1);
+        assertInOrder(cluster.delivered("y", "gy"), 0, yTotal - 1);
+        Await.untilTrue("spill de A vazio", AWAIT, () -> dispatcher.nodeSpill(A).liveSamples() == 0L);
+        assertTrue(dispatcher.nodeSpill(A).reserveChecks() > 0L, "invariante conferido durante a rotação");
+        assertEquals(0L, dispatcher.spillReserveViolations());
+    }
+
+    /**
+     * F1, WAIT → KEPT: B (dono novo de x) fica fora do ar com a memória cheia durante a rotação. As amostras de x
+     * que não cabem em B são regravadas em vez de prender a rotação, que termina; com B cheio, x sai das séries que
+     * pedem rotação (sem rotação a cada passo). Quando B volta, x volta ao fluxo normal e chega toda, em ordem.
+     */
+    @Test
+    void destinoForaDoArDuranteARotacaoNaoAPrendeEASerieVoltaQuandoEleLibera() throws Exception {
+        newDispatcher(10, 2);
+        cluster.down.add(A);
+        cluster.down.add(B);
+        open("x", "gx", A);
+        open("y", "gy", A);
+        write("x", 0);
+        for (long ts = 0; ts < 9; ts++) {
+            write("y", ts);
+        }
+        for (long ts = 1; ts < 40; ts++) {
+            write("x", ts);
+            write("y", ts + 8);
+        }
+        awaitSpilledOnDisk(A, 88);
+        cluster.owner.put("x", B);
+        cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
+        cluster.down.remove(A);
+
+        Await.untilTrue("rotação concluída com B parado", AWAIT, () -> metrics(A).spillRotations() >= 1);
+        Await.untilTrue("B cheio", AWAIT, () -> metrics(B).bufferSamples() >= 10);
+        long rotations = metrics(A).spillRotations();
+        sleepQuietly(1_000);
+        assertEquals(rotations, metrics(A).spillRotations(), "rotação a cada passo com o destino cheio");
+        assertTrue(dispatcher.spilledPending("x") > 0L, "o resto de x ficou regravado no spill de A");
+        assertTrue(cluster.delivered("x", "gx").isEmpty());
+
+        cluster.down.remove(B);
+        Await.untilTrue("x entregue depois que B libera", AWAIT, () -> cluster.delivered("x", "gx").size() == 40);
+        assertInOrder(cluster.delivered("x", "gx"), 0, 39);
+        assertEquals(0L, dispatcher.spilledPending("x"));
+        cluster.forced.remove(A + "/y");
+        Await.untilTrue("y entregue", AWAIT, () -> cluster.delivered("y", "gy").size() == 48);
+        assertInOrder(cluster.delivered("y", "gy"), 0, 47);
+    }
+
+    /**
+     * Medição (não roda na suíte): duração de uma rotação com disco real, em que quase tudo é regravado (y presa em
+     * MIGRATING) e só x é entregue. Ativa com {@code -Dngrrd.spill.benchmark=true} e o volume em
+     * {@code -Dngrrd.spill.benchmark.mib} (padrão 128). Como a saída dos testes não chega ao log do Maven, o resultado
+     * sai na mensagem de uma falha proposital.
+     */
+    @Test
+    @EnabledIfSystemProperty(named = "ngrrd.spill.benchmark", matches = "true")
+    void medicaoDaDuracaoDaRotacaoComDiscoReal() throws Exception {
+        long targetBytes = Long.getLong("ngrrd.spill.benchmark.mib", 128L) << 20;
+        newDispatcher(1_000, 500, 2L << 30, 4L << 30, new RecordingDisk(1), key -> true,
+                NgrrdClusterConfig.WriteFailureReporting.BARRIER, Duration.ofMillis(10));
+        cluster.down.add(A);
+        open("x", "gx", A);
+        List<String> ys = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            String key = "y-" + String.format("%061d", i);
+            ys.add(key);
+            open(key, "g-" + key, A);
+        }
+        long ts = 0;
+        write("x", ts);
+        long start = System.nanoTime();
+        while (dispatcher.nodeSpill(A) == null || dispatcher.nodeSpill(A).liveBytes() < targetBytes) {
+            ts++;
+            if (ts % 100 == 0) {
+                write("x", ts);
+            }
+            for (String key : ys) {
+                for (int d = 0; d < 4; d++) {
+                    dispatcher.enqueue(A, new SeriesWrite(key, "ds" + d, ts, d, generations.get(key)));
+                }
+            }
+        }
+        long fillMillis = (System.nanoTime() - start) / 1_000_000L;
+        long deadline = System.currentTimeMillis() + 300_000L;
+        while (dispatcher.nodeSpill(A).samplesInMemory() > 0 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        NodeSpill spill = dispatcher.nodeSpill(A);
+        long live = spill.liveBytes();
+        long physical = spill.physicalBytes();
+        cluster.owner.put("x", B);
+        for (String key : ys) {
+            cluster.forced.put(A + "/" + key, SeriesStatus.MIGRATING);
+        }
+        cluster.down.remove(A);
+        while (metrics(A).spillRotations() < 1 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        long rotationMillis = spill.lastRotationMillis();
+        double mib = live / (double) (1L << 20);
+        double secondsPerGib = rotationMillis / 1000.0 * 1024.0 / mib;
+        String report = String.format(Locale.ROOT,
+                "SPILL_ROTATION_BENCHMARK vivo=%.1fMiB fisico=%.1fMiB rotacaoMs=%d sPorGiB=%.1f MiBps=%.1f "
+                        + "enchimentoMs=%d rotacoes=%d",
+                mib, physical / (double) (1L << 20), rotationMillis, secondsPerGib,
+                rotationMillis > 0 ? mib * 1000.0 / rotationMillis : Double.NaN, fillMillis,
+                metrics(A).spillRotations());
+        assertTrue(rotationMillis > 0 && metrics(A).spillRotations() >= 1, "rotação não concluiu: " + report);
+        fail(report);
     }
 
     // ------------------------------------------------------------------ apoio

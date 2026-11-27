@@ -74,8 +74,24 @@ final class SpillBlockCodec {
     /** Chave do dicionário de séries: {@code (série, geração, epoch)} da rota {@code routeId}. */
     private record SeriesEntry(String seriesKey, String generationId, long writerEpoch, long routeId) { }
 
-    /** Codifica {@code samples} (não vazio) num bloco. */
+    /** Bloco decodificado, com o {@code tsBase} gravado nele. */
+    record Block(List<Sample> samples, long tsBase) { }
+
+    /** Codifica {@code samples} (não vazio) num bloco, com o timestamp da primeira amostra como base. */
     static byte[] encode(List<Sample> samples) {
+        if (samples.isEmpty()) {
+            throw new IllegalArgumentException("bloco de spill vazio");
+        }
+        return encode(samples, samples.get(0).write().tsEpochMs());
+    }
+
+    /**
+     * Codifica {@code samples} (não vazio) com uma base de timestamp dada. A rotação regrava o subconjunto mantido de
+     * um bloco com a base do bloco de origem: cada amostra ocupa no máximo o que ocupava na origem (mesmo delta de
+     * timestamp, índices e delta de sequência menores ou iguais), e o bloco regravado só pode crescer pela base de
+     * sequência de cada entrada (até 1 byte por entrada).
+     */
+    static byte[] encode(List<Sample> samples, long tsBase) {
         if (samples.isEmpty()) {
             throw new IllegalArgumentException("bloco de spill vazio");
         }
@@ -124,7 +140,6 @@ final class SpillBlockCodec {
         for (String ds : dsOrder) {
             out.utf8(ds);
         }
-        long tsBase = samples.get(0).write().tsEpochMs();
         out.i64(tsBase);
         out.varint(samples.size());
         for (int i = 0; i < samples.size(); i++) {
@@ -145,6 +160,11 @@ final class SpillBlockCodec {
      * @throws IllegalArgumentException se o bloco estiver truncado, corrompido ou em outra versão
      */
     static List<Sample> decode(byte[] block) {
+        return decodeBlock(block).samples();
+    }
+
+    /** Como {@link #decode}, devolvendo também o {@code tsBase} do bloco. */
+    static Block decodeBlock(byte[] block) {
         In in = new In(block);
         int version = in.u16();
         if (version != VERSION) {
@@ -179,7 +199,7 @@ final class SpillBlockCodec {
         if (in.remaining() != 0) {
             throw new IllegalArgumentException("bloco de spill com " + in.remaining() + " byte(s) sobrando");
         }
-        return samples;
+        return new Block(samples, tsBase);
     }
 
     /** Buffer de saída crescente. */

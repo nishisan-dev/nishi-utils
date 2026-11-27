@@ -230,6 +230,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final long initialNodeSpillMax;
     /** {@code true} a partir do fim do dreno do {@code close()}: nenhum spill novo é criado. */
     private volatile boolean spillsStopped;
+    /** {@code false} só nos testes do invariante da reserva: os segmentos do spill não compactam. */
+    private volatile boolean spillCompaction = true;
     /** Espera pelo fim de cada thread de spill no {@code close()}; ajustável só nos testes. */
     private volatile long spillStopTimeoutMs = SPILL_STOP_TIMEOUT_MS;
     /** Só para testes: segura o reabastecimento e a rotação de todos os spills (as gravações continuam). */
@@ -865,7 +867,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (buf.spill == null && !spillsStopped) {
             Path dir = spillSettings.root().resolve(spillDirName(buf.nodeId));
             NodeSpill spill = new NodeSpill(buf.nodeId, dir, buf.lock, buf.notFull, batchMaxSamples,
-                    batchMaxDelayMillis, clock, spillSettings.disk(), new SpillSink(buf));
+                    batchMaxDelayMillis, clock, spillSettings.disk(), new SpillSink(buf), spillCompaction);
             buf.spill = spill;
             spill.start();
         }
@@ -1636,6 +1638,23 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
+    /** Desliga a compactação dos segmentos de spill criados daqui em diante — visível para testes. */
+    void spillCompactionForTest(boolean enabled) {
+        spillCompaction = enabled;
+    }
+
+    /** Violações do invariante da reserva da rotação em todos os spills (sempre 0) — visível para testes. */
+    long spillReserveViolations() {
+        long total = 0L;
+        for (NodeBuffer buf : buffers.values()) {
+            NodeSpill spill = buf.spill;
+            if (spill != null) {
+                total += spill.reserveViolations();
+            }
+        }
+        return total;
+    }
+
     /** Ajusta a espera pelo fim das threads de spill no {@code close()} — visível para testes. */
     void spillStopTimeoutForTest(long millis) {
         spillStopTimeoutMs = millis;
@@ -1702,7 +1721,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return total;
     }
 
-    /** A soma dos spills (físico mais vivo) comporta mais um bloco de {@code incomingBytes} (D29). */
+    /**
+     * A soma dos spills (físico mais vivo, mais a reserva das rotações em curso) comporta mais um bloco de
+     * {@code incomingBytes} (D29): a reserva de uma rotação não pode ser consumida pelo spill de outro nó.
+     */
     private boolean totalSpillAllows(long incomingBytes) {
         long physical = 0L;
         long live = 0L;
@@ -1710,7 +1732,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             NodeSpill spill = buf.spill;
             if (spill != null) {
                 physical += spill.physicalBytes();
-                live += spill.liveBytes();
+                live += spill.liveBytes() + spill.rotationReserve();
             }
         }
         return SpillSizing.admits(physical, live, incomingBytes, spillTotalMax);
@@ -2161,6 +2183,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             } finally {
                 spillBuf.lock.unlock();
             }
+        }
+    }
+
+    private boolean hasRoom(NodeBuffer buf) {
+        buf.lock.lock();
+        try {
+            return buf.queue.size() < capacityOf(buf);
+        } finally {
+            buf.lock.unlock();
         }
     }
 
@@ -3423,9 +3454,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             if (held()) {
                 return List.of();
             }
+            // Só as séries cujo destino tem espaço e está drenando: com o destino cheio ou parado (em backoff de
+            // transporte), a rotação as regravaria de novo a cada vez (WAIT vira KEPT), e elas esperam o destino
+            // liberar. A leitura de owner sem o lock da rota é só uma dica; a entrega confere tudo sob os locks.
             List<Long> ids = new ArrayList<>(buf.pausedRoutes.size());
             for (SeriesRoute route : buf.pausedRoutes) {
-                ids.add(route.id);
+                NodeBuffer dest = buffers.get(route.owner);
+                if (dest == null || (hasRoom(dest) && !dest.isRateFrozen())) {
+                    ids.add(route.id);
+                }
             }
             return ids;
         }

@@ -75,8 +75,10 @@ class WriteDispatcherSpillSizingTest {
         }
         if (dispatcher != null) {
             long violations = dispatcher.spillOrderViolations();
+            long reserveViolations = dispatcher.spillReserveViolations();
             dispatcher.close(Duration.ofSeconds(2));
             assertEquals(0L, violations, "invariante de ordem do spill violado");
+            assertEquals(0L, reserveViolations, "invariante da reserva da rotação violado");
         }
     }
 
