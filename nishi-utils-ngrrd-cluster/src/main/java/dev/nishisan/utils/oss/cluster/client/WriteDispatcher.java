@@ -1568,11 +1568,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             long samples;
             boolean spilling;
             NodeSpill spill;
+            long pausedPrefixes;
             buf.lock.lock();
             try {
                 samples = buf.queue.size();
                 spilling = buf.spilling;
                 spill = buf.spill;
+                pausedPrefixes = buf.spillPauses.size();
             } finally {
                 buf.lock.unlock();
             }
@@ -1584,7 +1586,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     spillEnabled ? buf.bytesPerSample : 0.0, spillEnabled ? nodeSpillMax(buf) : 0L,
                     spillEnabled ? buf.spillCoverageSeconds : 0.0, buf.blockedNanos.sum(),
                     buf.rateFrozenWindows.sum(), spill == null ? 0L : spill.rotations(),
-                    spill != null && spill.isFailed()));
+                    spill != null && spill.isFailed(), spill == null ? 0L : spill.rotationDeferred(),
+                    pausedPrefixes));
         }
         return result;
     }
@@ -1835,6 +1838,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 return;
             }
             refreshOfferedRates();
+            releaseStuckSpillPauses();
             try {
                 refreshSpillSizing();
             } catch (RuntimeException e) {
@@ -2182,6 +2186,52 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 }
             } finally {
                 spillBuf.lock.unlock();
+            }
+        }
+    }
+
+    /**
+     * Desfaz, por identidade, as pausas de spill aplicadas em {@code dest} (K1): o prefixo pausado de cada série é o
+     * mais antigo das pendentes dela (invariante de {@link #enteredMemoryLocked}), então sair antes do resto não
+     * inverte a ordem. Sob {@code dest.lock}; devolve {@code true} se havia pausa.
+     */
+    private boolean releaseSpillPausesLocked(NodeBuffer dest) {
+        if (dest.spillPauses.isEmpty()) {
+            return false;
+        }
+        for (Map.Entry<SeriesRoute, PendingWrites.Delay> entry : dest.spillPauses.entrySet()) {
+            dest.queue.resume(entry.getKey().key, entry.getValue());
+        }
+        dest.spillPauses.clear();
+        spillPausesReleased.increment();
+        return true;
+    }
+
+    /**
+     * Liberação K1 sem depender de entrega (A1): a cada tick, um buffer com pausas de spill e com a memória na metade
+     * ou acima, ou em backoff de transporte, solta os prefixos pausados. Sem isso, um destino saudável com a memória
+     * tomada só por prefixos pausados (de spills que não reabastecem nem rotacionam) não drenaria, e o próprio
+     * reabastecimento dele (que pede memória abaixo da metade) e a saída do backoff (que pede um envio) também não
+     * aconteceriam. Abaixo da metade e drenando, a pausa fica: ali ela não custa nada. Chamado pelo {@code tickLoop};
+     * visível ao pacote para os testes.
+     */
+    void releaseStuckSpillPauses() {
+        if (spillSettings == null || spillDrainHeld) {
+            return;
+        }
+        for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
+            NodeBuffer buf = entry.getValue();
+            boolean released;
+            buf.lock.lock();
+            try {
+                released = !buf.spillPauses.isEmpty()
+                        && (buf.queue.size() * 2L >= capacityOf(buf) || buf.isRateFrozen())
+                        && releaseSpillPausesLocked(buf);
+            } finally {
+                buf.lock.unlock();
+            }
+            if (released) {
+                scheduleFlush(entry.getKey(), buf);
             }
         }
     }
@@ -3397,15 +3447,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
          * {@code dest.lock}.
          */
         private void releasePausedPrefixesLocked(NodeBuffer dest) {
-            if (dest.spillPauses.isEmpty()) {
-                return;
+            if (releaseSpillPausesLocked(dest)) {
+                toFlush.add(dest.nodeId);
             }
-            for (Map.Entry<SeriesRoute, PendingWrites.Delay> entry : dest.spillPauses.entrySet()) {
-                dest.queue.resume(entry.getKey().key, entry.getValue());
-            }
-            dest.spillPauses.clear();
-            spillPausesReleased.increment();
-            toFlush.add(dest.nodeId);
         }
 
         /**
@@ -3457,10 +3501,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             // Só as séries cujo destino tem espaço e está drenando: com o destino cheio ou parado (em backoff de
             // transporte), a rotação as regravaria de novo a cada vez (WAIT vira KEPT), e elas esperam o destino
             // liberar. A leitura de owner sem o lock da rota é só uma dica; a entrega confere tudo sob os locks.
+            // Um lock por destino, não por rota (A5).
             List<Long> ids = new ArrayList<>(buf.pausedRoutes.size());
+            Map<String, Boolean> draining = new HashMap<>();
             for (SeriesRoute route : buf.pausedRoutes) {
-                NodeBuffer dest = buffers.get(route.owner);
-                if (dest == null || (hasRoom(dest) && !dest.isRateFrozen())) {
+                boolean eligible = draining.computeIfAbsent(route.owner, owner -> {
+                    NodeBuffer dest = buffers.get(owner);
+                    return dest == null || (hasRoom(dest) && !dest.isRateFrozen());
+                });
+                if (eligible) {
                     ids.add(route.id);
                 }
             }

@@ -183,6 +183,8 @@ final class NodeSpill {
     private volatile long rotationReserve;
     private final AtomicLong reserveViolations = new AtomicLong();
     private final AtomicLong reserveChecks = new AtomicLong();
+    /** Episódios em que a rotação era desejada e não começou por falta de reserva. */
+    private final AtomicLong rotationDeferred = new AtomicLong();
     private volatile long lastRotationMillis = -1L;
     /** Espelho publicado de {@link #rotating} (métricas e testes). */
     private volatile boolean rotatingPublished;
@@ -207,6 +209,8 @@ final class NodeSpill {
     private long rotationCeiling;
     private long rotationStartNanos;
     private long lastReserveLogMs = Long.MIN_VALUE;
+    /** A rotação está adiada por falta de reserva (o episódio já foi contado). */
+    private boolean rotationDeferring;
     /** Amostras de cada rota à frente dos blocos selados: em disco, em mão ou regravadas na rotação. */
     private final Map<Long, Integer> ahead = new HashMap<>();
     /** Sequências de cada rota gravadas em disco (nos dois segmentos) e ainda não lidas de volta. */
@@ -346,6 +350,14 @@ final class NodeSpill {
         return reserveViolations.get();
     }
 
+    /**
+     * Episódios em que a rotação era desejada e não começou por falta de reserva: conta uma vez por episódio, que
+     * termina quando a rotação começa ou deixa de ser desejada.
+     */
+    long rotationDeferred() {
+        return rotationDeferred.get();
+    }
+
     /** Conferências do invariante da reserva feitas até agora. */
     long reserveChecks() {
         return reserveChecks.get();
@@ -448,6 +460,8 @@ final class NodeSpill {
             progressed |= refillStep();
         } else if (rotationWanted()) {
             progressed |= startRotation();
+        } else {
+            rotationDeferring = false;
         }
         progressed |= sealAged(refill);
         progressed |= writeSealed(refill);
@@ -614,10 +628,10 @@ final class NodeSpill {
     }
 
     /**
-     * Custo de cópia, na rotação, de {@code bytes} vivos em {@code blocks} blocos: o subconjunto regravado de um bloco
-     * ocupa no máximo o bloco mais 1 byte por entrada do dicionário (ver {@link SpillBlockCodec#encode(List, long)}),
-     * e cada entrada tem ao menos uma amostra de ~11 bytes; o fator {@value #COPY_FACTOR} cobre isso, mais o
-     * registro do NQueue por bloco.
+     * Custo de cópia, na rotação, de {@code bytes} vivos em {@code blocks} blocos. O subconjunto regravado de um bloco
+     * mantém a base de timestamp e a ordem do dicionário do bloco de origem e ocupa no máximo {@code 13/12} dele
+     * (ver {@link SpillBlockCodec#encode(List, long, List)}); o fator {@value #COPY_FACTOR} cobre isso, e o registro do
+     * NQueue soma {@link #RECORD_OVERHEAD_BYTES} por bloco.
      */
     private static long copyCost(long bytes, long blocks) {
         return (long) Math.ceil(bytes * COPY_FACTOR) + RECORD_OVERHEAD_BYTES * blocks;
@@ -647,14 +661,20 @@ final class NodeSpill {
     private boolean startRotation() {
         long handReserve = 0L;
         if (inHand != null) {
-            byte[] rest = SpillBlockCodec.encode(inHand.subList(inHandCursor, inHand.size()), inHandTsBase);
+            // O bloco em mão já saiu do vivo; a reserva dele é a do resto, na ordem do dicionário de origem.
+            byte[] rest = SpillBlockCodec.encode(inHand.subList(inHandCursor, inHand.size()), inHandTsBase, inHand);
             handReserve = copyCost(rest.length, 1);
         }
         long reserve = 2L * (copyCost(liveBytes, currentBlocks) + handReserve);
         long ceiling = sink.ceilingBytes();
         if (physicalBytes + liveBytes + reserve > ceiling || !sink.totalAllows((reserve + 1) / 2)) {
+            if (!rotationDeferring) {
+                rotationDeferring = true;
+                rotationDeferred.incrementAndGet();
+            }
             return false;
         }
+        rotationDeferring = false;
         try {
             rotationTarget = openSegment();
         } catch (IOException e) {
@@ -734,7 +754,7 @@ final class NodeSpill {
         if (!rotating || failed) {
             return false;
         }
-        byte[] bytes = SpillBlockCodec.encode(keptForming, inHandTsBase);
+        byte[] bytes = SpillBlockCodec.encode(keptForming, inHandTsBase, inHand != null ? inHand : keptForming);
         if (!SpillSizing.admits(physicalBytes, liveBytes, bytes.length + RECORD_OVERHEAD_BYTES, rotationCeiling)) {
             reserveViolation("regravação de " + bytes.length + " B não coube");
         }
@@ -764,7 +784,9 @@ final class NodeSpill {
      */
     private boolean rotationAdmits(long blockBytes) {
         long copy = (long) Math.ceil(blockBytes * COPY_FACTOR) + RECORD_OVERHEAD_BYTES;
-        return physicalBytes + liveBytes + currentReserve() + 2L * blockBytes + 2L * copy <= rotationCeiling
+        // O teto da admissão segue o recálculo, se ele cair; a reserva continua medida contra o teto do início.
+        long ceiling = Math.min(rotationCeiling, sink.ceilingBytes());
+        return physicalBytes + liveBytes + currentReserve() + 2L * blockBytes + 2L * copy <= ceiling
                 && sink.totalAllows(blockBytes + copy);
     }
 
@@ -990,7 +1012,7 @@ final class NodeSpill {
         inHandReserve = 0L;
         targetLiveBytes = 0L;
         rotating = false;
-        rotationReserve = 0L;
+        updateReserve();
         currentBlocks = 0;
         rotationTargetBlocks = 0;
         liveBytes = 0L;

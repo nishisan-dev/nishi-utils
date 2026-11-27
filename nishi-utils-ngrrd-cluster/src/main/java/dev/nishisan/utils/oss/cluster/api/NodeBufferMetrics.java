@@ -47,6 +47,12 @@ package dev.nishisan.utils.oss.cluster.api;
  *                                     redirecionadas a outro dono)
  * @param spillFailed                  {@code true} depois de uma falha de I/O (ou defeito) no spill do nó: o disco
  *                                     deixa de ser usado e o nó fica em {@code BLOCK} até o restart do cliente
+ * @param spillRotationDeferred        episódios em que a rotação do spill do nó era desejada e não começou por falta
+ *                                     de reserva em disco (as séries redirecionadas seguem pausadas até o
+ *                                     reabastecimento normal)
+ * @param spillPausedPrefixes          séries com o prefixo pausado neste nó como destino, à espera do spill de outro
+ *                                     nó ({@code spillPausedSeries} conta, no nó do spill, as séries dele que têm
+ *                                     outro dono)
  */
 public record NodeBufferMetrics(
         long bufferSamples,
@@ -64,5 +70,7 @@ public record NodeBufferMetrics(
         long bufferBlockedNanos,
         long bufferRateFrozenWindows,
         long spillRotations,
-        boolean spillFailed) {
+        boolean spillFailed,
+        long spillRotationDeferred,
+        long spillPausedPrefixes) {
 }

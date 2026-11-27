@@ -23,9 +23,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Codec de um bloco do spill do cliente, com dicionário por bloco (D25, spec 8.16.0, §5.3.2):
@@ -74,6 +76,11 @@ final class SpillBlockCodec {
     /** Chave do dicionário de séries: {@code (série, geração, epoch)} da rota {@code routeId}. */
     private record SeriesEntry(String seriesKey, String generationId, long writerEpoch, long routeId) { }
 
+    private static SeriesEntry entryOf(Sample sample) {
+        SeriesWrite write = sample.write();
+        return new SeriesEntry(write.seriesKey(), write.generationId(), sample.writerEpoch(), sample.routeId());
+    }
+
     /** Bloco decodificado, com o {@code tsBase} gravado nele. */
     record Block(List<Sample> samples, long tsBase) { }
 
@@ -85,13 +92,22 @@ final class SpillBlockCodec {
         return encode(samples, samples.get(0).write().tsEpochMs());
     }
 
-    /**
-     * Codifica {@code samples} (não vazio) com uma base de timestamp dada. A rotação regrava o subconjunto mantido de
-     * um bloco com a base do bloco de origem: cada amostra ocupa no máximo o que ocupava na origem (mesmo delta de
-     * timestamp, índices e delta de sequência menores ou iguais), e o bloco regravado só pode crescer pela base de
-     * sequência de cada entrada (até 1 byte por entrada).
-     */
+    /** Codifica {@code samples} (não vazio) com uma base de timestamp dada e o dicionário na ordem das amostras. */
     static byte[] encode(List<Sample> samples, long tsBase) {
+        return encode(samples, tsBase, samples);
+    }
+
+    /**
+     * Codifica {@code samples} (não vazio, subconjunto de {@code dictionaryOrder}, na mesma ordem) com a base de
+     * timestamp e a ordem do dicionário de {@code dictionaryOrder}. A rotação regrava assim o subconjunto mantido de
+     * um bloco: com a base e a ordem do dicionário do bloco de origem, cada amostra ocupa no máximo o que ocupava nele
+     * (mesmo delta de timestamp; índices de série e de DS menores ou iguais, porque o dicionário do subconjunto é uma
+     * subsequência do de origem; delta de sequência menor ou igual), e o bloco só pode crescer pela base de sequência
+     * de cada entrada (até 1 byte por entrada mantida). Como cada entrada tem ao menos uma amostra de 12 bytes ou
+     * mais (dois índices, delta de timestamp e de sequência de 1 byte cada, e o valor de 8), o regravado fica em no
+     * máximo {@code 13/12} do bloco de origem.
+     */
+    static byte[] encode(List<Sample> samples, long tsBase, List<Sample> dictionaryOrder) {
         if (samples.isEmpty()) {
             throw new IllegalArgumentException("bloco de spill vazio");
         }
@@ -102,6 +118,28 @@ final class SpillBlockCodec {
         int[] seriesIdx = new int[samples.size()];
         int[] dsIdx = new int[samples.size()];
         List<Long> seqBase = new ArrayList<>();
+        if (dictionaryOrder != samples) {
+            // Entradas e DS presentes no subconjunto, na ordem em que aparecem no bloco de origem.
+            Set<SeriesEntry> presentSeries = new HashSet<>();
+            Set<String> presentDs = new HashSet<>();
+            for (Sample sample : samples) {
+                presentSeries.add(entryOf(sample));
+                presentDs.add(sample.write().dsName());
+            }
+            for (Sample sample : dictionaryOrder) {
+                SeriesEntry entry = entryOf(sample);
+                if (presentSeries.contains(entry) && !seriesIndex.containsKey(entry)) {
+                    seriesIndex.put(entry, seriesOrder.size());
+                    seriesOrder.add(entry);
+                    seqBase.add(Long.MAX_VALUE);
+                }
+                String ds = sample.write().dsName();
+                if (presentDs.contains(ds) && !dsIndex.containsKey(ds)) {
+                    dsIndex.put(ds, dsOrder.size());
+                    dsOrder.add(ds);
+                }
+            }
+        }
         for (int i = 0; i < samples.size(); i++) {
             Sample sample = samples.get(i);
             SeriesWrite write = sample.write();

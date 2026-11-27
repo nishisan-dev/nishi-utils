@@ -1492,6 +1492,130 @@ class WriteDispatcherSpillTest {
         fail(report);
     }
 
+    /** Prepara x0..x2 em A, C e D (parados, com y em MIGRATING segurando a memória) redirecionadas para B. */
+    private List<String> pauseThreeSeriesOnB(long maxBytesPerNode) {
+        String d = "storage-d";
+        newDispatcher(10, 1, maxBytesPerNode, new RecordingDisk(1), key -> true);
+        List<String> nodes = List.of(A, C, d);
+        for (String node : nodes) {
+            cluster.down.add(node);
+        }
+        for (int i = 0; i < 3; i++) {
+            open("x" + i, "g" + i, nodes.get(i));
+            open("y" + i, "h" + i, nodes.get(i));
+        }
+        for (long ts = 0; ts < 4; ts++) {
+            for (int i = 0; i < 3; i++) {
+                write("x" + i, ts);
+            }
+        }
+        for (long ts = 0; ts < 6; ts++) {
+            for (int i = 0; i < 3; i++) {
+                write("y" + i, ts);
+            }
+        }
+        for (long ts = 4; ts < 30; ts++) {
+            for (int i = 0; i < 3; i++) {
+                write("x" + i, ts);
+            }
+        }
+        for (long ts = 6; ts < 30; ts++) {
+            for (int i = 0; i < 3; i++) {
+                write("y" + i, ts);
+            }
+        }
+        for (String node : nodes) {
+            awaitSpilledOnDisk(node, 60);
+        }
+        dispatcher.holdSpillDrain(true);
+        for (int i = 0; i < 3; i++) {
+            cluster.owner.put("x" + i, B);
+            cluster.forced.put(nodes.get(i) + "/y" + i, SeriesStatus.MIGRATING);
+        }
+        for (String node : nodes) {
+            cluster.down.remove(node);
+        }
+        Await.untilTrue("x0..x2 pausadas em B", AWAIT, () -> metrics(A).spillPausedSeries() == 1L
+                && metrics(C).spillPausedSeries() == 1L && metrics(d).spillPausedSeries() == 1L);
+        assertEquals(3L, metrics(B).spillPausedPrefixes(), "B tem os prefixos de x0..x2 pausados");
+        return nodes;
+    }
+
+    /**
+     * A1: B, saudável, fica cheio só com o backlog pausado de x0..x2, vindo de spills parados (A, C e D com y em
+     * MIGRATING e lote de 1, então nenhum fica abaixo da metade). Nenhuma entrega encontra B cheio; a liberação
+     * periódica dos prefixos (tick) solta B, que drena, e a rotação entrega o resto.
+     */
+    @Test
+    void destinoCheioSoDeBacklogPausadoDeTresSpillsNaoPrendeAsSeries() {
+        List<String> nodes = pauseThreeSeriesOnB(64 * MIB);
+        long releasedBefore = dispatcher.spillPausesReleased();
+        dispatcher.holdSpillDrain(false);
+        Await.untilTrue("x0..x2 entregues com B saudável", AWAIT, () -> cluster.delivered("x0", "g0").size() == 30
+                && cluster.delivered("x1", "g1").size() == 30 && cluster.delivered("x2", "g2").size() == 30);
+        assertTrue(dispatcher.spillPausesReleased() > releasedBefore, "os prefixos pausados foram soltos");
+        assertEquals(0L, metrics(B).spillPausedPrefixes());
+        for (String node : nodes) {
+            assertEquals(0L, metrics(node).spillRotationDeferred(), "a reserva cabia em " + node);
+        }
+        for (int i = 0; i < 3; i++) {
+            assertInOrder(cluster.delivered("x" + i, "g" + i), 0, 29);
+            cluster.forced.remove(nodes.get(i) + "/y" + i);
+        }
+        Await.untilTrue("y entregues", AWAIT, () -> cluster.delivered("y0", "h0").size() == 30
+                && cluster.delivered("y1", "h1").size() == 30 && cluster.delivered("y2", "h2").size() == 30);
+    }
+
+    /**
+     * A1, reserva que não cabe: os spills de A, C e D são pequenos demais para a reserva da rotação, que fica adiada
+     * ({@code spillRotationDeferred}). B, cheio só do backlog pausado e transbordando as séries dele (w), não fica
+     * preso: os prefixos são soltos, B drena, w chega, e o resto de x espera o reabastecimento dos nós parados.
+     */
+    @Test
+    void reservaQueNaoCabeNaoPrendeODestinoCheioDeBacklogPausado() {
+        List<String> nodes = pauseThreeSeriesOnB(16 * 1024L);
+        cluster.owner.put("w", B);
+        open("w", "gw", B);
+        for (long ts = 0; ts < 20; ts++) {
+            write("w", ts);
+        }
+        assertTrue(metrics(B).spillActive(), "B transborda w");
+        dispatcher.holdSpillDrain(false);
+
+        Await.untilTrue("w entregue com os spills de x parados", AWAIT, () -> cluster.delivered("w", "gw").size() == 20);
+        assertInOrder(cluster.delivered("w", "gw"), 0, 19);
+        try {
+            Await.untilTrue("rotação adiada por falta de reserva", AWAIT,
+                    () -> nodes.stream().allMatch(node -> metrics(node).spillRotationDeferred() >= 1L));
+        } catch (AssertionError e) {
+            StringBuilder state = new StringBuilder();
+            for (String node : nodes) {
+                NodeSpill spill = dispatcher.nodeSpill(node);
+                state.append(node).append(": adiada=").append(metrics(node).spillRotationDeferred())
+                        .append(" rot=").append(metrics(node).spillRotations()).append(" pausadas=")
+                        .append(metrics(node).spillPausedSeries()).append(" mem=").append(metrics(node).bufferSamples())
+                        .append(" fisico=").append(spill.physicalBytes()).append(" vivo=").append(spill.liveBytes())
+                        .append(" teto=").append(metrics(node).spillEffectiveMaxBytes()).append("; ");
+            }
+            fail(state + " B.mem=" + metrics(B).bufferSamples() + " x=" + cluster.delivered("x0", "g0").size());
+        }
+        assertEquals(0L, metrics(B).spillPausedPrefixes());
+        for (int i = 0; i < 3; i++) {
+            List<Long> delivered = cluster.delivered("x" + i, "g" + i);
+            assertTrue(delivered.size() < 30, "o resto de x" + i + " espera o spill de origem");
+            assertInOrder(delivered, 0, delivered.size() - 1);
+        }
+
+        for (int i = 0; i < 3; i++) {
+            cluster.forced.remove(nodes.get(i) + "/y" + i);
+        }
+        Await.untilTrue("x entregue depois do reabastecimento", AWAIT, () -> cluster.delivered("x0", "g0").size() == 30
+                && cluster.delivered("x1", "g1").size() == 30 && cluster.delivered("x2", "g2").size() == 30);
+        for (int i = 0; i < 3; i++) {
+            assertInOrder(cluster.delivered("x" + i, "g" + i), 0, 29);
+        }
+    }
+
     // ------------------------------------------------------------------ apoio
 
     /** Cluster simulado: dono por série, nós fora do ar e status forçados por {@code nó/série}. */
