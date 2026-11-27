@@ -600,11 +600,11 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     public StorageNodeStatus maintenanceNode(String nodeId, boolean enable, String reason) {
         ensureOpen();
         Objects.requireNonNull(nodeId, "nodeId");
-        // O líder 8.15 não conhece o comando: exige a capacidade antes de enviar (UNSUPPORTED_BY_NODE).
-        capabilities.require(awaitLeaderIdOrThrow().value(), StorageCapabilities.NODE_MAINTENANCE,
-                config.leaderWaitTimeout());
+        // O líder 8.15 não conhece o comando: exige a capacidade de CADA líder alvo, inclusive o de uma dica
+        // NOT_LEADER, antes de enviar (UNSUPPORTED_BY_NODE).
         return adminTransition(Commands.ADMIN_MAINTENANCE, new AdminMaintenanceRequest(nodeId, enable, reason),
-                "ngrrd.admin.maintenance");
+                "ngrrd.admin.maintenance", leader -> capabilities.require(leader.value(),
+                        StorageCapabilities.NODE_MAINTENANCE, config.leaderWaitTimeout()));
     }
 
     @Override
@@ -641,6 +641,12 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
 
     /** Implementação comum de {@link #drainNode}/{@link #activateNode}/{@link #maintenanceNode}. */
     private StorageNodeStatus adminTransition(String command, Object request, String commandLabel) {
+        return adminTransition(command, request, commandLabel, leader -> { });
+    }
+
+    /** Como a sobrecarga simples, conferindo {@code beforeCall} em cada líder alvo antes de enviar. */
+    private StorageNodeStatus adminTransition(String command, Object request, String commandLabel,
+            java.util.function.Consumer<NodeId> beforeCall) {
         ensureOpen();
         int attempt = 0;
         NodeId leaderHint = null;
@@ -648,6 +654,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             attempt++;
             NodeId leader = leaderHint != null ? leaderHint : awaitLeaderIdOrThrow();
             leaderHint = null;
+            beforeCall.accept(leader);
             AdminNodeStatusResponse response = rpc.call(leader, command, request, AdminNodeStatusResponse.class);
             if (response.status() == SeriesStatus.OK) {
                 return response.nodeStatus();

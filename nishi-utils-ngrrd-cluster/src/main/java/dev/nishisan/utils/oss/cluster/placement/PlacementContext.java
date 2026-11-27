@@ -53,6 +53,8 @@ import java.util.Set;
  * @param definitionName       {@code metadata.name} da definição da série, ou {@code null} quando o cliente
  *                             não informou (série legada: só casa regras sem critério de definição)
  * @param placementRules       regras de placement do líder; nunca {@code null} ({@link PlacementRules#NONE})
+ * @param explicitAdoption     adoção administrativa explícita ({@code PlaceRequest#explicitAdoption()}): os dados
+ *                             já existem no dono preferido, então ele segue elegível mesmo em manutenção (8.16.0)
  */
 public record PlacementContext(
         Collection<StorageNodeStatus> nodes,
@@ -61,7 +63,16 @@ public record PlacementContext(
         long nowEpochMs,
         Duration nodeStatusStaleAfter,
         String preferredOwnerNodeId, long requestedBytes, Map<String, Long> pendingBytesByNode,
-        String seriesKey, String definitionName, PlacementRules placementRules) {
+        String seriesKey, String definitionName, PlacementRules placementRules, boolean explicitAdoption) {
+
+    /** Forma da 8.15, sem o indicador de adoção explícita ({@code false}). */
+    public PlacementContext(Collection<StorageNodeStatus> nodes, Set<String> reachableNodeIds,
+            Map<String, Long> pendingSeriesByNode, long nowEpochMs, Duration nodeStatusStaleAfter,
+            String preferredOwnerNodeId, long requestedBytes, Map<String, Long> pendingBytesByNode,
+            String seriesKey, String definitionName, PlacementRules placementRules) {
+        this(nodes, reachableNodeIds, pendingSeriesByNode, nowEpochMs, nodeStatusStaleAfter, preferredOwnerNodeId,
+                requestedBytes, pendingBytesByNode, seriesKey, definitionName, placementRules, false);
+    }
 
     public PlacementContext(Collection<StorageNodeStatus> nodes, Set<String> reachableNodeIds,
             Map<String, Long> pendingSeriesByNode, long nowEpochMs, Duration nodeStatusStaleAfter,
@@ -74,7 +85,7 @@ public record PlacementContext(
             Map<String, Long> pendingSeriesByNode, long nowEpochMs, Duration nodeStatusStaleAfter,
             String preferredOwnerNodeId, long requestedBytes, Map<String, Long> pendingBytesByNode) {
         this(nodes, reachableNodeIds, pendingSeriesByNode, nowEpochMs, nodeStatusStaleAfter, preferredOwnerNodeId,
-                requestedBytes, pendingBytesByNode, null, null, PlacementRules.NONE);
+                requestedBytes, pendingBytesByNode, null, null, PlacementRules.NONE, false);
     }
 
     public PlacementContext {

@@ -478,7 +478,7 @@ public final class PlacementRequestHandler extends RequestHandlerSupport impleme
         PlacementContext ctx = new PlacementContext(nodes, reachable,
                 snapshotPending(nodes), now, nodeStatusStaleAfter, request.preferredOwnerNodeId(),
                 request.geometry() == null ? 0 : request.geometry().regionBytes(), catalog.pendingBytesByNode(),
-                request.seriesKey(), request.definitionName(), placementRules);
+                request.seriesKey(), request.definitionName(), placementRules, request.explicitAdoption());
 
         Optional<String> chosen = policy.choose(ctx);
         if (chosen.isEmpty()) {

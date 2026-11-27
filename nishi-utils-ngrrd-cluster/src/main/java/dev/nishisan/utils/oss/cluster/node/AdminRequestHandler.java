@@ -88,6 +88,9 @@ import java.util.stream.Collectors;
  */
 public final class AdminRequestHandler extends RequestHandlerSupport {
 
+    private static final java.util.logging.Logger LOGGER =
+            java.util.logging.Logger.getLogger(AdminRequestHandler.class.getName());
+
     private final NodeId self;
     private final PlacementRequestHandler.LeaderView leaderView;
     private final CatalogService catalog;
@@ -233,7 +236,27 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         }
     }
 
+    /** Intervalo mínimo entre dois WARN de recusa por catch-up. */
+    static final long CATCH_UP_LOG_INTERVAL_MS = 60_000L;
+    private final java.util.concurrent.atomic.AtomicLong catchUpRefused = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong catchUpLastLogNanos = new java.util.concurrent.atomic.AtomicLong();
+    private volatile boolean catchUpLogged;
+
+    /** Conta a recusa e emite {@code NGRRD_NODES_CATCHUP_PENDING} em WARN, no máximo uma vez a cada 60 s. */
+    private void noteCatchUpRefusal() {
+        catchUpRefused.incrementAndGet();
+        long now = System.nanoTime();
+        long last = catchUpLastLogNanos.get();
+        if ((catchUpLogged && now - last < CATCH_UP_LOG_INTERVAL_MS * 1_000_000L)
+                || !catchUpLastLogNanos.compareAndSet(last, now)) {
+            return;
+        }
+        catchUpLogged = true;
+        LOGGER.warning("NGRRD_NODES_CATCHUP_PENDING recusados=" + catchUpRefused.getAndSet(0) + " lider=" + self.value());
+    }
+
     private AdminNodeStatusResponse nodesCatchUpInProgress() {
+        noteCatchUpRefusal();
         return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null,
                 "líder ainda sincronizando ngrrd.nodes; tente novamente em instantes");
     }
@@ -256,6 +279,7 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             return AdminForgetResponse.of(SeriesStatus.NOT_LEADER, leaderView.leaderId().orElse(null), target, null);
         }
         if (!nodesCaughtUp.getAsBoolean()) {
+            noteCatchUpRefusal();
             return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
                     "líder ainda sincronizando ngrrd.nodes; tente novamente em instantes");
         }

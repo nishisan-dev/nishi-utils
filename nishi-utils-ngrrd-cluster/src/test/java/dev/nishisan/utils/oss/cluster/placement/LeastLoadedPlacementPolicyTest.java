@@ -66,14 +66,37 @@ class LeastLoadedPlacementPolicyTest {
                 policy.choose(context(List.of(a, b), Set.of("node-a", "node-b"), Map.of(), now, null)));
     }
 
+    private static PlacementContext adoptionContext(List<StorageNodeStatus> nodes, long now, String preferred,
+            boolean explicitAdoption) {
+        return new PlacementContext(nodes, Set.of("node-a", "node-b"), Map.of(), now, INTERVAL, preferred, 4096,
+                Map.of(), "s", null, PlacementRules.NONE, explicitAdoption);
+    }
+
     @Test
-    void donoPreferidoEmManutencaoTambemNaoEhEscolhido() {
+    void adocaoExplicitaMantemASerieNoDonoPreferidoEmManutencao() {
+        long now = 1_000L;
+        StorageNodeStatus a = inMaintenance(node("node-a", NodeState.ACTIVE, 50, 0, 0, now));
+        StorageNodeStatus b = node("node-b", NodeState.ACTIVE, 0, 0, 0, now);
+
+        assertEquals(Optional.of("node-a"), policy.choose(adoptionContext(List.of(a, b), now, "node-a", true)));
+    }
+
+    @Test
+    void placeComumDeSerieNovaComDonoPreferidoEmManutencaoNaoEscolheONo() {
         long now = 1_000L;
         StorageNodeStatus a = inMaintenance(node("node-a", NodeState.ACTIVE, 0, 0, 0, now));
         StorageNodeStatus b = node("node-b", NodeState.ACTIVE, 50, 0, 0, now);
 
-        assertEquals(Optional.of("node-b"),
-                policy.choose(context(List.of(a, b), Set.of("node-a", "node-b"), Map.of(), now, "node-a")));
+        assertEquals(Optional.of("node-b"), policy.choose(adoptionContext(List.of(a, b), now, "node-a", false)));
+    }
+
+    @Test
+    void adocaoExplicitaNaoLiberaOutroNoEmManutencao() {
+        long now = 1_000L;
+        StorageNodeStatus a = inMaintenance(node("node-a", NodeState.ACTIVE, 0, 0, 0, now));
+        StorageNodeStatus b = node("node-b", NodeState.ACTIVE, 50, 0, 0, now);
+
+        assertEquals(Optional.of("node-b"), policy.choose(adoptionContext(List.of(a, b), now, "node-b", true)));
     }
 
     @Test

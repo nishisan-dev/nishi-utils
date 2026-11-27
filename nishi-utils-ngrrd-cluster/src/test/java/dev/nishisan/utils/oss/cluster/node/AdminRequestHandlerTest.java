@@ -403,6 +403,11 @@ class AdminRequestHandlerTest {
 
     // ---- 8.16.0: manutenção e merge de status (T8) ----
 
+    private static StorageNodeStatus capable(NodeState state, long seriesCount) {
+        return new StorageNodeStatus("storage-a", state, seriesCount, 0, 0, 1_000L, DistributionMode.COUNT, 1, 0,
+                StorageCapabilities.ALL);
+    }
+
     private static NodeStatusReport report(String nodeId, long seriesCount) {
         return NodeStatusReport.from(new StorageNodeStatus(nodeId, NodeState.ACTIVE, seriesCount, 10, 1_000, 5_000L,
                 DistributionMode.COUNT, 1, 0, StorageCapabilities.ALL));
@@ -411,7 +416,7 @@ class AdminRequestHandlerTest {
     @Test
     void statusReportMesclaPreservandoStateEManutencaoDoAdmin() {
         leaderView.leader = true;
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 1, 0, 0, 1_000L)
+        catalog.putNodeStatus(capable(NodeState.DRAINING, 1)
                 .withMaintenance(new MaintenanceInfo(7_000L, "admin", "reboot"), 1_000L));
 
         AdminNodeStatusResponse response = (AdminNodeStatusResponse) handler.handle(Commands.NODE_STATUS_REPORT,
@@ -455,7 +460,7 @@ class AdminRequestHandlerTest {
         leaderView.leader = true;
         AdminRequestHandler fenced = forgetHandler(new CopyOnWriteArrayList<>());
         fenced.nodesCatchUp(() -> false);
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.ACTIVE, 0));
 
         for (var call : List.<Map.Entry<String, Object>>of(
                 Map.entry(Commands.NODE_STATUS_REPORT, report("storage-a", 5)),
@@ -483,7 +488,7 @@ class AdminRequestHandlerTest {
     @Test
     void maintenanceNoLiderMarcaEDesmarcaSemMudarOState() {
         leaderView.leader = true;
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 1, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.DRAINING, 1));
         catalog.putPlacement("series-1", SeriesPlacement.active("storage-a", 1_000L));
 
         AdminNodeStatusResponse on = (AdminNodeStatusResponse) handler.handle(Commands.ADMIN_MAINTENANCE,
@@ -529,7 +534,7 @@ class AdminRequestHandlerTest {
     @Test
     void drainDeNoEmManutencaoRespondeErrorComAOrientacao() {
         leaderView.leader = true;
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.ACTIVE, 0));
         handler.handle(Commands.ADMIN_MAINTENANCE, new AdminMaintenanceRequest("storage-a", true, null), CLIENT);
 
         AdminNodeStatusResponse response = (AdminNodeStatusResponse) handler.handle(Commands.ADMIN_DRAIN,
@@ -542,7 +547,7 @@ class AdminRequestHandlerTest {
     @Test
     void reportsConcorrentesAoAdminNuncaApagamAManutencao() throws Exception {
         leaderView.leader = true;
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.ACTIVE, 0));
         var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
         try {
             var reports = new java.util.ArrayList<java.util.concurrent.Future<?>>();
@@ -564,6 +569,54 @@ class AdminRequestHandlerTest {
         }
 
         assertTrue(catalog.nodeStatusLocal("storage-a").orElseThrow().inMaintenance());
+    }
+
+    @Test
+    void maintenanceEmNoSemNodeStatusReportRespondeErrorComAMensagemExata() {
+        leaderView.leader = true;
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+
+        AdminNodeStatusResponse response = (AdminNodeStatusResponse) handler.handle(Commands.ADMIN_MAINTENANCE,
+                new AdminMaintenanceRequest("storage-a", true, null), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertEquals("nó storage-a sem suporte a manutenção (versão anterior à 8.16)", response.message());
+        assertFalse(catalog.nodeStatusLocal("storage-a").orElseThrow().inMaintenance());
+    }
+
+    @Test
+    void recusasPorCatchUpGeramNoMaximoUmWarnPorJanela() {
+        leaderView.leader = true;
+        handler.nodesCatchUp(() -> false);
+        java.util.List<String> warnings = new CopyOnWriteArrayList<>();
+        java.util.logging.Logger logger = java.util.logging.Logger.getLogger(AdminRequestHandler.class.getName());
+        java.util.logging.Handler capture = new java.util.logging.Handler() {
+            @Override
+            public void publish(java.util.logging.LogRecord record) {
+                if (record.getMessage() != null && record.getMessage().startsWith("NGRRD_NODES_CATCHUP_PENDING")) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        logger.addHandler(capture);
+        try {
+            for (int i = 0; i < 5; i++) {
+                handler.handle(Commands.NODE_STATUS_REPORT, report("storage-a", i), CLIENT);
+            }
+        } finally {
+            logger.removeHandler(capture);
+        }
+
+        assertEquals(1, warnings.size(), warnings.toString());
+        assertTrue(warnings.get(0).contains("recusados=1"), warnings.get(0));
     }
 
     // ---- ngrrd.admin.forget (revisão #178, B9) ----

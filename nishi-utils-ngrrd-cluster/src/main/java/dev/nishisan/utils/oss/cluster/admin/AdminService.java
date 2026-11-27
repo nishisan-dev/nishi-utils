@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.admin;
 
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.rebalance.Rebalancer;
@@ -87,6 +88,7 @@ public final class AdminService {
      * @param requestedBy quem pediu (gravado em {@link MaintenanceInfo#requestedBy()})
      * @param reason      motivo livre; ignorado ao desmarcar
      * @throws IllegalArgumentException se {@code nodeId} não é conhecido pelo catálogo
+     * @throws IllegalStateException    ao marcar um nó que não anuncia {@code node.statusReport}
      */
     public StorageNodeStatus maintenance(String nodeId, boolean enable, String requestedBy, String reason) {
         Objects.requireNonNull(nodeId, "nodeId");
@@ -94,6 +96,11 @@ public final class AdminService {
         try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(nodeId))) {
             StorageNodeStatus current = catalog.nodeStatusLocal(nodeId)
                     .orElseThrow(() -> new IllegalArgumentException("nó desconhecido pelo catálogo: " + nodeId));
+            if (enable && !current.advertises(StorageCapabilities.NODE_STATUS_REPORT)) {
+                // Fail-closed: um nó anterior à 8.16 republica o status sem os campos de manutenção e
+                // apagaria a marca no próximo tick. Desmarcar (--off) segue permitido em qualquer caso.
+                throw new IllegalStateException("nó " + nodeId + " sem suporte a manutenção (versão anterior à 8.16)");
+            }
             long now = clock.millis();
             MaintenanceInfo info = enable
                     ? new MaintenanceInfo(current.maintenance().map(MaintenanceInfo::sinceEpochMs).orElse(now),
@@ -101,6 +108,11 @@ public final class AdminService {
                     : null;
             updated = current.withMaintenance(info, now);
             catalog.putNodeStatus(updated);
+            if (enable) {
+                rebalancer.expectMaintenance(nodeId);
+            } else {
+                rebalancer.forgetMaintenance(nodeId);
+            }
         }
         // Fora do lock: o ciclo (promoteDrainedNodes) toma o mesmo lock. Sair da manutenção retoma as
         // migrações do nó; entrar nela faz o ciclo seguinte já não o usar.
@@ -123,6 +135,9 @@ public final class AdminService {
                 updated = updated.withMaintenance(null, clock.millis());
             }
             catalog.putNodeStatus(updated);
+            if (newState == NodeState.ACTIVE) {
+                rebalancer.forgetMaintenance(nodeId);
+            }
         }
         // Best-effort: um ciclo de rebalanceamento pode já estar em curso (triggerNow() devolve 0/0
         // nesse caso) — o ciclo em andamento, ou o próximo agendado, ainda vê o novo estado publicado

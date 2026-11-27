@@ -27,7 +27,11 @@ import dev.nishisan.utils.ngrid.structures.NGrid;
 import dev.nishisan.utils.ngrid.structures.NGridCluster;
 import dev.nishisan.utils.ngrid.structures.NGridNode;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
+import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
+import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.node.PlacementRequestHandler;
@@ -186,7 +190,7 @@ class AdminServiceTest {
 
     @Test
     void maintenanceMarcaONoSemMudarOStateERegistraQuemEPorQue() {
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.ACTIVE, 0));
 
         StorageNodeStatus result = adminService.maintenance("storage-a", true, "admin-cli", "troca de disco");
 
@@ -201,7 +205,7 @@ class AdminServiceTest {
     @Test
     void maintenanceOffPreservaODrainingDoNo() {
         // Com uma série no nó o ciclo disparado pela manutenção não o promove a DRAINED (sem destino).
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 1, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.DRAINING, 1));
         catalog.putPlacement("series-0", SeriesPlacement.active("storage-a", 1_000L).withGeometry(geometryId, true, 1_000L));
         adminService.maintenance("storage-a", true, "admin-cli", null);
 
@@ -214,7 +218,7 @@ class AdminServiceTest {
 
     @Test
     void maintenanceEIdempotentePreservandoOInstanteOriginal() throws InterruptedException {
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.ACTIVE, 0));
         long first = adminService.maintenance("storage-a", true, "a", "um").maintenance().orElseThrow().sinceEpochMs();
         Thread.sleep(5L);
 
@@ -232,7 +236,7 @@ class AdminServiceTest {
 
     @Test
     void drainDeNoEmManutencaoERecusado() {
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 1, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.ACTIVE, 1));
         adminService.maintenance("storage-a", true, "admin-cli", null);
 
         IllegalStateException e = assertThrows(IllegalStateException.class, () -> adminService.drain("storage-a"));
@@ -243,7 +247,7 @@ class AdminServiceTest {
 
     @Test
     void activateLimpaAManutencaoEVoltaAActive() {
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 1, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.DRAINING, 1));
         adminService.maintenance("storage-a", true, "admin-cli", "reboot");
 
         StorageNodeStatus result = adminService.activate("storage-a");
@@ -256,7 +260,7 @@ class AdminServiceTest {
     @Test
     void promocaoADrainedPreservaAManutencaoMarcada() throws InterruptedException {
         // Nó DRAINING já vazio e em manutenção: a promoção a DRAINED não pode apagar a manutenção.
-        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(capable(NodeState.DRAINING, 0));
         adminService.maintenance("storage-a", true, "admin-cli", "reboot");
 
         rebalancer.triggerNow();
@@ -270,17 +274,123 @@ class AdminServiceTest {
     void promocaoADrainedNaoReverteUmActivateFeitoDuranteOCiclo() throws Exception {
         catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 0, 0, 0, 1_000L));
         Thread cycle;
-        try (var guard = dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks.acquire(catalog.nodeStatusLock("storage-a"))) {
-            // O ciclo varre o catálogo (DRAINING, vazio) e bloqueia no lock do nó; o admin segura o lock,
-            // reativa o nó e só então libera. A promoção relê sob o lock e não pode reverter o activate.
-            cycle = new Thread(rebalancer::triggerNow);
-            cycle.start();
-            Thread.sleep(300L);
+        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock("storage-a"))) {
+            cycle = startCycleBlockedOnNodeLock();
             catalog.putNodeStatus(catalog.nodeStatusLocal("storage-a").orElseThrow().withState(NodeState.ACTIVE, 2_000L));
         }
         cycle.join(10_000L);
 
         assertEquals(NodeState.ACTIVE, catalog.nodeStatusLocal("storage-a").orElseThrow().state());
+    }
+
+    @Test
+    void promocaoADrainedPreservaAManutencaoMarcadaNoMeioDoCiclo() throws Exception {
+        catalog.putNodeStatus(capable(NodeState.DRAINING, 0));
+        Thread cycle;
+        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock("storage-a"))) {
+            cycle = startCycleBlockedOnNodeLock();
+            // Como o ADMIN_MAINTENANCE: grava a marca sob o lock, com o ciclo já dentro da janela.
+            catalog.putNodeStatus(catalog.nodeStatusLocal("storage-a").orElseThrow()
+                    .withMaintenance(new MaintenanceInfo(2_000L, "admin", "meio do ciclo"), 2_000L));
+        }
+        cycle.join(10_000L);
+
+        StorageNodeStatus result = catalog.nodeStatusLocal("storage-a").orElseThrow();
+        assertEquals(NodeState.DRAINED, result.state());
+        assertTrue(result.inMaintenance(), "a promoção apagou a manutenção marcada no meio do ciclo");
+    }
+
+    @Test
+    void promocaoADrainedNaoAcontecaSemOCatchUpDeNodes() throws Exception {
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.DRAINING, 0, 0, 0, 1_000L));
+        rebalancer.nodesCatchUp(() -> false);
+
+        rebalancer.triggerNow();
+        assertEquals(NodeState.DRAINING, catalog.nodeStatusLocal("storage-a").orElseThrow().state());
+
+        rebalancer.nodesCatchUp(() -> true);
+        rebalancer.triggerNow();
+        assertEquals(NodeState.DRAINED, catalog.nodeStatusLocal("storage-a").orElseThrow().state());
+    }
+
+    @Test
+    void marcarNoSemNodeStatusReportERecusadoSemGravarAMarca() {
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L,
+                DistributionMode.COUNT, 1, 0, Set.of(), null, 0L, 0L, null));
+
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> adminService.maintenance("storage-a", true, "admin-cli", null));
+
+        assertEquals("nó storage-a sem suporte a manutenção (versão anterior à 8.16)", e.getMessage());
+        assertFalse(catalog.nodeStatusLocal("storage-a").orElseThrow().inMaintenance());
+    }
+
+    @Test
+    void offContinuaPermitidoEmNoSemNodeStatusReport() {
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L)
+                .withMaintenance(new MaintenanceInfo(1L, "x", null), 1_000L));
+
+        assertFalse(adminService.maintenance("storage-a", false, "admin-cli", null).inMaintenance());
+    }
+
+    @Test
+    void marcaPerdidaPorNoAntigoGeraUmUnicoWarnEOffLegitimoNao() {
+        java.util.List<String> warnings = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.logging.Logger logger = java.util.logging.Logger.getLogger(Rebalancer.class.getName());
+        java.util.logging.Handler capture = new java.util.logging.Handler() {
+            @Override
+            public void publish(java.util.logging.LogRecord record) {
+                if (record.getMessage() != null && record.getMessage().startsWith("NGRRD_MAINTENANCE_LOST")) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        logger.addHandler(capture);
+        try {
+            catalog.putNodeStatus(capable(NodeState.ACTIVE, 0));
+            catalog.putNodeStatus(new StorageNodeStatus("storage-b", NodeState.ACTIVE, 0, 0, 0, 1_000L,
+                    DistributionMode.COUNT, 1, 0, StorageCapabilities.ALL, null, 0L, 0L, null));
+            adminService.maintenance("storage-a", true, "admin-cli", null);
+            adminService.maintenance("storage-b", true, "admin-cli", null);
+            // --off legítimo em b: sem WARN.
+            adminService.maintenance("storage-b", false, "admin-cli", null);
+            // Rollback de a: o reporter antigo republica com 14 argumentos, sem capacidade nem marca.
+            catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 2_000L,
+                    DistributionMode.COUNT, 1, 0, Set.of(), null, 0L, 0L, null));
+
+            rebalancer.triggerNow();
+            rebalancer.triggerNow();
+        } finally {
+            logger.removeHandler(capture);
+        }
+
+        assertEquals(java.util.List.of("NGRRD_MAINTENANCE_LOST nó=storage-a motivo=versão sem suporte a manutenção"),
+                warnings);
+    }
+
+    private static StorageNodeStatus capable(NodeState state, long seriesCount) {
+        return new StorageNodeStatus("storage-a", state, seriesCount, 0, 0, 1_000L, DistributionMode.COUNT, 1, 0,
+                StorageCapabilities.ALL);
+    }
+
+    /** Dispara o ciclo numa thread e só devolve quando ela está parada no lock do nó (já dentro da janela). */
+    private Thread startCycleBlockedOnNodeLock() throws InterruptedException {
+        Thread cycle = new Thread(rebalancer::triggerNow, "test-cycle");
+        cycle.start();
+        long deadline = System.currentTimeMillis() + 10_000L;
+        while (cycle.getState() != Thread.State.WAITING && System.currentTimeMillis() < deadline) {
+            Thread.sleep(5L);
+        }
+        assertEquals(Thread.State.WAITING, cycle.getState(), "o ciclo deveria estar esperando o lock do nó");
+        return cycle;
     }
 
     private static void awaitTrue(String description, BooleanSupplier condition) throws InterruptedException {
