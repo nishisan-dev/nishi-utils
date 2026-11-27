@@ -1091,7 +1091,9 @@ public final class SeriesHandleRegistry implements Closeable {
         /** O YAML passa de {@code maxYamlBytes}. */
         SIZE("definitions.bindFailed.size"),
         /** Falha de I/O ao guardar o YAML. */
-        IO("definitions.bindFailed.io");
+        IO("definitions.bindFailed.io"),
+        /** YAML ilegível recebido num {@code MIGRATE_COMMIT}. */
+        MIGRATE_YAML("definitions.bindFailed.migrateYaml");
 
         private final String metricKey;
 
@@ -1262,9 +1264,10 @@ public final class SeriesHandleRegistry implements Closeable {
         if (entry == null) {
             return null;
         }
-        Optional<DefinitionBinding> pending = bindingCommitter.pendingDefinition(seriesKey, entry.generationId());
-        if (pending.isPresent() && pending.get().definitionHash().equals(hash)) {
-            return pending.get().durability();
+        DefinitionBinding pending = bindingCommitter.pendingDefinition(seriesKey, entry.generationId())
+                .map(BindingCommitter.PendingDefinition::binding).orElse(null);
+        if (pending != null && pending.definitionHash().equals(hash)) {
+            return pending.durability();
         }
         DefinitionBinding persisted = entry.definition();
         return persisted != null && persisted.definitionHash().equals(hash) ? persisted.durability() : null;
@@ -1274,12 +1277,19 @@ public final class SeriesHandleRegistry implements Closeable {
      * Destino da migração ({@code MIGRATE_COMMIT}): grava a entrada do journal com o vínculo do pedido, que é a fonte de
      * verdade (D28). Com {@code definitionYaml} nulo (origem 8.15 ou sem vínculo), o vínculo fica nulo de forma
      * explícita, sem a herança D3 de uma entrada antiga deste nó (ida e volta {@code A → B → A}). O epoch de
-     * {@code entry} é gravado como o máximo com o local, na mesma geração.
+     * {@code entry} é gravado como o máximo com o local, na mesma geração, e fica durável antes do retorno.
      *
-     * <p>Com YAML, o {@link DefinitionStore#ensure ensure} e o {@code put} rodam sob o lock de leitura do store
+     * <p><strong>Escrita direta no journal pelo committer</strong> ({@link BindingCommitter#supersedeDefinition}):
+     * sob o {@code commitLock}, o vínculo pendente da série (de um OPEN local ainda não gravado) é descartado — os OPENs
+     * que esperavam por ele respondem {@code MIGRATING}, nunca OK — e a escrita da migração vira a última escrita de
+     * vínculo aplicada. Um epoch pendente fica para o próximo commit. Ordem de locks: store (leitura) →
+     * {@code commitLock} → journal.</p>
+     *
+     * <p>Com YAML, o {@link DefinitionStore#ensure ensure} e a escrita rodam sob o lock de leitura do store
      * ({@link DefinitionStore#referenceGuard()}), para que a coleta de lixo não remova um YAML antigo entre os dois
-     * passos (§2.3.8). Com o repositório no teto, YAML acima de {@code maxYamlBytes} ou falha de I/O no repositório
-     * (logada), a série é gravada sem vínculo e o cliente a reabre pelo OPEN, como na 8.15.</p>
+     * passos (§2.3.8). YAML ilegível, repositório no teto, YAML acima de {@code maxYamlBytes} ou falha de I/O no
+     * repositório gravam {@code definition = null} explícito ({@code definitions.bindFailed.migrateYaml|ceiling|size|io},
+     * WARN {@code NGRRD_DEFINITION_BIND_FAILED} agrupado), e o cliente reabre a série pelo OPEN, como na 8.15.</p>
      *
      * <p>O vínculo em memória da série neste nó sai: a reabertura no destino vem do journal e passa pela barreira de
      * dono (§2.3.3), que só confirma o destino depois do {@code MIGRATE_FINISH}.</p>
@@ -1298,31 +1308,60 @@ public final class SeriesHandleRegistry implements Closeable {
         if (service == null) {
             throw new IllegalStateException("lifecycle journal not configured");
         }
+        SeriesLifecycleJournal journal = service.journal();
         unbindMemory(seriesKey);
         if (definitionYaml == null || !definitionsEnabled()) {
-            service.journal().putWithDefinition(seriesKey, entry.withDefinition(null));
+            writeMigratedEntry(seriesKey, () -> journal.putWithDefinition(seriesKey, entry.withDefinition(null)));
             return null;
         }
         String hash = DefinitionHash.hex(definitionYaml);
-        DefinitionRecord cached = definitionByHash.get(hash);
-        DefinitionRecord record = cached != null ? cached : newRecord(definitionYaml,
-                Ngrrd.OpenOptions.of(durability, OnGeometryChange.FAIL).withCreateIfMissing(false));
+        DefinitionRecord record = definitionByHash.get(hash);
+        if (record == null) {
+            try {
+                record = parseRecord(definitionYaml,
+                        Ngrrd.OpenOptions.of(durability, OnGeometryChange.FAIL).withCreateIfMissing(false));
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.FINE, "YAML ilegível no MIGRATE_COMMIT da série " + seriesKey + " (hash " + hash + ")", e);
+                writeMigratedEntry(seriesKey, () -> journal.putWithDefinition(seriesKey, entry.withDefinition(null)));
+                recordBindFailed(seriesKey, hash, BindFailure.MIGRATE_YAML, false);
+                return null;
+            }
+        }
         DefinitionStore store = definitionStore;
+        DefinitionBinding binding = null;
+        BindFailure failure = null;
         try (var guard = store.referenceGuard()) {
-            DefinitionBinding binding = null;
             try {
                 if (store.ensure(hash, definitionYaml, record.name(), record.geometryId())) {
                     binding = new DefinitionBinding(hash, durability);
+                } else {
+                    failure = definitionYaml.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                            > store.maxYamlBytes() ? BindFailure.SIZE : BindFailure.CEILING;
                 }
-            } catch (java.io.UncheckedIOException e) {
-                LOGGER.log(Level.WARNING, "NGRRD_DEFINITION_BIND_FAILED série=" + seriesKey + " hash=" + hash
-                        + " origem=migração ação='série migrada sem vínculo persistido'", e);
+            } catch (java.io.UncheckedIOException | IllegalArgumentException e) {
+                failure = BindFailure.IO;
+                LOGGER.log(Level.FINE, "Falha de I/O ao guardar a definição " + hash + " da série migrada " + seriesKey,
+                        e);
             }
-            service.journal().putWithDefinition(seriesKey, entry.withDefinition(binding));
+            DefinitionBinding written = binding;
+            writeMigratedEntry(seriesKey, () -> journal.putWithDefinition(seriesKey, entry.withDefinition(written)));
             if (binding != null) {
                 definitionByHash.putIfAbsent(hash, record);
             }
-            return binding;
+        }
+        if (failure != null) {
+            recordBindFailed(seriesKey, hash, failure, false);
+        }
+        return binding;
+    }
+
+    /** Escrita do destino da migração como última escrita de vínculo da série (ver {@link #commitMigratedEntry}). */
+    private void writeMigratedEntry(String seriesKey, Runnable journalWrite) {
+        BindingCommitter committer = bindingCommitter;
+        if (committer != null) {
+            committer.supersedeDefinition(seriesKey, journalWrite);
+        } else {
+            journalWrite.run();
         }
     }
 
@@ -1906,22 +1945,30 @@ public final class SeriesHandleRegistry implements Closeable {
      * de um vínculo conferido por SHA-256, então a falha aqui não é esperada.
      */
     private DefinitionRecord newRecord(String yaml, Ngrrd.OpenOptions options) {
-        baseStepParses.incrementAndGet();
         try {
-            NgrrdDefinition definition = NgrrdYamlLoader.parse(yaml, System::getenv);
-            String geometryId = null;
-            try {
-                geometryId = GeometryDescriptor.from(new SeriesGeometry(definition)).id();
-            } catch (RuntimeException e) {
-                LOGGER.log(Level.FINE, "Não foi possível derivar a geometria da definição para o repositório local", e);
-            }
-            return new DefinitionRecord(yaml, options, definition.spec().time().baseStepSec(),
-                    definition.metadata().name(), geometryId);
+            return parseRecord(yaml, options);
         } catch (RuntimeException e) {
             LOGGER.log(Level.WARNING,
                     "Não foi possível ler spec.time.baseStepSec; o TTL de ociosidade fica no global", e);
             return new DefinitionRecord(yaml, options, 0, null, null);
         }
+    }
+
+    /**
+     * Como {@link #newRecord}, mas propaga a falha de leitura do YAML ({@link RuntimeException}): usado quando o YAML não
+     * passou por {@link Ngrrd#open} neste processo, como o recebido num {@code MIGRATE_COMMIT}.
+     */
+    private DefinitionRecord parseRecord(String yaml, Ngrrd.OpenOptions options) {
+        baseStepParses.incrementAndGet();
+        NgrrdDefinition definition = NgrrdYamlLoader.parse(yaml, System::getenv);
+        String geometryId = null;
+        try {
+            geometryId = GeometryDescriptor.from(new SeriesGeometry(definition)).id();
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, "Não foi possível derivar a geometria da definição para o repositório local", e);
+        }
+        return new DefinitionRecord(yaml, options, definition.spec().time().baseStepSec(),
+                definition.metadata().name(), geometryId);
     }
 
     /** Número de parses de {@code baseStepSec} feitos por este registro (um por hash de definição). */
