@@ -246,8 +246,9 @@ public record NgrrdClusterConfig(
          * cheia, toda admissão nova do nó vai para o fim do spill (mantendo a ordem por série), e os blocos voltam
          * para a memória quando ela cai abaixo de 50%. O spill é efêmero (apagado na subida e no {@code close()}) e
          * exige {@code dataDir} explícito. Atingido o teto em disco ({@code spillMaxBytesPerNode},
-         * {@code spillMaxBytesTotal}) ou numa falha de I/O, o nó se comporta como {@link #BLOCK}. Recomendada para
-         * paradas longas de um nó, como manutenção.
+         * {@code spillMaxBytesTotal}), o nó se comporta como {@link #BLOCK} até o spill ter espaço de novo. Depois de
+         * uma falha de I/O no spill, o nó fica em {@link #BLOCK} até o restart do cliente (métrica
+         * {@code spillFailed}). Recomendada para paradas longas de um nó, como manutenção.
          */
         SPILL
     }

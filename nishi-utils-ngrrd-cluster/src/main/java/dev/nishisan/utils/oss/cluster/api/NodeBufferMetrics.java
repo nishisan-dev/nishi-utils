@@ -45,6 +45,8 @@ package dev.nishisan.utils.oss.cluster.api;
  *                                     tempo estão congeladas, e para de crescer quando o nó volta
  * @param spillRotations               rotações do spill (regravação do spill parado para entregar séries
  *                                     redirecionadas a outro dono)
+ * @param spillFailed                  {@code true} depois de uma falha de I/O (ou defeito) no spill do nó: o disco
+ *                                     deixa de ser usado e o nó fica em {@code BLOCK} até o restart do cliente
  */
 public record NodeBufferMetrics(
         long bufferSamples,
@@ -61,7 +63,20 @@ public record NodeBufferMetrics(
         double spillProjectedCoverageSeconds,
         long bufferBlockedNanos,
         long bufferRateFrozenWindows,
-        long spillRotations) {
+        long spillRotations,
+        boolean spillFailed) {
+
+    /** Construtor sem o estado de falha do spill ({@code spillFailed = false}). */
+    public NodeBufferMetrics(long bufferSamples, long bufferEstimatedBytes, long bufferCapacitySamples,
+            double bufferOfferedRate, long spillSamples, long spillBytes, boolean spillActive,
+            long spillFullEpisodes, long spillPausedSeries, double spillBytesPerSample, long spillEffectiveMaxBytes,
+            double spillProjectedCoverageSeconds, long bufferBlockedNanos, long bufferRateFrozenWindows,
+            long spillRotations) {
+        this(bufferSamples, bufferEstimatedBytes, bufferCapacitySamples, bufferOfferedRate, spillSamples,
+                spillBytes, spillActive, spillFullEpisodes, spillPausedSeries, spillBytesPerSample,
+                spillEffectiveMaxBytes, spillProjectedCoverageSeconds, bufferBlockedNanos, bufferRateFrozenWindows,
+                spillRotations, false);
+    }
 
     /** Construtor sem o contador de rotações do spill ({@code spillRotations = 0}). */
     public NodeBufferMetrics(long bufferSamples, long bufferEstimatedBytes, long bufferCapacitySamples,

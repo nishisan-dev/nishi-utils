@@ -158,6 +158,10 @@ final class NodeSpill {
     private boolean stopRequested;
 
     // ---- publicado (métricas e admissão)
+    /**
+     * Falha de I/O (ou defeito) no spill: pegajosa. O disco deixa de ser usado, o que estava em memória segue para o
+     * reabastecimento, e o nó fica em {@code BLOCK} até o restart do cliente (decisão da coordenação).
+     */
     private volatile boolean failed;
     private volatile boolean full;
     private volatile long physicalBytes;

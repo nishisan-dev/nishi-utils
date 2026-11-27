@@ -27,8 +27,8 @@ import dev.nishisan.utils.oss.cluster.api.NodeBufferMetrics;
 import dev.nishisan.utils.oss.cluster.api.WriteMark;
 import dev.nishisan.utils.oss.cluster.api.WriteMarkResult;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
-import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
 import dev.nishisan.utils.oss.cluster.metrics.NgrrdClusterMetricsListener;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
@@ -758,10 +758,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                         } else if (bufferFullPolicy == NgrrdClusterConfig.BufferFullPolicy.FAIL) {
                             throw new NgrrdClusterException(ErrorCode.BUFFER_FULL,
                                     "buffer de escrita cheio para o nó " + owner);
-                        } else if (spillSettings != null) {
+                        } else if (spillSettings != null && (buf.spill == null || !buf.spill.isFailed())) {
                             buf.spilling = true;
                             toSpill = true;
                         }
+                        // Spill com falha (pegajosa): a memória cheia bloqueia como BLOCK, sem spill.
                     }
                     if (toSpill) {
                         NodeSpill spill = spillFor(buf);
@@ -1421,6 +1422,20 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return false;
     }
 
+    /** Se a rota de {@code seriesKey} tem escrita sem desfecho ({@code submitted > completed}) — visível para testes. */
+    boolean hasPendingWrites(String seriesKey) {
+        SeriesRoute route = routes.get(seriesKey);
+        if (route == null) {
+            return false;
+        }
+        route.lock.lock();
+        try {
+            return route.submitted > route.completed;
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
     /** Holders da rota de {@code seriesKey} ({@code 0} sem rota) — visível para testes. */
     int routeHolders(String seriesKey) {
         SeriesRoute route = routes.get(seriesKey);
@@ -1562,7 +1577,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     spill == null ? 0L : spill.fullEpisodes(), buf.pausedRoutes.size(),
                     spillEnabled ? buf.bytesPerSample : 0.0, spillEnabled ? nodeSpillMax(buf) : 0L,
                     spillEnabled ? buf.spillCoverageSeconds : 0.0, buf.blockedNanos.sum(),
-                    buf.rateFrozenWindows.sum(), spill == null ? 0L : spill.rotations()));
+                    buf.rateFrozenWindows.sum(), spill == null ? 0L : spill.rotations(),
+                    spill != null && spill.isFailed()));
         }
         return result;
     }
@@ -2389,16 +2405,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         boolean retire;
         route.lock.lock();
         try {
-            if (failure != null) {
-                if (marksMode) {
-                    route.recordFailure(route.completed + 1, route.completed + count, status);
-                } else if (route.firstFailedSequence == Long.MAX_VALUE) {
-                    route.firstFailedSequence = route.completed + 1;
-                    route.failureMessage = failure;
-                }
-            }
-            route.completed += count;
-            route.absorbDoneAhead();
+            route.advanceInOrder(count, failure == null ? null : status, marksMode, failure);
             if (failure == null) {
                 // OK do dono: o episódio de redirecionamento (#177) terminou.
                 route.resetRedirectEpisode();
@@ -2867,6 +2874,33 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
         }
 
+        /**
+         * Conclui, em ordem, as próximas {@code count} sequências pendentes da rota. As sequências já concluídas
+         * fora de ordem ({@link #doneAhead}, perdas do spill) não fazem parte do lote e são puladas: um lote com
+         * s7..s10 e s21..s22, com s11..s20 perdidas, leva {@code completed} de 6 a 22. Com {@code failedStatus}, a
+         * falha vai só para as sequências do lote ({@code MARKS}: uma faixa por trecho contíguo; {@code BARRIER}: a
+         * primeira delas, se ainda não houver falha).
+         */
+        void advanceInOrder(long count, SeriesStatus failedStatus, boolean marks, String failure) {
+            long remaining = count;
+            absorbDoneAhead();
+            while (remaining > 0) {
+                long limit = doneAhead.isEmpty() ? Long.MAX_VALUE : doneAhead.firstKey() - 1;
+                long step = Math.min(remaining, limit - completed);
+                if (failedStatus != null) {
+                    if (marks) {
+                        recordFailure(completed + 1, completed + step, failedStatus);
+                    } else if (firstFailedSequence == Long.MAX_VALUE) {
+                        firstFailedSequence = completed + 1;
+                        failureMessage = failure;
+                    }
+                }
+                completed += step;
+                remaining -= step;
+                absorbDoneAhead();
+            }
+        }
+
         /** Avança {@link #completed} pelas faixas concluídas fora de ordem que ficaram contíguas a ele. */
         void absorbDoneAhead() {
             while (!doneAhead.isEmpty() && doneAhead.firstKey() <= completed + 1) {
@@ -3310,8 +3344,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         /**
          * K1: memória do destino cheia. As séries pausadas ali pelo spill (D20) liberam o prefixo delas, que é o
          * mais antigo das pendentes de cada uma (invariante de {@link #enteredMemoryLocked}): sair antes do resto
-         * não inverte a ordem, e a memória volta a ter espaço sem passar da capacidade. Cada pausa é desfeita por
-         * identidade, então uma pausa de reabertura ou de outra geração da mesma série fica. Sob {@code dest.lock}.
+         * não inverte a ordem, e a memória volta a ter espaço. O reabastecimento nunca põe amostra acima da
+         * capacidade; a ocupação do destino só passa dela pelo redirecionamento ({@code rerouteLocked} leva o backlog
+         * da série para a frente do buffer do dono novo, sem olhar a capacidade, como na 8.15), não pelo spill. Cada
+         * pausa é desfeita por identidade, então uma pausa de reabertura ou de outra geração da mesma série fica. Sob
+         * {@code dest.lock}.
          */
         private void releasePausedPrefixesLocked(NodeBuffer dest) {
             if (dest.spillPauses.isEmpty()) {
@@ -3462,8 +3499,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             buf.lock.lock();
             try {
                 NodeSpill spill = buf.spill;
+                // Com o spill em falha, não há o que reabastecer: o nó volta a MEMORY assim que o que restou em
+                // memória do spill sair, e passa a bloquear como BLOCK.
                 if (buf.spilling && spill != null && spill.isEmptyLocked()
-                        && buf.queue.size() * 2L < capacityOf(buf)) {
+                        && (spill.isFailed() || buf.queue.size() * 2L < capacityOf(buf))) {
                     buf.spilling = false;
                     buf.notFull.signalAll();
                 }

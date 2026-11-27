@@ -114,13 +114,19 @@ class WriteDispatcherSpillTest {
 
     private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, RecordingDisk probe,
             Function<String, Boolean> reopener, NgrrdClusterConfig.WriteFailureReporting reporting) {
+        return newDispatcher(capacity, batch, maxBytesPerNode, probe, reopener, reporting, Duration.ofMillis(10));
+    }
+
+    private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, RecordingDisk probe,
+            Function<String, Boolean> reopener, NgrrdClusterConfig.WriteFailureReporting reporting,
+            Duration batchMaxDelay) {
         cluster = new FakeCluster();
         disk = probe;
         RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         rpc.respondByTarget(cluster::respond);
         WriteDispatcher.SpillSettings settings = new WriteDispatcher.SpillSettings(spillRoot(), maxBytesPerNode,
                 1L << 30, Duration.ofMinutes(15), probe);
-        dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, batch, Duration.ofMillis(10),
+        dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, batch, batchMaxDelay,
                 new BufferLimit.Samples(capacity), NgrrdClusterConfig.BufferFullPolicy.SPILL, Duration.ofSeconds(5),
                 reopener, (key, owner) -> { }, Clock.systemUTC(), null, null, reporting, 2, settings);
         return dispatcher;
@@ -668,7 +674,10 @@ class WriteDispatcherSpillTest {
 
     /**
      * K1 (i): várias séries pausadas no dono novo com a memória dele cheia. O spill libera os prefixos pausados em
-     * vez de passar da capacidade, e drena até zero em ordem; a ocupação é conferida durante a drenagem.
+     * vez de passar da capacidade, e drena até zero em ordem; a ocupação é conferida durante a drenagem. A tolerância
+     * {@code max(capacidade, ocupação inicial)} cobre só o redirecionamento: {@code rerouteLocked} leva o backlog da
+     * série para a frente do buffer do dono novo sem olhar a capacidade (comportamento da 8.15). Depois disso, a
+     * ocupação nunca sobe pelo spill: o reabastecimento não põe amostra acima da capacidade.
      */
     @Test
     void seriesPausadasComAMemoriaDoDonoNovoCheiaDrenamSemPassarDaCapacidade() throws Exception {
@@ -951,6 +960,157 @@ class WriteDispatcherSpillTest {
         }
     }
 
+    /**
+     * Regressão do K4 (MARKS): um lote em memória atravessa a faixa perdida no disco. s1..s6 seguram em voo, s7..s16
+     * ficam na memória e s17..s28 no spill, cujo disco é corrompido. Com o segundo lote (s7..s12) em voo, a memória
+     * cai abaixo da metade, o reabastecimento perde s17..s28 e o nó volta a MEMORY; s29 e s30 entram atrás de
+     * s13..s16, e o terceiro lote (s13..s16, s29, s30) pula a faixa perdida. As marcas concluem com as faixas exatas.
+     */
+    @Test
+    void loteQueAtravessaAFaixaPerdidaConcluiAMarcaSeguinte() throws Exception {
+        crossLostRange(false);
+    }
+
+    /** Variante: o lote que atravessa a faixa perdida volta com ERROR; a falha vai só para as sequências dele. */
+    @Test
+    void loteComErroQueAtravessaAFaixaPerdidaFalhaSoAsSequenciasDele() throws Exception {
+        crossLostRange(true);
+    }
+
+    private void crossLostRange(boolean thirdBatchFails) throws Exception {
+        // Sem tick (batchMaxDelay de 30 s): os lotes saem só cheios (6), e a composição de cada um é determinística.
+        newDispatcher(10, 6, 64 * MIB, new RecordingDisk(1), key -> true,
+                NgrrdClusterConfig.WriteFailureReporting.MARKS, Duration.ofSeconds(30));
+        CountDownLatch first = cluster.hold(A, 1);
+        CountDownLatch second = cluster.hold(A, 2);
+        if (thirdBatchFails) {
+            cluster.scriptedAtCall.put(A + "#3/s1", SeriesStatus.ERROR);
+        }
+        open("s1", "g1", A);
+        for (long ts = 1; ts <= 6; ts++) {
+            write("s1", ts);
+        }
+        cluster.awaitHeld(A, 1);
+        for (long ts = 7; ts <= 16; ts++) {
+            write("s1", ts);
+        }
+        WriteMark m1 = dispatcher.mark();
+        for (long ts = 17; ts <= 28; ts++) {
+            write("s1", ts);
+        }
+        WriteMark m2 = dispatcher.mark();
+        Await.untilTrue("s17..s28 gravadas no disco", AWAIT, () -> {
+            NodeSpill spill = dispatcher.nodeSpill(A);
+            return spill != null && spill.liveSamples() == 12 && spill.samplesInMemory() == 0
+                    && spill.blocksWritten() == 2;
+        });
+        assertEquals(10L, metrics(A).bufferSamples());
+        corruptSpillLog();
+
+        first.countDown();
+        cluster.awaitHeld(A, 2);
+        Await.untilTrue("disco perdido e nó de volta a MEMORY", AWAIT,
+                () -> dispatcher.nodeSpill(A).isFailed() && !metrics(A).spillActive());
+        assertEquals(12L, dispatcher.samplesFailed(), "s17..s28 perdidas");
+        write("s1", 29);
+        write("s1", 30);
+        WriteMark m3 = dispatcher.mark();
+        second.countDown();
+
+        WriteMarkResult r1 = m1.completion().get(AWAIT.toSeconds(), TimeUnit.SECONDS);
+        WriteMarkResult r2 = m2.completion().get(AWAIT.toSeconds(), TimeUnit.SECONDS);
+        WriteMarkResult r3 = m3.completion().get(AWAIT.toSeconds(), TimeUnit.SECONDS);
+        if (thirdBatchFails) {
+            assertEquals(4L, r1.samplesFailed(), "s13..s16 do lote com erro");
+            assertEquals(12L, r2.samplesFailed(), "só s17..s28");
+            assertEquals(2L, r3.samplesFailed(), "s29 e s30 do lote com erro");
+            assertEquals(18L, dispatcher.samplesFailed());
+            assertEquals(List.of(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L), cluster.delivered("s1", "g1"));
+        } else {
+            assertEquals(0L, r1.samplesFailed());
+            assertEquals(12L, r2.samplesFailed(), "só s17..s28");
+            assertEquals(0L, r3.samplesFailed());
+            List<Long> expected = new ArrayList<>();
+            for (long ts = 1; ts <= 16; ts++) {
+                expected.add(ts);
+            }
+            expected.add(29L);
+            expected.add(30L);
+            assertEquals(expected, cluster.delivered("s1", "g1"));
+        }
+        Await.untilTrue("rota ociosa", AWAIT, () -> !dispatcher.hasPendingWrites("s1"));
+    }
+
+    /**
+     * Depois de uma falha de I/O, o spill fica desligado até o restart: a métrica {@code spillFailed} fica em 1, e
+     * uma nova saturação da memória bloqueia como BLOCK, sem pôr nada no spill.
+     */
+    @Test
+    void depoisDaFalhaDeIoNovaSaturacaoBloqueiaSemSpill() throws Exception {
+        RecordingDisk probe = new RecordingDisk(1);
+        probe.failAtCall = 3L;
+        newDispatcher(10, 5, 64 * MIB, probe, key -> true);
+        cluster.down.add(A);
+        open("s1", "g1", A);
+        Thread writer = Thread.ofPlatform().start(() -> {
+            for (long ts = 0; ts < 50; ts++) {
+                write("s1", ts);
+            }
+        });
+        Await.untilTrue("spill com falha", AWAIT,
+                () -> dispatcher.nodeSpill(A) != null && dispatcher.nodeSpill(A).isFailed());
+        cluster.down.remove(A);
+        writer.join(AWAIT.toMillis());
+        Await.untilTrue("primeira rodada com desfecho", AWAIT,
+                () -> cluster.deliveredCount() + dispatcher.samplesFailed() == 50);
+        Await.untilTrue("nó em MEMORY", AWAIT, () -> !metrics(A).spillActive());
+        assertTrue(metrics(A).spillFailed());
+        long failedBefore = dispatcher.samplesFailed();
+        long blocksBefore = dispatcher.nodeSpill(A).blocksWritten();
+
+        // Nova saturação: A cai de novo, a memória enche e o escritor bloqueia, sem spill.
+        cluster.down.add(A);
+        AtomicLong written = new AtomicLong();
+        Thread second = Thread.ofPlatform().start(() -> {
+            for (long ts = 100; ts < 130; ts++) {
+                write("s1", ts);
+                written.incrementAndGet();
+            }
+        });
+        Await.untilTrue("memória cheia", AWAIT, () -> metrics(A).bufferSamples() >= 10);
+        // Como no BLOCK da 8.15, uma admissão ainda entra enquanto um lote está em voo (e volta ao buffer na
+        // falha); a escrita para quando a memória fica cheia mesmo com o lote fora.
+        long[] last = {-1L};
+        Await.untilTrue("escritor bloqueado", AWAIT, () -> {
+            long now = written.get();
+            boolean stable = now == last[0];
+            last[0] = now;
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return stable && now == written.get();
+        });
+        assertTrue(written.get() < 30, "BLOCK: o escritor não terminou com o nó fora");
+        assertTrue(second.isAlive());
+        assertEquals(0L, dispatcher.nodeSpill(A).liveSamples(), "nada entra no spill depois da falha");
+        assertFalse(metrics(A).spillActive());
+        assertTrue(metrics(A).spillFailed());
+
+        cluster.down.remove(A);
+        second.join(AWAIT.toMillis());
+        assertFalse(second.isAlive());
+        Await.untilTrue("segunda rodada entregue", AWAIT, () -> cluster.delivered("s1", "g1").stream()
+                .filter(ts -> ts >= 100).count() == 30);
+        assertEquals(failedBefore, dispatcher.samplesFailed());
+        assertEquals(blocksBefore, dispatcher.nodeSpill(A).blocksWritten());
+        List<Long> delivered = cluster.delivered("s1", "g1");
+        for (int i = 1; i < delivered.size(); i++) {
+            assertTrue(delivered.get(i) > delivered.get(i - 1), "fora de ordem ou duplicada: " + delivered);
+        }
+    }
+
     // ------------------------------------------------------------------ apoio
 
     /** Cluster simulado: dono por série, nós fora do ar e status forçados por {@code nó/série}. */
@@ -958,6 +1118,26 @@ class WriteDispatcherSpillTest {
         final Set<String> down = ConcurrentHashMap.newKeySet();
         final Map<String, String> owner = new ConcurrentHashMap<>();
         final Map<String, SeriesStatus> forced = new ConcurrentHashMap<>();
+        /** Chamadas recebidas por nó (a primeira é a 1). */
+        final Map<String, AtomicInteger> calls = new ConcurrentHashMap<>();
+        /** Chamadas seguradas em voo, por {@code nó#chamada}, até o latch abrir. */
+        final Map<String, CountDownLatch> gates = new ConcurrentHashMap<>();
+        final Map<String, CountDownLatch> gateEntered = new ConcurrentHashMap<>();
+        /** Status de uma série numa chamada específica, por {@code nó#chamada/série}. */
+        final Map<String, SeriesStatus> scriptedAtCall = new ConcurrentHashMap<>();
+
+        /** Segura a chamada {@code call} a {@code node}; devolve o latch que a solta. */
+        CountDownLatch hold(String node, int call) {
+            CountDownLatch gate = new CountDownLatch(1);
+            gateEntered.put(node + "#" + call, new CountDownLatch(1));
+            gates.put(node + "#" + call, gate);
+            return gate;
+        }
+
+        void awaitHeld(String node, int call) throws InterruptedException {
+            assertTrue(gateEntered.get(node + "#" + call).await(30, TimeUnit.SECONDS), "chamada " + call + " a " + node);
+        }
+
         /** Status de uso único por {@code nó/série}, consumidos um por recebimento antes da regra normal. */
         final Map<String, Deque<SeriesStatus>> scripted = new ConcurrentHashMap<>();
         private final Map<String, List<Long>> delivered = new HashMap<>();
@@ -966,6 +1146,16 @@ class WriteDispatcherSpillTest {
 
         Object respond(NodeId target, String command, Object body) {
             String node = target.value();
+            int call = calls.computeIfAbsent(node, ignored -> new AtomicInteger()).incrementAndGet();
+            CountDownLatch gate = gates.remove(node + "#" + call);
+            if (gate != null) {
+                gateEntered.computeIfAbsent(node + "#" + call, ignored -> new CountDownLatch(1)).countDown();
+                try {
+                    gate.await(60, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             if (down.contains(node)) {
                 throw new NgrrdClusterException(ErrorCode.TIMEOUT, "nó fora do ar: " + node);
             }
@@ -982,6 +1172,10 @@ class WriteDispatcherSpillTest {
                     receipts.computeIfAbsent(node + "/" + key, ignored -> new AtomicInteger()).incrementAndGet();
                     Deque<SeriesStatus> script = scripted.get(node + "/" + key);
                     SeriesStatus scriptedStatus = script == null ? null : script.pollFirst();
+                    SeriesStatus atCall = scriptedAtCall.get(node + "#" + call + "/" + key);
+                    if (atCall != null) {
+                        scriptedStatus = atCall;
+                    }
                     SeriesStatus override = scriptedStatus != null ? scriptedStatus : forced.get(node + "/" + key);
                     String trueOwner = owner.getOrDefault(key, A);
                     if (override != null) {
