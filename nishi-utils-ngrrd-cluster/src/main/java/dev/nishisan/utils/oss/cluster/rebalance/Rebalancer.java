@@ -23,6 +23,7 @@ import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.node.PlacementRequestHandler;
 import dev.nishisan.utils.oss.cluster.placement.DestinationEligibility;
@@ -120,6 +121,45 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
             thread.setDaemon(true);
             return thread;
         });
+    }
+
+    /**
+     * Nós que este líder viu em manutenção, para sinalizar a marca perdida por rollback do nó para a 8.15
+     * (o reporter antigo republica o status sem os campos de manutenção e a apaga). <b>Memória local ao
+     * líder</b>: numa troca de líder a sinalização pode se perder (o novo líder só passa a vigiar o que vê
+     * em manutenção a partir do primeiro ciclo dele).
+     */
+    private final Set<String> maintained = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** O admin marcou {@code nodeId} em manutenção neste líder: passa a vigiar a marca. */
+    public void expectMaintenance(String nodeId) {
+        maintained.add(nodeId);
+    }
+
+    /** {@code --off}/{@code activate} feitos por este líder: a marca sumir é legítimo, não há o que sinalizar. */
+    public void forgetMaintenance(String nodeId) {
+        maintained.remove(nodeId);
+    }
+
+    /**
+     * Emite {@code NGRRD_MAINTENANCE_LOST} (WARN, uma vez) quando um nó vigiado perde a marca sem
+     * {@code --off}/{@code activate} deste líder e não anuncia {@code node.statusReport} — o nó voltou para
+     * uma versão sem suporte a manutenção. Nó removido do catálogo sai da vigilância em silêncio.
+     */
+    private void detectLostMaintenance(Collection<StorageNodeStatus> nodes) {
+        Map<String, StorageNodeStatus> byId = new java.util.HashMap<>();
+        nodes.forEach(node -> byId.put(node.nodeId(), node));
+        byId.values().stream().filter(StorageNodeStatus::inMaintenance).forEach(n -> maintained.add(n.nodeId()));
+        for (String nodeId : List.copyOf(maintained)) {
+            StorageNodeStatus status = byId.get(nodeId);
+            if (status != null && status.inMaintenance()) {
+                continue;
+            }
+            if (maintained.remove(nodeId) && status != null
+                    && !status.advertises(StorageCapabilities.NODE_STATUS_REPORT)) {
+                LOGGER.warning("NGRRD_MAINTENANCE_LOST nó=" + nodeId + " motivo=versão sem suporte a manutenção");
+            }
+        }
     }
 
     /** Configura a fonte do catch-up de {@code ngrrd.nodes} do líder. */
@@ -383,6 +423,7 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
      */
     private CyclePlan buildPlan() {
         Collection<StorageNodeStatus> nodes = catalog.nodesLocal();
+        detectLostMaintenance(nodes);
         Map<String, List<String>> seriesByOwner = catalog.seriesByOwnerLocal();
         Set<String> reachable = leaderView.reachableNodeIds();
         Set<String> migratingKeys = catalog.placementsLocal().entrySet().stream()
@@ -484,8 +525,14 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
         RebalancePlanner.Plan plan = RebalancePlanner.plan(nodes, seriesByOwner, reachable, migratingKeys, settings,
                 sizes, pendingBytes, pending.seriesByNode(), excludedDestinations, placementRules,
                 pending.definitionNameBySeries());
-        if (plan.moves().isEmpty() && nodes.stream().anyMatch(n -> n.state() == NodeState.DRAINING
-                && !seriesByOwner.getOrDefault(n.nodeId(), List.of()).isEmpty())) {
+        List<StorageNodeStatus> drainingWithSeries = nodes.stream().filter(n -> n.state() == NodeState.DRAINING
+                && !seriesByOwner.getOrDefault(n.nodeId(), List.of()).isEmpty()).toList();
+        if (plan.moves().isEmpty() && !drainingWithSeries.isEmpty()
+                && drainingWithSeries.stream().allMatch(StorageNodeStatus::inMaintenance)) {
+            // Pausa deliberada do operador, não um bloqueio: sem INFO a cada ciclo.
+            LOGGER.log(Level.FINE, "NGRRD_DRAIN_PENDING reason=em manutenção (drain pausado) nodes="
+                    + drainingWithSeries.stream().map(StorageNodeStatus::nodeId).collect(Collectors.joining(",")));
+        } else if (plan.moves().isEmpty() && !drainingWithSeries.isEmpty()) {
             LOGGER.info("NGRRD_DRAIN_PENDING reason=no_admissible_destination_or_confirmed_geometry_or_quota_or_rules"
                     + " rulesSkipped=" + plan.rulesSkipped());
         }

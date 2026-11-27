@@ -78,6 +78,14 @@ public final class NgrrdStorageNode implements Closeable {
     private static final Logger LOGGER = Logger.getLogger(NgrrdStorageNode.class.getName());
 
     private static final String STORAGE_ROLE = "storage";
+    /**
+     * Tópicos prioritários do desempate de fronteiras incomparáveis: catálogo, depois geometries e nodes — a
+     * mesma ordem efetiva da 8.15 (catálogo e o resto por nome), com {@code ngrrd.nodes} explícito.
+     */
+    static final java.util.List<String> PRIORITY_TOPICS = java.util.List.of(
+            MapClusterService.topicFor(CatalogService.CATALOG_MAP),
+            MapClusterService.topicFor(CatalogService.GEOMETRIES_MAP),
+            MapClusterService.topicFor(CatalogService.NODES_MAP));
     /** Backoff das retentativas de {@code ngrrd.catalog.lookup} na confirmação de redirecionamentos. */
     private static final Duration LEADER_LOOKUP_BACKOFF_MIN = Duration.ofMillis(50);
     private static final Duration LEADER_LOOKUP_BACKOFF_MAX = Duration.ofMillis(500);
@@ -265,9 +273,11 @@ public final class NgrrdStorageNode implements Closeable {
                     // Issue #178: entre dois sobreviventes com fronteiras incomparáveis (cada um com uma op
                     // que o outro não tem), o CATÁLOGO decide — perder uma op de status (`ngrrd.nodes`,
                     // regravada a cada tick) é irrelevante; perder um flip do catálogo perde uma migração.
-                    // 8.16.0: depois do catálogo, o ngrrd.nodes também desempata (manutenção e state vivem nele).
-                    .priorityTopics(java.util.List.of(MapClusterService.topicFor(CatalogService.CATALOG_MAP),
-                            MapClusterService.topicFor(CatalogService.NODES_MAP)));
+                    // 8.16.0: ngrrd.nodes entra entre os prioritários (manutenção e state vivem nele), mas a
+                    // lista TEM de produzir a mesma ordem efetiva do desempate da 8.15 (catálogo e depois os
+                    // demais por nome: geometries, nodes) — a lista precisa ser idêntica em todos os nós e,
+                    // no rolling, um nó 8.15 e um 8.16 desempatariam diferente (os dois cedem, ou nenhum).
+                    .priorityTopics(PRIORITY_TOPICS);
             CatalogService.declareMaps(builder);
             if (cfg.seed() != null) {
                 builder.seed(cfg.seed());

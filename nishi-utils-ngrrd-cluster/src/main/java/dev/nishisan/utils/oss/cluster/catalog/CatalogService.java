@@ -66,7 +66,7 @@ public final class CatalogService implements CatalogView {
             .mapToObj(i -> new Object()).toArray();
     /** Locks por nó (listrados) dos escritores de {@link StorageNodeStatus}; ver {@link #nodeStatusLock}. */
     private final Object[] nodeStatusLocks = java.util.stream.IntStream.range(0, 64)
-            .mapToObj(i -> new Object()).toArray();
+            .mapToObj(i -> dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks.newStripe()).toArray();
     /**
      * Índice de <em>recuperação do líder</em>: as séries que podem ter exclusão pendente
      * ({@code deletion != null}), para que o {@code recover()} não varra o catálogo inteiro a cada ciclo.
