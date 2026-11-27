@@ -286,7 +286,9 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
 
     /**
      * Prazo da espera do OPEN, fora do stripe, pelo commit síncrono do vínculo ou do epoch; o nó usa o
-     * {@code requestTimeout}. No estouro, o OPEN responde {@code ERROR}.
+     * {@code requestTimeout}. No estouro, o OPEN responde {@code ERROR}, mas o commit já enfileirado não é desfeito e
+     * pode concluir depois: o epoch ou o vínculo fica durável sem que nenhum OK tenha saído. Isso só cerca mais (um
+     * epoch maior durável recusa escritores menores) e o cliente, que recebeu {@code ERROR}, reabre a série.
      */
     public void durabilityTimeout(Duration timeout) {
         Objects.requireNonNull(timeout, "timeout");
@@ -1033,7 +1035,14 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         return refusals;
     }
 
-    /** Recusa da barreira de dono para o placement do líder, ou {@code null} se ele confirma a reabertura. */
+    /**
+     * Recusa da barreira de dono para o placement do líder, ou {@code null} se ele confirma a reabertura.
+     *
+     * <p>Uma exclusão em curso ({@code deletion != null}) ainda pode ser abortada, então responde {@code MIGRATING}
+     * (retentável), como o gate local e o {@code beforeOpen} do lifecycle. {@code SERIES_DELETED} só sai depois de a
+     * exclusão ser efetivada: pelo gate local (fase {@code DELETED}/{@code FINISHED}) ou, aqui, quando o líder já
+     * mostra outra geração.</p>
+     */
     private Ownership barrierRefusal(SeriesPlacement atLeader, String journalGeneration) {
         if (atLeader == null) {
             return Ownership.leader(SeriesStatus.WRONG_OWNER, null);

@@ -265,6 +265,30 @@ class StorageRequestHandlerFencingTest {
     }
 
     @Test
+    void openComEpochCujaGeracaoFoiSubstituidaAntesDoCommitRespondeMigratingNuncaOk() throws Exception {
+        String key = "s-stale-gen";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+        ReentrantLock commitLock = commitLock(node.committer);
+        commitLock.lock();
+        Future<SeriesStatusResponse> raising;
+        try {
+            raising = pool.submit(() -> open(key, 9L));
+            awaitPending(node.committer);
+            // Geração nova antes do commit (exclusão e recriação): o pedido de epoch fica obsoleto.
+            node.journal.put(key, new SeriesLifecycleJournal.Entry("geracao-nova", 1L,
+                    SeriesLifecycleJournal.Phase.ACTIVE, null));
+        } finally {
+            commitLock.unlock();
+        }
+        SeriesStatusResponse response = raising.get(10, TimeUnit.SECONDS);
+        assertEquals(SeriesStatus.MIGRATING, response.status(), "waiter Stale: o cliente repete o OPEN, nunca OK");
+        assertNull(response.writerEpochAccepted());
+        assertEquals(0L, node.journal.get(key).writerEpoch(), "o epoch da geração antiga não vai para a nova");
+        assertEquals(1L, node.committer.staleCount());
+    }
+
+    @Test
     void muitosOpensQueSobemOEpochPagamPoucosFsyncs() throws Exception {
         int series = 40;
         for (int i = 0; i < series; i++) {
