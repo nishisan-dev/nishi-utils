@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import dev.nishisan.utils.ngrid.common.JsonFactories;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import java.io.IOException;
@@ -152,6 +153,11 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
     }
 
     private void replay() throws IOException {
+        // Durabilidade desconhecida no vínculo (versão futura): vira nula e é logada uma vez por valor, no fim.
+        Map<String, String> unknownDurabilityByKey = new HashMap<>();
+        List<String> recordUnknown = new ArrayList<>(1);
+        ObjectReader reader = mapper.readerFor(Update.class).withAttribute(
+                DefinitionBinding.UNKNOWN_DURABILITY_ATTRIBUTE, (DefinitionBinding.UnknownDurabilitySink) recordUnknown::add);
         long valid = 0;
         while (valid < channel.size()) {
             ByteBuffer head = ByteBuffer.allocate(8);
@@ -163,13 +169,20 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
             if (!readFully(payload)) break; // hard crash while appending a tail
             CRC32 crc = new CRC32(); crc.update(payload.array());
             if ((int) crc.getValue() != expected) throw new IOException("corrupt lifecycle journal at " + valid);
-            Update update = mapper.readValue(payload.array(), Update.class);
+            recordUnknown.clear();
+            Update update = reader.readValue(payload.array());
+            if (recordUnknown.isEmpty()) unknownDurabilityByKey.remove(update.key());
+            else unknownDurabilityByKey.put(update.key(), recordUnknown.get(0));
             // Cada registro é o estado completo da série: no replay não há herança.
             install(update.key(), normalize(update.entry()));
             valid = channel.position();
         }
         channel.truncate(valid);
         channel.position(valid);
+        Map<String, Integer> seriesByValue = new TreeMap<>();
+        unknownDurabilityByKey.values().forEach(value -> seriesByValue.merge(value, 1, Integer::sum));
+        seriesByValue.forEach((value, series) -> LOG.warning("NGRRD_DEFINITION_DURABILITY_UNKNOWN valor=" + value
+                + " series=" + series + " ação='reabertura usa a durabilidade padrão da definição'"));
     }
 
     private boolean readFully(ByteBuffer buffer) throws IOException {

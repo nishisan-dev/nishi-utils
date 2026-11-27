@@ -17,6 +17,8 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -25,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
@@ -58,6 +61,8 @@ public final class DefinitionStore implements AutoCloseable {
     private static final String META_SUFFIX = ".meta";
     private static final String TMP_SUFFIX = ".tmp";
     private static final int STRIPES = 64;
+    // Teto dos conjuntos de "já logado": ao atingir, o conjunto é esvaziado (pode relogar, nunca cresce sem limite).
+    private static final int LOGGED_HASHES_LIMIT = 1024;
 
     /**
      * Limites do repositório.
@@ -117,7 +122,11 @@ public final class DefinitionStore implements AutoCloseable {
     private final ReentrantLock sweepLock = new ReentrantLock();
     // Ciclo de vida do executor agendado; separado da varredura para que o close não espere uma varredura.
     private final ReentrantLock schedulerLock = new ReentrantLock();
-    private volatile boolean full;
+    private final AtomicBoolean full = new AtomicBoolean();
+    // Hashes já logados como corrompidos ou grandes demais; limpos no próximo ensure bem-sucedido do hash.
+    private final Set<String> corruptLogged = ConcurrentHashMap.newKeySet();
+    private final Set<String> tooLargeLogged = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
     private ScheduledExecutorService collector;
 
     /**
@@ -139,20 +148,42 @@ public final class DefinitionStore implements AutoCloseable {
     }
 
     private void rebuildIndex() throws IOException {
+        List<Path> discarded = new ArrayList<>();
         try (DirectoryStream<Path> files = Files.newDirectoryStream(directory)) {
             for (Path file : files) {
                 String name = file.getFileName().toString();
                 // Temporário de uma gravação interrompida: nunca foi instalado.
-                if (name.endsWith(TMP_SUFFIX)) { Files.deleteIfExists(file); continue; }
+                if (name.endsWith(TMP_SUFFIX)) { discarded.add(file); continue; }
+                if (name.endsWith(META_SUFFIX)) {
+                    // Sidecar sem YAML: coleta interrompida entre os dois arquivos, ou YAML perdido.
+                    String hash = name.substring(0, name.length() - META_SUFFIX.length());
+                    if (DefinitionBinding.isValidHash(hash) && !Files.exists(yamlPath(hash))) discarded.add(file);
+                    continue;
+                }
                 if (!name.endsWith(YAML_SUFFIX)) continue;
                 String hash = name.substring(0, name.length() - YAML_SUFFIX.length());
                 if (!DefinitionBinding.isValidHash(hash)) continue;
                 index(hash, readMeta(hash, file));
             }
         }
-        if (stored.get() >= settings.maxEntries()) full = true;
+        for (Path file : discarded) Files.deleteIfExists(file);
+        if (!discarded.isEmpty()) forceDirectory();
         LOG.info("NGRRD_DEFINITION_STORE_OPENED dir=" + directory + " stored=" + stored.get()
-                + " maxEntries=" + settings.maxEntries());
+                + " maxEntries=" + settings.maxEntries() + " discarded=" + discarded.size());
+        if (stored.get() >= settings.maxEntries()) markFull();
+    }
+
+    /** Marca o teto e loga uma vez por episódio (até a coleta liberar espaço). */
+    private void markFull() {
+        if (full.compareAndSet(false, true))
+            LOG.warning("NGRRD_DEFINITIONS_FULL stored=" + stored.get() + " maxEntries=" + settings.maxEntries()
+                    + " ação='séries novas não ganham vínculo até a coleta liberar espaço'");
+    }
+
+    /** Loga uma vez por hash; o conjunto é limitado e esvaziado ao atingir o teto. */
+    private static boolean firstLog(Set<String> logged, String hash) {
+        if (logged.size() >= LOGGED_HASHES_LIMIT) logged.clear();
+        return logged.add(hash);
     }
 
     private DefinitionMeta readMeta(String hash, Path yaml) throws IOException {
@@ -209,11 +240,6 @@ public final class DefinitionStore implements AutoCloseable {
             throw new IllegalArgumentException("hash does not match the definition YAML");
         if (verified.contains(hash) && byHash.containsKey(hash)) return true;
         byte[] bytes = yaml.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > settings.maxYamlBytes()) {
-            LOG.warning("NGRRD_DEFINITION_TOO_LARGE hash=" + hash + " bytes=" + bytes.length
-                    + " maxYamlBytes=" + settings.maxYamlBytes());
-            return false;
-        }
         try (var guard = referenceGuard()) {
             ReentrantLock stripe = stripes[Math.floorMod(hash.hashCode(), STRIPES)];
             stripe.lock();
@@ -231,22 +257,25 @@ public final class DefinitionStore implements AutoCloseable {
         try {
             if (existing != null) {
                 // Indexado na subida, ou marcado como corrompido por um load: confere e regrava se divergir.
-                if (!matchesOnDisk(hash)) writeAtomic(yamlPath(hash), bytes);
+                // Um arquivo íntegro guardado antes de uma redução de maxYamlBytes continua valendo.
+                if (!matchesOnDisk(hash)) {
+                    if (tooLarge(hash, bytes)) return false;
+                    writeAtomic(yamlPath(hash), bytes);
+                }
                 if (existing.name() == null && name != null && geometryId != null) {
                     DefinitionMeta repaired = new DefinitionMeta(name, geometryId, existing.firstSeenEpochMs());
                     writeAtomic(metaPath(hash), mapper.writeValueAsBytes(repaired));
-                    unindex(hash);
-                    index(hash, repaired);
+                    // Substituição no lugar: stored não muda e meta()/hashesFor() nunca deixam de ver o hash.
+                    byHash.put(hash, repaired);
+                    byNameGeometry.computeIfAbsent(new NameGeometry(name, geometryId),
+                            ignored -> ConcurrentHashMap.newKeySet()).add(hash);
                 }
-                verified.add(hash);
+                markEnsured(hash);
                 return true;
             }
+            if (tooLarge(hash, bytes)) return false;
             if (!reserveSlot()) {
-                if (!full) {
-                    full = true;
-                    LOG.warning("NGRRD_DEFINITIONS_FULL stored=" + stored.get() + " maxEntries=" + settings.maxEntries()
-                            + " ação='séries novas não ganham vínculo até a coleta liberar espaço'");
-                }
+                markFull();
                 return false;
             }
             boolean indexed = false;
@@ -258,7 +287,7 @@ public final class DefinitionStore implements AutoCloseable {
                 if (name != null && geometryId != null)
                     byNameGeometry.computeIfAbsent(new NameGeometry(name, geometryId),
                             ignored -> ConcurrentHashMap.newKeySet()).add(hash);
-                verified.add(hash);
+                markEnsured(hash);
                 indexed = true;
                 return true;
             } finally {
@@ -267,6 +296,21 @@ public final class DefinitionStore implements AutoCloseable {
         } catch (IOException e) {
             throw new UncheckedIOException("cannot store definition " + hash, e);
         }
+    }
+
+    /** O limite de tamanho vale para gravar; loga uma vez por hash. */
+    private boolean tooLarge(String hash, byte[] bytes) {
+        if (bytes.length <= settings.maxYamlBytes()) return false;
+        if (firstLog(tooLargeLogged, hash))
+            LOG.warning("NGRRD_DEFINITION_TOO_LARGE hash=" + hash + " bytes=" + bytes.length
+                    + " maxYamlBytes=" + settings.maxYamlBytes());
+        return true;
+    }
+
+    private void markEnsured(String hash) {
+        verified.add(hash);
+        corruptLogged.remove(hash);
+        tooLargeLogged.remove(hash);
     }
 
     private boolean reserveSlot() {
@@ -299,10 +343,7 @@ public final class DefinitionStore implements AutoCloseable {
         Path file = yamlPath(hash);
         byte[] bytes;
         try {
-            if (Files.size(file) > settings.maxYamlBytes()) {
-                corrupt(hash, "tamanho");
-                return Optional.empty();
-            }
+            // Sem limite de tamanho na leitura: maxYamlBytes vale para gravar, e o SHA-256 decide a integridade.
             bytes = Files.readAllBytes(file);
         } catch (NoSuchFileException e) {
             return Optional.empty();
@@ -321,7 +362,8 @@ public final class DefinitionStore implements AutoCloseable {
     private void corrupt(String hash, String reason) {
         // O próximo ensure do hash confere e regrava o arquivo.
         verified.remove(hash);
-        LOG.warning("NGRRD_DEFINITION_CORRUPT hash=" + hash + " motivo=" + reason);
+        if (firstLog(corruptLogged, hash))
+            LOG.warning("NGRRD_DEFINITION_CORRUPT hash=" + hash + " motivo=" + reason);
     }
 
     /** Metadados do hash, pelo índice em memória (sem I/O, sem lock). */
@@ -339,8 +381,11 @@ public final class DefinitionStore implements AutoCloseable {
     /** Número de hashes guardados ({@code definitions.stored}). */
     public int stored() { return stored.get(); }
 
-    /** {@code 1} enquanto o repositório estiver no teto e tiver recusado um hash novo ({@code definitions.full}). */
-    public int full() { return full ? 1 : 0; }
+    /**
+     * {@code 1} enquanto o repositório estiver no teto ({@code definitions.full}): marcado ao recusar um hash novo
+     * ou na subida já no teto, e limpo quando a coleta libera espaço.
+     */
+    public int full() { return full.get() ? 1 : 0; }
 
     /** Hashes removidos pela coleta ({@code definitions.gcRemoved}). */
     public long gcRemoved() { return gcRemoved.sum(); }
@@ -349,7 +394,9 @@ public final class DefinitionStore implements AutoCloseable {
      * Uma varredura da coleta de lixo. São candidatos os hashes mais antigos que {@code gcGrace} para os quais
      * {@code referenced} responde {@code false}. Cada remoção roda sob o lock de escrita, com reconferência de
      * {@code referenced} e da idade, e sai primeiro o sidecar, depois o YAML, e então o {@code force} do
-     * diretório. {@code onRemoved} roda sob o mesmo lock, para tirar o hash da memória do registry.
+     * diretório. {@code onRemoved} roda sob o mesmo lock, para tirar o hash da memória do registry. Se algum
+     * arquivo do hash foi apagado, o hash sai do índice e {@code onRemoved} roda mesmo que o {@code force}
+     * falhe. A varredura para entre um hash e outro depois de {@link #close()} ou de uma interrupção.
      *
      * @param referenced indica se o hash ainda é referenciado (journal, memória do registry, commits pendentes).
      *                   Roda sob o lock de escrita: não pode tomar o lock do store
@@ -364,6 +411,8 @@ public final class DefinitionStore implements AutoCloseable {
             long cutoff = clock.millis() - settings.gcGrace().toMillis();
             int removed = 0;
             for (var candidate : byHash.entrySet()) {
+                // Fechamento ou interrupção: para entre um hash e outro, nunca no meio de uma remoção.
+                if (closed || Thread.currentThread().isInterrupted()) break;
                 String hash = candidate.getKey();
                 // Pré-filtro sem lock; a decisão é refeita sob o lock de escrita.
                 if (candidate.getValue().firstSeenEpochMs() > cutoff || referenced.test(hash)) continue;
@@ -382,20 +431,24 @@ public final class DefinitionStore implements AutoCloseable {
         try {
             DefinitionMeta current = byHash.get(hash);
             if (current == null || current.firstSeenEpochMs() > cutoff || referenced.test(hash)) return false;
-            Files.deleteIfExists(metaPath(hash));
-            Files.deleteIfExists(yamlPath(hash));
-            forceDirectory();
+            boolean deleted = false;
+            try {
+                deleted |= Files.deleteIfExists(metaPath(hash));
+                deleted |= Files.deleteIfExists(yamlPath(hash));
+                forceDirectory();
+            } catch (IOException e) {
+                // Inclui ClosedByInterruptException no force: o índice ainda precisa refletir o que foi apagado.
+                LOG.log(Level.WARNING, "NGRRD_DEFINITION_GC_FAILED hash=" + hash + " apagado=" + deleted, e);
+            }
+            // Com algum arquivo apagado (ou o YAML já ausente), o hash sai do índice mesmo sem o force: senão o
+            // caminho rápido de ensure responderia true sem o arquivo existir.
+            if (!deleted && Files.exists(yamlPath(hash))) return false;
             unindex(hash);
             onRemoved.accept(hash);
             gcRemoved.increment();
-            if (full && stored.get() < settings.maxEntries()) {
-                full = false;
+            if (stored.get() < settings.maxEntries() && full.compareAndSet(true, false))
                 LOG.info("NGRRD_DEFINITIONS_FULL_CLEARED stored=" + stored.get() + " maxEntries=" + settings.maxEntries());
-            }
             return true;
-        } catch (IOException e) {
-            LOG.log(Level.WARNING, "NGRRD_DEFINITION_GC_FAILED hash=" + hash, e);
-            return false;
         } finally {
             writeLock.unlock();
         }
@@ -411,6 +464,7 @@ public final class DefinitionStore implements AutoCloseable {
         if (interval.isZero() || interval.isNegative()) throw new IllegalArgumentException("interval must be positive");
         schedulerLock.lock();
         try {
+            if (closed) throw new IllegalStateException("store closed");
             if (collector != null) throw new IllegalStateException("collector already started");
             collector = Executors.newSingleThreadScheduledExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "ngrrd-definition-gc");
@@ -419,6 +473,7 @@ public final class DefinitionStore implements AutoCloseable {
             });
             long millis = interval.toMillis();
             collector.scheduleWithFixedDelay(() -> {
+                if (closed) return;
                 try {
                     collectGarbage(referenced, onRemoved);
                 } catch (RuntimeException e) {
@@ -453,19 +508,23 @@ public final class DefinitionStore implements AutoCloseable {
         }
     }
 
-    /** Para a coleta agendada. Os arquivos ficam no disco. */
+    /**
+     * Para a coleta agendada sem interromper uma remoção em curso: a varredura para no próximo hash. Os arquivos
+     * ficam no disco, e {@link #ensure}/{@link #load} continuam utilizáveis.
+     */
     @Override
     public void close() {
         ScheduledExecutorService running;
         schedulerLock.lock();
         try {
+            closed = true;
             running = collector;
             collector = null;
         } finally {
             schedulerLock.unlock();
         }
         if (running == null) return;
-        running.shutdownNow();
+        running.shutdown();
         try {
             if (!running.awaitTermination(10, TimeUnit.SECONDS))
                 LOG.warning("NGRRD_DEFINITION_GC_STOP_TIMEOUT dir=" + directory);

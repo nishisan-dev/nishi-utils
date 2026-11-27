@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -22,11 +23,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.zip.CRC32;
 
 import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.*;
@@ -39,7 +44,7 @@ class SeriesLifecycleJournalDefinitionTest {
     private static final DefinitionBinding V2 = new DefinitionBinding(DefinitionHash.hex("definition: v2"), Durability.OS_CACHE);
     @TempDir Path base;
 
-    // Exact 8.15 record shape: four components, unknown fields ignored by the 8.15 mapper.
+    // Formato exato do registro da 8.15: quatro componentes; o mapper da 8.15 ignora campos desconhecidos.
     record LegacyEntry(String generationId, long receivedThrough,
                        SeriesLifecycleJournal.Phase phase, SeriesPlacement placement) { }
     record LegacyUpdate(String key, LegacyEntry entry) { }
@@ -54,7 +59,7 @@ class SeriesLifecycleJournalDefinitionTest {
 
     @Test
     void phaseFicaCongeladoNosSeisValoresDaVersaoAnterior() {
-        // D35: the previous release rejects unknown Phase values on replay; any change breaks rollback.
+        // D35: a versão anterior rejeita valor desconhecido de Phase no replay; qualquer mudança quebra o rollback.
         assertEquals(List.of("ACTIVE", "PREPARED", "COMMITTED", "DELETED", "FINISHED", "QUARANTINED"),
                 Arrays.stream(SeriesLifecycleJournal.Phase.values()).map(Enum::name).toList());
     }
@@ -99,7 +104,7 @@ class SeriesLifecycleJournalDefinitionTest {
             assertEquals(1L, journal.unboundActiveSeries());
             journal.put("bound", bound("g", HOUR, V2, 1_790_000_000_000_000L));
         }
-        // The previous release reads with FAIL_ON_UNKNOWN_PROPERTIES=false and the four-component record.
+        // A versão anterior lê com FAIL_ON_UNKNOWN_PROPERTIES=false e o registro de quatro componentes.
         ObjectMapper reader815 = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         Map<String, LegacyEntry> read = new LinkedHashMap<>();
         try (var input = new DataInputStream(Files.newInputStream(base.resolve(WAL)))) {
@@ -117,22 +122,22 @@ class SeriesLifecycleJournalDefinitionTest {
     void putAllHerdaVinculoEEpochNaMesmaGeracaoEZeraNumaGeracaoNova() throws Exception {
         try (var journal = new SeriesLifecycleJournal(base)) {
             journal.put("s", bound("g1", HOUR, V1, 5));
-            // A transition built with the four classic fields keeps binding and epoch.
+            // Uma transição montada com os quatro campos clássicos mantém vínculo e epoch.
             journal.put("s", active("g1", 2 * HOUR));
             assertEquals(bound("g1", 2 * HOUR, V1, 5), journal.get("s"));
-            // The epoch never goes down within the generation.
+            // O epoch nunca desce dentro da geração.
             journal.put("s", bound("g1", 2 * HOUR, null, 3));
             assertEquals(5L, journal.get("s").writerEpoch());
             journal.put("s", bound("g1", 2 * HOUR, null, 9));
             assertEquals(9L, journal.get("s").writerEpoch());
-            // A new binding in the same generation replaces the old one.
+            // Um vínculo novo na mesma geração substitui o anterior.
             journal.put("s", bound("g1", 2 * HOUR, V2, 0));
             assertEquals(bound("g1", 2 * HOUR, V2, 9), journal.get("s"));
-            // Other phases of the same generation keep the reference.
+            // As outras fases da mesma geração mantêm a referência.
             journal.put("s", new SeriesLifecycleJournal.Entry("g1", 2 * HOUR, DELETED, null));
             assertEquals(V2, journal.get("s").definition());
             assertEquals(9L, journal.get("s").writerEpoch());
-            // A new generation drops both.
+            // Uma geração nova descarta os dois.
             journal.put("s", active("g2", 3 * HOUR));
             assertNull(journal.get("s").definition());
             assertEquals(0L, journal.get("s").writerEpoch());
@@ -155,14 +160,14 @@ class SeriesLifecycleJournalDefinitionTest {
         var placement = new SeriesPlacement("target", null, PlacementState.ACTIVE, null, 1L, 1L,
                 "geometry", true, "definition", "g", null);
         try (var journal = new SeriesLifecycleJournal(base, 1)) {
-            // An ACTIVE entry with placement and the new fields: placement is dropped, the fields stay.
+            // Entrada ACTIVE com placement e os campos novos: o placement sai, os campos ficam.
             journal.put("full", new SeriesLifecycleJournal.Entry("g", HOUR, ACTIVE, placement, V1, 7));
             assertEquals(bound("g", HOUR, V1, 7), journal.get("full"));
-            // The migration destination writes ACTIVE with placement and four fields (inheritance + normalize).
+            // O destino de migração grava ACTIVE com placement e quatro campos (herança + normalize).
             journal.put("migrated", bound("g", HOUR, V2, 11));
             journal.put("migrated", new SeriesLifecycleJournal.Entry("g", 2 * HOUR, ACTIVE, placement));
             assertEquals(bound("g", 2 * HOUR, V2, 11), journal.get("migrated"));
-            // minCompactBytes=1: every mutation crosses the threshold and rewrites the file.
+            // minCompactBytes=1: toda mutação cruza o limiar e reescreve o arquivo.
             journal.put("other", active("g", HOUR));
             assertTrue(journal.compactionCount() > 0);
             assertEquals(bound("g", HOUR, V1, 7), journal.get("full"));
@@ -210,7 +215,7 @@ class SeriesLifecycleJournalDefinitionTest {
             assertNull(journal.get("other-generation").definition());
             assertNull(journal.get("deleted").definition());
 
-            // Epoch-only update keeps the binding; a lower epoch changes nothing and costs no fsync.
+            // Atualização só de epoch mantém o vínculo; um epoch menor não muda nada e não custa fsync.
             assertTrue(journal.bindDefinitions(Map.of("active", new SeriesLifecycleJournal.BindingUpdate("g", null, 6))).isEmpty());
             assertEquals(bound("g", HOUR, V1, 6), journal.get("active"));
             forces = journal.fsyncCount();
@@ -257,12 +262,12 @@ class SeriesLifecycleJournalDefinitionTest {
             journal.put("b", bound("g", HOUR, V2, 0));
             assertEquals(1, journal.definitionReferences(V1.definitionHash()));
             assertEquals(1, journal.definitionReferences(V2.definitionHash()));
-            // DELETED keeps the reference but is not an unbound ACTIVE series.
+            // DELETED mantém a referência, mas não conta como série ACTIVE sem vínculo.
             journal.put("c", new SeriesLifecycleJournal.Entry("g", HOUR, DELETED, null));
             assertEquals(0L, journal.unboundActiveSeries());
             journal.put("a", new SeriesLifecycleJournal.Entry("g", HOUR, DELETED, null));
             assertEquals(1, journal.definitionReferences(V1.definitionHash()));
-            // A new generation releases the reference.
+            // Uma geração nova solta a referência.
             journal.put("a", active("g2", HOUR));
             assertEquals(0, journal.definitionReferences(V1.definitionHash()));
             assertEquals(1, journal.referencedDefinitions());
@@ -286,7 +291,7 @@ class SeriesLifecycleJournalDefinitionTest {
             ExecutorService pool = Executors.newFixedThreadPool(2);
             CountDownLatch start = new CountDownLatch(1);
             try {
-                // Receipts rebuild the entry with four fields, concurrently with binding/epoch updates.
+                // Receipts refazem a entrada com quatro campos, em paralelo com as atualizações de vínculo/epoch.
                 Future<?> receipts = pool.submit(() -> {
                     start.await();
                     for (int round = 1; round <= rounds; round++) {
@@ -324,6 +329,60 @@ class SeriesLifecycleJournalDefinitionTest {
     }
 
     @Test
+    void durabilidadeDesconhecidaViraNulaPreservaOVinculoELogaUmaVezPorValor() throws Exception {
+        String hash = V1.definitionHash();
+        try (var out = new DataOutputStream(Files.newOutputStream(base.resolve(WAL)))) {
+            for (String key : List.of("a", "b"))
+                writeRaw(out, "{\"key\":\"" + key + "\",\"entry\":{\"generationId\":\"g\",\"receivedThrough\":3600000,"
+                        + "\"phase\":\"ACTIVE\",\"placement\":null,\"definition\":{\"definitionHash\":\"" + hash
+                        + "\",\"durability\":\"FUTURE_MODE\"},\"writerEpoch\":7}}");
+            // Série com durabilidade conhecida não entra na contagem.
+            writeRaw(out, "{\"key\":\"c\",\"entry\":{\"generationId\":\"g\",\"receivedThrough\":3600000,"
+                    + "\"phase\":\"ACTIVE\",\"placement\":null,\"definition\":{\"definitionHash\":\"" + hash
+                    + "\",\"durability\":\"OS_CACHE\"}}}");
+        }
+        var capture = new LogCapture();
+        Logger logger = Logger.getLogger(SeriesLifecycleJournal.class.getName());
+        logger.addHandler(capture);
+        try (var journal = new SeriesLifecycleJournal(base)) {
+            for (String key : List.of("a", "b")) {
+                var entry = journal.get(key);
+                assertEquals(new DefinitionBinding(hash, null), entry.definition());
+                assertEquals(7L, entry.writerEpoch());
+            }
+            assertEquals(Durability.OS_CACHE, journal.get("c").definition().durability());
+            assertEquals(List.of("NGRRD_DEFINITION_DURABILITY_UNKNOWN valor=FUTURE_MODE series=2"),
+                    capture.messages.stream().filter(message -> message.startsWith("NGRRD_DEFINITION_DURABILITY_UNKNOWN"))
+                            .map(message -> message.substring(0, message.indexOf(" ação=")))
+                            .toList());
+        } finally {
+            logger.removeHandler(capture);
+        }
+    }
+
+    @Test
+    void phaseDesconhecidaContinuaFalhandoNoReplay() throws Exception {
+        try (var out = new DataOutputStream(Files.newOutputStream(base.resolve(WAL)))) {
+            writeRaw(out, "{\"key\":\"a\",\"entry\":{\"generationId\":\"g\",\"receivedThrough\":3600000,"
+                    + "\"phase\":\"PAUSED\",\"placement\":null}}");
+        }
+        assertThrows(IOException.class, () -> new SeriesLifecycleJournal(base));
+    }
+
+    private static void writeRaw(DataOutputStream out, String json) throws Exception {
+        byte[] payload = json.getBytes(StandardCharsets.UTF_8);
+        CRC32 crc = new CRC32(); crc.update(payload);
+        out.writeInt(payload.length); out.writeInt((int) crc.getValue()); out.write(payload);
+    }
+
+    private static final class LogCapture extends Handler {
+        private final List<String> messages = new CopyOnWriteArrayList<>();
+        @Override public void publish(LogRecord record) { messages.add(record.getMessage()); }
+        @Override public void flush() { }
+        @Override public void close() { }
+    }
+
+    @Test
     void vinculoRejeitaHashForaDoFormatoEEntradaRejeitaEpochNegativo() {
         assertThrows(IllegalArgumentException.class, () -> new DefinitionBinding("../../etc/passwd", null));
         assertThrows(IllegalArgumentException.class, () -> new DefinitionBinding(V1.definitionHash().toUpperCase(Locale.ROOT), null));
@@ -333,11 +392,11 @@ class SeriesLifecycleJournalDefinitionTest {
 
     @Test
     void tamanhoDoRegistroComVinculoEEpochEMedido() throws Exception {
-        // Representative key and generation (same shape as SeriesLifecycleJournalSizingBenchmarkTest).
+        // Chave e geração representativas (mesmo formato de SeriesLifecycleJournalSizingBenchmarkTest).
         String key = "device:dev-123456/iface:int-TenGigE0_0_0_17/group:optical-lane-0-v1";
         String generation = "9a41d271-f3c0-4000-8000-000000123456";
         long receipt = 1_790_002_800_000L;
-        long epoch = 1_790_002_800_000_000L; // floor now x 1000 of the lib-provided epoch
+        long epoch = 1_790_002_800_000_000L; // piso now x 1000 do epoch fornecido pela lib
         ObjectMapper mapper = new ObjectMapper();
         long legacy = mapper.writeValueAsBytes(new LegacyUpdate(key, new LegacyEntry(generation, receipt, ACTIVE, null))).length + 8L;
         long slim = recordBytes(key, active(generation, receipt));
@@ -348,9 +407,9 @@ class SeriesLifecycleJournalDefinitionTest {
         System.out.printf(Locale.ROOT,
                 "JOURNAL_SIZING legacyBytes=%d slimBytes=%d boundBytes=%d boundWithDurabilityBytes=%d boundWithEpochBytes=%d%n",
                 legacy, slim, withBinding, withDurability, full);
-        // Sizing of the 8.16 record (stdout goes to the surefire report file, so the figures are pinned here):
-        // 215 bytes for this key without the new fields; the binding adds 99 bytes (64-char hash plus names),
-        // a non-null durability 24 more, and a 16-digit writer epoch 31 more.
+        // Tamanho do registro 8.16 (o stdout vai para o arquivo do surefire, então os números ficam fixados aqui):
+        // 215 bytes para esta chave sem os campos novos; o vínculo soma 99 (hash de 64 caracteres e nomes),
+        // uma durabilidade não nula mais 24, e um epoch de 16 dígitos mais 31.
         assertEquals(215L, slim);
         assertEquals(99L, withBinding - slim);
         assertEquals(24L, withDurability - withBinding);

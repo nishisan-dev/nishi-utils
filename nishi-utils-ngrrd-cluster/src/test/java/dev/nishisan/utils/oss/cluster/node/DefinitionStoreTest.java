@@ -56,8 +56,12 @@ class DefinitionStoreTest {
     }
 
     private DefinitionStore open(int maxEntries) throws Exception {
+        return open(maxEntries, 4096);
+    }
+
+    private DefinitionStore open(int maxEntries, int maxYamlBytes) throws Exception {
         var store = new DefinitionStore(base.resolve("definitions"),
-                new DefinitionStore.Settings(maxEntries, 4096, GRACE), clock, definitionByHash::get);
+                new DefinitionStore.Settings(maxEntries, maxYamlBytes, GRACE), clock, definitionByHash::get);
         opened.add(store);
         return store;
     }
@@ -86,7 +90,7 @@ class DefinitionStoreTest {
             assertEquals(Set.of(hash + ".yaml", hash + ".meta"),
                     Set.copyOf(files.map(path -> path.getFileName().toString()).toList()));
         }
-        // Idempotent: no rewrite, same firstSeen.
+        // Idempotente: sem regravação, mesmo firstSeen.
         now += 1_000;
         assertTrue(store.ensure(hash, yaml, "iface-traffic", "geometry-1"));
         assertEquals(now - 1_000, store.meta(hash).orElseThrow().firstSeenEpochMs());
@@ -125,10 +129,10 @@ class DefinitionStoreTest {
             var store = open(10);
             assertEquals(Optional.empty(), store.load(hash));
             assertTrue(capture.messages.stream().anyMatch(message -> message.startsWith("NGRRD_DEFINITION_CORRUPT hash=" + hash)));
-            // The index still knows the hash; ensure checks the bytes and rewrites them.
+            // O índice ainda conhece o hash; o ensure confere os bytes e os regrava.
             assertTrue(store.ensure(hash, yaml, "iface-traffic", "geometry-1"));
             assertEquals(Optional.of(yaml), store.load(hash));
-            // A corruption detected by load after ensure also forces the next ensure to rewrite.
+            // Uma corrupção detectada pelo load depois do ensure também força o próximo ensure a regravar.
             Files.writeString(yamlFile(hash), "garbage");
             assertEquals(Optional.empty(), store.load(hash));
             assertTrue(store.ensure(hash, yaml, "iface-traffic", "geometry-1"));
@@ -155,7 +159,7 @@ class DefinitionStoreTest {
         first.ensure(hash(v1), v1, "iface-traffic", "geometry-1");
         first.ensure(hash(v2), v2, "iface-traffic", "geometry-1");
         first.ensure(hash(other), other, "cpu", "geometry-2");
-        // A YAML without sidecar (ensure interrupted between the two files) is indexed without name.
+        // YAML sem sidecar (ensure interrompido entre os dois arquivos) é indexado sem nome.
         String orphan = yaml("orphan");
         Files.writeString(yamlFile(hash(orphan)), orphan);
         var reopened = open(10);
@@ -166,7 +170,7 @@ class DefinitionStoreTest {
         var orphanMeta = reopened.meta(hash(orphan)).orElseThrow();
         assertNull(orphanMeta.name());
         assertNull(orphanMeta.geometryId());
-        // The next ensure repairs the sidecar and the name index.
+        // O próximo ensure repara o sidecar e o índice por nome.
         assertTrue(reopened.ensure(hash(orphan), orphan, "cpu", "geometry-2"));
         assertEquals(Set.of(hash(other), hash(orphan)), reopened.hashesFor("cpu", "geometry-2"));
         assertTrue(Files.exists(metaFile(hash(orphan))));
@@ -233,14 +237,14 @@ class DefinitionStoreTest {
         assertEquals(Set.of(hash(referenced), hash(young)), store.hashesFor("n", "g"));
         assertTrue(Files.exists(yamlFile(hash(referenced))));
         assertTrue(Files.exists(yamlFile(hash(young))));
-        // The removal is durable: a restart does not bring the hash back.
+        // A remoção é durável: um restart não traz o hash de volta.
         assertEquals(Optional.empty(), open(10).meta(hash(unused)));
     }
 
     @Test
     void coletaNoMesmoProcessoAcimaDoTetoComTrocaDeYaml() throws Exception {
         var store = open(3);
-        // Series key → current hash (hashBySeriesKey) and journal references, as the node composes them.
+        // Chave da série → hash corrente (hashBySeriesKey), como o nó compõe as referências.
         Map<String, String> hashBySeriesKey = new ConcurrentHashMap<>();
         for (int version = 1; version <= 10; version++) {
             String yaml = yaml("v" + version), hash = hash(yaml);
@@ -257,7 +261,7 @@ class DefinitionStoreTest {
         assertTrue(store.gcRemoved() >= 7);
         String current = hashBySeriesKey.get("series");
         assertEquals(Optional.of(yaml("v10")), store.load(current));
-        // Every hash that left the store also left the registry memory.
+        // Todo hash que saiu do store também saiu da memória do registry.
         for (String hash : definitionByHash.keySet()) assertTrue(store.meta(hash).isPresent(), hash);
     }
 
@@ -271,20 +275,20 @@ class DefinitionStoreTest {
         CountDownLatch release = new CountDownLatch(1);
         AtomicBoolean firstCheck = new AtomicBoolean(true);
         Future<Integer> gc = pool.submit(() -> store.collectGarbage(candidate -> {
-            // First call: lock-free pre-filter. Second call: re-check under the write lock.
+            // Primeira chamada: pré-filtro sem lock. Segunda: reconferência sob o lock de escrita.
             if (firstCheck.getAndSet(false)) return false;
             insideWriteLock.countDown();
             await(release);
             return false;
         }, ignored -> { }));
         assertTrue(insideWriteLock.await(10, TimeUnit.SECONDS));
-        // The collector holds the write lock: load must not wait for it.
+        // A coleta segura o lock de escrita: o load não pode esperar por ele.
         assertEquals(Optional.of(yaml), pool.submit(() -> store.load(hash)).get(5, TimeUnit.SECONDS));
         assertTrue(store.meta(hash).isPresent());
         release.countDown();
         assertEquals(1, gc.get(10, TimeUnit.SECONDS));
 
-        // Concurrent loads while a hash is collected: always the YAML or empty, never an exception.
+        // Loads concorrentes com a coleta do hash: sempre o YAML ou vazio, nunca exceção.
         String other = yaml("v2"), otherHash = hash(other);
         store.ensure(otherHash, other, "n", "g");
         now += GRACE.toMillis() + 1;
@@ -314,7 +318,7 @@ class DefinitionStoreTest {
         List<String> order = new CopyOnWriteArrayList<>();
         Future<Integer> gc = pool.submit(() -> store.collectGarbage(candidate -> {
             int call = calls.merge(candidate, 1, Integer::sum);
-            if (call < 2) return false; // lock-free pre-filter
+            if (call < 2) return false; // pré-filtro sem lock
             order.add(candidate);
             if (order.size() == 1) { blockedOnFirst.countDown(); await(releaseFirst); }
             else await(releaseSecond);
@@ -325,7 +329,7 @@ class DefinitionStoreTest {
         assertThrows(TimeoutException.class, () -> ensure.get(300, TimeUnit.MILLISECONDS),
                 "ensure waits for the removal in progress");
         releaseFirst.countDown();
-        // The fair lock lets the queued ensure in before the collector takes the next hash.
+        // O lock justo deixa o ensure enfileirado entrar antes de a coleta pegar o próximo hash.
         assertTrue(ensure.get(10, TimeUnit.SECONDS));
         assertFalse(gc.isDone());
         releaseSecond.countDown();
@@ -339,7 +343,7 @@ class DefinitionStoreTest {
         String yaml = yaml("old"), hash = hash(yaml);
         store.ensure(hash, yaml, "n", "g");
         now += GRACE.toMillis() + 1;
-        // Journal references for the hash (count 0 until the migration put).
+        // Referências do journal ao hash (contagem 0 até o put da migração).
         Set<String> journalReferences = ConcurrentHashMap.newKeySet();
         Future<Integer> gc;
         try (var guard = store.referenceGuard()) {
@@ -372,6 +376,154 @@ class DefinitionStoreTest {
         Thread.sleep(100);
         assertTrue(store.meta(hash(later)).isPresent(), "no sweep after close");
         assertEquals(new String(Files.readAllBytes(yamlFile(hash(later))), StandardCharsets.UTF_8), later);
+    }
+
+    @Test
+    void falhaNoForceDaColetaDepoisDeApagarTiraOHashDoIndiceEOEnsureRegrava() throws Exception {
+        var store = open(10);
+        String yaml = yaml("v1"), hash = hash(yaml);
+        store.ensure(hash, yaml, "n", "g");
+        definitionByHash.put(hash, yaml);
+        now += GRACE.toMillis() + 1;
+        AtomicBoolean firstCheck = new AtomicBoolean(true);
+        List<String> removed = new CopyOnWriteArrayList<>();
+        // A reconferência sob o lock interrompe a própria thread: o force do diretório lança
+        // ClosedByInterruptException depois que os arquivos já foram apagados.
+        Future<Integer> gc = pool.submit(() -> store.collectGarbage(candidate -> {
+            if (!firstCheck.getAndSet(false)) Thread.currentThread().interrupt();
+            return false;
+        }, candidate -> { removed.add(candidate); definitionByHash.remove(candidate); }));
+        assertEquals(1, gc.get(10, TimeUnit.SECONDS));
+        assertFalse(Files.exists(yamlFile(hash)));
+        assertEquals(List.of(hash), removed);
+        assertEquals(Optional.empty(), store.meta(hash));
+        assertEquals(0, store.stored());
+        assertEquals(Set.of(), store.hashesFor("n", "g"));
+        assertEquals(Optional.empty(), store.load(hash));
+        // O índice está coerente com o disco: o ensure seguinte regrava o arquivo.
+        assertTrue(store.ensure(hash, yaml, "n", "g"));
+        assertEquals(yaml, Files.readString(yamlFile(hash)));
+        assertTrue(Files.exists(metaFile(hash)));
+    }
+
+    @Test
+    void closeNaoInterrompeARemocaoEmCursoEAVarreduraParaNoProximoHash() throws Exception {
+        var store = open(10);
+        String a = yaml("a"), b = yaml("b");
+        store.ensure(hash(a), a, "n", "g");
+        store.ensure(hash(b), b, "n", "g");
+        now += GRACE.toMillis() + 1;
+        CountDownLatch insideRemoval = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Map<String, Integer> calls = new ConcurrentHashMap<>();
+        List<String> removed = new CopyOnWriteArrayList<>();
+        store.startCollector(Duration.ofMillis(10), candidate -> {
+            if (calls.merge(candidate, 1, Integer::sum) >= 2 && insideRemoval.getCount() > 0) {
+                insideRemoval.countDown();
+                await(release);
+            }
+            return false;
+        }, removed::add);
+        assertTrue(insideRemoval.await(10, TimeUnit.SECONDS));
+        Future<?> closing = pool.submit(store::close);
+        Thread.sleep(100);
+        release.countDown();
+        closing.get(15, TimeUnit.SECONDS);
+        // A remoção em curso terminou (sem interrupção) e a varredura parou antes do outro hash.
+        assertEquals(1, removed.size());
+        String kept = removed.get(0).equals(hash(a)) ? hash(b) : hash(a);
+        assertTrue(store.meta(kept).isPresent());
+        assertTrue(Files.exists(yamlFile(kept)));
+        assertFalse(Files.exists(yamlFile(removed.get(0))));
+        assertEquals(0, store.collectGarbage(NOTHING_REFERENCED, ignored -> { }), "a closed store does not collect");
+    }
+
+    @Test
+    void logsDeCorrupcaoETamanhoSaemUmaVezPorHash() throws Exception {
+        var store = open(10);
+        var capture = new LogCapture();
+        Logger logger = Logger.getLogger(DefinitionStore.class.getName());
+        logger.addHandler(capture);
+        try {
+            String yaml = yaml("v1"), hash = hash(yaml);
+            store.ensure(hash, yaml, "n", "g");
+            Files.writeString(yamlFile(hash), "garbage");
+            for (int i = 0; i < 5; i++) assertEquals(Optional.empty(), store.load(hash));
+            String big = "x: " + "y".repeat(5000);
+            for (int i = 0; i < 5; i++) assertFalse(store.ensure(hash(big), big, "n", "g"));
+            assertEquals(1, count(capture, "NGRRD_DEFINITION_CORRUPT hash=" + hash));
+            assertEquals(1, count(capture, "NGRRD_DEFINITION_TOO_LARGE hash=" + hash(big)));
+            // Depois de um ensure bem-sucedido, uma corrupção nova volta a ser logada.
+            assertTrue(store.ensure(hash, yaml, "n", "g"));
+            Files.writeString(yamlFile(hash), "garbage again");
+            store.load(hash);
+            store.load(hash);
+            assertEquals(2, count(capture, "NGRRD_DEFINITION_CORRUPT hash=" + hash));
+        } finally {
+            logger.removeHandler(capture);
+        }
+    }
+
+    @Test
+    void subidaJaNoTetoMarcaFullELogaUmaVez() throws Exception {
+        var first = open(2);
+        String a = yaml("a"), b = yaml("b"), c = yaml("c");
+        first.ensure(hash(a), a, "n", "g");
+        first.ensure(hash(b), b, "n", "g");
+        var capture = new LogCapture();
+        Logger logger = Logger.getLogger(DefinitionStore.class.getName());
+        logger.addHandler(capture);
+        try {
+            var reopened = open(2);
+            assertEquals(1, reopened.full());
+            assertFalse(reopened.ensure(hash(c), c, "n", "g"));
+            assertFalse(reopened.ensure(hash(c), c, "n", "g"));
+            assertEquals(1, count(capture, "NGRRD_DEFINITIONS_FULL "));
+        } finally {
+            logger.removeHandler(capture);
+        }
+    }
+
+    @Test
+    void reparoDoSidecarNoTetoNaoMudaStoredNemPerdeOHash() throws Exception {
+        Path dir = Files.createDirectories(base.resolve("definitions"));
+        String yaml = yaml("orphan"), hash = hash(yaml);
+        Files.writeString(dir.resolve(hash + ".yaml"), yaml);
+        var store = open(1);
+        assertEquals(1, store.stored());
+        assertEquals(1, store.full());
+        assertTrue(store.ensure(hash, yaml, "cpu", "geometry-2"));
+        assertEquals(1, store.stored());
+        assertEquals("cpu", store.meta(hash).orElseThrow().name());
+        assertEquals(Set.of(hash), store.hashesFor("cpu", "geometry-2"));
+    }
+
+    @Test
+    void yamlIntegroGuardadoAntesDeReduzirMaxYamlBytesContinuaLegivel() throws Exception {
+        String yaml = "x: " + "y".repeat(3000), hash = hash(yaml);
+        assertTrue(open(10, 4096).ensure(hash, yaml, "n", "g"));
+        var reduced = open(10, 1024);
+        assertEquals(Optional.of(yaml), reduced.load(hash));
+        assertTrue(reduced.ensure(hash, yaml, "n", "g"), "the stored file matches; nothing to write");
+        // Se precisar regravar (arquivo corrompido), o limite novo vale.
+        Files.writeString(yamlFile(hash), "garbage");
+        assertEquals(Optional.empty(), reduced.load(hash));
+        assertFalse(reduced.ensure(hash, yaml, "n", "g"));
+    }
+
+    @Test
+    void sidecarSemYamlEApagadoNaSubida() throws Exception {
+        Path dir = Files.createDirectories(base.resolve("definitions"));
+        String yaml = yaml("lost"), hash = hash(yaml);
+        Files.writeString(dir.resolve(hash + ".meta"), "{\"name\":\"n\",\"geometryId\":\"g\",\"firstSeenEpochMs\":1}");
+        var store = open(10);
+        assertFalse(Files.exists(metaFile(hash)));
+        assertEquals(0, store.stored());
+        assertEquals(Set.of(), store.hashesFor("n", "g"));
+    }
+
+    private static long count(LogCapture capture, String prefix) {
+        return capture.messages.stream().filter(message -> message.startsWith(prefix)).count();
     }
 
     private static void await(CountDownLatch latch) {

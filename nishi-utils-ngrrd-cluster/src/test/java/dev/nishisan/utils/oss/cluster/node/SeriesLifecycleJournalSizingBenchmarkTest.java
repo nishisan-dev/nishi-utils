@@ -3,6 +3,7 @@ package dev.nishisan.utils.oss.cluster.node;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.format.DefinitionHash;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
@@ -40,8 +41,8 @@ class SeriesLifecycleJournalSizingBenchmarkTest {
         long legacyBytes = 0;
         long slimBytes = 0;
         long boundBytes = 0;
-        // 8.16: binding (64-char hash) plus a lib-provided writer epoch (floor now x 1000).
-        var binding = new DefinitionBinding(dev.nishisan.utils.oss.format.DefinitionHash.hex("optical-lane-0-v1"), null);
+        // 8.16: vínculo (hash de 64 caracteres) mais um epoch de escritor fornecido pela lib (piso now x 1000).
+        var binding = new DefinitionBinding(DefinitionHash.hex("optical-lane-0-v1"), null);
         for (int i = 0; i < SERIES; i++) {
             String key = key(i);
             String generation = String.format(Locale.ROOT, "9a41d271-f3c0-4000-8000-%012d", i);
@@ -60,7 +61,7 @@ class SeriesLifecycleJournalSizingBenchmarkTest {
             updates.put(key, slim);
         }
 
-        // 8.16: each bound entry costs exactly 130 more bytes (99 for the binding, 31 for a 16-digit epoch).
+        // 8.16: cada entrada vinculada custa exatamente 130 bytes a mais (99 do vínculo, 31 de um epoch de 16 dígitos).
         assertEquals(slimBytes + SERIES * 130L, boundBytes);
 
         Logger logger = Logger.getLogger(SeriesLifecycleJournal.class.getName());

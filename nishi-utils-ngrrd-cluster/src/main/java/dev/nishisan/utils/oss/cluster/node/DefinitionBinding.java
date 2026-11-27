@@ -1,8 +1,13 @@
 package dev.nishisan.utils.oss.cluster.node;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import dev.nishisan.utils.oss.api.Durability;
 
+import java.io.IOException;
 import java.util.Objects;
 
 /**
@@ -15,11 +20,22 @@ import java.util.Objects;
  * {@code OnGeometryChange.FAIL} e {@code createIfMissing=false}.</p>
  *
  * @param definitionHash SHA-256 hex (minúsculo, 64 caracteres) do YAML, como em {@code DefinitionHash.hex}
- * @param durability     durabilidade pedida no OPEN; nulo significa o padrão do nó
+ * @param durability     durabilidade pedida no OPEN; nulo significa o padrão da definição. A leitura tolera
+ *                       valor desconhecido, que vira nulo: por isso {@link Durability} pode ganhar valores em
+ *                       versões futuras, ao contrário de {@code SeriesLifecycleJournal.Phase}, que segue
+ *                       congelado (D35). Num rollback, um override desconhecido cai no padrão da definição, o
+ *                       que pode deixar a durabilidade mais fraca que a pedida.
  */
 public record DefinitionBinding(
         String definitionHash,
-        @JsonInclude(JsonInclude.Include.NON_NULL) Durability durability) {
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @JsonDeserialize(using = DefinitionBinding.TolerantDurabilityDeserializer.class) Durability durability) {
+
+    /**
+     * Atributo de leitura do Jackson com um {@link UnknownDurabilitySink}, que recebe cada valor de
+     * {@code durability} desconhecido. Sem o atributo, o valor desconhecido só vira nulo.
+     */
+    static final String UNKNOWN_DURABILITY_ATTRIBUTE = DefinitionBinding.class.getName() + ".unknownDurability";
 
     /** Comprimento do hash hex de um SHA-256. */
     public static final int HASH_HEX_LENGTH = 64;
@@ -41,5 +57,27 @@ public record DefinitionBinding(
             if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return false;
         }
         return true;
+    }
+
+    /** Recebe os valores de {@code durability} desconhecidos encontrados numa leitura. */
+    @FunctionalInterface
+    interface UnknownDurabilitySink {
+        void unknown(String value);
+    }
+
+    /** Lê {@code durability} tolerando valor desconhecido (vira nulo e é entregue ao sink da leitura). */
+    static final class TolerantDurabilityDeserializer extends JsonDeserializer<Durability> {
+        @Override
+        public Durability deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+            String raw = parser.getValueAsString();
+            if (raw == null) raw = parser.getText();
+            try {
+                return Durability.from(raw);
+            } catch (IllegalArgumentException e) {
+                if (context.getAttribute(UNKNOWN_DURABILITY_ATTRIBUTE) instanceof UnknownDurabilitySink sink)
+                    sink.unknown(raw);
+                return null;
+            }
+        }
     }
 }

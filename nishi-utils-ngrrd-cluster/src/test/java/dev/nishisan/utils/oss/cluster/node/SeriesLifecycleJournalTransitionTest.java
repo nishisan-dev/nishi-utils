@@ -149,8 +149,31 @@ class SeriesLifecycleJournalTransitionTest {
     }
 
     @Test
+    void quarentenaPorInspectSemPlacementEPurgeMantemVinculoEEpoch() {
+        boundSeries("s", now - HOUR);
+        placements.clear();
+        assertTrue(service.inspect("s").quarantined());
+        assertInherited("s", QUARANTINED);
+        var purged = service.reconcile(new ReconcileRequest(ReconcileRequest.Action.PURGE, "s"), null);
+        assertEquals("PURGED", purged.results().get("s"));
+        assertFalse(volume.storage().exists("series/s.ngrr"));
+        assertInherited("s", DELETED);
+        assertEquals(1, journal.definitionReferences(BINDING.definitionHash()));
+    }
+
+    @Test
+    void quarentenaPorInspectComGeracaoDivergenteMantemVinculoEEpochDaGeracaoLocal() {
+        var local = boundSeries("s", now - HOUR);
+        // O catálogo aponta outra geração; a entrada local vai para a quarentena com a geração dela.
+        placements.put("s", SeriesPlacement.active("owner", now));
+        assertTrue(service.inspect("s").quarantined());
+        assertInherited("s", QUARANTINED);
+        assertEquals(local.generationId(), journal.get("s").generationId());
+    }
+
+    @Test
     void openNumaGeracaoNovaZeraVinculoEEpoch() {
-        // No object on the volume: the new generation is initialized instead of quarantined.
+        // Sem objeto no volume: a geração nova é inicializada em vez de ir para a quarentena.
         placements.put("n", SeriesPlacement.active("owner", now - HOUR));
         service.initialize("n", placements.get("n"));
         journal.bindDefinitions(Map.of("n", new SeriesLifecycleJournal.BindingUpdate(
