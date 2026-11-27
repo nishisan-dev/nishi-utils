@@ -222,7 +222,10 @@ class StorageNodeStatusTest {
         assertEquals("open.createIfMissing", StorageCapabilities.OPEN_CREATE_IF_MISSING);
         assertEquals("series.exists.batch", StorageCapabilities.SERIES_EXISTS_BATCH);
         assertEquals(Set.of("catalog.lookup", "open.createIfMissing", "series.exists.batch", "series.delete", "series.reconcile",
-                "node.maintenance", "node.statusReport"), StorageCapabilities.ALL);
+                "node.maintenance", "node.statusReport", "writer.epoch.acquire"), StorageCapabilities.ALL);
+        // Dinâmicos do registrador de época (8.16.0): nunca fazem parte das capacidades fixas.
+        assertFalse(StorageCapabilities.ALL.contains(StorageCapabilities.WRITER_EPOCH_PROVIDER));
+        assertFalse(StorageCapabilities.ALL.contains(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT));
     }
 
     @Test

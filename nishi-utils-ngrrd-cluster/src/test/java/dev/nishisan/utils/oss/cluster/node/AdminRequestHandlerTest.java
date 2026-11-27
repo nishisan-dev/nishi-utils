@@ -762,7 +762,10 @@ class AdminRequestHandlerTest {
         leaderView.reachable.add("storage-a");
         catalog.putNodeStatus(new StorageNodeStatus(SELF.value(), NodeState.ACTIVE, 0, 0, 0, 1_000L));
         catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
-        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        // O alvo já anunciou o provider: o campo pegajoso só sai com o forget.
+        catalog.putNodeStatus(voterReport("storage-old", withProvider()).mergeInto(
+                Optional.of(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L))));
+        assertTrue(catalog.nodeStatusLocal("storage-old").orElseThrow().writerEpochVoter());
         rpc.responseFor("storage-a", new AdminForgetResponse(SeriesStatus.OK, null, "storage-old",
                 List.of("storage-a"), List.of(), null));
         WriterEpochFixtures.FakeVoters voters = WriterEpochFixtures.FakeVoters.ready(SELF.value(), "storage-a",
@@ -808,6 +811,56 @@ class AdminRequestHandlerTest {
             assertTrue(decommissioned.isEmpty(), "nenhum transporte esqueceu o peer");
             assertTrue(rpc.calls.stream().noneMatch(call -> Commands.ADMIN_FORGET.equals(call.command())));
         }
+    }
+
+    @Test
+    void votanteDeEpocaVemDoCampoPegajosoDoCatalogoInclusiveParaOLider() {
+        WriterEpochState ready = WriterEpochFixtures.memoryState(WriterEpochState.Kind.READY, 0);
+        // Líder com teto pronto, mas o status com a capacidade ainda não foi mesclado: não vota nem "já votou".
+        catalog.putNodeStatus(voterReport(SELF.value(), StorageCapabilities.ALL).mergeInto(Optional.empty()));
+        // Par que anunciou e reiniciou com o teto corrompido.
+        StorageNodeStatus announced = voterReport("storage-a", withProvider()).mergeInto(Optional.empty());
+        catalog.putNodeStatus(voterReport("storage-a", Set.of(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT,
+                StorageCapabilities.WRITER_EPOCH_ACQUIRE)).mergeInto(Optional.of(announced)));
+        WriterEpochAllocator.Membership membership = WriterEpochRequestHandler.membership(catalog, SELF, ready,
+                () -> true);
+
+        assertFalse(membership.votes(SELF.value()), "o teto local pronto sozinho não faz o líder votar");
+        assertFalse(membership.everVoted(SELF.value()));
+        assertTrue(membership.everVoted("storage-a"), "campo pegajoso sobrevive ao reinício corrompido");
+        assertFalse(membership.votes("storage-a"));
+        assertTrue(membership.corrupt("storage-a"));
+        assertFalse(membership.bootstrapPending("storage-a"));
+
+        catalog.putNodeStatus(voterReport(SELF.value(), withProvider())
+                .mergeInto(catalog.nodeStatusLocal(SELF.value())));
+        assertTrue(membership.votes(SELF.value()));
+        assertTrue(membership.everVoted(SELF.value()));
+    }
+
+    @Test
+    void mergeDoLiderNuncaApagaOVotanteDeEpocaNemComReportSemOCampo() {
+        leaderView.leader = true;
+        catalog.putNodeStatus(voterReport("storage-a", withProvider()).mergeInto(Optional.empty()));
+        long since = catalog.nodeStatusLocal("storage-a").orElseThrow().writerEpochVoterSince();
+
+        // Report de um nó 8.15 em rollback: sem a capacidade e sem o campo.
+        AdminNodeStatusResponse response = (AdminNodeStatusResponse) handler.handle(Commands.NODE_STATUS_REPORT,
+                voterReport("storage-a", Set.of(StorageCapabilities.CATALOG_LOOKUP)), SELF);
+
+        assertEquals(SeriesStatus.OK, response.status(), response.message());
+        assertEquals(since, catalog.nodeStatusLocal("storage-a").orElseThrow().writerEpochVoterSince());
+    }
+
+    private static Set<String> withProvider() {
+        Set<String> capabilities = new java.util.HashSet<>(StorageCapabilities.ALL);
+        capabilities.add(StorageCapabilities.WRITER_EPOCH_PROVIDER);
+        return capabilities;
+    }
+
+    private static NodeStatusReport voterReport(String nodeId, Set<String> capabilities) {
+        return new NodeStatusReport(nodeId, 0, 0, 0, 1_000L, DistributionMode.COUNT, 1.0, 0, capabilities, null, 0, 0,
+                null);
     }
 
     /** Alocador de época sobre {@code voters}, com {@code V} lido do catálogo deste teste. */

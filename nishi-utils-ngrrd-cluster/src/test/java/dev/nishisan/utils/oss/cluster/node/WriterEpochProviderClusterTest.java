@@ -41,10 +41,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -55,6 +58,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -83,6 +89,7 @@ class WriterEpochProviderClusterTest {
     private static final Duration AWAIT = Duration.ofSeconds(150);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration ACQUIRE_BUDGET = Duration.ofSeconds(60);
+    private static final Clock FROZEN = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC);
 
     private NgrrdClusterTestHarness harness;
     private final List<WriterEpochAllocator> rogues = new ArrayList<>();
@@ -131,6 +138,11 @@ class WriterEpochProviderClusterTest {
         history.assertLinearizable();
         assertTrue(rogue.metrics().get("writerEpoch.rounds") < rogue.metrics().get("writerEpoch.acquired"),
                 "commit em grupo no segundo líder: " + rogue.metrics());
+        // Relógio parado: sem o piso de tempo, os dois propõem os mesmos intervalos e um deles é recusado.
+        long rejected = rogue.metrics().get("writerEpoch.rejectedRounds")
+                + leader.writerEpochHandler().allocator().metrics().get("writerEpoch.rejectedRounds");
+        assertTrue(rejected > 0, "a disputa entre os dois líderes aconteceu: líder="
+                + leader.writerEpochHandler().allocator().metrics() + " segundo=" + rogue.metrics());
     }
 
     @Test
@@ -230,7 +242,7 @@ class WriterEpochProviderClusterTest {
         long beforeLoss = history.maxValue();
         harness.stopStorageNode(lostIndex);
         Files.delete(lostFile);
-        NgrrdStorageNode recovered = harness.startStorageNode(lostIndex);
+        NgrrdStorageNode recovered = startNode(lostIndex);
         burst(List.of(() -> acquireVia(leader)), 4, 10, history, failures, null);
         awaitTrue("bootstrap do nó sem arquivo", () -> recovered.writerEpochHandler().state().isReady());
         assertTrue(recovered.writerEpochHandler().state().ceiling() >= beforeLoss,
@@ -246,7 +258,7 @@ class WriterEpochProviderClusterTest {
             harness.stopStorageNode(i);
         }
         for (int i = 0; i < harness.nodes().size(); i++) {
-            harness.startStorageNode(i);
+            startNode(i);
         }
         harness.awaitLeader();
         harness.awaitNodeStatuses(3);
@@ -282,7 +294,7 @@ class WriterEpochProviderClusterTest {
 
         // Entrada de um nó novo, seguida de alocação.
         long beforeJoin = history.maxValue();
-        NgrrdStorageNode fresh = harness.addStorageNode(builder -> builder.requestTimeout(REQUEST_TIMEOUT));
+        NgrrdStorageNode fresh = addNode();
         awaitTrue("bootstrap do nó novo", () -> fresh.writerEpochHandler().state().isReady());
         assertTrue(fresh.writerEpochHandler().state().ceiling() >= beforeJoin);
         Set<String> expected = alive.stream().map(NgrrdStorageNode::nodeId).collect(Collectors.toSet());
@@ -294,73 +306,196 @@ class WriterEpochProviderClusterTest {
     }
 
     @Test
-    void corrupcaoEmMinoriaEEntradaDeNoNovoDuranteParticaoNaoRepetemValor(@TempDir Path base) throws Exception {
+    void corrupcaoEmMinoriaEEntradaDeNoNovoDuranteParticaoTravamAteOForgetDoNoNovo(@TempDir Path base)
+            throws Exception {
         startCluster(base, 3);
         NgrrdStorageNode leader = harness.leaderNode();
         NgrrdStorageNode b = followersOf(leader).get(0);
         int corruptIndex = harness.nodes().indexOf(followersOf(leader).get(1));
         NgrrdClusterClient client = connectClient(ACQUIRE_BUDGET);
+        BootstrapLog log = BootstrapLog.attach();
         History history = new History();
         AtomicInteger failures = new AtomicInteger();
-        burst(List.of(() -> acquireVia(leader)), 4, 10, history, failures, null);
+        try {
+            burst(List.of(() -> acquireVia(leader), () -> client.acquireWriterEpoch("antes")), 4, 10, history,
+                    failures, null);
+            NgrrdStorageNode corrupt = restartCorrupted(corruptIndex);
 
-        Path corruptFile = stateFile(harness.nodes().get(corruptIndex));
-        harness.stopStorageNode(corruptIndex);
-        byte[] bytes = Files.readAllBytes(corruptFile);
-        bytes[6] ^= 0x5A;
-        Files.write(corruptFile, bytes);
-        NgrrdStorageNode corrupt = harness.startStorageNode(corruptIndex);
-        assertEquals(WriterEpochState.Kind.CORRUPT, corrupt.writerEpochHandler().state().kind());
+            // Partição {líder, b} | {corrompido, novo} durante a entrada do nó novo.
+            String freshId = "storage-" + harness.nodes().size();
+            isolate(leader, Set.of(corrupt.nodeId(), freshId));
+            isolate(b, Set.of(corrupt.nodeId(), freshId));
+            isolate(corrupt, Set.of(leader.nodeId(), b.nodeId()));
+            NgrrdStorageNode fresh = addNode();
+            assertEquals(freshId, fresh.nodeId());
+            isolate(fresh, Set.of(leader.nodeId(), b.nodeId()));
+            harness.nodes().forEach(WriterEpochProviderClusterTest::heal);
 
-        // Partição: {líder, b} | {corrompido, novo}.
-        String freshId = "storage-" + harness.nodes().size();
-        isolate(leader, Set.of(corrupt.nodeId(), freshId));
-        isolate(b, Set.of(corrupt.nodeId(), freshId));
-        isolate(corrupt, Set.of(leader.nodeId(), b.nodeId()));
-        NgrrdStorageNode fresh = harness.addStorageNode(builder -> builder.requestTimeout(REQUEST_TIMEOUT));
-        assertEquals(freshId, fresh.nodeId());
-        isolate(fresh, Set.of(leader.nodeId(), b.nodeId()));
-        // Com o nó novo registrado, V tem 4 nós e só 2 votam (o corrompido e o novo estão fora): sem maioria
-        // possível, o cliente recebe UNSUPPORTED_BY_NODE.
-        awaitTrue("líder vê o nó novo registrado", () -> leader.catalog().nodeStatusLocal(freshId).isPresent());
-        NgrrdClusterException unsupported = assertThrows(NgrrdClusterException.class,
-                () -> client.acquireWriterEpoch("partição"));
-        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, unsupported.code(), unsupported.getMessage());
+            // Depois da partição: 2 válidos em V de 4. O corrompido não reúne 3 válidos e o novo não tem visão
+            // completa sem corrompido: nenhum dos dois anuncia, e o acquire explica o motivo.
+            assertStuck(leader, corrupt, fresh, client);
 
-        // Durante a partição o lado do líder aloca enquanto V permitir; o lado do nó novo nunca reúne maioria.
-        AtomicInteger partitionFailures = new AtomicInteger();
-        burst(List.of(() -> acquireVia(b, Duration.ofSeconds(5))), 4, 10, history, partitionFailures, null);
-        WriterEpochAllocator minority = rogueOn(fresh);
-        for (int i = 0; i < 5; i++) {
-            NgrrdClusterException refused = assertThrows(NgrrdClusterException.class,
-                    () -> minority.acquire("minoria", REQUEST_TIMEOUT));
-            assertTrue(refused.code() == ErrorCode.TIMEOUT || refused.code() == ErrorCode.UNSUPPORTED_BY_NODE,
-                    refused.getMessage());
+            // Saída (a): forget do nó novo. O corrompido entra com 2 válidos de 3 pelo quórum.
+            long maxIssued = history.maxValue();
+            fresh.close();
+            assertEquals(SeriesStatus.OK, forgetWhenAccepted(client, freshId).status());
+            awaitTrue("bootstrap do corrompido depois do forget do nó novo",
+                    () -> corrupt.writerEpochHandler().state().isReady());
+            assertTrue(corrupt.writerEpochHandler().state().ceiling() >= maxIssued, "nunca abaixo do máximo emitido");
+            assertTrue(log.contains("NGRRD_WRITER_EPOCH_BOOTSTRAP mode=quorum node=" + corrupt.nodeId()), log.lines());
+            awaitProviders(Set.of(leader.nodeId(), b.nodeId(), corrupt.nodeId()));
+            burst(List.of(() -> acquireVia(corrupt), () -> client.acquireWriterEpoch("depois-do-forget")), 4, 20,
+                    history, failures, null);
+            assertEquals(0, failures.get());
+            history.assertLinearizable();
+        } finally {
+            log.detach();
         }
-        Thread.sleep(3_000L);
-        assertFalse(corrupt.writerEpochHandler().state().isReady(), "sem os pares, o corrompido fica fora");
-        assertFalse(fresh.writerEpochHandler().state().isReady(), "sem maioria, o nó novo fica fora");
+    }
 
-        long beforeHeal = history.maxValue();
-        harness.nodes().forEach(WriterEpochProviderClusterTest::heal);
-        awaitTrue("bootstrap do corrompido e do novo depois da partição", () ->
-                corrupt.writerEpochHandler().state().isReady() && fresh.writerEpochHandler().state().isReady());
-        assertTrue(corrupt.writerEpochHandler().state().ceiling() >= beforeHeal, "o corrompido não volta a 0");
-        assertTrue(fresh.writerEpochHandler().state().ceiling() >= beforeHeal);
-        awaitProviders(allIds());
-        burst(List.of(() -> acquireVia(fresh), () -> client.acquireWriterEpoch("depois-da-particao")), 4, 20, history,
-                failures, null);
-        assertEquals(0, failures.get());
-        history.assertLinearizable();
+    @Test
+    void corrupcaoEmMinoriaComNoNovoSaiApagandoOArquivoCorrompido(@TempDir Path base) throws Exception {
+        startCluster(base, 3);
+        NgrrdStorageNode leader = harness.leaderNode();
+        int corruptIndex = harness.nodes().indexOf(followersOf(leader).get(1));
+        NgrrdClusterClient client = connectClient(ACQUIRE_BUDGET);
+        BootstrapLog log = BootstrapLog.attach();
+        History history = new History();
+        AtomicInteger failures = new AtomicInteger();
+        try {
+            burst(List.of(() -> acquireVia(leader), () -> client.acquireWriterEpoch("antes")), 4, 10, history,
+                    failures, null);
+            NgrrdStorageNode corrupt = restartCorrupted(corruptIndex);
+            NgrrdStorageNode fresh = addNode();
+            assertStuck(leader, corrupt, fresh, client);
+
+            // Saída (b): o operador apaga o arquivo corrompido. Sem arquivo, o nó lê todos os pares (visão
+            // completa sem corrompido) e entra com o maior teto válido. O nó novo, que também passaria a ter visão
+            // completa, fica com os pedidos de saída isolados até lá, para fixar a ordem: sem isso ele pode
+            // entrar primeiro, e o nó sem arquivo entraria pelo quórum de 3 válidos (também correto).
+            isolate(fresh, allIds());
+            long maxIssued = history.maxValue();
+            Path file = stateFile(corrupt);
+            harness.stopStorageNode(corruptIndex);
+            Files.delete(file);
+            NgrrdStorageNode cleared = startNode(corruptIndex);
+            awaitTrue("bootstrap do nó sem arquivo", () -> cleared.writerEpochHandler().state().isReady());
+            assertTrue(cleared.writerEpochHandler().state().ceiling() >= maxIssued, "nunca abaixo do máximo emitido");
+            assertTrue(log.contains("NGRRD_WRITER_EPOCH_BOOTSTRAP mode=fresh node=" + cleared.nodeId()), log.lines());
+            heal(fresh);
+            awaitTrue("bootstrap do nó novo", () -> fresh.writerEpochHandler().state().isReady());
+            assertTrue(fresh.writerEpochHandler().state().ceiling() >= maxIssued);
+            awaitProviders(allIds());
+            burst(List.of(() -> acquireVia(fresh), () -> client.acquireWriterEpoch("depois-de-apagar")), 4, 20,
+                    history, failures, null);
+            assertEquals(0, failures.get());
+            history.assertLinearizable();
+        } finally {
+            log.detach();
+        }
+    }
+
+    /** Para o nó {@code index}, corrompe o arquivo de teto e sobe de novo: o nó fica {@code CORRUPT}. */
+    private NgrrdStorageNode restartCorrupted(int index) throws IOException {
+        Path file = stateFile(harness.nodes().get(index));
+        harness.stopStorageNode(index);
+        byte[] bytes = Files.readAllBytes(file);
+        bytes[6] ^= 0x5A;
+        Files.write(file, bytes);
+        NgrrdStorageNode corrupt = startNode(index);
+        assertEquals(WriterEpochState.Kind.CORRUPT, corrupt.writerEpochHandler().state().kind());
+        return corrupt;
+    }
+
+    /**
+     * Com 2 válidos em V de 4 (um corrompido e um novo), nenhum dos dois pendentes anuncia, e o acquire responde
+     * {@code UNSUPPORTED_BY_NODE} com o motivo do teto corrompido.
+     */
+    private void assertStuck(NgrrdStorageNode leader, NgrrdStorageNode corrupt, NgrrdStorageNode fresh,
+            NgrrdClusterClient client) throws InterruptedException {
+        awaitTrue("líder vê o nó novo registrado e o marcador do corrompido", () -> leader.catalog()
+                .nodeStatusLocal(fresh.nodeId()).isPresent() && leader.catalog().nodeStatusLocal(corrupt.nodeId())
+                .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT)).orElse(false));
+        // Várias rodadas de bootstrap com todos alcançáveis.
+        Thread.sleep(5 * WriterEpochRequestHandler.BOOTSTRAP_INTERVAL.toMillis());
+        assertFalse(corrupt.writerEpochHandler().state().isReady(), "o corrompido não reúne a maioria durável");
+        assertFalse(fresh.writerEpochHandler().state().isReady(), "o novo não tem visão completa sem corrompido");
+        for (String id : List.of(corrupt.nodeId(), fresh.nodeId())) {
+            assertFalse(leader.catalog().nodeStatusLocal(id)
+                    .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER)).orElse(false), id);
+        }
+        NgrrdClusterException unsupported = assertThrows(NgrrdClusterException.class,
+                () -> client.acquireWriterEpoch("travado"));
+        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, unsupported.code(), unsupported.getMessage());
+        assertTrue(unsupported.getMessage().contains(StorageCapabilities.WRITER_EPOCH_CORRUPT_REASON)
+                && unsupported.getMessage().contains(corrupt.nodeId()), unsupported.getMessage());
+    }
+
+    /** Captura os marcadores {@code NGRRD_WRITER_EPOCH_BOOTSTRAP} dos nós deste processo. */
+    private static final class BootstrapLog extends Handler {
+        private static final Logger LOGGER = Logger.getLogger(WriterEpochRequestHandler.class.getName());
+        private final List<String> lines = new CopyOnWriteArrayList<>();
+
+        static BootstrapLog attach() {
+            BootstrapLog log = new BootstrapLog();
+            LOGGER.addHandler(log);
+            return log;
+        }
+
+        void detach() {
+            LOGGER.removeHandler(this);
+        }
+
+        boolean contains(String prefix) {
+            return lines.stream().anyMatch(line -> line.startsWith(prefix + " "));
+        }
+
+        String lines() {
+            return String.join("\n", lines);
+        }
+
+        @Override
+        public void publish(LogRecord record) {
+            String message = record.getMessage();
+            if (message != null && message.startsWith("NGRRD_WRITER_EPOCH_BOOTSTRAP ")) {
+                lines.add(message);
+            }
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+        }
     }
 
     // ------------------------------------------------------------------------------------------------ apoio
 
     private void startCluster(Path base, int nodes) throws IOException {
         harness = NgrrdClusterTestHarness.start(base, nodes, builder -> builder.requestTimeout(REQUEST_TIMEOUT));
+        harness.nodes().forEach(WriterEpochProviderClusterTest::freeze);
         harness.awaitLeader();
         harness.awaitNodeStatuses(nodes);
         awaitProviders(allIds());
+    }
+
+    /**
+     * Relógio parado no alocador do nó: sem o piso de tempo ({@code now × 1000} vira 0), a garantia testada é só a
+     * do protocolo, e dois alocadores disputam os mesmos valores.
+     */
+    private static NgrrdStorageNode freeze(NgrrdStorageNode node) {
+        node.writerEpochHandler().allocator().clock(FROZEN);
+        return node;
+    }
+
+    private NgrrdStorageNode startNode(int index) throws IOException {
+        return freeze(harness.startStorageNode(index));
+    }
+
+    private NgrrdStorageNode addNode() throws IOException {
+        return freeze(harness.addStorageNode(builder -> builder.requestTimeout(REQUEST_TIMEOUT)));
     }
 
     /** Cliente com {@code retryTimeout} explícito (o prazo total de {@code acquireWriterEpoch}). */
@@ -403,7 +538,7 @@ class WriterEpochProviderClusterTest {
         WriterEpochRequestHandler handler = node.writerEpochHandler();
         WriterEpochAllocator rogue = new WriterEpochAllocator(handler.peers(),
                 WriterEpochRequestHandler.membership(node.catalog(), NodeId.of(node.nodeId()), handler.state(),
-                        () -> true), Clock.systemUTC(), REQUEST_TIMEOUT);
+                        () -> true), FROZEN, REQUEST_TIMEOUT);
         rogues.add(rogue);
         return rogue;
     }

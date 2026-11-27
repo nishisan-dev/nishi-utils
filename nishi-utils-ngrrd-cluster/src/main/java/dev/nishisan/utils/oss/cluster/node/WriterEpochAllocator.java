@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.node;
 
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.metrics.LatencyHistogram;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochVote;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochVote.Outcome;
@@ -107,6 +108,28 @@ public final class WriterEpochAllocator implements AutoCloseable {
 
         /** Se a réplica local de {@code ngrrd.nodes} já alcançou os peers (mesma condição de §4.3.2). */
         boolean caughtUp();
+
+        /** Se {@code nodeId} tem teto de época ilegível ainda não reparado (só para explicar a recusa). */
+        default boolean corrupt(String nodeId) {
+            return false;
+        }
+
+        /**
+         * Se {@code nodeId} já anunciou {@code writer.epoch.provider} alguma vez (campo pegajoso
+         * {@code writerEpochVoterSince} de {@code ngrrd.nodes}), e portanto pode ter votado, mesmo que hoje não
+         * vote. Decide o atalho do {@code forget-node} para todos os nós, o líder incluído.
+         */
+        default boolean everVoted(String nodeId) {
+            return votes(nodeId);
+        }
+
+        /**
+         * Se {@code nodeId} é desta versão e ainda faz o bootstrap do teto sem arquivo (não vota, não está
+         * corrompido): a falta de votantes por causa dele é transitória.
+         */
+        default boolean bootstrapPending(String nodeId) {
+            return false;
+        }
     }
 
     /** Ganchos de teste; nenhum faz nada por padrão. Não é API estável. */
@@ -126,12 +149,14 @@ public final class WriterEpochAllocator implements AutoCloseable {
 
     private final Peers peers;
     private final Membership membership;
-    private final Clock clock;
+    /** Relógio do piso de tempo; trocável só nos testes ({@link #clock(Clock)}). */
+    private volatile Clock clock;
     private final Duration requestTimeout;
     private final ExecutorService executor;
     private volatile Hooks hooks = NO_HOOKS;
 
-    private final ReentrantLock lock = new ReentrantLock();
+    /** Justo: pedidos, {@code forget} e registro de nós são atendidos na ordem de chegada ao lock. */
+    private final ReentrantLock lock = new ReentrantLock(true);
     private final ConcurrentLinkedQueue<Pending> queue = new ConcurrentLinkedQueue<>();
     /** Incrementado a cada troca de liderança: invalida a leitura de maioria feita antes. */
     private final AtomicLong leadershipGeneration = new AtomicLong();
@@ -163,6 +188,11 @@ public final class WriterEpochAllocator implements AutoCloseable {
             throw new IllegalArgumentException("requestTimeout deve ser > 0");
         }
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
+    }
+
+    /** Troca o relógio do piso de tempo (só testes: relógio parado tira o piso e força a disputa). */
+    void clock(Clock clock) {
+        this.clock = Objects.requireNonNull(clock, "clock");
     }
 
     /** Instala ganchos de teste ({@code null} volta ao padrão). */
@@ -354,19 +384,48 @@ public final class WriterEpochAllocator implements AutoCloseable {
         }
         View view = View.of(membership.registered(), membership::votes);
         if (view.registered().isEmpty() || view.voters().size() < view.majority()) {
+            List<String> corrupt = view.registered().stream().filter(membership::corrupt).sorted().toList();
+            List<String> nonVoters = view.registered().stream().filter(node -> !view.voters().contains(node))
+                    .sorted().toList();
+            String counts = view.voters().size() + " de |V|=" + view.registered().size() + " (maioria "
+                    + view.majority() + ")";
+            if (bootstrapCanComplete(view, nonVoters, corrupt)) {
+                // Bootstrap em andamento (cluster novo, upgrade, nó que perdeu o arquivo): recusa retentável.
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "votantes de época ainda em bootstrap: " + counts
+                        + "; pendentes=" + nonVoters);
+            }
             throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, "votantes de época abaixo da maioria: "
-                    + view.voters().size() + " de |V|=" + view.registered().size() + " (maioria "
-                    + view.majority() + ")");
+                    + counts + (corrupt.isEmpty() ? "" : "; " + StorageCapabilities.WRITER_EPOCH_CORRUPT_REASON
+                            + ": " + corrupt));
         }
         return view;
+    }
+
+    /**
+     * Se a falta de votantes é só bootstrap em andamento, com as regras do bootstrap
+     * ({@link WriterEpochRequestHandler}): pela visão completa, que exige todos os não votantes desta versão e
+     * nenhum corrompido em {@code V}; ou pelo quórum de leitura de {@code min(maioria, |V|-1)} votantes, que só
+     * fica abaixo da maioria com {@code |V| = 2}. Fora disso (nó corrompido sem pares suficientes, nó de versão
+     * anterior em {@code V}) a ausência é estável.
+     */
+    private boolean bootstrapCanComplete(View view, List<String> nonVoters, List<String> corrupt) {
+        if (nonVoters.isEmpty()) {
+            return false;
+        }
+        int n = view.registered().size();
+        boolean fresh = corrupt.isEmpty() && nonVoters.stream().allMatch(membership::bootstrapPending);
+        boolean quorum = n >= 2 && view.voters().size() >= Math.min(view.majority(), n - 1)
+                && nonVoters.stream().anyMatch(node -> membership.bootstrapPending(node) || membership.corrupt(node));
+        return fresh || quorum;
     }
 
     /**
      * {@code forget-node} de {@code target} sob o lock do alocador (§3.3.6, "Saída"): lê o teto de uma maioria
      * do {@code V} atual, manda {@code SYNC{m}} com {@code m = max(maxSeen, lidos)} a {@code V' = V \ {target}} e
      * exige {@code OK} de uma maioria de {@code V'}. Só então roda {@code action} (que tira o nó do catálogo),
-     * ainda sob o lock. Sem nenhum votante em {@code V}, o registrador nunca foi usado e {@code action} roda
-     * direto.
+     * ainda sob o lock. Se nenhum nó de {@code V}, o líder incluído, jamais anunciou {@code writer.epoch.provider}
+     * ({@link Membership#everVoted}, campo pegajoso), o registrador nunca foi usado e {@code action} roda direto.
+     * Se o alvo nunca anunciou, a leitura é da maioria de {@code V'}: ele não guarda intervalo aceito.
      *
      * <p>O lock fica preso durante {@code action}; quem chama limita o tempo dela.</p>
      *
@@ -382,13 +441,17 @@ public final class WriterEpochAllocator implements AutoCloseable {
                         "líder ainda sincronizando ngrrd.nodes; tente novamente em instantes");
             }
             Set<String> registered = new TreeSet<>(membership.registered());
-            View view = View.of(registered, membership::votes);
-            if (view.voters().isEmpty() || !registered.contains(target)) {
+            if (!registered.contains(target) || registered.stream().noneMatch(membership::everVoted)) {
+                // Nenhum nó de V jamais anunciou writer.epoch.provider (campo pegajoso): não há teto a preservar.
                 lastView = null;
                 return action.get();
             }
+            View view = View.of(registered, membership::votes);
             View withoutTarget = view.without(target);
-            long read = readMajority(view.withVoters(withoutTarget.voters()), "leitura do teto no forget-node");
+            // Um alvo que nunca votou não guarda intervalo nenhum: todo intervalo aceito está numa maioria de
+            // votantes de V \ {alvo}, e basta ler a maioria de V'. Um alvo que já votou exige a maioria de V.
+            View readView = membership.everVoted(target) ? view.withVoters(withoutTarget.voters()) : withoutTarget;
+            long read = readMajority(readView, "leitura do teto no forget-node");
             long ceiling = Math.max(maxSeen, read);
             Map<String, WriterEpochVote> acks = fanOut(executor, withoutTarget.voters(),
                     (node, timeout) -> peers.sync(node, ceiling, timeout), requestTimeout, withoutTarget.majority(),

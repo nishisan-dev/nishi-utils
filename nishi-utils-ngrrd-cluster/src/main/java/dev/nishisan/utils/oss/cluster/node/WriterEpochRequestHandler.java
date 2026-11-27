@@ -71,12 +71,15 @@ import java.util.stream.Collectors;
  *   <li><b>maioria durável:</b> pares com teto válido em número de pelo menos {@code min(⌊|V|/2⌋+1, |V|-1)}
  *       responderam. Qualquer maioria que aceitou um intervalo intersecta esse conjunto num nó que ainda o
  *       guarda; ou</li>
- *   <li><b>visão completa:</b> todos os pares de {@code V} responderam (com teto ou sem). O máximo de todos os
- *       tetos existentes cobre qualquer intervalo aceito, a menos que uma maioria inteira tenha perdido o
- *       arquivo, caso em que só o piso de tempo protege (o mesmo caso de "todos os arquivos perdidos"). É o que
- *       inicializa um cluster novo ou recém-atualizado da 8.15, em que nenhum nó tem arquivo. Num cluster de um
- *       nó só, vale só para o arquivo ausente: o ilegível fica fora.</li>
+ *   <li><b>visão completa ({@code mode=fresh}):</b> todos os pares de {@code V} responderam e nenhum nó de
+ *       {@code V}, o próprio incluído, tem teto ilegível ({@code CORRUPT}). Pares sem arquivo e pares com teto
+ *       válido podem se misturar; o nó adota o maior teto válido. É o que inicializa um cluster novo ou
+ *       recém-atualizado da 8.15, em que nenhum nó tem arquivo. Um teto ilegível prova que o nó já votou e que
+ *       o valor dele se perdeu: com ele em {@code V}, só a maioria durável pode reparar, e nunca de volta a 0.</li>
  * </ol>
+ * <p>O nó com teto ilegível que não reúne a maioria durável anuncia
+ * {@link StorageCapabilities#WRITER_EPOCH_STATE_CORRUPT} no status, para que o líder e o cliente expliquem o
+ * {@code UNSUPPORTED_BY_NODE} ("teto de época corrompido, sem pares para bootstrap").</p>
  * <p>O bootstrap só roda com líder conhecido, com {@code ngrrd.nodes} em dia e com o próprio nó já registrado
  * na réplica local. {@code V} é a união dos registrados, dos storage nodes ativos na malha e do próprio nó.</p>
  */
@@ -178,7 +181,8 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
 
     /**
      * {@code V} e votantes lidos da réplica local de {@code ngrrd.nodes}: votam os que anunciam
-     * {@code writer.epoch.provider}; o próprio nó vota pelo teto local.
+     * {@code writer.epoch.provider} (o próprio nó, só com o teto local também pronto); "já votou" vem do campo
+     * pegajoso {@code writerEpochVoterSince} de cada status, o do líder incluído.
      */
     static WriterEpochAllocator.Membership membership(CatalogService catalog, NodeId self, WriterEpochState state,
             BooleanSupplier nodesCaughtUp) {
@@ -192,11 +196,38 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
 
             @Override
             public boolean votes(String nodeId) {
+                boolean advertised = catalog.nodeStatusLocal(nodeId)
+                        .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER))
+                        .orElse(false);
+                // O próprio nó só vota depois de o status com a capacidade estar no catálogo, onde o campo
+                // pegajoso writerEpochVoterSince já foi gravado: o teto local pronto sozinho não basta.
+                return nodeId.equals(self.value()) ? advertised && state.isReady() : advertised;
+            }
+
+            @Override
+            public boolean everVoted(String nodeId) {
+                return catalog.nodeStatusLocal(nodeId).map(StorageNodeStatus::writerEpochVoter).orElse(false);
+            }
+
+            @Override
+            public boolean bootstrapPending(String nodeId) {
                 if (nodeId.equals(self.value())) {
-                    return state.isReady();
+                    return state.kind() == WriterEpochState.Kind.ABSENT;
                 }
                 return catalog.nodeStatusLocal(nodeId)
-                        .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER))
+                        .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_ACQUIRE)
+                                && !status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER)
+                                && !status.advertises(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT))
+                        .orElse(false);
+            }
+
+            @Override
+            public boolean corrupt(String nodeId) {
+                if (nodeId.equals(self.value())) {
+                    return state.kind() == WriterEpochState.Kind.CORRUPT;
+                }
+                return catalog.nodeStatusLocal(nodeId)
+                        .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT))
                         .orElse(false);
             }
 
@@ -227,9 +258,16 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
         allocator.hooks(hooks);
     }
 
-    /** Capacidades dinâmicas: {@code writer.epoch.provider} só com teto válido. */
+    /**
+     * Capacidades dinâmicas: {@code writer.epoch.provider} só com teto válido; com teto ilegível ainda não
+     * reparado, o marcador {@code writer.epoch.stateCorrupt}.
+     */
     public Set<String> capabilities() {
-        return state.isReady() ? Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER) : Set.of();
+        return switch (state.kind()) {
+            case READY -> Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER);
+            case CORRUPT -> Set.of(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT);
+            case ABSENT -> Set.of();
+        };
     }
 
     /** Métricas do registrador ({@code writerEpoch.ceiling}, {@code writerEpoch.ready}) e do alocador. */
@@ -302,19 +340,21 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                 max = Math.max(max, vote.ceiling());
             }
         }
-        boolean durableMajority = n >= 2 && ready >= Math.min(majority, n - 1);
-        boolean fullView = votes.size() == others.size() && (n >= 2 || state.kind() == WriterEpochState.Kind.ABSENT);
-        if (!durableMajority && !fullView) {
-            LOGGER.fine("NGRRD_WRITER_EPOCH_BOOTSTRAP_PENDING no=" + self.value() + " estado=" + state.kind()
-                    + " respostas=" + votes.size() + " comTeto=" + ready + " |V|=" + n);
+        boolean anyCorrupt = state.kind() == WriterEpochState.Kind.CORRUPT
+                || votes.values().stream().anyMatch(vote -> vote.outcome() == Outcome.CORRUPT);
+        boolean quorum = n >= 2 && ready >= Math.min(majority, n - 1);
+        boolean fresh = votes.size() == others.size() && !anyCorrupt;
+        if (!quorum && !fresh) {
+            LOGGER.fine("NGRRD_WRITER_EPOCH_BOOTSTRAP_PENDING node=" + self.value() + " state=" + state.kind()
+                    + " peersRead=" + votes.size() + " validPeers=" + ready + " corrupt=" + anyCorrupt + " view=" + n);
             return false;
         }
         WriterEpochState.Kind before = state.kind();
         try {
             if (state.bootstrap(max)) {
-                LOGGER.info("NGRRD_WRITER_EPOCH_BOOTSTRAP no=" + self.value() + " antes=" + before + " teto=" + max
-                        + " comTeto=" + ready + " respostas=" + votes.size() + " |V|=" + n
-                        + " modo=" + (durableMajority ? "maioria" : "visaoCompleta"));
+                LOGGER.info("NGRRD_WRITER_EPOCH_BOOTSTRAP mode=" + (quorum ? "quorum" : "fresh") + " node="
+                        + self.value() + " peersRead=" + votes.size() + " validPeers=" + ready + " view=" + n
+                        + " ceiling=" + max + " before=" + before);
             }
         } catch (IOException e) {
             LOGGER.log(Level.SEVERE, "NGRRD_WRITER_EPOCH_STATE_WRITE_FAILED bootstrap no=" + self.value(), e);

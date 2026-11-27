@@ -590,6 +590,48 @@ class NodeStatusReporterTest {
         }
     }
 
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void noNovoSemOStatusDoLiderNaReplicaConfirmaNoLiderEMandaOReport() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        // Réplica local vazia (nó novo): o status do líder 8.16 só aparece na leitura forte.
+        catalog.strongOnly.put("storage-leader", new StorageNodeStatus("storage-leader", NodeState.ACTIVE, 0, 0, 0,
+                500L, dev.nishisan.utils.oss.cluster.placement.DistributionMode.COUNT, 1, 0,
+                StorageCapabilities.ALL));
+        LeaderRpcFake rpc = new LeaderRpcFake("storage-leader", 0);
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofSeconds(30));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("report deveria ter chegado ao líder", () -> !rpc.reports.isEmpty());
+            assertTrue(catalog.published.isEmpty(), "registro de nó novo nunca por put direto com líder 8.16: "
+                    + catalog.published);
+        } finally {
+            reporter.close();
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void semStatusDoLiderEmLugarNenhumNaoFazPutDireto() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        LeaderRpcFake rpc = new LeaderRpcFake("storage-leader", 0);
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMillis(300));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            Thread.sleep(500L);
+            assertTrue(catalog.published.isEmpty(), "versão do líder desconhecida: sem put direto");
+            assertTrue(rpc.reports.isEmpty());
+            catalog.strongOnly.put("storage-leader", new StorageNodeStatus("storage-leader", NodeState.ACTIVE, 0, 0,
+                    0, 500L, dev.nishisan.utils.oss.cluster.placement.DistributionMode.COUNT, 1, 0,
+                    StorageCapabilities.ALL));
+            awaitTrue("depois que o líder publica, o backoff manda o report", () -> !rpc.reports.isEmpty());
+        } finally {
+            reporter.close();
+        }
+    }
+
     /** {@link ClusterRpc} fake do líder: recusa as primeiras {@code refusals} chamadas e aceita as seguintes. */
     private static final class LeaderRpcFake implements ClusterRpc {
         final String leader;
@@ -656,6 +698,8 @@ class NodeStatusReporterTest {
     /** {@link CatalogView} fake: controla a leitura FORTE do estado do próprio nó e grava o que é publicado. */
     private static final class CatalogViewFake implements CatalogView {
         final Map<String, StorageNodeStatus> nodeStatuses = new ConcurrentHashMap<>();
+        /** Status vistos só na leitura forte (no líder), ainda ausentes da réplica local. */
+        final Map<String, StorageNodeStatus> strongOnly = new ConcurrentHashMap<>();
         final List<StorageNodeStatus> published = new CopyOnWriteArrayList<>();
         volatile boolean nodeStatusStrongThrows;
         /** MÉDIO-B: falha as N primeiras chamadas de {@link #nodeStatusStrong}, depois passa a funcionar. */
@@ -677,7 +721,8 @@ class NodeStatusReporterTest {
                 nodeStatusStrongFailuresRemaining.decrementAndGet();
                 throw new IllegalStateException("leitura forte falhou (simulado, transitório)");
             }
-            return Optional.ofNullable(nodeStatuses.get(nodeId));
+            StorageNodeStatus strong = strongOnly.get(nodeId);
+            return Optional.ofNullable(strong != null ? strong : nodeStatuses.get(nodeId));
         }
 
         @Override

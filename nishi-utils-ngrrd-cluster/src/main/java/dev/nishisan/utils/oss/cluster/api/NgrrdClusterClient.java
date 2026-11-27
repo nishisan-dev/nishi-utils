@@ -417,10 +417,13 @@ public interface NgrrdClusterClient extends Closeable {
      * @return época nova, {@code > 0}
      * @throws NullPointerException     se {@code scope} for nulo
      * @throws IllegalArgumentException se {@code scope} for vazio, só espaços ou maior que 256 bytes em UTF-8
-     * @throws NgrrdClusterException    {@code UNSUPPORTED_BY_NODE} se o líder não anuncia
-     *                                  {@code writer.epoch.provider} ou se os storage nodes com a capacidade não
-     *                                  chegam à maioria de todos os registrados; {@code NO_LEADER} ou
-     *                                  {@code TIMEOUT} depois de {@code retryTimeout}, com retentativa interna
+     * @throws NgrrdClusterException    {@code UNSUPPORTED_BY_NODE} quando a falta é estável: líder de versão
+     *                                  anterior, sem {@code writer.epoch.acquire}; votantes com
+     *                                  {@code writer.epoch.provider} abaixo da maioria de todos os storage nodes
+     *                                  registrados; ou nó com teto de época corrompido sem pares para o bootstrap
+     *                                  (o motivo vem na mensagem). {@code NO_LEADER} ou {@code TIMEOUT} depois de
+     *                                  {@code retryTimeout}, com retentativa interna, inclusive enquanto os nós
+     *                                  ainda fazem o bootstrap do teto
      * @throws UnsupportedOperationException numa implementação que não fornece épocas (default desta interface)
      * @since 8.16.0
      */

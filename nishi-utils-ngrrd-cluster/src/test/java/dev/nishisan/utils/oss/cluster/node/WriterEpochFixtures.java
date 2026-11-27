@@ -61,6 +61,8 @@ final class WriterEpochFixtures {
         final Set<String> dropReplyAfterApply = ConcurrentHashMap.newKeySet();
         /** Probabilidade de perder o pedido (antes de aplicar) ou a resposta (depois de aplicar). */
         volatile double lossProbability;
+        /** Nós que já anunciaram a capacidade (campo pegajoso), além dos que votam agora. */
+        final Set<String> everVoted = ConcurrentHashMap.newKeySet();
         /** Atraso máximo por pedido, em microssegundos. */
         volatile long maxDelayMicros;
         final AtomicLong reads = new AtomicLong();
@@ -133,7 +135,10 @@ final class WriterEpochFixtures {
         }
     }
 
-    /** {@code V} dado por {@code registered}; vota quem tem teto válido em {@code voters}; sempre em dia. */
+    /**
+     * {@code V} dado por {@code registered}; vota quem tem teto válido em {@code voters}; "já votou" inclui
+     * {@link FakeVoters#everVoted}; nó sem arquivo é bootstrap pendente; sempre em dia.
+     */
     static WriterEpochAllocator.Membership membership(Supplier<Set<String>> registered, FakeVoters voters) {
         return new WriterEpochAllocator.Membership() {
             @Override
@@ -150,6 +155,23 @@ final class WriterEpochFixtures {
             @Override
             public boolean caughtUp() {
                 return true;
+            }
+
+            @Override
+            public boolean corrupt(String nodeId) {
+                WriterEpochState state = voters.state(nodeId);
+                return state != null && state.kind() == WriterEpochState.Kind.CORRUPT;
+            }
+
+            @Override
+            public boolean everVoted(String nodeId) {
+                return voters.everVoted.contains(nodeId) || votes(nodeId);
+            }
+
+            @Override
+            public boolean bootstrapPending(String nodeId) {
+                WriterEpochState state = voters.state(nodeId);
+                return state != null && state.kind() == WriterEpochState.Kind.ABSENT;
             }
         };
     }
