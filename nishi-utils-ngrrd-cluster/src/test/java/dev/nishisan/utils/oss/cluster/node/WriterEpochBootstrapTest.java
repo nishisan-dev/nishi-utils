@@ -79,7 +79,8 @@ class WriterEpochBootstrapTest {
         assertTrue(handler.capabilities().isEmpty(), "sem teto não anuncia");
         assertTrue(handler.tryBootstrap());
         assertEquals(30, handler.state().ceiling());
-        assertEquals(Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER), handler.capabilities());
+        assertEquals(Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER, StorageCapabilities.WRITER_EPOCH_REPAIRED),
+                handler.capabilities(), "teto vindo de bootstrap neste processo: anuncia também o reparo");
     }
 
     @Test
@@ -111,6 +112,8 @@ class WriterEpochBootstrapTest {
 
         assertTrue(handler.tryBootstrap());
         assertEquals(90, handler.state().ceiling(), "nunca volta a 0");
+        assertTrue(handler.capabilities().contains(StorageCapabilities.WRITER_EPOCH_REPAIRED),
+                "reparado por bootstrap: o líder classifica uma queda do teto como reparo, não como backup");
     }
 
     @Test
@@ -294,7 +297,8 @@ class WriterEpochBootstrapTest {
 
         for (WriterEpochRequestHandler member : group) {
             assertTrue(member.state().isReady(), "sem deadlock: todos entram");
-            assertEquals(Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER), member.capabilities());
+            assertEquals(Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER, StorageCapabilities.WRITER_EPOCH_REPAIRED),
+                    member.capabilities());
         }
     }
 
@@ -386,6 +390,8 @@ class WriterEpochBootstrapTest {
     void comandosDoRegistradorAtendemPeloTetoLocal() {
         WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.READY, new FakeVoters(),
                 new Views(Set.of("x")));
+        assertEquals(Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER), handler.capabilities(),
+                "teto lido do disco na subida: sem o marcador de reparo");
 
         assertEquals(new WriterEpochVote(WriterEpochVote.Outcome.ACCEPTED, 5),
                 handler.handleLocal(Commands.WRITER_EPOCH_PROMISE, new WriterEpochPromiseRequest(1, 5)));

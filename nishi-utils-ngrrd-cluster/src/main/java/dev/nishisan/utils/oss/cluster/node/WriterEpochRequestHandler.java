@@ -122,6 +122,8 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
     private final RpcPeers peers;
     private final ExecutorService fanOutExecutor = Executors.newVirtualThreadPerTaskExecutor();
     private volatile ScheduledExecutorService bootstrapScheduler;
+    /** Se o teto local foi reparado por bootstrap neste processo (anuncia {@code writer.epoch.repaired}). */
+    private volatile boolean repairedByBootstrap;
 
     /**
      * @param transport      transporte do nó
@@ -272,6 +274,16 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             }
 
             @Override
+            public boolean reportedIssued(String nodeId) {
+                if (nodeId.equals(self.value()) && state.isReady() && state.ceiling() > 0) {
+                    return true;
+                }
+                return catalog.nodeStatusLocal(nodeId)
+                        .map(status -> status.writerEpochCeiling() != null && status.writerEpochCeiling() > 0)
+                        .orElse(false);
+            }
+
+            @Override
             public boolean caughtUp() {
                 return nodesCaughtUp.getAsBoolean();
             }
@@ -299,12 +311,15 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
     }
 
     /**
-     * Capacidades dinâmicas: {@code writer.epoch.provider} só com teto válido; com teto ilegível ainda não
+     * Capacidades dinâmicas: {@code writer.epoch.provider} só com teto válido, mais o marcador
+     * {@code writer.epoch.repaired} se o teto veio de um bootstrap neste processo; com teto ilegível ainda não
      * reparado, o marcador {@code writer.epoch.stateCorrupt}.
      */
     public Set<String> capabilities() {
         return switch (state.kind()) {
-            case READY -> Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER);
+            case READY -> repairedByBootstrap
+                    ? Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER, StorageCapabilities.WRITER_EPOCH_REPAIRED)
+                    : Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER);
             case CORRUPT -> Set.of(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT);
             case ABSENT -> Set.of();
         };
@@ -401,6 +416,7 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
         WriterEpochState.Kind before = state.kind();
         try {
             if (state.bootstrap(max)) {
+                repairedByBootstrap = true;
                 LOGGER.info("NGRRD_WRITER_EPOCH_BOOTSTRAP mode=" + (quorum ? "quorum" : "fresh") + " node="
                         + self.value() + " peersRead=" + votes.size() + " validPeers=" + ready + " view=" + n
                         + " ceiling=" + max + " before=" + before);

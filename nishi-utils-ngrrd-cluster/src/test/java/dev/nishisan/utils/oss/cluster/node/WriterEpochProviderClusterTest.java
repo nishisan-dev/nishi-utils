@@ -342,16 +342,21 @@ class WriterEpochProviderClusterTest {
         try {
             burst(List.of(() -> acquireVia(leader), () -> client.acquireWriterEpoch("antes")), 4, 10, history,
                     failures, null);
-            NgrrdStorageNode corrupt = restartCorrupted(corruptIndex);
+            String corruptId = harness.nodes().get(corruptIndex).nodeId();
+            stopAndCorrupt(corruptIndex);
 
-            // Partição {líder, b} | {corrompido, novo} durante a entrada do nó novo.
+            // Partição {líder, b} | {corrompido, novo} durante a entrada do nó novo. O nó novo entra com o
+            // corrompido parado e o líder o registra antes de o corrompido subir: com o corrompido no ar antes do
+            // registro, ele poderia reparar-se com V de 3 (quórum de 2 válidos, correto), e o cenário se perderia.
             String freshId = "storage-" + harness.nodes().size();
-            isolate(leader, Set.of(corrupt.nodeId(), freshId));
-            isolate(b, Set.of(corrupt.nodeId(), freshId));
-            isolate(corrupt, Set.of(leader.nodeId(), b.nodeId()));
+            isolate(leader, Set.of(corruptId, freshId));
+            isolate(b, Set.of(corruptId, freshId));
             NgrrdStorageNode fresh = addNode();
             assertEquals(freshId, fresh.nodeId());
             isolate(fresh, Set.of(leader.nodeId(), b.nodeId()));
+            awaitRegistered(leader, freshId);
+            NgrrdStorageNode corrupt = startCorrupted(corruptIndex);
+            isolate(corrupt, Set.of(leader.nodeId(), b.nodeId()));
             harness.nodes().forEach(WriterEpochProviderClusterTest::heal);
 
             // Depois da partição: 2 válidos em V de 4. O corrompido não reúne 3 válidos e o novo não tem visão
@@ -388,8 +393,11 @@ class WriterEpochProviderClusterTest {
         try {
             burst(List.of(() -> acquireVia(leader), () -> client.acquireWriterEpoch("antes")), 4, 10, history,
                     failures, null);
-            NgrrdStorageNode corrupt = restartCorrupted(corruptIndex);
+            // Mesma ordem do teste acima: o nó novo é registrado pelo líder antes de o corrompido subir.
+            stopAndCorrupt(corruptIndex);
             NgrrdStorageNode fresh = addNode();
+            awaitRegistered(leader, fresh.nodeId());
+            NgrrdStorageNode corrupt = startCorrupted(corruptIndex);
             assertStuck(leader, corrupt, fresh, client);
 
             // Saída (b): o operador apaga o arquivo corrompido. Sem arquivo, o nó lê todos os pares (visão
@@ -418,16 +426,25 @@ class WriterEpochProviderClusterTest {
         }
     }
 
-    /** Para o nó {@code index}, corrompe o arquivo de teto e sobe de novo: o nó fica {@code CORRUPT}. */
-    private NgrrdStorageNode restartCorrupted(int index) throws IOException {
+    /** Para o nó {@code index} e corrompe o arquivo de teto; {@link #startCorrupted} o sobe de novo. */
+    private void stopAndCorrupt(int index) throws IOException {
         Path file = stateFile(harness.nodes().get(index));
         harness.stopStorageNode(index);
         byte[] bytes = Files.readAllBytes(file);
         bytes[6] ^= 0x5A;
         Files.write(file, bytes);
+    }
+
+    /** Sobe o nó {@code index} parado por {@link #stopAndCorrupt}: o nó fica {@code CORRUPT}. */
+    private NgrrdStorageNode startCorrupted(int index) throws IOException {
         NgrrdStorageNode corrupt = startNode(index);
         assertEquals(WriterEpochState.Kind.CORRUPT, corrupt.writerEpochHandler().state().kind());
         return corrupt;
+    }
+
+    /** Espera {@code leader} ver {@code nodeId} registrado em {@code ngrrd.nodes}. */
+    private static void awaitRegistered(NgrrdStorageNode leader, String nodeId) {
+        awaitTrue("líder vê " + nodeId + " registrado", () -> leader.catalog().nodeStatusLocal(nodeId).isPresent());
     }
 
     /**

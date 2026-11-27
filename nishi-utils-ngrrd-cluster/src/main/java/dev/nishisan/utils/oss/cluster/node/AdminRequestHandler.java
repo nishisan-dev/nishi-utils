@@ -54,6 +54,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
 
 /**
@@ -294,6 +295,11 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             allocator.admit(nodeId, this::markWriterEpochVoter, writerEpochLockWait);
         } catch (NgrrdClusterException e) {
             LOGGER.fine("NGRRD_WRITER_EPOCH_ADMISSION_PENDING node=" + nodeId + " motivo=" + e.getMessage());
+        } catch (RuntimeException e) {
+            // Falha inesperada (ex.: gravação do status no catálogo): o report já foi mesclado e segue OK; a
+            // admissão é tentada de novo no próximo report.
+            LOGGER.log(Level.WARNING, "NGRRD_WRITER_EPOCH_ADMISSION_FAILED node=" + nodeId
+                    + " — admissão adiada para o próximo report", e);
         }
     }
 

@@ -138,6 +138,15 @@ public final class WriterEpochAllocator implements AutoCloseable {
         }
 
         /**
+         * Se {@code nodeId} já reportou um teto de época maior que zero ({@code writerEpochCeiling} em
+         * {@code ngrrd.nodes}): o registrador já alocou algo. Na falta de qualquer admitido, distingue a primeira
+         * formação de um rebaixamento em massa.
+         */
+        default boolean reportedIssued(String nodeId) {
+            return false;
+        }
+
+        /**
          * Se {@code nodeId} está alcançável agora pela malha. Um nó em bootstrap fora do ar não termina o
          * bootstrap (falta par para a visão completa), então não conta como bootstrap em andamento.
          */
@@ -408,13 +417,21 @@ public final class WriterEpochAllocator implements AutoCloseable {
                 throw new NgrrdClusterException(ErrorCode.TIMEOUT, "votantes de época ainda em bootstrap ou admissão: "
                         + counts + "; pendentes=" + nonVoters);
             }
-            List<String> unreachable = nonVoters.stream()
-                    .filter(node -> membership.bootstrapPending(node) && !membership.reachable(node)).toList();
+            boolean massDemotion = view.registered().stream().noneMatch(membership::everVoted)
+                    && (maxSeen > 0 || view.registered().stream().anyMatch(membership::reportedIssued));
+            // No rebaixamento em massa a primeira admissão lê todos os nós de V: qualquer um fora do ar bloqueia.
+            List<String> unreachable = view.registered().stream()
+                    .filter(node -> (massDemotion || membership.bootstrapPending(node)) && !membership.reachable(node))
+                    .sorted().toList();
+            List<String> reachablePending = nonVoters.stream()
+                    .filter(node -> membership.bootstrapPending(node) && membership.reachable(node)).toList();
             throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, "votantes de época abaixo da maioria: "
                     + counts + (corrupt.isEmpty() ? "" : "; " + StorageCapabilities.WRITER_EPOCH_CORRUPT_REASON
                             + ": " + corrupt)
                     + (unreachable.isEmpty() ? "" : "; votante pendente inalcançável: " + unreachable
-                            + "; esqueça o nó ou suba-o"));
+                            + "; esqueça o nó ou suba-o")
+                    + (reachablePending.isEmpty() ? "" : "; pendentes alcançáveis sem como concluir: "
+                            + reachablePending));
         }
         return view;
     }
@@ -428,7 +445,8 @@ public final class WriterEpochAllocator implements AutoCloseable {
      *   <li>corrompido, pelo quórum de leitura de {@code min(maioria, |V|-1)} votantes;</li>
      *   <li>candidato (anuncia o provider sem admissão): pela admissão, que lê a maioria de {@code V} sem ele ou
      *       todos os admitidos; ou, sem nenhum admitido em {@code V}, pela primeira admissão, que exige uma
-     *       maioria de {@code V} em candidatos;</li>
+     *       maioria de {@code V} em candidatos, todos alcançáveis (e, no rebaixamento em massa, todos os nós de
+     *       {@code V} alcançáveis);</li>
      *   <li>pendente sem teto: pela visão completa (todos os não votantes pendentes e alcançáveis, nenhum
      *       corrompido em {@code V}) ou pelo quórum de leitura.</li>
      * </ul>
@@ -443,8 +461,14 @@ public final class WriterEpochAllocator implements AutoCloseable {
                 .allMatch(node -> view.voters().contains(node) && membership.reachable(node));
         boolean fresh = corrupt.isEmpty() && nonVoters.stream()
                 .allMatch(node -> membership.bootstrapPending(node) && membership.reachable(node));
-        long reachableCandidates = nonVoters.stream()
-                .filter(node -> membership.candidate(node) && membership.reachable(node)).count();
+        // Primeira admissão (nenhum admitido em V): exige todos os candidatos alcançáveis, porque ela lê e
+        // propaga a todos; no rebaixamento em massa (algum teto já emitido), todos os nós de V alcançáveis.
+        List<String> candidates = nonVoters.stream().filter(membership::candidate).toList();
+        boolean massDemotion = !anyAdmitted
+                && (maxSeen > 0 || view.registered().stream().anyMatch(membership::reportedIssued));
+        boolean firstAdmissionPossible = !anyAdmitted && candidates.size() >= view.majority()
+                && candidates.stream().allMatch(membership::reachable)
+                && (!massDemotion || view.registered().stream().allMatch(membership::reachable));
         for (String node : nonVoters) {
             if (!membership.reachable(node)) {
                 continue;
@@ -454,7 +478,7 @@ public final class WriterEpochAllocator implements AutoCloseable {
                     return true;
                 }
             } else if (membership.candidate(node)) {
-                if (!anyAdmitted ? reachableCandidates >= view.majority()
+                if (!anyAdmitted ? firstAdmissionPossible
                         : allAdmittedVoting || voters >= view.without(node).majority()) {
                     return true;
                 }
@@ -535,6 +559,11 @@ public final class WriterEpochAllocator implements AutoCloseable {
             throw new NgrrdClusterException(ErrorCode.TIMEOUT, "primeira admissão aguarda uma maioria de candidatos:"
                     + " candidatos=" + candidates.size() + " maioria=" + majority);
         }
+        List<String> unreachableCandidates = candidates.stream().filter(node -> !membership.reachable(node)).toList();
+        if (!unreachableCandidates.isEmpty()) {
+            throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, "votante pendente inalcançável: "
+                    + unreachableCandidates + "; esqueça o nó ou suba-o");
+        }
         Map<String, WriterEpochVote> reads = fanOut(executor, candidates, peers::read, requestTimeout,
                 Integer.MAX_VALUE, vote -> vote.outcome() == Outcome.OK);
         if (reads.values().stream().filter(vote -> vote.outcome() == Outcome.OK).count() < candidates.size()) {
@@ -542,12 +571,54 @@ public final class WriterEpochAllocator implements AutoCloseable {
         }
         long ceiling = Math.max(maxSeen,
                 reads.values().stream().mapToLong(WriterEpochVote::ceiling).max().orElse(0L));
+        if (ceiling > 0 || registered.stream().anyMatch(membership::reportedIssued)) {
+            ceiling = Math.max(ceiling, readAllForMassDemotion(registered, candidates));
+        }
         syncCandidates(candidates, ceiling);
         maxSeen = ceiling;
         lastView = null;
         candidates.forEach(markAdmitted);
         LOGGER.info("NGRRD_WRITER_EPOCH_ADMITTED mode=first nodes=" + candidates + " ceiling=" + ceiling);
         return candidates;
+    }
+
+    /**
+     * Sob o lock: primeira admissão depois de alocações (algum teto lido ou reportado maior que zero). Os
+     * candidatos sozinhos podem não guardar o fim do último intervalo aceito: os votantes que o aceitaram podem ter
+     * perdido a admissão (campo apagado por um líder de versão anterior num rollback) sem perder o teto. Lê então
+     * todos os nós de {@code V}, com teto ou sem, e devolve o maior teto lido. Com algum nó de {@code V} fora do ar,
+     * recusa com {@code UNSUPPORTED_BY_NODE}.
+     */
+    private long readAllForMassDemotion(Set<String> registered, List<String> candidates) {
+        List<String> unreachable = registered.stream().filter(node -> !membership.reachable(node)).toList();
+        if (!unreachable.isEmpty()) {
+            throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, "votante pendente inalcançável: "
+                    + unreachable + "; esqueça o nó ou suba-o");
+        }
+        Map<String, WriterEpochVote> reads = fanOut(executor, List.copyOf(registered), peers::read, requestTimeout,
+                Integer.MAX_VALUE, vote -> true);
+        List<String> corrupt = reads.entrySet().stream()
+                .filter(entry -> entry.getValue() != null && entry.getValue().outcome() == Outcome.CORRUPT)
+                .map(Map.Entry::getKey).sorted().toList();
+        if (!corrupt.isEmpty()) {
+            throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, "primeira admissão depois de alocações: "
+                    + StorageCapabilities.WRITER_EPOCH_CORRUPT_REASON + ": " + corrupt + "; esqueça o nó ou reponha-o");
+        }
+        // Sem teto (ABSENT) o nó não guarda intervalo algum; qualquer outra resposta deixa a leitura incompleta.
+        List<String> missing = registered.stream()
+                .filter(node -> reads.get(node) == null || (reads.get(node).outcome() != Outcome.OK
+                        && reads.get(node).outcome() != Outcome.ABSENT))
+                .sorted().toList();
+        if (!missing.isEmpty()) {
+            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "primeira admissão depois de alocações sem a leitura de"
+                    + " todos os nós de V: faltam " + missing);
+        }
+        long max = reads.values().stream().filter(vote -> vote.outcome() == Outcome.OK)
+                .mapToLong(WriterEpochVote::ceiling).max().orElse(0L);
+        LOGGER.severe("NGRRD_WRITER_EPOCH_ADMIT_FIRST motivo=rebaixamentoEmMassa candidatos=" + candidates
+                + " |V|=" + registered.size() + " teto=" + max + " — nenhum admitido em V depois de alocações;"
+                + " lido o teto de todos os nós de V antes de admitir");
+        return max;
     }
 
     /** Sob o lock: {@code SYNC{ceiling}} a cada candidato, exigindo o {@code OK} de todos. */

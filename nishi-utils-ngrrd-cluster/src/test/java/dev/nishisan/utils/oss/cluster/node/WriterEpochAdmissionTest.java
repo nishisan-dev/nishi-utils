@@ -29,25 +29,26 @@ import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.logging.Handler;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
 import java.util.logging.LogRecord;
-import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Admissão de votantes do registrador de época pelo líder (8.16.0, A1 e A4). */
+/** Admissão de votantes do registrador de época pelo líder (8.16.0, A1, A4, F3 e F4). */
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
 class WriterEpochAdmissionTest extends WriterEpochLeaderFixture {
 
@@ -80,16 +81,63 @@ class WriterEpochAdmissionTest extends WriterEpochLeaderFixture {
         // Volume de B restaurado de um backup anterior: o teto reportado cai.
         WriterEpochState restored = WriterEpochFixtures.memoryState(WriterEpochState.Kind.READY, beforeBackup - 5);
         voters.states.put(B, restored);
-        List<String> severe = captureSevere(() -> report(leader, B, withProvider(), restored.ceiling()));
+        List<LogRecord> logs = WriterEpochFirstAdmissionTest.capture(NodeStatusReport.class,
+                () -> report(leader, B, withProvider(), restored.ceiling()));
 
-        assertTrue(severe.stream().anyMatch(line -> line.startsWith("NGRRD_WRITER_EPOCH_CEILING_REGRESSED node=" + B)),
-                String.valueOf(severe));
+        assertTrue(logs.stream().anyMatch(log -> log.getLevel() == Level.SEVERE
+                && log.getMessage().startsWith("NGRRD_WRITER_EPOCH_CEILING_REGRESSED node=" + B)
+                && log.getMessage().contains("motivo=volumeRestaurado")), WriterEpochFirstAdmissionTest.messages(logs));
         assertTrue(admitted(B), "readmitido na mesma rodada de report");
         assertTrue(restored.ceiling() >= history.maxValue(), "a readmissão propaga o teto da maioria");
         crash(C);
         restart(T, voters.states.get(T).ceiling());
         acquire(leader, history, 10);
         history.assertLinearizable();
+    }
+
+    @Test
+    void tetoQueCaiPorReparoDeBootstrapRebaixaComWarningSemSevere() {
+        WriterEpochFixtures.History history = new WriterEpochFixtures.History();
+        Node leader = leader(A);
+        for (String id : List.of(A, B, C)) {
+            report(leader, id, withProvider(), null);
+        }
+        acquire(leader, history, 5);
+        // B aceita um PROMISE que a maioria não aceitou e reporta o teto mais alto.
+        long majorityCeiling = voters.states.get(A).ceiling();
+        voters.states.get(B).promise(majorityCeiling + 1, majorityCeiling + 50);
+        report(leader, B, withProvider(), voters.states.get(B).ceiling());
+
+        // O arquivo de B se corrompe; o bootstrap pelo quórum o repara com o teto da maioria, abaixo do último.
+        WriterEpochState repaired = WriterEpochFixtures.memoryState(WriterEpochState.Kind.READY, majorityCeiling);
+        voters.states.put(B, repaired);
+        Set<String> capabilities = withProvider();
+        capabilities.add(StorageCapabilities.WRITER_EPOCH_REPAIRED);
+        List<LogRecord> logs = WriterEpochFirstAdmissionTest.capture(NodeStatusReport.class,
+                () -> report(leader, B, capabilities, repaired.ceiling()));
+
+        assertTrue(logs.stream().anyMatch(log -> log.getLevel() == Level.WARNING
+                && log.getMessage().startsWith("NGRRD_WRITER_EPOCH_CEILING_REGRESSED node=" + B)
+                && log.getMessage().contains("motivo=reparoPorBootstrap")), WriterEpochFirstAdmissionTest.messages(logs));
+        assertTrue(logs.stream().noneMatch(log -> log.getLevel() == Level.SEVERE),
+                WriterEpochFirstAdmissionTest.messages(logs));
+        assertTrue(admitted(B), "rebaixado e readmitido na mesma rodada de report");
+        acquire(leader, history, 5);
+        history.assertLinearizable();
+    }
+
+    @Test
+    void falhaInesperadaNaAdmissaoNaoQuebraOReportETentaDeNovoNoProximo() {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        Node leader = leader(A, () -> true, FROZEN, membership -> failingCandidate(membership, failing));
+
+        report(leader, A, withProvider(), 0L);
+
+        assertTrue(catalog.nodeStatusLocal(A).isPresent(), "o report foi mesclado");
+        assertFalse(admitted(A), "admissão adiada");
+        failing.set(false);
+        report(leader, A, withProvider(), 0L);
+        assertTrue(admitted(A), "admitido no report seguinte");
     }
 
     @Test
@@ -190,31 +238,23 @@ class WriterEpochAdmissionTest extends WriterEpochLeaderFixture {
         assertEquals(SeriesStatus.OK, response.status(), response.message());
     }
 
-    /** Roda {@code action} capturando as mensagens SEVERE do merge de status. */
-    private static List<String> captureSevere(Runnable action) {
-        Logger logger = Logger.getLogger(NodeStatusReport.class.getName());
-        List<String> lines = new CopyOnWriteArrayList<>();
-        Handler handler = new Handler() {
-            @Override
-            public void publish(LogRecord record) {
-                lines.add(record.getMessage());
-            }
-
-            @Override
-            public void flush() {
-            }
-
-            @Override
-            public void close() {
-            }
-        };
-        logger.addHandler(handler);
-        try {
-            action.run();
-        } finally {
-            logger.removeHandler(handler);
-        }
-        assertFalse(lines.isEmpty(), "nenhuma mensagem do merge");
-        return lines;
+    /**
+     * Membership que falha com {@link IllegalStateException} em {@code candidate} enquanto {@code failing}: uma
+     * falha inesperada no meio da admissão (como a gravação do status no catálogo).
+     */
+    private static WriterEpochAllocator.Membership failingCandidate(WriterEpochAllocator.Membership delegate,
+            AtomicBoolean failing) {
+        return (WriterEpochAllocator.Membership) Proxy.newProxyInstance(
+                WriterEpochAllocator.Membership.class.getClassLoader(),
+                new Class<?>[] {WriterEpochAllocator.Membership.class}, (proxy, method, args) -> {
+                    if (failing.get() && method.getName().equals("candidate")) {
+                        throw new IllegalStateException("falha simulada na admissão");
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
     }
 }

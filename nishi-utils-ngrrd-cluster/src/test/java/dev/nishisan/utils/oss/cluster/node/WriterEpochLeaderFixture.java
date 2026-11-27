@@ -52,7 +52,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -119,14 +121,24 @@ abstract class WriterEpochLeaderFixture {
     }
 
     Node leader(String self) {
+        return leader(self, () -> true, FROZEN, UnaryOperator.identity());
+    }
+
+    /**
+     * Líder {@code self} com o fence de {@code ngrrd.nodes} ({@code nodesCaughtUp}, no handler de admin e no
+     * alocador), o relógio do alocador e um decorador da membership.
+     */
+    Node leader(String self, BooleanSupplier nodesCaughtUp, Clock clock,
+            UnaryOperator<WriterEpochAllocator.Membership> decorate) {
         WriterEpochAllocator allocator = new WriterEpochAllocator(voters,
-                WriterEpochRequestHandler.membership(catalog, NodeId.of(self), voters.states.get(self), () -> true,
-                        leadership::reachableNodeIds),
-                FROZEN, TIMEOUT);
+                decorate.apply(WriterEpochRequestHandler.membership(catalog, NodeId.of(self), voters.states.get(self),
+                        nodesCaughtUp, leadership::reachableNodeIds)),
+                clock, TIMEOUT);
         allocators.add(allocator);
         AdminRequestHandler handler = new AdminRequestHandler(cluster.node(0).transport(), NodeId.of(self),
                 leadership, catalog, () -> null, rpc, rebalancer, adminService, coordinator, PlacementRules.NONE,
                 peer -> true);
+        handler.nodesCatchUp(nodesCaughtUp);
         handler.writerEpochAllocator(allocator, TIMEOUT);
         return new Node(handler, allocator);
     }

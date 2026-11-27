@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.protocol;
 
 import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 
@@ -96,8 +97,10 @@ public record NodeStatusReport(
      *
      * <p>O merge nunca grava o votante de época: só a admissão pelo líder o faz. A única exceção é o
      * rebaixamento: se o nó admitido reporta um teto menor que o último registrado para ele (volume restaurado de
-     * backup), o campo é limpo, com {@code SEVERE NGRRD_WRITER_EPOCH_CEILING_REGRESSED}, e o nó passa por nova
-     * admissão. Um report sem teto (nó sem teto válido ou de versão anterior) mantém o último teto registrado.</p>
+     * backup), o campo é limpo, com {@code SEVERE NGRRD_WRITER_EPOCH_CEILING_REGRESSED motivo=volumeRestaurado}, e
+     * o nó passa por nova admissão. Se o nó anuncia {@code writer.epoch.repaired} (teto reparado por bootstrap, que
+     * pode ficar abaixo de um {@code PROMISE} aceito só por ele), o rebaixamento é o mesmo, com {@code WARNING} e
+     * {@code motivo=reparoPorBootstrap}. Um report sem teto (nó sem teto válido ou de versão anterior) mantém o último teto registrado.</p>
      */
     public StorageNodeStatus mergeInto(Optional<StorageNodeStatus> current) {
         NodeState state = current.map(StorageNodeStatus::state).orElse(NodeState.ACTIVE);
@@ -108,8 +111,14 @@ public record NodeStatusReport(
         Long lastCeiling = current.map(StorageNodeStatus::writerEpochCeiling).orElse(null);
         if (voterSince != null && lastCeiling != null && writerEpochCeiling != null
                 && writerEpochCeiling < lastCeiling) {
-            LOGGER.severe("NGRRD_WRITER_EPOCH_CEILING_REGRESSED node=" + nodeId + " reported=" + writerEpochCeiling
-                    + " last=" + lastCeiling + " — votante rebaixado até nova admissão");
+            String message = "NGRRD_WRITER_EPOCH_CEILING_REGRESSED node=" + nodeId + " reported=" + writerEpochCeiling
+                    + " last=" + lastCeiling;
+            if (capabilities.contains(StorageCapabilities.WRITER_EPOCH_REPAIRED)) {
+                // Reparo por bootstrap: o teto lido da maioria pode ficar abaixo de um PROMISE aceito só por este nó.
+                LOGGER.warning(message + " motivo=reparoPorBootstrap — votante rebaixado até nova admissão");
+            } else {
+                LOGGER.severe(message + " motivo=volumeRestaurado — votante rebaixado até nova admissão");
+            }
             voterSince = null;
         }
         Long ceiling = writerEpochCeiling != null ? writerEpochCeiling : lastCeiling;

@@ -75,6 +75,13 @@ public final class StorageCapabilities {
      * corrompido, sem pares para bootstrap"). Fica fora de {@link #ALL}.
      */
     public static final String WRITER_EPOCH_STATE_CORRUPT = "writer.epoch.stateCorrupt";
+    /**
+     * Marcador dinâmico (8.16.0): o teto de época deste nó foi reparado por bootstrap no processo atual (estava
+     * ausente ou ilegível). O líder o usa só para classificar um teto reportado abaixo do último registrado: reparo
+     * por bootstrap ({@code WARNING}) em vez de volume restaurado de backup ({@code SEVERE}). Fica fora de
+     * {@link #ALL}.
+     */
+    public static final String WRITER_EPOCH_REPAIRED = "writer.epoch.repaired";
     /** Motivo mostrado quando um nó com teto de época ilegível impede a alocação. */
     public static final String WRITER_EPOCH_CORRUPT_REASON = "teto de época corrompido, sem pares para bootstrap";
     /**
