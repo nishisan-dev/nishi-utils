@@ -39,6 +39,9 @@ class SeriesLifecycleJournalSizingBenchmarkTest {
         Map<String, SeriesLifecycleJournal.Entry> updates = new HashMap<>(SERIES * 4 / 3 + 1);
         long legacyBytes = 0;
         long slimBytes = 0;
+        long boundBytes = 0;
+        // 8.16: binding (64-char hash) plus a lib-provided writer epoch (floor now x 1000).
+        var binding = new DefinitionBinding(dev.nishisan.utils.oss.format.DefinitionHash.hex("optical-lane-0-v1"), null);
         for (int i = 0; i < SERIES; i++) {
             String key = key(i);
             String generation = String.format(Locale.ROOT, "9a41d271-f3c0-4000-8000-%012d", i);
@@ -52,8 +55,13 @@ class SeriesLifecycleJournalSizingBenchmarkTest {
             // 8.10.2 uses this JSON record shape and an eight-byte length/CRC header.
             legacyBytes += mapper.writeValueAsBytes(new SeriesLifecycleJournal.Update(key, full)).length + 8;
             slimBytes += mapper.writeValueAsBytes(new SeriesLifecycleJournal.Update(key, slim)).length + 8;
+            boundBytes += mapper.writeValueAsBytes(new SeriesLifecycleJournal.Update(key,
+                    slim.withDefinition(binding).withWriterEpoch(RECEIPT * 1000 + i))).length + 8;
             updates.put(key, slim);
         }
+
+        // 8.16: each bound entry costs exactly 130 more bytes (99 for the binding, 31 for a 16-digit epoch).
+        assertEquals(slimBytes + SERIES * 130L, boundBytes);
 
         Logger logger = Logger.getLogger(SeriesLifecycleJournal.class.getName());
         Level previousLevel = logger.getLevel();
@@ -76,9 +84,9 @@ class SeriesLifecycleJournalSizingBenchmarkTest {
                 assertEquals(receipt, journal.get(key(SERIES - 1)).receivedThrough());
             }
             System.out.printf(Locale.ROOT,
-                    "JOURNAL_BENCHMARK java=%s filesystem=%s series=%d full8102EstimatedBytes=%d slimActualBytes=%d ratio=%.3f initialCompaction=%s receiptCycle1=%s receiptCycle2=%s%n",
+                    "JOURNAL_BENCHMARK java=%s filesystem=%s series=%d full8102EstimatedBytes=%d slimActualBytes=%d ratio=%.3f bound816EstimatedBytes=%d initialCompaction=%s receiptCycle1=%s receiptCycle2=%s%n",
                     System.getProperty("java.version"), Files.getFileStore(base).type(), SERIES,
-                    legacyBytes, slimBytes, (double) legacyBytes / slimBytes,
+                    legacyBytes, slimBytes, (double) legacyBytes / slimBytes, boundBytes,
                     capture.records.get(0), capture.records.get(1), capture.records.get(2));
             assertEquals(3, journal.fsyncCount(), "one bulk fsync per round; production batch counts differ");
             assertTrue(capture.records.stream().allMatch(record -> record.contains("lockHeldNanos=")));
