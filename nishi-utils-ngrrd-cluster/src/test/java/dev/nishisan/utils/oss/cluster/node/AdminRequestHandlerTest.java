@@ -756,6 +756,67 @@ class AdminRequestHandlerTest {
         assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "só o líder mexe no catálogo");
     }
 
+    @Test
+    void forgetComAlocadorDeEpocaPropagaOTetoAntesDeTirarONoDoCatalogo() {
+        leaderView.leader = true;
+        leaderView.reachable.add("storage-a");
+        catalog.putNodeStatus(new StorageNodeStatus(SELF.value(), NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        rpc.responseFor("storage-a", new AdminForgetResponse(SeriesStatus.OK, null, "storage-old",
+                List.of("storage-a"), List.of(), null));
+        WriterEpochFixtures.FakeVoters voters = WriterEpochFixtures.FakeVoters.ready(SELF.value(), "storage-a",
+                "storage-old");
+        voters.state("storage-old").sync(700);
+        voters.down.add("storage-old");
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+        AdminRequestHandler forgetter = forgetHandler(decommissioned);
+        try (WriterEpochAllocator allocator = epochAllocator(voters)) {
+            forgetter.writerEpochAllocator(allocator, Duration.ofSeconds(2));
+
+            AdminForgetResponse response = (AdminForgetResponse) forgetter.handle(Commands.ADMIN_FORGET,
+                    forget("storage-old", false), CLIENT);
+
+            assertEquals(SeriesStatus.OK, response.status(), response.message());
+            assertTrue(catalog.nodeStatusLocal("storage-old").isEmpty());
+            assertEquals(List.of("storage-old"), decommissioned);
+            assertTrue(voters.syncs.get() >= 2, "SYNC à maioria de V menos o alvo antes da remoção");
+            assertTrue(voters.state("storage-a").isReady() && voters.state(SELF.value()).isReady());
+        }
+    }
+
+    @Test
+    void forgetSemMaioriaParaOTetoDeEpocaFalhaSemEfeito() {
+        leaderView.leader = true;
+        catalog.putNodeStatus(new StorageNodeStatus(SELF.value(), NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(new StorageNodeStatus("storage-a", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        WriterEpochFixtures.FakeVoters voters = WriterEpochFixtures.FakeVoters.ready(SELF.value(), "storage-a",
+                "storage-old");
+        voters.down.addAll(Set.of("storage-a", "storage-old"));
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+        AdminRequestHandler forgetter = forgetHandler(decommissioned);
+        try (WriterEpochAllocator allocator = epochAllocator(voters)) {
+            forgetter.writerEpochAllocator(allocator, Duration.ofSeconds(2));
+
+            AdminForgetResponse response = (AdminForgetResponse) forgetter.handle(Commands.ADMIN_FORGET,
+                    forget("storage-old", false), CLIENT);
+
+            assertEquals(SeriesStatus.ERROR, response.status());
+            assertTrue(response.message().contains("teto de época não propagado"), response.message());
+            assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "o nó fica no catálogo");
+            assertTrue(decommissioned.isEmpty(), "nenhum transporte esqueceu o peer");
+            assertTrue(rpc.calls.stream().noneMatch(call -> Commands.ADMIN_FORGET.equals(call.command())));
+        }
+    }
+
+    /** Alocador de época sobre {@code voters}, com {@code V} lido do catálogo deste teste. */
+    private WriterEpochAllocator epochAllocator(WriterEpochFixtures.FakeVoters voters) {
+        return new WriterEpochAllocator(voters, WriterEpochFixtures.membership(() -> catalog.nodesLocal().stream()
+                .map(StorageNodeStatus::nodeId).collect(Collectors.toUnmodifiableSet()), voters), Clock.systemUTC(),
+                Duration.ofSeconds(1));
+    }
+
     /** {@link PlacementRequestHandler.LeaderView} fake, sem {@code ClusterCoordinator}/{@code Transport} reais. */
     private static final class LeaderViewFake implements PlacementRequestHandler.LeaderView {
         private boolean leader;

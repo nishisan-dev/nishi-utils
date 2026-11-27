@@ -1,0 +1,404 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+
+package dev.nishisan.utils.oss.cluster.node;
+
+import dev.nishisan.utils.ngrid.cluster.transport.Transport;
+import dev.nishisan.utils.ngrid.cluster.transport.TransportListener;
+import dev.nishisan.utils.ngrid.common.ClusterMessage;
+import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.ngrid.common.NodeInfo;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
+import dev.nishisan.utils.oss.cluster.node.WriterEpochFixtures.FakeVoters;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochAcquireRequest;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochAcquireResponse;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochPromiseRequest;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochSyncRequest;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochVote;
+import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Bootstrap do teto de época e comandos do registrador no storage node (8.16.0, §3.3.6, §12.1). */
+class WriterEpochBootstrapTest {
+
+    private static final NodeId SELF = NodeId.of("x");
+    private static final Duration TIMEOUT = Duration.ofSeconds(1);
+
+    private final List<WriterEpochRequestHandler> handlers = new ArrayList<>();
+
+    @AfterEach
+    void tearDown() {
+        handlers.forEach(WriterEpochRequestHandler::close);
+    }
+
+    @Test
+    void noNovoFazBootstrapPelaMaioriaDeVComOMaiorTeto() {
+        FakeVoters peers = FakeVoters.ready("a", "b", "c");
+        peers.state("a").sync(10);
+        peers.state("b").sync(30);
+        peers.state("c").sync(20);
+        Views views = new Views(Set.of("a", "b", "c", "x"));
+        WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.ABSENT, peers, views);
+
+        assertTrue(handler.capabilities().isEmpty(), "sem teto não anuncia");
+        assertTrue(handler.tryBootstrap());
+        assertEquals(30, handler.state().ceiling());
+        assertEquals(Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER), handler.capabilities());
+    }
+
+    @Test
+    void comSoUmaMinoriaAtrasadaAlcancavelNaoAnuncia() {
+        // V = {a, b, x}: b, que tem o teto mais alto, está fora; a sozinho é minoria (e pode estar atrasado).
+        FakeVoters peers = FakeVoters.ready("a", "b");
+        peers.state("a").sync(5);
+        peers.state("b").sync(50);
+        peers.down.add("b");
+        Views views = new Views(Set.of("a", "b", "x"));
+        WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.ABSENT, peers, views);
+
+        assertFalse(handler.tryBootstrap());
+        assertTrue(handler.capabilities().isEmpty());
+        assertEquals(WriterEpochState.Kind.ABSENT, handler.state().kind());
+
+        peers.down.clear();
+        assertTrue(handler.tryBootstrap());
+        assertEquals(50, handler.state().ceiling());
+    }
+
+    @Test
+    void arquivoCorrompidoEmMinoriaVoltaComOTetoDosPares() {
+        FakeVoters peers = FakeVoters.ready("a", "b");
+        peers.state("a").sync(70);
+        peers.state("b").sync(90);
+        WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.CORRUPT, peers,
+                new Views(Set.of("a", "b", "x")));
+
+        assertTrue(handler.tryBootstrap());
+        assertEquals(90, handler.state().ceiling(), "nunca volta a 0");
+    }
+
+    @Test
+    void clusterNovoSemNenhumArquivoInicializaPelaVisaoCompleta() {
+        FakeVoters peers = new FakeVoters();
+        peers.states.put("a", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        peers.states.put("b", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        Views views = new Views(Set.of("a", "b", "x"));
+        WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.ABSENT, peers, views);
+
+        assertTrue(handler.tryBootstrap());
+        assertEquals(0, handler.state().ceiling());
+
+        // Sem visão completa (um par fora) e sem maioria durável, não inicializa.
+        FakeVoters partial = new FakeVoters();
+        partial.states.put("a", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        partial.states.put("b", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        partial.down.add("b");
+        WriterEpochRequestHandler blocked = handler(WriterEpochState.Kind.ABSENT, partial, views);
+        assertFalse(blocked.tryBootstrap());
+    }
+
+    @Test
+    void depoisDoPrimeiroInicializarOsDemaisEntramSemTravar() {
+        // a já inicializou pela visão completa; b ainda sem arquivo. x vê a com teto e b sem: visão completa.
+        FakeVoters peers = FakeVoters.ready("a");
+        peers.states.put("b", WriterEpochFixtures.memoryState(WriterEpochState.Kind.ABSENT, 0));
+        WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.ABSENT, peers,
+                new Views(Set.of("a", "b", "x")));
+
+        assertTrue(handler.tryBootstrap());
+    }
+
+    @Test
+    void esperaLiderCatchUpERegistroProprio() {
+        FakeVoters peers = FakeVoters.ready("a", "b");
+        Views views = new Views(Set.of("a", "b", "x"));
+        WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.ABSENT, peers, views);
+
+        views.leaderKnown = false;
+        assertFalse(handler.tryBootstrap());
+        views.leaderKnown = true;
+        views.caughtUp = false;
+        assertFalse(handler.tryBootstrap());
+        views.caughtUp = true;
+        views.registered = Set.of("a", "b");
+        assertFalse(handler.tryBootstrap(), "réplica sem o próprio nó: ainda atrasada");
+        views.registered = Set.of("a", "b", "x");
+        assertTrue(handler.tryBootstrap());
+        assertEquals(0L, peers.promises.get() + peers.syncs.get(), "o bootstrap só lê");
+    }
+
+    @Test
+    void membrosAtivosDaMalhaEntramEmV() {
+        // A réplica ainda não tem c, mas a malha já o vê: V = {a, b, c, x}, maioria durável exige 3 pares.
+        FakeVoters peers = FakeVoters.ready("a", "b", "c");
+        peers.down.add("c");
+        Views views = new Views(Set.of("a", "b", "x"));
+        views.active = Set.of("a", "b", "c", "x");
+        WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.ABSENT, peers, views);
+
+        assertFalse(handler.tryBootstrap());
+        peers.down.clear();
+        assertTrue(handler.tryBootstrap());
+    }
+
+    @Test
+    void clusterDeUmNoSoInicializaSoSemArquivo() {
+        Views views = new Views(Set.of("x"));
+        assertTrue(handler(WriterEpochState.Kind.ABSENT, new FakeVoters(), views).tryBootstrap());
+        assertFalse(handler(WriterEpochState.Kind.CORRUPT, new FakeVoters(), views).tryBootstrap(),
+                "sem pares, o arquivo corrompido não volta a 0");
+    }
+
+    @Test
+    void comandosDoRegistradorAtendemPeloTetoLocal() {
+        WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.READY, new FakeVoters(),
+                new Views(Set.of("x")));
+
+        assertEquals(new WriterEpochVote(WriterEpochVote.Outcome.ACCEPTED, 5),
+                handler.handleLocal(Commands.WRITER_EPOCH_PROMISE, new WriterEpochPromiseRequest(1, 5)));
+        assertEquals(new WriterEpochVote(WriterEpochVote.Outcome.OK, 5),
+                handler.handleLocal(Commands.WRITER_EPOCH_READ, null));
+        assertEquals(new WriterEpochVote(WriterEpochVote.Outcome.OK, 9),
+                handler.handleLocal(Commands.WRITER_EPOCH_SYNC, new WriterEpochSyncRequest(9)));
+        assertEquals(9L, handler.metrics().get("writerEpoch.ceiling"));
+        assertEquals(1L, handler.metrics().get("writerEpoch.ready"));
+    }
+
+    @Test
+    void acquireForaDoLiderRespondeNotLeaderEComVotantesInsuficientesUnsupported() {
+        Views views = new Views(Set.of("x", "a", "b"));
+        FakeVoters peers = new FakeVoters();
+        LeaderView leaderView = new LeaderView();
+        WriterEpochRequestHandler handler = handler(WriterEpochState.Kind.READY, peers, views, leaderView);
+
+        leaderView.leader = false;
+        leaderView.leaderId = Optional.of("a");
+        WriterEpochAcquireResponse notLeader = (WriterEpochAcquireResponse) handler.handleLocal(
+                Commands.WRITER_EPOCH_ACQUIRE, new WriterEpochAcquireRequest("p"));
+        assertEquals(SeriesStatus.NOT_LEADER, notLeader.status());
+        assertEquals("a", notLeader.leaderNodeId());
+
+        leaderView.leader = true;
+        WriterEpochAcquireResponse unsupported = (WriterEpochAcquireResponse) handler.handleLocal(
+                Commands.WRITER_EPOCH_ACQUIRE, new WriterEpochAcquireRequest("p"));
+        assertEquals(SeriesStatus.ERROR, unsupported.status());
+        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, unsupported.errorCode());
+    }
+
+    private WriterEpochRequestHandler handler(WriterEpochState.Kind kind, FakeVoters peers, Views views) {
+        return handler(kind, peers, views, new LeaderView());
+    }
+
+    private WriterEpochRequestHandler handler(WriterEpochState.Kind kind, FakeVoters peers, Views views,
+            LeaderView leaderView) {
+        WriterEpochState state = WriterEpochFixtures.memoryState(kind, 0);
+        WriterEpochAllocator.Membership membership = new WriterEpochAllocator.Membership() {
+            @Override
+            public Set<String> registered() {
+                return views.registered;
+            }
+
+            @Override
+            public boolean votes(String nodeId) {
+                if (nodeId.equals(SELF.value())) {
+                    return state.isReady();
+                }
+                WriterEpochState peer = peers.state(nodeId);
+                return peer != null && peer.isReady();
+            }
+
+            @Override
+            public boolean caughtUp() {
+                return views.caughtUp;
+            }
+        };
+        WriterEpochRequestHandler handler = new WriterEpochRequestHandler(new FakeTransport(SELF), SELF, state,
+                new VotersRpc(peers), leaderView, membership, views, TIMEOUT);
+        handlers.add(handler);
+        return handler;
+    }
+
+    /** Visão de membros ajustável pelo teste. */
+    private static final class Views implements WriterEpochRequestHandler.BootstrapView {
+        volatile Set<String> registered;
+        volatile Set<String> active = Set.of();
+        volatile boolean caughtUp = true;
+        volatile boolean leaderKnown = true;
+
+        Views(Set<String> registered) {
+            this.registered = registered;
+        }
+
+        @Override
+        public Set<String> registered() {
+            return registered;
+        }
+
+        @Override
+        public Set<String> activeStorageMembers() {
+            return active;
+        }
+
+        @Override
+        public boolean caughtUp() {
+            return caughtUp;
+        }
+
+        @Override
+        public boolean leaderKnown() {
+            return leaderKnown;
+        }
+    }
+
+    private static final class LeaderView implements PlacementRequestHandler.LeaderView {
+        volatile boolean leader = true;
+        volatile Optional<String> leaderId = Optional.of(SELF.value());
+
+        @Override
+        public boolean isLeader() {
+            return leader;
+        }
+
+        @Override
+        public Optional<String> leaderId() {
+            return leaderId;
+        }
+
+        @Override
+        public Set<String> reachableNodeIds() {
+            return Set.of();
+        }
+    }
+
+    /** {@link ClusterRpc} que entrega os comandos do registrador aos votantes em memória. */
+    private static final class VotersRpc implements ClusterRpc {
+        private final FakeVoters voters;
+
+        VotersRpc(FakeVoters voters) {
+            this.voters = voters;
+        }
+
+        @Override
+        public <R> R call(NodeId target, String command, Object body, Class<R> responseType) {
+            return call(target, command, body, responseType, TIMEOUT);
+        }
+
+        @Override
+        public <R> R call(NodeId target, String command, Object body, Class<R> responseType, Duration timeout) {
+            WriterEpochVote vote = switch (command) {
+                case Commands.WRITER_EPOCH_READ -> voters.read(target.value(), timeout);
+                case Commands.WRITER_EPOCH_PROMISE -> {
+                    WriterEpochPromiseRequest request = (WriterEpochPromiseRequest) body;
+                    yield voters.promise(target.value(), request.rangeStart(), request.rangeEnd(), timeout);
+                }
+                case Commands.WRITER_EPOCH_SYNC ->
+                        voters.sync(target.value(), ((WriterEpochSyncRequest) body).value(), timeout);
+                default -> throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "comando inesperado " + command);
+            };
+            return responseType.cast(vote);
+        }
+
+        @Override
+        public NodeId localId() {
+            return SELF;
+        }
+
+        @Override
+        public Optional<NodeId> leaderId() {
+            return Optional.of(SELF);
+        }
+    }
+
+    /** Transporte mínimo: o handler só o usa para responder pela rede, o que este teste não exercita. */
+    private static final class FakeTransport implements Transport {
+        private final NodeInfo local;
+
+        FakeTransport(NodeId id) {
+            this.local = new NodeInfo(id, "127.0.0.1", 0, Set.of("storage"));
+        }
+
+        @Override
+        public void start() {
+        }
+
+        @Override
+        public NodeInfo local() {
+            return local;
+        }
+
+        @Override
+        public Collection<NodeInfo> peers() {
+            return List.of();
+        }
+
+        @Override
+        public void addListener(TransportListener listener) {
+        }
+
+        @Override
+        public void removeListener(TransportListener listener) {
+        }
+
+        @Override
+        public void broadcast(ClusterMessage message) {
+        }
+
+        @Override
+        public void send(ClusterMessage message) {
+        }
+
+        @Override
+        public CompletableFuture<ClusterMessage> sendAndAwait(ClusterMessage message) {
+            return new CompletableFuture<>();
+        }
+
+        @Override
+        public boolean isConnected(NodeId nodeId) {
+            return true;
+        }
+
+        @Override
+        public boolean isReachable(NodeId nodeId) {
+            return true;
+        }
+
+        @Override
+        public void addPeer(NodeInfo peer) {
+        }
+
+        @Override
+        public void close() {
+        }
+    }
+}

@@ -20,6 +20,7 @@ package dev.nishisan.utils.oss.cluster.node;
 import dev.nishisan.utils.ngrid.cluster.transport.Transport;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.cluster.admin.AdminService;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
@@ -40,6 +41,7 @@ import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 import dev.nishisan.utils.oss.cluster.rpc.RequestHandlerSupport;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -85,6 +87,11 @@ import java.util.stream.Collectors;
  * ({@code NGridNode.decommissionPeer}) e remove o nó do catálogo. Com {@code forwarded=true}, qualquer nó
  * apenas esquece o peer no seu {@code Transport}. Sem um {@code peerDecommissioner} configurado, responde
  * {@code ERROR}.</p>
+ *
+ * <p>Com o alocador de época ligado (8.16.0, §3.3.6), o {@code forget} no líder roda sob o lock do
+ * {@link WriterEpochAllocator}: lê o teto de uma maioria de {@code V}, propaga-o com {@code WRITER_EPOCH_SYNC} a
+ * uma maioria de {@code V \ {alvo}} e só então segue para a propagação aos peers e a remoção do catálogo. Sem
+ * essa maioria, responde {@code ERROR} com "teto de época não propagado", sem nenhum efeito.</p>
  */
 public final class AdminRequestHandler extends RequestHandlerSupport {
 
@@ -110,6 +117,14 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
      * status velho e apagaria um {@code state}/manutenção já gravado. Padrão: sempre pronto (testes).
      */
     private volatile BooleanSupplier nodesCaughtUp = () -> true;
+    /**
+     * Alocador de época do escritor deste nó (8.16.0, §3.3.6); {@code null} = sem registrador (testes). Com ele,
+     * o {@code forget} roda sob o lock do alocador, depois de propagar o teto de época a uma maioria de
+     * {@code V \ {alvo}}, e o registro de um nó novo pelo {@code NODE_STATUS_REPORT} é serializado com as rodadas.
+     */
+    private volatile WriterEpochAllocator writerEpochAllocator;
+    /** Espera máxima pelo lock do alocador (uma rodada em curso). */
+    private volatile Duration writerEpochLockWait = Duration.ofSeconds(10);
 
     public AdminRequestHandler(Transport transport, NodeId self, PlacementRequestHandler.LeaderView leaderView,
             CatalogService catalog, Supplier<NodeMetricsSnapshot> localMetricsSupplier, ClusterRpc rpc,
@@ -153,6 +168,17 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         this.rebalancer = Objects.requireNonNull(rebalancer, "rebalancer");
         this.adminService = Objects.requireNonNull(adminService, "adminService");
         this.migrationCoordinator = Objects.requireNonNull(migrationCoordinator, "migrationCoordinator");
+    }
+
+    /**
+     * Liga o alocador de época do escritor: o {@code forget} passa a propagar o teto de época antes de tirar o nó
+     * do catálogo, e o registro de um nó novo é serializado com as rodadas.
+     *
+     * @param lockWait espera máxima pelo lock do alocador antes de recusar o comando
+     */
+    public void writerEpochAllocator(WriterEpochAllocator allocator, Duration lockWait) {
+        this.writerEpochAllocator = allocator;
+        this.writerEpochLockWait = Objects.requireNonNull(lockWait, "lockWait");
     }
 
     /** Configura a fonte do catch-up de {@code ngrrd.nodes} do líder (ver {@link #nodesCaughtUp}). */
@@ -227,12 +253,23 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         if (!nodesCaughtUp.getAsBoolean()) {
             return nodesCatchUpInProgress();
         }
-        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(report.nodeId()))) {
-            StorageNodeStatus merged = report.mergeInto(catalog.nodeStatusLocal(report.nodeId()));
-            catalog.putNodeStatus(merged);
+        try {
+            WriterEpochAllocator allocator = writerEpochAllocator;
+            // Registro de um nó novo muda o V do alocador de época: serializado com as rodadas e o forget (§3.3.6).
+            StorageNodeStatus merged = allocator != null && catalog.nodeStatusLocal(report.nodeId()).isEmpty()
+                    ? allocator.serialized(() -> mergeStatusReport(report), writerEpochLockWait)
+                    : mergeStatusReport(report);
             return new AdminNodeStatusResponse(SeriesStatus.OK, self.value(), merged, null);
         } catch (RuntimeException e) {
             return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null, e.getMessage());
+        }
+    }
+
+    private StorageNodeStatus mergeStatusReport(NodeStatusReport report) {
+        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(report.nodeId()))) {
+            StorageNodeStatus merged = report.mergeInto(catalog.nodeStatusLocal(report.nodeId()));
+            catalog.putNodeStatus(merged);
+            return merged;
         }
     }
 
@@ -299,6 +336,23 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
                     "nó ainda tem " + owned + " série(s) e " + inbound + " migração(ões) de entrada no catálogo;"
                             + " drene-o (ngrrd.admin.drain) e aguarde DRAINED antes de esquecê-lo");
         }
+        WriterEpochAllocator allocator = writerEpochAllocator;
+        if (allocator == null) {
+            return forgetAndRemove(target);
+        }
+        // §3.3.6 ("Saída"): o teto de época vai a uma maioria de V \ {alvo} antes de o nó sair do catálogo, e tudo
+        // roda sob o lock do alocador. A propagação aos peers fica dentro do lock, limitada a um requestTimeout
+        // por peer; uma falha do SYNC recusa o forget antes de qualquer efeito.
+        try {
+            return allocator.forget(target, () -> forgetAndRemove(target), writerEpochLockWait);
+        } catch (NgrrdClusterException e) {
+            return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
+                    "teto de época não propagado: " + e.getMessage());
+        }
+    }
+
+    /** Propaga o esquecimento aos storages alcançáveis, esquece o peer localmente e tira o nó do catálogo. */
+    private AdminForgetResponse forgetAndRemove(String target) {
         List<String> forgottenOn = new ArrayList<>();
         List<String> failedOn = new ArrayList<>();
         Set<String> reachable = leaderView.reachableNodeIds();
