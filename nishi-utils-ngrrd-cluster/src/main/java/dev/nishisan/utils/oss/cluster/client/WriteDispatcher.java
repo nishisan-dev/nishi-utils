@@ -345,11 +345,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 // spilledPending dela); a geração nova não fica pausada por elas.
                 forgetSpillRedirect(previous);
                 for (NodeBuffer buffer : buffers.values()) extractSeriesFrom(buffer, key);
-                long remaining = previous.submitted - previous.completed;
+                // Só as sequências sem desfecho: as já concluídas fora de ordem (perdas do spill) foram contadas
+                // em lost() e não entram de novo em samplesFailed nem nas marcas.
+                long remaining = previous.pendingWithoutOutcome();
                 samplesFailedCount.add(remaining);
-                if (marksMode && remaining > 0) {
-                    previous.recordFailure(previous.completed + 1, previous.submitted, SeriesStatus.SERIES_DELETED);
-                }
+                previous.advanceInOrder(remaining, marksMode ? SeriesStatus.SERIES_DELETED : null, marksMode,
+                        "generation replaced: " + key);
                 previous.completed = previous.submitted;
                 previous.doneAhead.clear();
                 previous.firstFailedSequence = 0;
@@ -1378,6 +1379,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     if (!route.detached) {
                         remaining += route.spilledPending;
                     }
+                    // Contadas aqui de uma vez: uma thread de spill presa além do close() que ainda entregue
+                    // (drain) ou perca (lost) amostras desta rota não as conta de novo.
+                    route.spilledPending = 0;
                 } finally {
                     route.lock.unlock();
                 }
@@ -2879,7 +2883,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
          * fora de ordem ({@link #doneAhead}, perdas do spill) não fazem parte do lote e são puladas: um lote com
          * s7..s10 e s21..s22, com s11..s20 perdidas, leva {@code completed} de 6 a 22. Com {@code failedStatus}, a
          * falha vai só para as sequências do lote ({@code MARKS}: uma faixa por trecho contíguo; {@code BARRIER}: a
-         * primeira delas, se ainda não houver falha).
+         * menor sequência com falha da rota).
          */
         void advanceInOrder(long count, SeriesStatus failedStatus, boolean marks, String failure) {
             long remaining = count;
@@ -2890,7 +2894,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 if (failedStatus != null) {
                     if (marks) {
                         recordFailure(completed + 1, completed + step, failedStatus);
-                    } else if (firstFailedSequence == Long.MAX_VALUE) {
+                    } else if (completed + 1 < firstFailedSequence) {
+                        // BARRIER guarda a menor sequência com falha: uma perda do spill concluída fora de ordem
+                        // pode ter registrado uma sequência maior antes desta.
                         firstFailedSequence = completed + 1;
                         failureMessage = failure;
                     }
@@ -2899,6 +2905,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 remaining -= step;
                 absorbDoneAhead();
             }
+        }
+
+        /** Sequências admitidas ainda sem desfecho: acima de {@link #completed} e fora de {@link #doneAhead}. */
+        long pendingWithoutOutcome() {
+            long pending = submitted - completed;
+            for (Map.Entry<Long, Long> range : doneAhead.entrySet()) {
+                pending -= range.getValue() - range.getKey() + 1;
+            }
+            return Math.max(0L, pending);
         }
 
         /** Avança {@link #completed} pelas faixas concluídas fora de ordem que ficaram contíguas a ele. */
@@ -3424,6 +3439,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         @Override
         public void lost(Map<Long, NodeSpill.SequenceRanges> lostByRoute) {
             long total = 0L;
+            long lostSeries = 0L;
             List<String> series = new ArrayList<>();
             List<SeriesRoute> retire = new ArrayList<>();
             boolean marksReady = false;
@@ -3440,6 +3456,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     }
                     if (isCurrent(route)) {
                         total += lost;
+                        lostSeries++;
                         if (series.size() < LOST_LOG_MAX_SERIES) {
                             series.add(route.key);
                         }
@@ -3463,7 +3480,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 if (buf.lastSpillLostLogMs == Long.MIN_VALUE || now - buf.lastSpillLostLogMs >= LOST_LOG_INTERVAL_MS) {
                     buf.lastSpillLostLogMs = now;
                     LOGGER.severe("NGRRD_CLIENT_SPILL_LOST nó=" + buf.nodeId + " amostras=" + total + " séries="
-                            + lostByRoute.size() + " exemplo=" + series);
+                            + lostSeries + " exemplo=" + series);
                 }
             }
             // Depois do SEVERE: quem espera a marca vê o log da perda que ela reporta.

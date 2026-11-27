@@ -337,7 +337,7 @@ final class NodeSpill {
             current = openSegment();
             measurePhysical();
         } catch (IOException e) {
-            fail("abrir o spill", e);
+            failSafely("abrir o spill", e);
         }
         try {
             for (;;) {
@@ -356,7 +356,7 @@ final class NodeSpill {
                 } catch (RuntimeException e) {
                     // Defeito inesperado: mesmo tratamento de uma falha de I/O, com o disco dado como perdido e
                     // a memória seguindo para o reabastecimento.
-                    fail("executar a thread do spill", e);
+                    failSafely("executar a thread do spill", e);
                     sleepQuietly(ERROR_PAUSE_MS);
                     progressed = false;
                 }
@@ -774,6 +774,9 @@ final class NodeSpill {
         currentBlocks--;
         unmarkOnDisk(block);
         liveBytes -= bytes.length;
+        // Em mão antes de medir: o bloco já saiu do disco (onDisk), e um erro na medição não pode deixá-lo fora das
+        // duas contas; com ele em mão, fail() o trata como memória e ele segue para o reabastecimento.
+        setInHand(block);
         measurePhysical();
         return block;
     }
@@ -814,6 +817,21 @@ final class NodeSpill {
             spaceAvailable.signalAll();
         } finally {
             lock.unlock();
+        }
+    }
+
+    /**
+     * {@link #fail} sem deixar a thread do spill morrer em silêncio se o próprio tratamento falhar (por exemplo,
+     * no lado do dispatcher, em {@link Sink#lost}): registra em {@code SEVERE} e mantém o spill desligado.
+     */
+    private void failSafely(String operation, Exception cause) {
+        try {
+            fail(operation, cause);
+        } catch (RuntimeException handling) {
+            failed = true;
+            handling.addSuppressed(cause);
+            LOGGER.log(Level.SEVERE, "NGRRD_CLIENT_SPILL_FAILURE nó=" + nodeId + " falha ao tratar a falha ao "
+                    + operation + "; o spill segue desligado", handling);
         }
     }
 

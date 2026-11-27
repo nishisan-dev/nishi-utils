@@ -74,7 +74,9 @@ class WriteDispatcherSpillSizingTest {
             log.close();
         }
         if (dispatcher != null) {
+            long violations = dispatcher.spillOrderViolations();
             dispatcher.close(Duration.ofSeconds(2));
+            assertEquals(0L, violations, "invariante de ordem do spill violado");
         }
     }
 

@@ -58,8 +58,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
@@ -1111,6 +1113,148 @@ class WriteDispatcherSpillTest {
         }
     }
 
+    /**
+     * s1..s6 confirmadas (lote 1 segurado e solto), s7..s12 em voo segurados (lote 2), s13..s16 em memória e
+     * s17..s28 perdidas na leitura do disco corrompido. Devolve o latch que solta o lote 2.
+     */
+    private CountDownLatch prepareLostRangeWithPendingPrefix(NgrrdClusterConfig.WriteFailureReporting reporting,
+            Runnable beforeSpill) throws Exception {
+        newDispatcher(10, 6, 64 * MIB, new RecordingDisk(1), key -> true, reporting, Duration.ofSeconds(30));
+        CountDownLatch first = cluster.hold(A, 1);
+        CountDownLatch second = cluster.hold(A, 2);
+        open("s1", "g1", A);
+        for (long ts = 1; ts <= 6; ts++) {
+            write("s1", ts);
+        }
+        cluster.awaitHeld(A, 1);
+        for (long ts = 7; ts <= 16; ts++) {
+            write("s1", ts);
+        }
+        beforeSpill.run();
+        for (long ts = 17; ts <= 28; ts++) {
+            write("s1", ts);
+        }
+        Await.untilTrue("s17..s28 gravadas no disco", AWAIT, () -> {
+            NodeSpill spill = dispatcher.nodeSpill(A);
+            return spill != null && spill.liveSamples() == 12 && spill.samplesInMemory() == 0
+                    && spill.blocksWritten() == 2;
+        });
+        corruptSpillLog();
+        first.countDown();
+        cluster.awaitHeld(A, 2);
+        Await.untilTrue("disco perdido", AWAIT,
+                () -> dispatcher.nodeSpill(A).isFailed() && dispatcher.samplesFailed() == 12L);
+        return second;
+    }
+
+    /** F3: a troca de geração conta só as pendentes sem desfecho; a faixa perdida já foi contada em lost(). */
+    @Test
+    void trocaDeGeracaoDepoisDaPerdaNaoContaAsPerdidasDuasVezes() throws Exception {
+        CountDownLatch second = prepareLostRangeWithPendingPrefix(NgrrdClusterConfig.WriteFailureReporting.MARKS,
+                () -> { });
+        WriteMark mark = dispatcher.mark();
+        // Sem desfecho bom: s7..s28 = 22 amostras (12 perdidas já contadas e 10 contadas pela troca).
+        open("s1", "g2", A);
+        second.countDown();
+        WriteMarkResult result = mark.completion().get(AWAIT.toSeconds(), TimeUnit.SECONDS);
+        assertEquals(22L, dispatcher.samplesFailed(), "samplesFailed conta a faixa perdida duas vezes");
+        assertEquals(22L, result.samplesFailed(), "a marca conta a faixa perdida duas vezes");
+        assertEquals(Map.of(SeriesStatus.ERROR, 12L, SeriesStatus.SERIES_DELETED, 10L), result.failuresByStatus());
+    }
+
+    /**
+     * F2 (BARRIER): a perda do spill registra a sequência 17 como primeira falha; um ERROR posterior em s7..s12 baixa
+     * a primeira falha para 7, e a barreira na fronteira 16 lança.
+     */
+    @Test
+    void barreiraAnteriorAFaixaPerdidaLancaComAFalhaDoLoteEmMemoria() throws Exception {
+        AtomicBoolean passed = new AtomicBoolean();
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread[] barrier = new Thread[1];
+        CountDownLatch second = prepareLostRangeWithPendingPrefix(NgrrdClusterConfig.WriteFailureReporting.BARRIER,
+                () -> {
+                    cluster.scriptedAtCall.put(A + "#2/s1", SeriesStatus.ERROR);
+                    barrier[0] = Thread.ofPlatform().start(() -> {
+                        try {
+                            dispatcher.flushSeriesSync("s1", A, Duration.ofSeconds(30));
+                            passed.set(true);
+                        } catch (Throwable e) {
+                            thrown.set(e);
+                        }
+                    });
+                    Await.untilTrue("barreira em s16 esperando", AWAIT,
+                            () -> barrier[0].getState() == Thread.State.TIMED_WAITING
+                                    || barrier[0].getState() == Thread.State.WAITING);
+                });
+        second.countDown();
+        barrier[0].join(AWAIT.toMillis());
+        assertFalse(barrier[0].isAlive());
+        assertFalse(passed.get(), "barreira em s16 passou com s7..s12 em ERROR");
+        assertTrue(thrown.get() instanceof NgrrdClusterException, "esperava falha de escrita: " + thrown.get());
+    }
+
+    /**
+     * F4: um erro inesperado na medição do diretório logo depois de ler um bloco do disco não faz o bloco sumir: ele
+     * já está em mão e segue para o reabastecimento; o resto do disco é contado como perdido.
+     */
+    @Test
+    void erroNaMedicaoDepoisDaLeituraNaoSomeComOBloco() throws Exception {
+        RecordingDisk probe = new RecordingDisk(1);
+        newDispatcher(10, 5, 64 * MIB, probe, key -> true);
+        cluster.down.add(A);
+        open("s1", "g1", A);
+        for (long ts = 0; ts < 50; ts++) {
+            write("s1", ts);
+        }
+        awaitSpilledOnDisk(A, 50);
+        probe.failAtCall = probe.calls.get() + 1;
+        cluster.down.remove(A);
+        Await.untilTrue("spill com falha", AWAIT, () -> dispatcher.nodeSpill(A).isFailed());
+        Await.untilTrue("todas com desfecho e o spill vazio", AWAIT,
+                () -> cluster.deliveredCount() + dispatcher.samplesFailed() == 50
+                        && dispatcher.nodeSpill(A).liveSamples() == 0L && !dispatcher.hasPendingWrites("s1"));
+        List<Long> delivered = cluster.delivered("s1", "g1");
+        for (int i = 1; i < delivered.size(); i++) {
+            assertTrue(delivered.get(i) > delivered.get(i - 1), "fora de ordem ou duplicada: " + delivered);
+        }
+    }
+
+    /**
+     * Thread do spill presa além da espera do close(): depois do descarte final, ela falha a leitura e reporta a
+     * perda; as amostras já contadas no descarte não são contadas de novo.
+     */
+    @Test
+    void perdaReportadaDepoisDoDescarteDoCloseNaoContaDuasVezes() throws Exception {
+        RecordingDisk probe = new RecordingDisk(1);
+        newDispatcher(10, 5, 64 * MIB, probe, key -> true);
+        cluster.down.add(A);
+        open("s1", "g1", A);
+        for (long ts = 0; ts < 50; ts++) {
+            write("s1", ts);
+        }
+        awaitSpilledOnDisk(A, 50);
+        NodeSpill spill = dispatcher.nodeSpill(A);
+        CountDownLatch release = new CountDownLatch(1);
+        // A medição logo depois da próxima leitura para no gate e, ao seguir, falha: fail() reporta o disco perdido.
+        probe.gate = release;
+        probe.failAtCall = probe.calls.get() + 1;
+        dispatcher.spillStopTimeoutForTest(100L);
+        cluster.down.remove(A);
+        assertTrue(probe.gateEntered.await(AWAIT.toMillis(), TimeUnit.MILLISECONDS), "thread do spill presa");
+
+        dispatcher.close(Duration.ofMillis(300));
+        long failedAtClose = dispatcher.samplesFailed();
+        long delivered = cluster.deliveredCount();
+        release.countDown();
+        spill.thread().join(AWAIT.toMillis());
+
+        assertFalse(spill.thread().isAlive());
+        assertTrue(spill.isFailed());
+        assertEquals(failedAtClose, dispatcher.samplesFailed(), "perda contada de novo depois do descarte");
+        assertEquals(50L, delivered + failedAtClose);
+        dispatcher = null;
+    }
+
     // ------------------------------------------------------------------ apoio
 
     /** Cluster simulado: dono por série, nós fora do ar e status forçados por {@code nó/série}. */
@@ -1229,9 +1373,7 @@ class WriteDispatcherSpillTest {
         @Override
         public long directoryBytes(Path dir) throws IOException {
             directoryCallers.add(Thread.currentThread().getName());
-            if (calls.incrementAndGet() == failAtCall) {
-                throw new IllegalStateException("defeito simulado na medição do spill");
-            }
+            long call = calls.incrementAndGet();
             CountDownLatch blocking = gate;
             if (blocking != null) {
                 gate = null;
@@ -1241,6 +1383,9 @@ class WriteDispatcherSpillTest {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
+            }
+            if (call == failAtCall) {
+                throw new IllegalStateException("defeito simulado na medição do spill");
             }
             long bytes = SpillSizing.REAL_DISK.directoryBytes(dir) * factor;
             maxObserved.accumulateAndGet(bytes, Math::max);

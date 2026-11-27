@@ -65,37 +65,4 @@ public record NodeBufferMetrics(
         long bufferRateFrozenWindows,
         long spillRotations,
         boolean spillFailed) {
-
-    /** Construtor sem o estado de falha do spill ({@code spillFailed = false}). */
-    public NodeBufferMetrics(long bufferSamples, long bufferEstimatedBytes, long bufferCapacitySamples,
-            double bufferOfferedRate, long spillSamples, long spillBytes, boolean spillActive,
-            long spillFullEpisodes, long spillPausedSeries, double spillBytesPerSample, long spillEffectiveMaxBytes,
-            double spillProjectedCoverageSeconds, long bufferBlockedNanos, long bufferRateFrozenWindows,
-            long spillRotations) {
-        this(bufferSamples, bufferEstimatedBytes, bufferCapacitySamples, bufferOfferedRate, spillSamples,
-                spillBytes, spillActive, spillFullEpisodes, spillPausedSeries, spillBytesPerSample,
-                spillEffectiveMaxBytes, spillProjectedCoverageSeconds, bufferBlockedNanos, bufferRateFrozenWindows,
-                spillRotations, false);
-    }
-
-    /** Construtor sem o contador de rotações do spill ({@code spillRotations = 0}). */
-    public NodeBufferMetrics(long bufferSamples, long bufferEstimatedBytes, long bufferCapacitySamples,
-            double bufferOfferedRate, long spillSamples, long spillBytes, boolean spillActive,
-            long spillFullEpisodes, long spillPausedSeries, double spillBytesPerSample, long spillEffectiveMaxBytes,
-            double spillProjectedCoverageSeconds, long bufferBlockedNanos, long bufferRateFrozenWindows) {
-        this(bufferSamples, bufferEstimatedBytes, bufferCapacitySamples, bufferOfferedRate, spillSamples,
-                spillBytes, spillActive, spillFullEpisodes, spillPausedSeries, spillBytesPerSample,
-                spillEffectiveMaxBytes, spillProjectedCoverageSeconds, bufferBlockedNanos, bufferRateFrozenWindows,
-                0L);
-    }
-
-    /** Construtor sem o contador de janelas descartadas ({@code bufferRateFrozenWindows = 0}). */
-    public NodeBufferMetrics(long bufferSamples, long bufferEstimatedBytes, long bufferCapacitySamples,
-            double bufferOfferedRate, long spillSamples, long spillBytes, boolean spillActive,
-            long spillFullEpisodes, long spillPausedSeries, double spillBytesPerSample, long spillEffectiveMaxBytes,
-            double spillProjectedCoverageSeconds, long bufferBlockedNanos) {
-        this(bufferSamples, bufferEstimatedBytes, bufferCapacitySamples, bufferOfferedRate, spillSamples,
-                spillBytes, spillActive, spillFullEpisodes, spillPausedSeries, spillBytesPerSample,
-                spillEffectiveMaxBytes, spillProjectedCoverageSeconds, bufferBlockedNanos, 0L, 0L);
-    }
 }
