@@ -112,6 +112,26 @@ public final class Commands {
      */
     public static final String ADMIN_FORGET = "ngrrd.admin.forget";
 
+    /**
+     * Qualquer storage node: lê o registrador de época do escritor (8.16.0, §3.3.6, R1). Os comandos do
+     * registrador entre nós levam o prefixo {@code v2}: um nó 8.15 não os conhece e não responde, e um build
+     * pré-release da 8.16 falha fechado.
+     */
+    public static final String WRITER_EPOCH_READ = "ngrrd.writerEpoch.v2.read";
+    /** Qualquer storage node: aceita um intervalo de épocas no slot da configuração (8.16.0, R2). */
+    public static final String WRITER_EPOCH_PROMISE = "ngrrd.writerEpoch.v2.promise";
+    /** Qualquer storage node: fase 1 do Paxos do slot de configuração, ou a cerca do {@code init} (8.16.0, R3). */
+    public static final String WRITER_EPOCH_PREPARE = "ngrrd.writerEpoch.v2.prepare";
+    /** Qualquer storage node: fase 2 do Paxos do slot de configuração (8.16.0, R4 e R5). */
+    public static final String WRITER_EPOCH_ACCEPT = "ngrrd.writerEpoch.v2.accept";
+    /** Qualquer storage node: instala uma configuração escolhida e sobe o teto (8.16.0, R6). */
+    public static final String WRITER_EPOCH_SYNC = "ngrrd.writerEpoch.v2.sync";
+    /** Qualquer storage node: apaga o registrador se ele está no estado esperado, preservando o teto (8.16.0, R7). */
+    public static final String WRITER_EPOCH_RESET = "ngrrd.writerEpoch.v2.reset";
+    /** Comandos do registrador de época entre storage nodes (8.16.0). */
+    public static final Set<String> WRITER_EPOCH_NODE_COMMANDS = Set.of(WRITER_EPOCH_READ, WRITER_EPOCH_PROMISE,
+            WRITER_EPOCH_PREPARE, WRITER_EPOCH_ACCEPT, WRITER_EPOCH_SYNC, WRITER_EPOCH_RESET);
+
     /** Coordenador (líder): aloca uma época de escritor nova por quórum dos storage nodes (8.16.0). */
     public static final String WRITER_EPOCH_ACQUIRE = "ngrrd.writerEpoch.acquire";
 
