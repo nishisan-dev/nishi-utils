@@ -17,7 +17,9 @@
 
 package dev.nishisan.utils.oss.cluster.node;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.nishisan.utils.ngrid.cluster.transport.Transport;
+import dev.nishisan.utils.ngrid.cluster.transport.codec.JacksonMessageCodec;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.Ngrrd;
 import dev.nishisan.utils.oss.api.Sample;
@@ -166,9 +168,14 @@ class SeriesDeleteCompletedRecoveryTest {
 
     /** Handler de um líder com o próprio {@link SeriesLifecycleService} (métricas do nó dele). */
     private SeriesDeleteHandler leader(String nodeDirectory, AtomicBoolean isLeader) throws Exception {
-        var lifecycle = new SeriesLifecycleService(journal(nodeDirectory), null, catalog, null, nodeDirectory,
+        return leader(nodeDirectory, isLeader, catalog);
+    }
+
+    /** Líder com a própria visão do catálogo ({@code view}), por exemplo a de um líder deposto. */
+    private SeriesDeleteHandler leader(String nodeDirectory, AtomicBoolean isLeader, CatalogView view) throws Exception {
+        var lifecycle = new SeriesLifecycleService(journal(nodeDirectory), null, view, null, nodeDirectory,
                 "series", clock, HOUR);
-        var handler = new SeriesDeleteHandler(fakeTransport(), catalog, rpc, lifecycle, isLeader::get, () -> true,
+        var handler = new SeriesDeleteHandler(fakeTransport(), view, rpc, lifecycle, isLeader::get, () -> true,
                 clock, () -> Set.of(OWNER, COPY), Duration.ofSeconds(2));
         handlers.add(handler);
         lifecycles.put(handler, lifecycle);
@@ -893,6 +900,157 @@ class SeriesDeleteCompletedRecoveryTest {
         assertEquals(0, metric(handler, "seriesDelete.participantSkipped"));
         assertEquals(0, metric(handler, "seriesDelete.conflicted"));
         assertEquals(1, metric(handler, "seriesDelete.attemptFailed.PARTICIPANT"));
+    }
+
+    @Test
+    void respostaSemFaseDeParticipanteAnteriorSegueARegraAntigaEPula() throws Exception {
+        ObjectMapper mapper = JacksonMessageCodec.createDefaultMapper();
+        // Resposta de um participante 8.15: o record dele não tem phase, e a entrada viva de G' não aparece.
+        String legacyJson = mapper.writeValueAsString(new LegacyInspectResponse(false, false, "g-live", false));
+        assertFalse(legacyJson.contains("phase"), legacyJson);
+        SeriesInspectResponse legacy = mapper.readValue(legacyJson, SeriesInspectResponse.class);
+        assertNull(legacy.phase(), "campo ausente vira nulo");
+        assertEquals(new SeriesInspectResponse(false, false, "g-live", false), legacy);
+        // E um líder 8.15 lê a resposta 8.16 ignorando o campo novo.
+        String current = mapper.writeValueAsString(new SeriesInspectResponse(false, false, "g-live", false, "ACTIVE"));
+        assertEquals(new LegacyInspectResponse(false, false, "g-live", false),
+                mapper.readValue(current, LegacyInspectResponse.class));
+
+        var handler = leader("leader", new AtomicBoolean(true));
+        committedReservation(GHOST, GHOST_OPERATION, List.of(COPY, OWNER));
+        copy.phase = DELETED;
+        copy.placement = catalog.placements.get(GHOST);
+        rpc.inspectAnswers.put(OWNER, () -> legacy);
+
+        handler.recover();
+
+        assertNull(catalog.placements.get(GHOST), "sem a fase, vale a regra de pulo da 8.16 sem o campo");
+        assertEquals(1, metric(handler, "seriesDelete.participantSkipped"));
+        assertEquals(0, metric(handler, "seriesDelete.attemptFailed.GENERATION_CONFLICT"));
+    }
+
+    @Test
+    void faseDaEntradaDeOutraGeracaoDecideEntrePuloEConflito() throws Exception {
+        Map<String, Boolean> conflictByPhase = new java.util.LinkedHashMap<>();
+        conflictByPhase.put("ACTIVE", true);
+        conflictByPhase.put("PREPARED", true);
+        conflictByPhase.put("FASE_DE_VERSAO_FUTURA", true);
+        conflictByPhase.put("FINISHED", false);
+        conflictByPhase.put("DELETED", false);
+        conflictByPhase.put("COMMITTED", false);
+        conflictByPhase.put("QUARANTINED", false);
+        for (var expected : conflictByPhase.entrySet()) {
+            String phase = expected.getKey();
+            catalog.placements.remove(GHOST);
+            rpc.calls.clear();
+            var handler = leader("leader-" + phase, new AtomicBoolean(true));
+            SeriesPlacement reservation = committedReservation(GHOST, GHOST_OPERATION, List.of(COPY, OWNER));
+            copy.phase = DELETED;
+            copy.placement = reservation;
+            // Sem bytes: só a fase da entrada de outra geração decide.
+            rpc.inspectAnswers.put(OWNER, () -> new SeriesInspectResponse(false, false, "g-other", false, phase));
+
+            try (var stuck = LogCapture.of(Level.SEVERE, "NGRRD_DELETE_STUCK")) {
+                DeleteResult result = handler.delete(request(GHOST, GHOST_OPERATION));
+                if (expected.getValue()) {
+                    assertEquals(DeleteStatus.ERROR, result.status(), phase);
+                    assertEquals(reservation, catalog.placements.get(GHOST), phase + ": nada removido");
+                    assertEquals(1, metric(handler, "seriesDelete.attemptFailed.GENERATION_CONFLICT"), phase);
+                    assertEquals(1, stuck.messages().size(), phase);
+                    assertTrue(stuck.messages().get(0).contains("faseLocal=" + phase)
+                            && stuck.messages().get(0).contains("quarentena=false"), stuck.messages().get(0));
+                } else {
+                    assertEquals(DeleteStatus.DELETED, result.status(), phase);
+                    assertNull(catalog.placements.get(GHOST), phase);
+                    assertEquals(1, metric(handler, "seriesDelete.participantSkipped"), phase);
+                    assertTrue(stuck.messages().isEmpty(), phase);
+                }
+            }
+        }
+    }
+
+    @Test
+    void liderDepostoVendoGNaoRemoveOPlacementDaG2AindaSemBytes() throws Exception {
+        // L2 já removeu G e criou G2 com o dono; o dono abriu G2 (entrada ACTIVE), ainda sem bytes.
+        SeriesPlacement g2 = SeriesPlacement.active(OWNER, NOW);
+        catalog.placements.put(GHOST, g2);
+        assertNull(owner.beforeOpen(GHOST, g2.generationId()));
+        assertEquals(g2.generationId(), ownerJournal.get(GHOST).generationId());
+        // L1 (deposto) ainda vê a reserva confirmada de G; a gravação dele vai para o catálogo real.
+        SeriesPlacement reservationG = SeriesPlacement.active(OWNER, NOW - HOUR).withDeletion(
+                new SeriesDeletion(GHOST_OPERATION, NOW - Duration.ofDays(30).toMillis(), List.of(COPY, OWNER), true),
+                NOW - HOUR);
+        copy.phase = DELETED;
+        copy.placement = reservationG;
+        var deposed = leader("deposed-leader", new AtomicBoolean(true), new StaleCatalog(catalog, GHOST, reservationG));
+
+        try (var stuck = LogCapture.of(Level.SEVERE, "NGRRD_DELETE_STUCK")) {
+            deposed.recover();
+            assertEquals(1, stuck.messages().size());
+            assertTrue(stuck.messages().get(0).contains("faseLocal=ACTIVE")
+                    && stuck.messages().get(0).contains("geraçãoLocal=" + g2.generationId()), stuck.messages().get(0));
+        }
+        assertEquals(g2, catalog.placements.get(GHOST), "o placement de G2 fica");
+        assertEquals(0, catalog.removals.get());
+        assertEquals(1, metric(deposed, "seriesDelete.attemptFailed.GENERATION_CONFLICT"));
+        assertEquals(0, metric(deposed, "seriesDelete.participantSkipped"));
+        assertEquals(SeriesLifecycleJournal.Phase.ACTIVE, ownerJournal.get(GHOST).phase(), "o dono não é tocado");
+    }
+
+    /** Forma da 8.15 da resposta de {@code SERIES_INSPECT}, sem {@code phase}. */
+    record LegacyInspectResponse(boolean exists, boolean quarantined, String generationId, boolean deleting) { }
+
+    /**
+     * Visão de um líder deposto: a leitura da série {@code staleKey} devolve a reserva antiga; as gravações vão para o
+     * catálogo real, como as de um líder antigo encaminhadas ao novo.
+     */
+    private static final class StaleCatalog implements CatalogView {
+        private final MemoryCatalog real;
+        private final String staleKey;
+        private final SeriesPlacement stale;
+
+        StaleCatalog(MemoryCatalog real, String staleKey, SeriesPlacement stale) {
+            this.real = real;
+            this.staleKey = staleKey;
+            this.stale = stale;
+        }
+
+        @Override
+        public Optional<SeriesPlacement> placementStrong(String seriesKey) {
+            return staleKey.equals(seriesKey) ? Optional.of(stale) : real.placementStrong(seriesKey);
+        }
+
+        @Override
+        public Optional<StorageNodeStatus> nodeStatusStrong(String nodeId) {
+            return real.nodeStatusStrong(nodeId);
+        }
+
+        @Override
+        public Collection<StorageNodeStatus> nodesLocal() {
+            return real.nodesLocal();
+        }
+
+        @Override
+        public Map<String, SeriesPlacement> placementsLocal() {
+            Map<String, SeriesPlacement> view = new java.util.HashMap<>(real.placementsLocal());
+            view.put(staleKey, stale);
+            return Map.copyOf(view);
+        }
+
+        @Override
+        public void putPlacement(String seriesKey, SeriesPlacement placement) {
+            real.putPlacement(seriesKey, placement);
+        }
+
+        @Override
+        public void removePlacement(String seriesKey) {
+            real.removePlacement(seriesKey);
+        }
+
+        @Override
+        public void putNodeStatus(StorageNodeStatus status) {
+            real.putNodeStatus(status);
+        }
     }
 
     /** Mensagens de um nível e prefixo emitidas pelo logger de {@link SeriesDeleteHandler}. */

@@ -141,7 +141,8 @@ public final class SeriesLifecycleService {
                 entry = journal.get(key);
             }
             return new SeriesInspectResponse(exists, exists && entry != null && entry.phase() == QUARANTINED,
-                    entry == null ? null : entry.generationId(), entry != null && (entry.phase() == PREPARED || entry.phase() == COMMITTED));
+                    entry == null ? null : entry.generationId(), entry != null && (entry.phase() == PREPARED || entry.phase() == COMMITTED),
+                    entry == null ? null : entry.phase().name());
         }
     }
 

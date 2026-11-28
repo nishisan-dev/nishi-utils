@@ -418,12 +418,13 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
      * Sonda {@code node} com {@code SERIES_INSPECT} depois que a fase confirmada {@code command} falhou nele. A decisão
      * usa só o estado durável respondido, nunca a mensagem da falha:
      * <ul>
-     *   <li><b>ausente</b> ({@code exists=false} e geração diferente da reserva, inclusive nula): o nó não tem bytes da
-     *       série nem entrada da geração em exclusão, então não há o que apagar nele. Ele entra em {@code skipped},
+     *   <li><b>ausente</b> ({@code exists=false}, geração diferente da reserva, inclusive nula, e fase que não é de
+     *       série viva, {@link #livePhase}): o nó não tem bytes da série nem entrada da geração em exclusão, então não
+     *       há o que apagar nele. Ele entra em {@code skipped},
      *       não recebe mais nenhuma fase desta tentativa, e sai o WARNING
      *       {@code NGRRD_DELETE_PARTICIPANT_ABSENT};</li>
      *   <li><b>conflito</b> ({@code exists=true} e geração diferente, inclusive nula: bytes que não são comprovadamente
-     *       da geração em exclusão): sai o SEVERE {@code NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT} e a tentativa
+     *       da geração em exclusão; ou, mesmo sem bytes, entrada viva de outra geração, {@link #livePhase}): sai o SEVERE {@code NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT} e a tentativa
      *       para com {@link DeleteFailureCause.GenerationConflictException}, sem apagar nada;</li>
      *   <li>sonda que falhou (prazo, erro, sem liderança), sem resposta, ou com a mesma geração da reserva: relança
      *       {@code failure}, como antes da sonda existir. Um participante inalcançável nunca é tratado como ausente.</li>
@@ -447,10 +448,11 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
         String generation = placement.generationId();
         if (inspected == null || generation.equals(inspected.generationId())) throw failure;
         String operation = placement.deletion().operationId();
-        if (inspected.exists()) {
+        if (inspected.exists() || livePhase(inspected.phase())) {
             String alarm = "NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=" + key + " nó=" + node
                     + " geração=" + generation + " geraçãoLocal=" + inspected.generationId()
-                    + " quarentena=" + inspected.quarantined() + " operação=" + operation + " fase=" + command
+                    + " quarentena=" + inspected.quarantined() + " faseLocal=" + inspected.phase()
+                    + " operação=" + operation + " fase=" + command
                     + " ação='ver doc/oss/ngrrd-cluster.md#exclusão-em-conflito"
                     + (inspected.quarantined() ? "; com quarentena, depois da conclusão devolva o objeto e rode"
                             + " ngrrd-admin reconcile " + node + " --series " + key + " --adopt ou --purge-orphans" : "")
@@ -464,8 +466,40 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
         lifecycle.recordParticipantSkipped();
         LOG.log(Level.WARNING, "NGRRD_DELETE_PARTICIPANT_ABSENT série=" + key + " nó=" + node
                 + " geração=" + generation + " geraçãoLocal=" + inspected.generationId()
-                + " existe=false emExclusãoLocal=" + inspected.deleting() + " operação=" + operation
+                + " existe=false emExclusãoLocal=" + inspected.deleting() + " faseLocal=" + inspected.phase()
+                + " operação=" + operation
                 + " fase=" + command + " falha=" + failure.getMessage());
+    }
+
+    /**
+     * Se a fase do journal do participante ({@link SeriesInspectResponse#phase()}), de uma geração que não é a da
+     * reserva, é de uma série viva: o participante acredita ter outra geração em uso, mesmo sem bytes ainda (por
+     * exemplo, G2 recém-criada por um líder novo enquanto um líder deposto ainda vê G). Pular removeria o placement
+     * que o líder deposto vê, e com ele o de G2 no catálogo real.
+     * <ul>
+     *   <li>{@code null} (sem entrada, ou participante anterior à 8.16, que não envia a fase): não é viva; vale a
+     *       regra de pulo da sonda;</li>
+     *   <li>{@code FINISHED}, {@code DELETED} e {@code COMMITTED} (exclusão confirmada daquela geração): terminais;</li>
+     *   <li>{@code QUARANTINED}: aqui sempre sem bytes ({@code exists=false}; com bytes já é conflito). A quarentena só
+     *       nasce com o objeto no volume, então sem ele não há dado a proteger, e tratá-la como viva prenderia a
+     *       exclusão sem saída: o {@code reconcile} só enxerga a chave com o objeto e recusa com o placement da reserva
+     *       presente;</li>
+     *   <li>{@code ACTIVE}, {@code PREPARED} e qualquer fase desconhecida (versão futura): viva.</li>
+     * </ul>
+     */
+    private static boolean livePhase(String phase) {
+        if (phase == null) return false;
+        SeriesLifecycleJournal.Phase known;
+        try {
+            known = SeriesLifecycleJournal.Phase.valueOf(phase);
+        } catch (IllegalArgumentException unknown) {
+            return true;
+        }
+        // Switch exaustivo de propósito: uma fase nova no journal precisa ser classificada aqui.
+        return switch (known) {
+            case FINISHED, DELETED, COMMITTED, QUARANTINED -> false;
+            case ACTIVE, PREPARED -> true;
+        };
     }
 
     /** Atualiza {@link #conflicted} com o desfecho da tentativa e publica o gauge {@code seriesDelete.conflicted}. */

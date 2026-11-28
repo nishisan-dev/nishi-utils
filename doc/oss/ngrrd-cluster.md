@@ -126,6 +126,7 @@ Prefixo `ngrrd.` em todo comando (`Commands`).
 | `ngrrd.readPreset` | dono | seriesKey, presetName, endExclusive opcional | `Map<String, SeriesResult>` |
 | `ngrrd.close` | dono | seriesKey | OK (libera a referência no registry local) |
 | `ngrrd.series.exists` | qualquer nó | seriesKey | existência física no volume local, sem abrir handle |
+| `ngrrd.series.inspect` | qualquer storage | seriesKey | `SeriesInspectResponse`: `exists`, `quarantined`, `generationId` e `deleting` da série no volume e no journal local, e, desde a 8.16.0, `phase` (fase da entrada do journal, ou nulo sem entrada; campo opcional e aditivo: um storage anterior não o envia, e a resposta dele chega com `phase` nulo) |
 | `ngrrd.migrate.start` | origem (`MIGRATION_COMMANDS`) | seriesKey, migrationId, dstNodeId | OK/erro |
 | `ngrrd.migrate.chunk` | destino | seriesKey, migrationId, seq, total, bytes | OK |
 | `ngrrd.migrate.commit` | destino | seriesKey, migrationId, sha256Hex, totalBytes, storageKey | OK / `HASH_MISMATCH` |
@@ -803,11 +804,16 @@ série que nunca chegou a ser preparada naquele nó. Até a 8.15, o `DELETE_COMM
 chave recusando `PLACE`/`OPEN`. Na 8.16.0, quando o `DELETE_COMMIT` ou o `DELETE_APPLY` de um participante
 falha, o líder o sonda com `ngrrd.series.inspect` e decide só pelo estado durável da resposta:
 
-- **ausente** (sem objeto e sem entrada da geração em exclusão): o líder pula o participante, sem nenhuma
-  escrita nele, e conclui. Sai o `WARNING` `NGRRD_DELETE_PARTICIPANT_ABSENT` e conta
-  `seriesDelete.participantSkipped`;
-- **conflito** (objeto presente de outra geração, ou sem entrada no journal): o líder para, sem apagar nada
-  (seção "Exclusão em conflito", abaixo);
+- **ausente** (sem objeto e sem entrada da geração em exclusão, e sem entrada viva de outra geração): o líder
+  pula o participante, sem nenhuma escrita nele, e conclui. Sai o `WARNING` `NGRRD_DELETE_PARTICIPANT_ABSENT` e
+  conta `seriesDelete.participantSkipped`;
+- **conflito** (objeto presente de outra geração, ou sem entrada no journal; ou, mesmo sem objeto, entrada de
+  outra geração em fase viva, `ACTIVE` ou `PREPARED`): o líder para, sem apagar nada (seção "Exclusão em
+  conflito", abaixo). A entrada viva sem bytes é, por exemplo, uma geração nova recém-aberta por um líder novo
+  enquanto um líder deposto ainda vê a reserva antiga: pular removeria o placement da geração nova. Entradas de
+  outra geração em `FINISHED`, `DELETED`, `COMMITTED` (exclusão confirmada) ou `QUARANTINED` sem objeto não
+  impedem o pulo. A fase vem do campo `phase` do `ngrrd.series.inspect`; um storage anterior à 8.16.0 não o
+  envia, e para ele vale só a regra do objeto e da geração;
 - **sonda que falhou** (prazo, erro, sem liderança, sem resposta) ou mesma geração: a tentativa falha com a
   causa original, como antes. Um participante inalcançável nunca é tratado como ausente; um participante
   removido de vez (`forget-node` depois da reserva) continua prendendo a exclusão.
@@ -821,8 +827,10 @@ novo pelo journal dele; uma série viva nunca é apagada.
 #### Exclusão em conflito
 
 `NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=... nó=... geração=... geraçãoLocal=... quarentena=...
-operação=... fase=...` (`SEVERE`, uma vez por tentativa, então no máximo uma por minuto por operação) indica
-que o participante `nó` tem bytes da série que não são, comprovadamente, da geração em exclusão `geração`:
+faseLocal=... operação=... fase=...` (`SEVERE`, uma vez por tentativa, então no máximo uma por minuto por
+operação) indica que o participante `nó` tem uma entrada viva de outra geração (`faseLocal=ACTIVE` ou
+`PREPARED`, mesmo sem bytes; normalmente transitório, numa troca de líder, e resolvido quando o líder deposto
+para) ou bytes da série que não são, comprovadamente, da geração em exclusão `geração`:
 `geraçãoLocal=<G'>` é uma entrada do journal de outra geração (a série viva pode ser G', se o catálogo
 regrediu), e `geraçãoLocal=null` são bytes sem journal. A sonda pode pôr esses bytes em quarentena
 (`quarentena=true`), pela mesma regra do prepare ("catálogo diverge do volume durável"). A exclusão continua
