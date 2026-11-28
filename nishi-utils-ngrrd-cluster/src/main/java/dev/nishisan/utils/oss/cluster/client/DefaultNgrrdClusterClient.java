@@ -200,7 +200,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             MetricsTrackingClusterRpc rpc = new MetricsTrackingClusterRpc(transportRpc);
             RetryPolicy leaderRetry = new RetryPolicy(cfg.leaderWaitTimeout(), cfg.retryBackoffMin(),
                     cfg.retryBackoffMax());
-            NodeCapabilities capabilities = NodeCapabilities.from(catalog);
+            NodeCapabilities capabilities = NodeCapabilities.from(catalog, cfg.leaderWaitTimeout());
             CatalogLookupClient catalogLookupClient = new CatalogLookupClient(rpc, leaderRetry, Clock.systemUTC(),
                     cfg.catalogLookupBatchSize(), capabilities);
             PlacementResolver resolver = new PlacementResolver(catalog, rpc, leaderRetry, Clock.systemUTC(),
@@ -434,9 +434,10 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     public ReconcileResponse reconcile(String nodeId,
             ReconcileRequest request) {
         ensureOpen();
-        capabilities.require(nodeId, StorageCapabilities.RECONCILE, config.retryTimeout());
-        return rpc.call(NodeId.of(nodeId), Commands.RECONCILE, request,
-                ReconcileResponse.class, config.retryTimeout());
+        // Um prazo só (retryTimeout) para a conferência da capacidade e o RPC: o call recebe a sobra.
+        return capabilities.requireThen(nodeId, StorageCapabilities.RECONCILE, config.retryTimeout(),
+                remainingMs -> rpc.call(NodeId.of(nodeId), Commands.RECONCILE, request,
+                        ReconcileResponse.class, Duration.ofMillis(remainingMs)));
     }
 
     @Override

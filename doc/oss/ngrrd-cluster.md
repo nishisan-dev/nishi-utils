@@ -1292,6 +1292,14 @@ catálogo atrasada (issue #177; motivo é `lag desconhecido`, `sincronizando`, `
 ou `lag=<N>><limite>`); sem contagens conhecidas (implementação de cliente sem acesso a elas),
 imprime só a confirmação do disparo, como antes.
 
+**Semente que ainda não reconhece o líder (8.16.0).** Um cliente (o CLI inclusive) que entra pela semente de
+um storage recém-subido pode adotar como líder esse storage, que recusa as leituras fortes do catálogo enquanto
+não reconhece o líder real. A conferência de capacidades do cliente deixa de esperar o prazo inteiro da operação
+nesse caso: depois de `leaderWaitTimeout` (padrão 30 s) de recusa contínua, a operação falha com `NO_LEADER` e
+a orientação de conectar de novo com outra `--seed` (um storage já estável). O `reconcile` passa a usar um prazo
+só (`retryTimeout`) para a conferência e para o RPC, em vez de um prazo para cada. Isso limita a espera, mas não
+faz o cliente convergir para o líder real: a convergência é da eleição do NGrid (core).
+
 ## 12. Testes
 
 - **Unitários (`mvn -pl nishi-utils-ngrrd-cluster test`, padrão do dia a dia):** políticas de

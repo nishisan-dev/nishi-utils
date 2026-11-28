@@ -31,6 +31,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -48,6 +49,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class NodeCapabilitiesTest {
 
     private static final Duration MAX_WAIT = Duration.ofSeconds(5);
+    /** Prazo de operação bem maior que o limite de recusa (o {@code retryTimeout} padrão do cliente). */
+    private static final Duration LONG_WAIT = Duration.ofMinutes(5);
 
     private final AtomicInteger strongReads = new AtomicInteger();
     private final FakeClock clock = new FakeClock();
@@ -159,6 +162,117 @@ class NodeCapabilitiesTest {
         assertFalse(clock.sleptMillis() > 0);
     }
 
+    @Test
+    void liderQueRecusaALeituraForteFalhaComNoLeaderNoLimiteDeRecusaENaoNoPrazo() {
+        NodeCapabilities capabilities = capabilities(id -> Optional.empty(), id -> {
+            throw new IllegalStateException("Not the leader");
+        });
+
+        NgrrdClusterException ex = assertThrows(NgrrdClusterException.class,
+                () -> capabilities.require("storage-a", StorageCapabilities.RECONCILE, LONG_WAIT));
+
+        assertEquals(ErrorCode.NO_LEADER, ex.code());
+        assertTrue(ex.getMessage().contains("--seed"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("storage-a"), ex.getMessage());
+        assertTrue(ex.getCause() instanceof IllegalStateException);
+        long limit = NodeCapabilities.DEFAULT_REFUSING_LEADER_LIMIT.toMillis();
+        assertTrue(clock.sleptMillis() >= limit && clock.sleptMillis() < limit + 1_000,
+                "cortou no limite de recusa, não no prazo de " + LONG_WAIT + ": " + clock.sleptMillis());
+    }
+
+    @Test
+    void limiteDeRecusaInjetadoValeNoLugarDoPadrao() {
+        NodeCapabilities capabilities = new NodeCapabilities(id -> Optional.empty(), id -> {
+            throw new IllegalStateException("Not the leader");
+        }, clock, clock::sleep, Duration.ofSeconds(3));
+
+        NgrrdClusterException ex = assertThrows(NgrrdClusterException.class,
+                () -> capabilities.require("storage-a", StorageCapabilities.RECONCILE, LONG_WAIT));
+
+        assertEquals(ErrorCode.NO_LEADER, ex.code());
+        assertTrue(clock.sleptMillis() >= 3_000 && clock.sleptMillis() < 4_000, "" + clock.sleptMillis());
+    }
+
+    @Test
+    void recusaQueSeResolveAntesDoLimiteSegue() {
+        long refuseUntil = clock.millis() + Duration.ofSeconds(20).toMillis();
+        NodeCapabilities capabilities = capabilities(id -> Optional.empty(), id -> {
+            if (clock.millis() < refuseUntil) {
+                throw new IllegalStateException("Not the leader");
+            }
+            return Optional.of(status(id, StorageCapabilities.ALL));
+        });
+
+        assertDoesNotThrow(() -> capabilities.require("storage-a", StorageCapabilities.RECONCILE, LONG_WAIT));
+        assertTrue(clock.sleptMillis() >= 20_000 && clock.sleptMillis() < 21_000, "" + clock.sleptMillis());
+    }
+
+    @Test
+    void leituraQueRespondeNoMeioReiniciaAContagemDaRecusa() {
+        long start = clock.millis();
+        AtomicBoolean answered = new AtomicBoolean();
+        NodeCapabilities capabilities = capabilities(id -> Optional.empty(), id -> {
+            long elapsed = clock.millis() - start;
+            // Recusa por 20 s, uma resposta sem status, recusa por mais 25 s e então o status.
+            if (elapsed >= 20_000 && answered.compareAndSet(false, true)) {
+                return Optional.empty();
+            }
+            if (elapsed < 45_000) {
+                throw new IllegalStateException("Not the leader");
+            }
+            return Optional.of(status(id, StorageCapabilities.ALL));
+        });
+
+        assertDoesNotThrow(() -> capabilities.require("storage-a", StorageCapabilities.RECONCILE, LONG_WAIT));
+        assertTrue(clock.sleptMillis() >= 45_000, "recusa somada > 30 s, mas nunca contínua: " + clock.sleptMillis());
+    }
+
+    @Test
+    void falhaDeTransporteContinuaNaoContaComoRecusaETerminaEmTimeoutNoPrazo() {
+        NodeCapabilities capabilities = capabilities(id -> Optional.empty(), id -> {
+            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "líder não respondeu");
+        });
+
+        NgrrdClusterException ex = assertThrows(NgrrdClusterException.class,
+                () -> capabilities.require("storage-a", StorageCapabilities.RECONCILE, Duration.ofSeconds(60)));
+
+        assertEquals(ErrorCode.TIMEOUT, ex.code());
+        assertEquals(60_000, clock.sleptMillis());
+    }
+
+    @Test
+    void requireThenEntregaAAcaoSoASobraDoPrazo() {
+        NodeCapabilities capabilities = capabilities(id -> Optional.empty(), id -> {
+            clock.advance(Duration.ofSeconds(2));
+            return Optional.of(status(id, StorageCapabilities.ALL));
+        });
+        AtomicLong received = new AtomicLong();
+
+        String result = capabilities.requireThen("storage-a", StorageCapabilities.RECONCILE, MAX_WAIT, remaining -> {
+            received.set(remaining);
+            return "ok";
+        });
+
+        assertEquals("ok", result);
+        assertEquals(MAX_WAIT.toMillis() - 2_000, received.get(), "um prazo só para a conferência e a chamada");
+    }
+
+    @Test
+    void requireThenSemSobraDoPrazoFalhaComTimeoutSemChamarAAcao() {
+        NodeCapabilities capabilities = capabilities(id -> Optional.empty(), id -> {
+            clock.advance(MAX_WAIT);
+            return Optional.of(status(id, StorageCapabilities.ALL));
+        });
+        AtomicInteger actions = new AtomicInteger();
+
+        NgrrdClusterException ex = assertThrows(NgrrdClusterException.class,
+                () -> capabilities.requireThen("storage-a", StorageCapabilities.RECONCILE, MAX_WAIT,
+                        remaining -> actions.incrementAndGet()));
+
+        assertEquals(ErrorCode.TIMEOUT, ex.code());
+        assertEquals(0, actions.get());
+    }
+
     private NodeCapabilities capabilities(Function<String, Optional<StorageNodeStatus>> local,
             Function<String, Optional<StorageNodeStatus>> strong) {
         return new NodeCapabilities(local, id -> {
@@ -179,6 +293,11 @@ class NodeCapabilitiesTest {
         void sleep(Duration duration) {
             now.addAndGet(duration.toMillis());
             slept.addAndGet(duration.toMillis());
+        }
+
+        /** Avança o relógio sem contar como espera (tempo gasto dentro de uma leitura). */
+        void advance(Duration duration) {
+            now.addAndGet(duration.toMillis());
         }
 
         long sleptMillis() {
