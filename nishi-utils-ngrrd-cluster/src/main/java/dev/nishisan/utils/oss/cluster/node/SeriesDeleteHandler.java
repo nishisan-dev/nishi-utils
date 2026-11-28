@@ -484,7 +484,11 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
      *       nasce com o objeto no volume, então sem ele não há dado a proteger, e tratá-la como viva prenderia a
      *       exclusão sem saída: o {@code reconcile} só enxerga a chave com o objeto e recusa com o placement da reserva
      *       presente;</li>
-     *   <li>{@code ACTIVE}, {@code PREPARED} e qualquer fase desconhecida (versão futura): viva.</li>
+     *   <li>{@code PREPARED}: aqui sempre sem bytes (com bytes já é conflito). É uma exclusão de G' em preparo, sem
+     *       dado de G' a proteger naquele nó; tratá-la como viva prenderia as duas reservas, porque o
+     *       {@code recoverJournal} do participante só aborta o {@code PREPARED} de G' quando a reserva de G sai do
+     *       catálogo. Depois do pulo, a de G' segue o próprio caminho no journal;</li>
+     *   <li>{@code ACTIVE} e qualquer fase desconhecida (versão futura): viva.</li>
      * </ul>
      */
     private static boolean livePhase(String phase) {
@@ -497,8 +501,8 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
         }
         // Switch exaustivo de propósito: uma fase nova no journal precisa ser classificada aqui.
         return switch (known) {
-            case FINISHED, DELETED, COMMITTED, QUARANTINED -> false;
-            case ACTIVE, PREPARED -> true;
+            case FINISHED, DELETED, COMMITTED, QUARANTINED, PREPARED -> false;
+            case ACTIVE -> true;
         };
     }
 

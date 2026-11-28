@@ -808,11 +808,12 @@ falha, o líder o sonda com `ngrrd.series.inspect` e decide só pelo estado dur�
   pula o participante, sem nenhuma escrita nele, e conclui. Sai o `WARNING` `NGRRD_DELETE_PARTICIPANT_ABSENT` e
   conta `seriesDelete.participantSkipped`;
 - **conflito** (objeto presente de outra geração, ou sem entrada no journal; ou, mesmo sem objeto, entrada de
-  outra geração em fase viva, `ACTIVE` ou `PREPARED`): o líder para, sem apagar nada (seção "Exclusão em
-  conflito", abaixo). A entrada viva sem bytes é, por exemplo, uma geração nova recém-aberta por um líder novo
-  enquanto um líder deposto ainda vê a reserva antiga: pular removeria o placement da geração nova. Entradas de
-  outra geração em `FINISHED`, `DELETED`, `COMMITTED` (exclusão confirmada) ou `QUARANTINED` sem objeto não
-  impedem o pulo. A fase vem do campo `phase` do `ngrrd.series.inspect`; um storage anterior à 8.16.0 não o
+  outra geração em fase viva, `ACTIVE`): o líder para, sem apagar nada (seção "Exclusão em conflito", abaixo).
+  A entrada viva sem bytes é, por exemplo, uma geração nova recém-aberta por um líder novo enquanto um líder
+  deposto ainda vê a reserva antiga: pular removeria o placement da geração nova. Entradas de outra geração
+  sem objeto em `FINISHED`, `DELETED`, `COMMITTED` (exclusão confirmada), `PREPARED` (exclusão em preparo) ou
+  `QUARANTINED` não impedem o pulo. A exclusão preparada de outra geração segue depois o próprio caminho no
+  journal do participante, que a cancela quando a reserva dela não está mais no catálogo. A fase vem do campo `phase` do `ngrrd.series.inspect`; um storage anterior à 8.16.0 não o
   envia, e para ele vale só a regra do objeto e da geração;
 - **sonda que falhou** (prazo, erro, sem liderança, sem resposta) ou mesma geração: a tentativa falha com a
   causa original, como antes. Um participante inalcançável nunca é tratado como ausente; um participante
@@ -828,9 +829,9 @@ novo pelo journal dele; uma série viva nunca é apagada.
 
 `NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=... nó=... geração=... geraçãoLocal=... quarentena=...
 faseLocal=... operação=... fase=...` (`SEVERE`, uma vez por tentativa, então no máximo uma por minuto por
-operação) indica que o participante `nó` tem uma entrada viva de outra geração (`faseLocal=ACTIVE` ou
-`PREPARED`, mesmo sem bytes; normalmente transitório, numa troca de líder, e resolvido quando o líder deposto
-para) ou bytes da série que não são, comprovadamente, da geração em exclusão `geração`:
+operação) indica que o participante `nó` tem uma entrada viva de outra geração (`faseLocal=ACTIVE`, mesmo sem
+bytes; normalmente transitório, numa troca de líder, e resolvido quando o líder deposto para) ou bytes da série
+que não são, comprovadamente, da geração em exclusão `geração`:
 `geraçãoLocal=<G'>` é uma entrada do journal de outra geração (a série viva pode ser G', se o catálogo
 regrediu), e `geraçãoLocal=null` são bytes sem journal. A sonda pode pôr esses bytes em quarentena
 (`quarentena=true`), pela mesma regra do prepare ("catálogo diverge do volume durável"). A exclusão continua
@@ -852,6 +853,14 @@ Saída do operador, só com o que já existe:
    `quarentena=false` o passo é opcional: serve só para reaproveitar os bytes. Se eles eram da geração
    excluída (journal perdido), descarte a cópia.
 4. **Nunca** edite o `series-lifecycle.wal`.
+
+**Conflito persistente sem bytes (`faseLocal=ACTIVE`, `quarentena=false`).** O sintoma é o
+`NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT` repetido, minuto a minuto, depois de qualquer troca de líder ter
+terminado, com o objeto ausente no nó. A causa exige perda de escrita do catálogo: o nó abriu uma geração nova G'
+(entrada `ACTIVE` no journal) e a gravação dela no catálogo se perdeu, de modo que o catálogo voltou a mostrar a
+reserva confirmada de G. O procedimento acima não se aplica, porque não há objeto para tirar nem devolver. A
+saída virá com um comando administrativo de follow-up; até lá, a série fica com a exclusão presa e a chave
+bloqueada, **sem perda de dados**: nada é apagado e nenhum placement é removido.
 
 A marca inicial de séries sem journal usa `lastUpdate` validado do `.ngrr`, incluindo CRC;
 só séries válidas vazias usam o relógio atual. Metadado ilegível bloqueia a exclusão.

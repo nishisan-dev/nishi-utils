@@ -933,7 +933,7 @@ class SeriesDeleteCompletedRecoveryTest {
     void faseDaEntradaDeOutraGeracaoDecideEntrePuloEConflito() throws Exception {
         Map<String, Boolean> conflictByPhase = new java.util.LinkedHashMap<>();
         conflictByPhase.put("ACTIVE", true);
-        conflictByPhase.put("PREPARED", true);
+        conflictByPhase.put("PREPARED", false);
         conflictByPhase.put("FASE_DE_VERSAO_FUTURA", true);
         conflictByPhase.put("FINISHED", false);
         conflictByPhase.put("DELETED", false);
@@ -967,6 +967,38 @@ class SeriesDeleteCompletedRecoveryTest {
                 }
             }
         }
+    }
+
+    @Test
+    void exclusaoPreparadaDeOutraGeracaoSemBytesNaoPrendeAReservaDeG() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        // O dono tem a exclusão de G' preparada (PREPARED, sem bytes) e o catálogo mostra a reserva confirmada de G.
+        SeriesPlacement previous = SeriesPlacement.active(OWNER, NOW - 2 * HOUR).withDeletion(
+                new SeriesDeletion("op-g-prime", NOW - HOUR, List.of(COPY, OWNER), false), NOW - HOUR);
+        ownerJournal.put(GHOST, new SeriesLifecycleJournal.Entry(previous.generationId(), NOW - HOUR, PREPARED,
+                previous));
+        SeriesPlacement reservation = committedReservation(GHOST, GHOST_OPERATION, List.of(COPY, OWNER));
+        copy.phase = DELETED;
+        copy.placement = reservation;
+        var ownerNode = participant(handler);
+        // Enquanto a reserva de G está no catálogo, o journal do dono não cancela a preparação de G'.
+        ownerNode.recover();
+        assertEquals(PREPARED, ownerJournal.get(GHOST).phase());
+
+        try (var absent = LogCapture.of(Level.WARNING, "NGRRD_DELETE_PARTICIPANT_ABSENT")) {
+            handler.recover();
+            assertEquals(1, absent.messages().size(), absent.messages().toString());
+            assertTrue(absent.messages().get(0).contains("faseLocal=PREPARED"), absent.messages().get(0));
+        }
+        assertNull(catalog.placements.get(GHOST), "a exclusão de G conclui");
+        assertEquals(0, metric(handler, "seriesDelete.attemptFailed.GENERATION_CONFLICT"));
+        assertEquals(1, metric(handler, "seriesDelete.participantSkipped"));
+        assertEquals(PREPARED, ownerJournal.get(GHOST).phase(), "o pulo não escreve no dono");
+
+        // A de G' segue o próprio caminho: sem reserva no catálogo, o journal do dono cancela a preparação.
+        ownerNode.recover();
+        assertEquals(SeriesLifecycleJournal.Phase.ACTIVE, ownerJournal.get(GHOST).phase());
+        assertEquals(previous.generationId(), ownerJournal.get(GHOST).generationId());
     }
 
     @Test
