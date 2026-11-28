@@ -141,7 +141,7 @@ Modo selecionado por `followerIngestMode: RELAY_STREAM` (YAML mapeia por nome) o
 |---|---|---|
 | `relayStreamFetchBatch` | 512 | máx. entradas por fetch |
 | `relayStreamPollInterval` | 50ms | long-poll quando em dia |
-| `relayStreamFetchTimeout` | 2s | re-emissão idempotente de fetch perdido |
+| `relayStreamFetchTimeout` | 2s | prazo do fetch em voo (um por tópico): sem resposta nesse prazo, é dado como perdido e reemitido (idempotente); a resposta atrasada de um fetch já reemitido é ingerida, mas não libera outro fetch (8.16.0) |
 | `relayMaxBacklog` | 200000 | flow-control: pausa o fetch quando o relay enche |
 | `resendLogMaxEntries` | 10M | retenção do binlog por contagem total (exposto em `NGridConfig.Builder`) |
 | `resendLogSegmentMaxBytes` | 0 (off) | rotação do binlog por bytes do arquivo — `max_binlog_size` (builder + YAML) |

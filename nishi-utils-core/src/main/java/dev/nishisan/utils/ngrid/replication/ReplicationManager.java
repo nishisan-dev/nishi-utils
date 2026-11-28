@@ -334,6 +334,12 @@ public class ReplicationManager
     // Epoch-millis before which the fetch loop must not issue a new fetch for a topic: set when a fetch
     // is in flight (cleared on batch arrival), and reused as the caught-up long-poll gap.
     private final Map<String, Long> relayFetchPendingUntilByTopic = new ConcurrentHashMap<>();
+    // The fromSequence of the fetch this follower has in flight per topic (8.16.0): a batch only RELEASES
+    // the fetch gate when it answers this fetch. A late answer to a fetch already given up as lost
+    // (relayStreamFetchTimeout elapsed and a new one went out) is still ingested — idempotent — but used
+    // to clear the gate too, so every late answer pulled one more fetch while the re-sent one was still
+    // pending: with a stalled leader the fetches waiting there grew with the stall and kept growing after.
+    private final Map<String, Long> relayFetchInFlightFromByTopic = new ConcurrentHashMap<>();
     // Serializes ALL relay ingestion and cursor re-anchoring per topic (issue tems#9, D7). The transport
     // dispatches each message on its own virtual thread, so two overlapping RELAY_STREAM_BATCHes (a
     // timeout re-fetch, or an in-flight pre-sync batch racing the snapshot cutover) used to run
@@ -2001,10 +2007,38 @@ public class ReplicationManager
             return; // a fetch is in flight, or we are in the caught-up poll gap
         }
         long from = nextFetchSequence(topic);
+        // One fetch in flight per topic: until its answer arrives (or relayStreamFetchTimeout gives it up as
+        // lost) the gate above holds. Both are set BEFORE the send so a fast answer cannot be overwritten.
+        Long previous = relayFetchInFlightFromByTopic.put(topic, from);
+        if (previous != null) {
+            LOGGER.fine(() -> "RELAY_STREAM_FETCH topic=" + topic + " from=" + previous
+                    + " unanswered within relayStreamFetchTimeout; re-sending from=" + from);
+        }
+        relayFetchPendingUntilByTopic.put(topic, now + config.relayStreamFetchTimeout().toMillis());
         transport.send(ClusterMessage.request(MessageType.RELAY_STREAM_FETCH, "stream",
                 transport.local().nodeId(), leaderId,
                 new RelayStreamFetchPayload(topic, from, config.relayStreamFetchBatch())));
-        relayFetchPendingUntilByTopic.put(topic, now + config.relayStreamFetchTimeout().toMillis());
+    }
+
+    /**
+     * Whether a batch answers the fetch this follower has in flight for the topic (and, if so, retires it).
+     * {@code true} as well when nothing is in flight (an unsolicited batch keeps the pre-8.16.0 behavior).
+     * {@code false} only for a late answer to a fetch already given up as lost and re-sent: it is still
+     * ingested, but must not release the gate of the pending one (see {@link #relayFetchInFlightFromByTopic}).
+     * The leader echoes {@code max(1, from)}, so both sides are compared normalized.
+     */
+    private boolean answersFetchInFlight(String topic, long batchFrom) {
+        Long inFlight = relayFetchInFlightFromByTopic.get(topic);
+        if (inFlight == null) {
+            return true;
+        }
+        if (Math.max(1L, inFlight) == Math.max(1L, batchFrom)) {
+            relayFetchInFlightFromByTopic.remove(topic, inFlight);
+            return true;
+        }
+        LOGGER.fine(() -> "Late RELAY_STREAM_BATCH topic=" + topic + " from=" + batchFrom
+                + " (fetch in flight from=" + inFlight + "): ingested without releasing the fetch gate");
+        return false;
     }
 
     /** The next sequence to pull = one past the highest sequence already persisted to the relay. */
@@ -2100,6 +2134,7 @@ public class ReplicationManager
                     + " (agreed leader: " + agreedLeader + ")");
             return;
         }
+        boolean answersFetch = answersFetchInFlight(topic, batch.fromSequence());
         if (batch.leaderUnavailable()) {
             // Our ADOPTED leader refuses leadership (issue tems#9, D9): it deferred to someone else
             // (or to us) and cannot serve the stream. Surface the refusal to the coordinator — if we
@@ -2111,7 +2146,9 @@ public class ReplicationManager
             long now = System.currentTimeMillis();
             long backoff = refusalBackoffMsByTopic.merge(topic, Math.max(1L, config.relayStreamPollInterval().toMillis()),
                     (cur, initial) -> Math.min(1_000L, cur * 2L));
-            relayFetchPendingUntilByTopic.put(topic, now + backoff);
+            if (answersFetch) {
+                relayFetchPendingUntilByTopic.put(topic, now + backoff);
+            }
             Long lastNoted = lastRefusalNotedMs.get(message.source());
             if (lastNoted == null || now - lastNoted >= Math.max(50L, config.followerProgressInterval().toMillis())) {
                 lastRefusalNotedMs.put(message.source(), now);
@@ -2161,7 +2198,9 @@ public class ReplicationManager
         }
         ReplicationHandler handler = handlers.get(topic);
         if (handler == null) {
-            relayFetchPendingUntilByTopic.remove(topic); // allow re-fetch once the handler registers
+            if (answersFetch) {
+                relayFetchPendingUntilByTopic.remove(topic); // allow re-fetch once the handler registers
+            }
             return;
         }
         // Serialize ingestion per topic (issue tems#9, D7): batches arrive on independent virtual
@@ -2219,15 +2258,20 @@ public class ReplicationManager
             ingest.unlock();
         }
         if (persisted > 0) {
-            // Got data: allow the next fetch immediately and wake both loops.
+            // Got data: allow the next fetch immediately and wake both loops. A late answer only wakes
+            // the apply loop: the re-sent fetch is still pending and its answer releases the gate.
             followerAheadDetector.reset(topic);
-            relayFetchPendingUntilByTopic.put(topic, 0L);
             signalRelay(topic);
-            signalFetch(topic);
+            if (answersFetch) {
+                relayFetchPendingUntilByTopic.put(topic, 0L);
+                signalFetch(topic);
+            }
         } else {
             // Caught up: wait the poll interval before the next fetch to avoid busy-polling.
-            relayFetchPendingUntilByTopic.put(topic,
-                    System.currentTimeMillis() + Math.max(1L, config.relayStreamPollInterval().toMillis()));
+            if (answersFetch) {
+                relayFetchPendingUntilByTopic.put(topic,
+                        System.currentTimeMillis() + Math.max(1L, config.relayStreamPollInterval().toMillis()));
+            }
             if (batch.frames().isEmpty()) {
                 checkFollowerAheadOfLeader(topic, message.source(), batch.leaderHighWatermark());
             }
@@ -3388,6 +3432,7 @@ public class ReplicationManager
             // C6: an in-flight fetch deadline against the OLD leader must not delay the first fetch to
             // the new one by a full relayStreamFetchTimeout; refusal backoffs restart as well.
             relayFetchPendingUntilByTopic.clear();
+            relayFetchInFlightFromByTopic.clear();
             refusalBackoffMsByTopic.clear();
             handlers.keySet().forEach(this::signalFetch);
             if (previousLeader != null && previousLeader.equals(localId)) {
