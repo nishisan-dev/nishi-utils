@@ -49,6 +49,7 @@ import dev.nishisan.utils.ngrid.metrics.NGridDashboardReporter;
 import dev.nishisan.utils.ngrid.metrics.NGridOperationalSnapshot;
 import dev.nishisan.utils.ngrid.metrics.NGridStatsSnapshot;
 import dev.nishisan.utils.ngrid.metrics.RttMonitor;
+import dev.nishisan.utils.ngrid.metrics.VirtualThreadStallProbe;
 import dev.nishisan.utils.ngrid.queue.QueueClusterService;
 import dev.nishisan.utils.ngrid.queue.DistributedOffsetStore;
 import dev.nishisan.utils.ngrid.queue.OffsetStore;
@@ -115,6 +116,7 @@ public final class NGridNode implements Closeable {
     private ScheduledExecutorService coordinatorScheduler;
     private ScheduledExecutorService metricsScheduler;
     private RttMonitor rttMonitor;
+    private VirtualThreadStallProbe virtualThreadStallProbe;
     private LeaderReelectionService leaderReelectionService;
     private NGridAlertEngine alertEngine;
     private NGridDashboardReporter dashboardReporter;
@@ -446,6 +448,10 @@ public final class NGridNode implements Closeable {
         });
         rttMonitor = new RttMonitor(transport, coordinator, stats, metricsScheduler, config.rttProbeInterval());
         rttMonitor.start();
+        virtualThreadStallProbe = new VirtualThreadStallProbe(config.local().nodeId().value(), metricsScheduler,
+                config.virtualThreadStallProbeInterval(), config.virtualThreadStallThreshold(),
+                VirtualThreadStallProbe.DEFAULT_LOG_INTERVAL);
+        virtualThreadStallProbe.start();
         if (config.leaderReelectionEnabled()) {
             leaderReelectionService = new LeaderReelectionService(
                     transport,
@@ -922,6 +928,9 @@ public final class NGridNode implements Closeable {
         // point leaves no clean marker, so the next start bootstraps instead of trusting an incomplete WAL.
         if (replicationManager != null) {
             replicationManager.markCleanShutdownIfEligible(mapServicesFailure == null);
+        }
+        if (virtualThreadStallProbe != null) {
+            virtualThreadStallProbe.close();
         }
         try {
             if (rttMonitor != null) {

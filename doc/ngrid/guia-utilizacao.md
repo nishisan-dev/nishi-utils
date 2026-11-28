@@ -187,6 +187,17 @@ O Builder aceita configurações adicionais que afetam a comunicação entre nó
 | `heartbeatInterval(Duration)` | 1s | Intervalo de heartbeat entre nós |
 | `leaseTimeout(Duration)` | `3 × heartbeat` | Tempo sem ACK antes do líder fazer step-down |
 | `rttProbeInterval(Duration)` | 2s | Intervalo de sondagem de RTT entre nós |
+| `virtualThreadStallProbeInterval(Duration)` | 1s | Intervalo da sonda de latência do scheduler de virtual threads; `Duration.ZERO` desliga |
+| `virtualThreadStallThreshold(Duration)` | 1s | Atraso de partida de uma virtual thread a partir do qual a sonda loga `NGRID_VT_STALL` |
+
+A sonda de latência do scheduler agenda, numa thread de plataforma, uma virtual thread mínima a cada
+intervalo e mede quanto ela demorou a rodar. Com o atraso acima do limiar, loga em WARNING
+`NGRID_VT_STALL node=<id> delayMs=<atraso> thresholdMs=<limiar> ongoing=<true|false> suppressed=<n>`, no
+máximo uma linha a cada 10 s (`suppressed` conta os avisos omitidos). `ongoing=true` sai durante o
+travamento, quando a sonda anterior ainda não rodou; `ongoing=false`, quando ela enfim roda. Um aviso
+indica carriers presas (no JDK 21, virtual threads esperando a entrada num monitor ou estacionadas
+segurando um), CPU saturada ou pausa longa do GC; todas as virtual threads do JVM, batimentos inclusive,
+ficam paradas enquanto durar.
 
 #### Configuração via YAML
 

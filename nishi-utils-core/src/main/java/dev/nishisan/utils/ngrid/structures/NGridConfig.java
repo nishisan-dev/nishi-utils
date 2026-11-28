@@ -68,6 +68,8 @@ public final class NGridConfig {
     private final Duration handoverRequestTimeout;
     private final Duration handoverCooldown;
     private final Duration rttProbeInterval;
+    private final Duration virtualThreadStallProbeInterval;
+    private final Duration virtualThreadStallThreshold;
     private final Duration heartbeatInterval;
     private final Duration leaseTimeout;
     private final boolean pairMode;
@@ -140,6 +142,8 @@ public final class NGridConfig {
         this.handoverRequestTimeout = builder.handoverRequestTimeout;
         this.handoverCooldown = builder.handoverCooldown;
         this.rttProbeInterval = builder.rttProbeInterval;
+        this.virtualThreadStallProbeInterval = builder.virtualThreadStallProbeInterval;
+        this.virtualThreadStallThreshold = builder.virtualThreadStallThreshold;
         this.heartbeatInterval = builder.heartbeatInterval;
         this.leaseTimeout = builder.leaseTimeout;
         this.pairMode = builder.pairMode;
@@ -481,6 +485,27 @@ public final class NGridConfig {
     }
 
     /**
+     * Interval of the virtual-thread scheduler latency probe ({@code NGRID_VT_STALL}): each tick starts
+     * one tiny virtual thread and measures how long it took to run. {@link Duration#ZERO} disables the
+     * probe. Defaults to 1s.
+     *
+     * @return the probe interval
+     */
+    public Duration virtualThreadStallProbeInterval() {
+        return virtualThreadStallProbeInterval;
+    }
+
+    /**
+     * Virtual-thread start latency from which the probe logs {@code NGRID_VT_STALL} (rate-limited).
+     * Defaults to 1s — a third of the default heartbeat interval, well above GC pauses.
+     *
+     * @return the stall threshold
+     */
+    public Duration virtualThreadStallThreshold() {
+        return virtualThreadStallThreshold;
+    }
+
+    /**
      * Returns whether the dashboard YAML reporter is enabled.
      * Defaults to {@code true} for {@link DeploymentProfile#PRODUCTION},
      * {@code false} otherwise.
@@ -726,6 +751,8 @@ public final class NGridConfig {
         private Duration handoverRequestTimeout = Duration.ofSeconds(30);
         private Duration handoverCooldown = Duration.ofSeconds(60);
         private Duration rttProbeInterval = Duration.ofSeconds(10);
+        private Duration virtualThreadStallProbeInterval = Duration.ofSeconds(1);
+        private Duration virtualThreadStallThreshold = Duration.ofSeconds(1);
         private Duration heartbeatInterval = Duration.ofSeconds(3);
         private Duration leaseTimeout;
         private boolean pairMode = false;
@@ -1282,6 +1309,36 @@ public final class NGridConfig {
                 throw new IllegalArgumentException("interval must be >= 0");
             }
             this.rttProbeInterval = interval;
+            return this;
+        }
+
+        /**
+         * Sets the interval of the virtual-thread scheduler latency probe ({@code NGRID_VT_STALL}).
+         *
+         * @param interval the probe interval ({@link Duration#ZERO} disables; must not be negative)
+         * @return this builder
+         */
+        public Builder virtualThreadStallProbeInterval(Duration interval) {
+            Objects.requireNonNull(interval, "virtualThreadStallProbeInterval");
+            if (interval.isNegative()) {
+                throw new IllegalArgumentException("virtualThreadStallProbeInterval must not be negative");
+            }
+            this.virtualThreadStallProbeInterval = interval;
+            return this;
+        }
+
+        /**
+         * Sets the virtual-thread start latency from which the probe logs {@code NGRID_VT_STALL}.
+         *
+         * @param threshold the stall threshold (must be positive)
+         * @return this builder
+         */
+        public Builder virtualThreadStallThreshold(Duration threshold) {
+            Objects.requireNonNull(threshold, "virtualThreadStallThreshold");
+            if (threshold.isNegative() || threshold.isZero()) {
+                throw new IllegalArgumentException("virtualThreadStallThreshold must be positive");
+            }
+            this.virtualThreadStallThreshold = threshold;
             return this;
         }
 
