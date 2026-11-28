@@ -2012,10 +2012,23 @@ public class ReplicationManager
         return relayStreamCursor(topic).get() + 1L;
     }
 
+    /**
+     * The topic's pull cursor, anchored on first use. The anchor reads the relay tail (opening the relay
+     * and reading the queue under its lock) and the sequence lock, so it is computed OUTSIDE the map's
+     * {@code computeIfAbsent}: that would run the disk read and the park inside the bin's monitor, and on
+     * JDK 21 every virtual thread waiting for the bin would pin its carrier. Concurrent first callers may
+     * each compute an anchor; {@code putIfAbsent} keeps exactly one and every caller uses it (the anchor
+     * is a read-only computation, nothing to release for the loser).
+     */
     private java.util.concurrent.atomic.AtomicLong relayStreamCursor(String topic) {
-        return relayStreamCursorByTopic.computeIfAbsent(topic,
-                k -> new java.util.concurrent.atomic.AtomicLong(
-                        Math.max(currentNextExpected(topic) - 1L, relayTailSequence(topic))));
+        java.util.concurrent.atomic.AtomicLong cursor = relayStreamCursorByTopic.get(topic);
+        if (cursor != null) {
+            return cursor;
+        }
+        java.util.concurrent.atomic.AtomicLong anchored = new java.util.concurrent.atomic.AtomicLong(
+                Math.max(currentNextExpected(topic) - 1L, relayTailSequence(topic)));
+        java.util.concurrent.atomic.AtomicLong raced = relayStreamCursorByTopic.putIfAbsent(topic, anchored);
+        return raced != null ? raced : anchored;
     }
 
     /**

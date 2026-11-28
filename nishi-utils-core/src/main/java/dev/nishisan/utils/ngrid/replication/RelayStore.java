@@ -31,6 +31,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -119,6 +121,17 @@ final class RelayStore implements Closeable {
     private final RelayDurability durability;
     private final Duration expireAfterWrite;
     private final Map<String, NQueue<byte[]>> byTopic = new ConcurrentHashMap<>();
+    /**
+     * Per-topic open locks. Opening a relay opens an {@code NQueue} (files, state recovery: hundreds of
+     * milliseconds under load), so it must not run inside {@code byTopic}'s {@code computeIfAbsent}:
+     * that holds the map bin's monitor, and other topics hashing to the same bin (and, on JDK 21, the
+     * virtual threads waiting for it) would wait behind the disk. The per-topic lock still guarantees a
+     * single open per topic — two queues over the same directory would corrupt each other.
+     */
+    private final Map<String, ReentrantLock> openLocks = new ConcurrentHashMap<>();
+    private volatile boolean closed;
+    /** Test hook (package-private): invoked with the topic right before its relay is opened from disk. */
+    volatile Consumer<String> beforeOpenForTest;
     private final ScheduledExecutorService syncExecutor;
 
     RelayStore(Path baseDir, Duration retention) {
@@ -154,10 +167,33 @@ final class RelayStore implements Closeable {
      * subsequent calls for the same topic return the same instance.
      */
     NQueue<byte[]> relayFor(String topic) {
-        return byTopic.computeIfAbsent(topic, this::open);
+        NQueue<byte[]> relay = byTopic.get(topic);
+        if (relay != null) {
+            return relay;
+        }
+        ReentrantLock openLock = openLocks.computeIfAbsent(topic, ignored -> new ReentrantLock());
+        openLock.lock();
+        try {
+            relay = byTopic.get(topic);
+            if (relay == null) {
+                relay = open(topic);
+                byTopic.put(topic, relay);
+                if (closed) {
+                    // Raced with close(): it may have iterated before this put; do not leak the queue.
+                    closeQuietly(topic, relay);
+                }
+            }
+            return relay;
+        } finally {
+            openLock.unlock();
+        }
     }
 
     private NQueue<byte[]> open(String topic) {
+        Consumer<String> hook = beforeOpenForTest;
+        if (hook != null) {
+            hook.accept(topic);
+        }
         try {
             NQueue.Options options = NQueue.Options.defaults()
                     .withFsync(durability == RelayDurability.ALWAYS)
@@ -197,16 +233,21 @@ final class RelayStore implements Closeable {
 
     @Override
     public void close() {
+        closed = true;
         if (syncExecutor != null) {
             syncExecutor.shutdownNow();
         }
         for (Map.Entry<String, NQueue<byte[]>> entry : byTopic.entrySet()) {
-            try {
-                entry.getValue().close();
-            } catch (Exception e) {
-                LOGGER.log(Level.WARNING, "Failed to close relay for topic " + entry.getKey(), e);
-            }
+            closeQuietly(entry.getKey(), entry.getValue());
         }
         byTopic.clear();
+    }
+
+    private static void closeQuietly(String topic, NQueue<byte[]> relay) {
+        try {
+            relay.close();
+        } catch (Exception e) {
+            LOGGER.log(Level.WARNING, "Failed to close relay for topic " + topic, e);
+        }
     }
 }

@@ -24,6 +24,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -51,6 +53,17 @@ final class ResendLogStore implements Closeable {
     private final int maxSegments;
     private final boolean fsync;
     private final Map<String, ResendLog> byTopic = new ConcurrentHashMap<>();
+    /**
+     * Per-topic open locks. Opening a log scans its directory and recovers every segment (disk I/O),
+     * so it must not run inside {@code byTopic}'s {@code computeIfAbsent}: that holds the map bin's
+     * monitor, and other topics hashing to the same bin (and, on JDK 21, the virtual threads waiting
+     * for it) would wait behind the disk. The per-topic lock still guarantees a single open per topic
+     * — two instances over the same directory would truncate each other's tail on recovery.
+     */
+    private final Map<String, ReentrantLock> openLocks = new ConcurrentHashMap<>();
+    private volatile boolean closed;
+    /** Test hook (package-private): invoked with the topic right before its log is opened from disk. */
+    volatile Consumer<String> beforeOpenForTest;
 
     ResendLogStore(Path baseDir, int segmentMaxEntries, Duration segmentMaxAge, long segmentMaxBytes,
             Duration retentionTime, long maxEntries, int maxSegments, boolean fsync) {
@@ -66,10 +79,34 @@ final class ResendLogStore implements Closeable {
 
     /** Returns the resend log for {@code topic}, opening it lazily on first use (idempotent). */
     ResendLog logFor(String topic) {
-        return byTopic.computeIfAbsent(topic, this::open);
+        ResendLog log = byTopic.get(topic);
+        if (log != null) {
+            return log;
+        }
+        ReentrantLock openLock = openLocks.computeIfAbsent(topic, ignored -> new ReentrantLock());
+        openLock.lock();
+        try {
+            log = byTopic.get(topic);
+            if (log == null) {
+                log = open(topic);
+                byTopic.put(topic, log);
+                if (closed) {
+                    // Raced with close(): it may have iterated before this put. A closed log answers
+                    // empty/false, like a store that is shutting down.
+                    log.close();
+                }
+            }
+            return log;
+        } finally {
+            openLock.unlock();
+        }
     }
 
     private ResendLog open(String topic) {
+        Consumer<String> hook = beforeOpenForTest;
+        if (hook != null) {
+            hook.accept(topic);
+        }
         return new ResendLog(baseDir.resolve(dirName(topic)), segmentMaxEntries, segmentMaxAge, segmentMaxBytes,
                 retentionTime, maxEntries, maxSegments, fsync);
     }
@@ -114,6 +151,7 @@ final class ResendLogStore implements Closeable {
 
     @Override
     public void close() {
+        closed = true;
         for (Map.Entry<String, ResendLog> entry : byTopic.entrySet()) {
             try {
                 entry.getValue().close();
