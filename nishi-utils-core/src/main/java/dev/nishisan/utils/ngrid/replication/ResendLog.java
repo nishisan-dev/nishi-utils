@@ -29,6 +29,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -67,7 +68,12 @@ import java.util.logging.Logger;
  * <p>Durability mirrors the relay: {@code fsync} is off by default — the small not-yet-flushed tail
  * is recovered by the follower falling into the existing snapshot path, never silent divergence.
  *
- * <p>Thread-safety: all public methods are synchronized on the instance.
+ * <p>Thread-safety: every operation runs under a single per-instance {@link ReentrantLock}, with the
+ * same mutual exclusion the former instance monitor gave. A lock instead of {@code synchronized}
+ * because the callers are virtual threads (the transport dispatches each message on its own): on
+ * JDK 21 a virtual thread blocked entering a monitor pins its carrier, so a few fetch handlers waiting
+ * behind a slow segment read starved the whole virtual-thread scheduler (heartbeats included). A
+ * virtual thread waiting on the lock unmounts and frees its carrier.
  */
 final class ResendLog implements Closeable {
 
@@ -94,6 +100,8 @@ final class ResendLog implements Closeable {
     private long totalEntries;
     private long nextSegmentId;
     private boolean closed;
+    /** Guards every field above; replaces the former instance monitor (see the class Javadoc). */
+    private final ReentrantLock lock = new ReentrantLock();
 
     ResendLog(Path dir, int segmentMaxEntries, Duration segmentMaxAge, long segmentMaxBytes,
             Duration retentionTime, long maxEntries, int maxSegments, boolean fsync) {
@@ -109,7 +117,8 @@ final class ResendLog implements Closeable {
     }
 
     /** Scans existing segments on disk, rebuilding the in-memory index and truncating any torn tail. */
-    private synchronized void open() {
+    private void open() {
+        lock.lock();
         try {
             Files.createDirectories(dir);
             try (var stream = Files.newDirectoryStream(dir, SEGMENT_PREFIX + "*" + SEGMENT_SUFFIX)) {
@@ -132,6 +141,8 @@ final class ResendLog implements Closeable {
             active = segments.isEmpty() ? null : segments.get(segments.size() - 1);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to open resend log at " + dir, e);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -153,10 +164,19 @@ final class ResendLog implements Closeable {
      * @param timestamp the leader-local commit timestamp (epoch millis) driving temporal retention
      * @param frame     the {@link RelayEntryCodec}-encoded entry
      */
-    synchronized boolean append(long sequence, long timestamp, byte[] frame) {
-        if (closed) {
-            return false;
+    boolean append(long sequence, long timestamp, byte[] frame) {
+        lock.lock();
+        try {
+            if (closed) {
+                return false;
+            }
+            return appendLocked(sequence, timestamp, frame);
+        } finally {
+            lock.unlock();
         }
+    }
+
+    private boolean appendLocked(long sequence, long timestamp, byte[] frame) {
         try {
             if (active == null || active.count >= segmentMaxEntries
                     || active.shouldRollByAge(segmentMaxAgeMillis)
@@ -207,20 +227,25 @@ final class ResendLog implements Closeable {
     }
 
     /** Returns the entry for {@code sequence}, or {@code null} if absent (never indexed or evicted). */
-    synchronized RelayEntry get(long sequence) {
-        if (closed) {
+    RelayEntry get(long sequence) {
+        lock.lock();
+        try {
+            if (closed) {
+                return null;
+            }
+            for (Segment segment : segments) {
+                if (segment.count == 0 || sequence < segment.minSequence || sequence > segment.maxSequence) {
+                    continue;
+                }
+                byte[] frame = segment.readFrame(sequence);
+                if (frame != null) {
+                    return RelayEntryCodec.decode(frame);
+                }
+            }
             return null;
+        } finally {
+            lock.unlock();
         }
-        for (Segment segment : segments) {
-            if (segment.count == 0 || sequence < segment.minSequence || sequence > segment.maxSequence) {
-                continue;
-            }
-            byte[] frame = segment.readFrame(sequence);
-            if (frame != null) {
-                return RelayEntryCodec.decode(frame);
-            }
-        }
-        return null;
     }
 
     /**
@@ -228,16 +253,21 @@ final class ResendLog implements Closeable {
      * order. Sequences absent from the log (never indexed, or evicted by retention) are simply
      * omitted; the caller derives the missing set from the gap between the request and the result.
      */
-    synchronized List<RelayEntry> read(long fromSequence, long toSequence) {
+    List<RelayEntry> read(long fromSequence, long toSequence) {
         List<RelayEntry> out = new ArrayList<>();
-        if (closed || toSequence < fromSequence) {
-            return out;
-        }
-        for (Segment segment : segments) {
-            if (segment.count == 0 || segment.maxSequence < fromSequence || segment.minSequence > toSequence) {
-                continue;
+        lock.lock();
+        try {
+            if (closed || toSequence < fromSequence) {
+                return out;
             }
-            segment.readRange(fromSequence, toSequence, out);
+            for (Segment segment : segments) {
+                if (segment.count == 0 || segment.maxSequence < fromSequence || segment.minSequence > toSequence) {
+                    continue;
+                }
+                segment.readRange(fromSequence, toSequence, out);
+            }
+        } finally {
+            lock.unlock();
         }
         // Segments are arrival-ordered and may overlap slightly; sort the (small) result by sequence.
         out.sort((a, b) -> Long.compare(a.sequence(), b.sequence()));
@@ -245,33 +275,53 @@ final class ResendLog implements Closeable {
     }
 
     /** Total number of entries currently retained across all segments. */
-    synchronized long size() {
-        return totalEntries;
+    long size() {
+        lock.lock();
+        try {
+            return totalEntries;
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** Total bytes on disk currently retained across all segments (sum of segment file sizes). */
-    synchronized long totalBytes() {
-        long bytes = 0L;
-        for (Segment segment : segments) {
-            bytes += segment.sizeBytes();
+    long totalBytes() {
+        lock.lock();
+        try {
+            long bytes = 0L;
+            for (Segment segment : segments) {
+                bytes += segment.sizeBytes();
+            }
+            return bytes;
+        } finally {
+            lock.unlock();
         }
-        return bytes;
     }
 
     /** Number of segment files currently retained (the MySQL-style binlog "index" count). */
-    synchronized int segmentCount() {
-        return segments.size();
+    int segmentCount() {
+        lock.lock();
+        try {
+            return segments.size();
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** Lowest sequence still retained, or {@code -1} when empty. */
-    synchronized long oldestSequence() {
-        long min = Long.MAX_VALUE;
-        for (Segment segment : segments) {
-            if (segment.count > 0) {
-                min = Math.min(min, segment.minSequence);
+    long oldestSequence() {
+        lock.lock();
+        try {
+            long min = Long.MAX_VALUE;
+            for (Segment segment : segments) {
+                if (segment.count > 0) {
+                    min = Math.min(min, segment.minSequence);
+                }
             }
+            return min == Long.MAX_VALUE ? -1L : min;
+        } finally {
+            lock.unlock();
         }
-        return min == Long.MAX_VALUE ? -1L : min;
     }
 
     /**
@@ -281,31 +331,56 @@ final class ResendLog implements Closeable {
      * replicated) and must never be served to a follower after the cutover re-anchors the
      * counters on the new lineage.
      */
-    synchronized void truncate() {
-        for (Segment segment : segments) {
-            segment.close();
-            try {
-                Files.deleteIfExists(segment.file);
-            } catch (IOException e) {
-                LOGGER.log(Level.WARNING, "Failed to drop resend-log segment " + segment.file, e);
+    void truncate() {
+        lock.lock();
+        try {
+            for (Segment segment : segments) {
+                segment.close();
+                try {
+                    Files.deleteIfExists(segment.file);
+                } catch (IOException e) {
+                    LOGGER.log(Level.WARNING, "Failed to drop resend-log segment " + segment.file, e);
+                }
             }
+            segments.clear();
+            active = null;
+            totalEntries = 0;
+        } finally {
+            lock.unlock();
         }
-        segments.clear();
-        active = null;
-        totalEntries = 0;
     }
 
     @Override
-    public synchronized void close() {
-        if (closed) {
-            return;
+    public void close() {
+        lock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            for (Segment segment : segments) {
+                segment.close();
+            }
+            segments.clear();
+            active = null;
+        } finally {
+            lock.unlock();
         }
-        closed = true;
-        for (Segment segment : segments) {
-            segment.close();
+    }
+
+    /**
+     * Test hook (package-private): runs {@code body} while holding this log's lock, so a test can
+     * keep the log busy, as a slow segment I/O would, and observe callers queued behind it.
+     *
+     * @param body what to run under the lock
+     */
+    void runLockedForTest(Runnable body) {
+        lock.lock();
+        try {
+            body.run();
+        } finally {
+            lock.unlock();
         }
-        segments.clear();
-        active = null;
     }
 
     /** One append-only segment file plus its compact, sequence-sorted in-memory index. */
