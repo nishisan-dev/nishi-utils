@@ -1294,10 +1294,12 @@ imprime só a confirmação do disparo, como antes.
 
 **Semente que ainda não reconhece o líder (8.16.0).** Um cliente (o CLI inclusive) que entra pela semente de
 um storage recém-subido pode adotar como líder esse storage, que recusa as leituras fortes do catálogo enquanto
-não reconhece o líder real. A conferência de capacidades do cliente deixa de esperar o prazo inteiro da operação
-nesse caso: depois de `leaderWaitTimeout` (padrão 30 s) de recusa contínua, a operação falha com `NO_LEADER` e
-a orientação de conectar de novo com outra `--seed` (um storage já estável). O `reconcile` passa a usar um prazo
-só (`retryTimeout`) para a conferência e para o RPC, em vez de um prazo para cada. Isso limita a espera, mas não
+não reconhece o líder real. No `reconcile` (o comando administrativo do CLI), a conferência de capacidades deixa
+de esperar o prazo inteiro nesse caso: depois de `leaderWaitTimeout` (padrão 30 s) de recusa contínua, o comando
+falha com `NO_LEADER` e a orientação de conectar de novo com outra `--seed` (um storage já estável). O
+`reconcile` também passa a usar um prazo só (`retryTimeout`) para a conferência e para o RPC, em vez de um prazo
+para cada. As operações de dados do cliente (`open`, `exists`/`find`, `deleteSeries`) não mudam: continuam
+esperando até `retryTimeout`, para atravessar uma troca de liderança longa. Isso limita a espera do CLI, mas não
 faz o cliente convergir para o líder real: a convergência é da eleição do NGrid (core).
 
 ## 12. Testes

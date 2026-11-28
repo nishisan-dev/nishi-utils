@@ -200,7 +200,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             MetricsTrackingClusterRpc rpc = new MetricsTrackingClusterRpc(transportRpc);
             RetryPolicy leaderRetry = new RetryPolicy(cfg.leaderWaitTimeout(), cfg.retryBackoffMin(),
                     cfg.retryBackoffMax());
-            NodeCapabilities capabilities = NodeCapabilities.from(catalog, cfg.leaderWaitTimeout());
+            NodeCapabilities capabilities = NodeCapabilities.from(catalog);
             CatalogLookupClient catalogLookupClient = new CatalogLookupClient(rpc, leaderRetry, Clock.systemUTC(),
                     cfg.catalogLookupBatchSize(), capabilities);
             PlacementResolver resolver = new PlacementResolver(catalog, rpc, leaderRetry, Clock.systemUTC(),
@@ -434,9 +434,11 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     public ReconcileResponse reconcile(String nodeId,
             ReconcileRequest request) {
         ensureOpen();
-        // Um prazo só (retryTimeout) para a conferência da capacidade e o RPC: o call recebe a sobra.
+        // Um prazo só (retryTimeout) para a conferência da capacidade e o RPC: o call recebe a sobra. Só aqui (comando
+        // administrativo, pelo CLI) a recusa do líder adotado é cortada em leaderWaitTimeout: o CLI que entrou por uma
+        // semente que ainda não reconhece o líder falha com NO_LEADER em vez de esperar o prazo inteiro.
         return capabilities.requireThen(nodeId, StorageCapabilities.RECONCILE, config.retryTimeout(),
-                remainingMs -> rpc.call(NodeId.of(nodeId), Commands.RECONCILE, request,
+                config.leaderWaitTimeout(), remainingMs -> rpc.call(NodeId.of(nodeId), Commands.RECONCILE, request,
                         ReconcileResponse.class, Duration.ofMillis(remainingMs)));
     }
 

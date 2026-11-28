@@ -50,11 +50,14 @@ import java.util.function.LongFunction;
  *       {@link ErrorCode#UNSUPPORTED_BY_NODE} ("status de &lt;nó&gt; indisponível"); uma leitura forte que
  *       só falhou vira {@link ErrorCode#TIMEOUT} com a última causa — nunca confundida com falta de
  *       capacidade.</li>
- *   <li>leitura forte que só falha por uma exceção que não é do cluster (o "Not the leader" do
- *       {@code DistributedMap}: o líder adotado por este nó recusa a leitura) por mais de
- *       {@code refusingLeaderLimit} seguidos: {@link ErrorCode#NO_LEADER} na hora, com a orientação de trocar a
- *       semente, em vez de esperar o prazo inteiro da operação. O critério é o tempo de recusa contínua, não o texto
- *       da mensagem do core. Uma leitura que responde, ou uma falha de transporte, reinicia a contagem.</li>
+ *   <li>só com um limite de recusa explícito ({@link #require(String, String, Duration, Duration)}, usado pelo
+ *       {@code reconcile} administrativo): leitura forte que só falha por uma exceção que não é do cluster (o
+ *       "Not the leader" do {@code DistributedMap}: o líder adotado por este nó recusa a leitura) por
+ *       {@code refusingLeaderLimit} seguidos vira {@link ErrorCode#NO_LEADER} na hora, com a orientação de trocar
+ *       a semente, em vez de esperar o prazo inteiro. O critério é o tempo de recusa contínua, não o texto da
+ *       mensagem do core; uma leitura que responde, ou uma falha de transporte, reinicia a contagem. Sem o limite
+ *       (o padrão, de todos os outros chamadores), a recusa é relida até o fim do prazo, como qualquer falha
+ *       da leitura forte: uma troca de liderança longa não derruba open, find ou delete antes do prazo.</li>
  * </ul>
  *
  * <p>Usado por {@link CatalogLookupClient} ({@code catalog.lookup} no líder, antes de
@@ -67,85 +70,51 @@ public final class NodeCapabilities {
     /** Primeira espera entre releituras do status ausente; dobra até {@link #MAX_BACKOFF}. */
     private static final Duration INITIAL_BACKOFF = Duration.ofMillis(10);
     private static final Duration MAX_BACKOFF = Duration.ofMillis(200);
-    /**
-     * Limite padrão de recusa contínua da leitura forte antes do {@link ErrorCode#NO_LEADER}: o mesmo padrão de
-     * {@code leaderWaitTimeout} do cliente.
-     */
-    static final Duration DEFAULT_REFUSING_LEADER_LIMIT = Duration.ofSeconds(30);
     private static final long NOT_REFUSING = Long.MIN_VALUE;
 
     private final Function<String, Optional<StorageNodeStatus>> localStatus;
     private final Function<String, Optional<StorageNodeStatus>> strongStatus;
     private final Clock clock;
     private final Consumer<Duration> sleeper;
-    /** Recusa contínua da leitura forte a partir da qual {@link #require} desiste com {@link ErrorCode#NO_LEADER}. */
-    private final Duration refusingLeaderLimit;
 
     /**
-     * Com o limite de recusa padrão ({@link #DEFAULT_REFUSING_LEADER_LIMIT}).
-     *
      * @param localStatus  status do nó na réplica local (leitura eventual, sem RPC)
      * @param strongStatus status do nó confirmado no líder — só consultado quando o local não basta
      */
     public NodeCapabilities(Function<String, Optional<StorageNodeStatus>> localStatus,
             Function<String, Optional<StorageNodeStatus>> strongStatus) {
-        this(localStatus, strongStatus, Clock.systemUTC(), LeaderCalls::sleepQuietly, DEFAULT_REFUSING_LEADER_LIMIT);
+        this(localStatus, strongStatus, Clock.systemUTC(), LeaderCalls::sleepQuietly);
     }
 
     /** Variante com relógio e espera injetáveis, para testar o prazo sem dormir de verdade. */
     NodeCapabilities(Function<String, Optional<StorageNodeStatus>> localStatus,
             Function<String, Optional<StorageNodeStatus>> strongStatus, Clock clock, Consumer<Duration> sleeper) {
-        this(localStatus, strongStatus, clock, sleeper, DEFAULT_REFUSING_LEADER_LIMIT);
-    }
-
-    /**
-     * Variante com relógio, espera e limite de recusa injetáveis.
-     *
-     * @param refusingLeaderLimit recusa contínua da leitura forte que encerra {@link #require} com
-     *                            {@link ErrorCode#NO_LEADER}; positivo
-     */
-    NodeCapabilities(Function<String, Optional<StorageNodeStatus>> localStatus,
-            Function<String, Optional<StorageNodeStatus>> strongStatus, Clock clock, Consumer<Duration> sleeper,
-            Duration refusingLeaderLimit) {
         this.localStatus = Objects.requireNonNull(localStatus, "localStatus");
         this.strongStatus = Objects.requireNonNull(strongStatus, "strongStatus");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
-        this.refusingLeaderLimit = Objects.requireNonNull(refusingLeaderLimit, "refusingLeaderLimit");
-        if (refusingLeaderLimit.isNegative() || refusingLeaderLimit.isZero()) {
-            throw new IllegalArgumentException("refusingLeaderLimit deve ser > 0");
-        }
     }
 
-    /** Capacidades lidas do catálogo {@code ngrrd.nodes} de {@code catalog}, com o limite de recusa padrão. */
+    /** Capacidades lidas do catálogo {@code ngrrd.nodes} de {@code catalog}. */
     public static NodeCapabilities from(CatalogService catalog) {
-        return from(catalog, DEFAULT_REFUSING_LEADER_LIMIT);
-    }
-
-    /**
-     * Capacidades lidas do catálogo {@code ngrrd.nodes} de {@code catalog}.
-     *
-     * @param refusingLeaderLimit recusa contínua da leitura forte que encerra {@link #require} com
-     *                            {@link ErrorCode#NO_LEADER} (o cliente usa o {@code leaderWaitTimeout})
-     */
-    public static NodeCapabilities from(CatalogService catalog, Duration refusingLeaderLimit) {
         Objects.requireNonNull(catalog, "catalog");
-        return new NodeCapabilities(catalog::nodeStatusLocal, catalog::nodeStatusStrong, Clock.systemUTC(),
-                LeaderCalls::sleepQuietly, refusingLeaderLimit);
+        return new NodeCapabilities(catalog::nodeStatusLocal, catalog::nodeStatusStrong);
     }
 
     /**
-     * {@link #require} e depois {@code action} com a sobra do mesmo prazo: o tempo gasto conferindo a capacidade sai
-     * de {@code maxWait}, e a operação inteira nunca passa dele.
+     * {@link #require(String, String, Duration, Duration)} e depois {@code action} com a sobra do mesmo prazo: o
+     * tempo gasto conferindo a capacidade sai de {@code maxWait}, e a operação inteira nunca passa dele.
      *
-     * @param action recebe o prazo restante (positivo) da operação, em milissegundos
-     * @throws NgrrdClusterException as de {@link #require}, ou {@link ErrorCode#TIMEOUT} se o prazo acabou na
-     *         conferência
+     * @param refusingLeaderLimit limite de recusa contínua do líder adotado, ou {@code null} para nenhum
+     * @param action              recebe o prazo restante (positivo) da operação, em milissegundos
+     * @throws NgrrdClusterException as de {@link #require(String, String, Duration, Duration)}, ou
+     *         {@link ErrorCode#TIMEOUT} se o prazo acabou na conferência
      */
-    <R> R requireThen(String nodeId, String capability, Duration maxWait, LongFunction<R> action) {
+    <R> R requireThen(String nodeId, String capability, Duration maxWait, Duration refusingLeaderLimit,
+            LongFunction<R> action) {
         Objects.requireNonNull(action, "action");
         long deadline = clock.millis() + Math.max(0L, maxWait.toMillis());
-        require(nodeId, capability, maxWait);
+        require(nodeId, capability, maxWait, refusingLeaderLimit);
         long remainingMs = deadline - clock.millis();
         if (remainingMs <= 0) {
             throw new NgrrdClusterException(ErrorCode.TIMEOUT, "prazo esgotado conferindo " + capability
@@ -160,11 +129,27 @@ public final class NodeCapabilities {
      *
      * @throws NgrrdClusterException com {@link ErrorCode#UNSUPPORTED_BY_NODE} se o líder confirmar que o
      *         nó não anuncia a capacidade, ou se não houver status do nó até o fim do prazo; com
-     *         {@link ErrorCode#TIMEOUT} se a leitura forte só falhou até o fim do prazo; com
-     *         {@link ErrorCode#NO_LEADER} se o líder adotado recusou a leitura forte por {@code refusingLeaderLimit}
-     *         seguidos, antes do fim do prazo
+     *         {@link ErrorCode#TIMEOUT} se a leitura forte só falhou até o fim do prazo (inclusive a recusa do
+     *         líder adotado: sem limite de recusa, ela é relida até o fim do prazo)
      */
     public void require(String nodeId, String capability, Duration maxWait) {
+        require(nodeId, capability, maxWait, null);
+    }
+
+    /**
+     * Como {@link #require(String, String, Duration)}, com um limite para a recusa contínua do líder adotado.
+     *
+     * @param refusingLeaderLimit recusa contínua da leitura forte que encerra a espera com
+     *                            {@link ErrorCode#NO_LEADER} antes do fim do prazo; positivo, ou {@code null}
+     *                            para nenhum limite (o comportamento de {@link #require(String, String, Duration)})
+     * @throws NgrrdClusterException as de {@link #require(String, String, Duration)}, e
+     *         {@link ErrorCode#NO_LEADER} se o líder adotado recusou a leitura forte por {@code refusingLeaderLimit}
+     *         seguidos
+     */
+    void require(String nodeId, String capability, Duration maxWait, Duration refusingLeaderLimit) {
+        if (refusingLeaderLimit != null && (refusingLeaderLimit.isNegative() || refusingLeaderLimit.isZero())) {
+            throw new IllegalArgumentException("refusingLeaderLimit deve ser > 0");
+        }
         Objects.requireNonNull(nodeId, "nodeId");
         Objects.requireNonNull(capability, "capability");
         Objects.requireNonNull(maxWait, "maxWait");
@@ -201,7 +186,8 @@ public final class NodeCapabilities {
                 throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
                         nodeId + " não anuncia " + capability);
             }
-            if (refusingSince != NOT_REFUSING && clock.millis() - refusingSince >= refusingLeaderLimit.toMillis()) {
+            if (refusingLeaderLimit != null && refusingSince != NOT_REFUSING
+                    && clock.millis() - refusingSince >= refusingLeaderLimit.toMillis()) {
                 throw new NgrrdClusterException(ErrorCode.NO_LEADER, "o líder adotado por este nó recusa a leitura"
                         + " forte do status de " + nodeId + " há " + (clock.millis() - refusingSince) + " ms (limite "
                         + refusingLeaderLimit.toMillis() + " ms) ao conferir " + capability + ": a semente usada pode"
