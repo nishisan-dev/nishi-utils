@@ -107,6 +107,12 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
      * para que um catálogo que regrediu depois da resolução seja percebido sem esperar um restart.
      */
     private final Map<String, ResolvedFinish> resolvedFinished = new ConcurrentHashMap<>();
+    /**
+     * Operações pendentes cuja última tentativa terminou em conflito de geração ({@code NGRRD_DELETE_STUCK}); fonte
+     * do gauge {@code seriesDelete.conflicted}. Só em memória no líder: {@link #recover()} faz {@code retainAll} com
+     * as pendentes e zera ao perder a liderança, como {@link #recoveryBackoff}.
+     */
+    private final Set<RecoveryKey> conflicted = ConcurrentHashMap.newKeySet();
     /** Janela do log com taxa limitada de falha do ciclo de recuperação. */
     static final Duration RECOVERY_LOG_WINDOW = Duration.ofMinutes(1);
     /** Instante ({@link #clock}) do último log de falha do ciclo de recuperação. */
@@ -361,16 +367,38 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
                 throw e;
             }
         }
-        for (String node : placement.deletion().participants()) phase(node, Commands.DELETE_COMMIT, key, placement);
-        for (String node : placement.deletion().participants()) phase(node, Commands.DELETE_APPLY, key, placement);
-        try (var guard = CoordinationLocks.acquire(catalog.placementLock(key))) {
-            ensureLeader();
-            var current = catalog.placementStrong(key);
-            if (current.isPresent()) {
-                requireSame(current.get(), placement);
-                catalog.removePlacement(key);
-                lifecycle.recordCompleted();
+        RecoveryKey operation = new RecoveryKey(key, placement.deletion().operationId());
+        boolean conflict = false;
+        try {
+            // Depois do ponto de não retorno (committed=true no catálogo): o participante cuja fase falha é sondado,
+            // e o que comprovadamente não tem a geração em exclusão é pulado (skipIfAbsent). A decisão não é
+            // persistida: cada tentativa a recalcula a partir do catálogo e do journal do participante.
+            Set<String> skipped = new HashSet<>();
+            for (String node : placement.deletion().participants()) {
+                try { phase(node, Commands.DELETE_COMMIT, key, placement); }
+                catch (RuntimeException failure) { skipIfAbsent(key, placement, node, Commands.DELETE_COMMIT, failure, skipped); }
             }
+            for (String node : placement.deletion().participants()) {
+                if (skipped.contains(node)) continue;
+                try { phase(node, Commands.DELETE_APPLY, key, placement); }
+                catch (RuntimeException failure) { skipIfAbsent(key, placement, node, Commands.DELETE_APPLY, failure, skipped); }
+            }
+            // requireSame também revalida a reserva entre a sonda e a remoção: se ela mudou, sai Stale e a
+            // próxima tentativa decide com o estado novo.
+            try (var guard = CoordinationLocks.acquire(catalog.placementLock(key))) {
+                ensureLeader();
+                var current = catalog.placementStrong(key);
+                if (current.isPresent()) {
+                    requireSame(current.get(), placement);
+                    catalog.removePlacement(key);
+                    lifecycle.recordCompleted();
+                }
+            }
+        } catch (DeleteFailureCause.GenerationConflictException e) {
+            conflict = true;
+            throw e;
+        } finally {
+            noteConflict(operation, conflict);
         }
         // Finish changes only the matching local tombstone. A fresh generation is never touched.
         for (String node : placement.deletion().participants()) {
@@ -378,6 +406,64 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
             catch (RuntimeException e) { LOG.log(Level.FINE, "tombstone finalization will retry: " + key, e); }
         }
         return DeleteResult.of(DeleteStatus.DELETED, placement.ownerNodeId());
+    }
+
+    /**
+     * Sonda {@code node} com {@code SERIES_INSPECT} depois que a fase confirmada {@code command} falhou nele. A decisão
+     * usa só o estado durável respondido, nunca a mensagem da falha:
+     * <ul>
+     *   <li><b>ausente</b> ({@code exists=false} e geração diferente da reserva, inclusive nula): o nó não tem bytes da
+     *       série nem entrada da geração em exclusão, então não há o que apagar nele. Ele entra em {@code skipped},
+     *       não recebe mais nenhuma fase desta tentativa, e sai o WARNING
+     *       {@code NGRRD_DELETE_PARTICIPANT_ABSENT};</li>
+     *   <li><b>conflito</b> ({@code exists=true} e geração diferente, inclusive nula: bytes que não são comprovadamente
+     *       da geração em exclusão): sai o SEVERE {@code NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT} e a tentativa
+     *       para com {@link DeleteFailureCause.GenerationConflictException}, sem apagar nada;</li>
+     *   <li>sonda que falhou (prazo, erro, sem liderança), sem resposta, ou com a mesma geração da reserva: relança
+     *       {@code failure}, como antes da sonda existir. Um participante inalcançável nunca é tratado como ausente.</li>
+     * </ul>
+     * Um {@code deleting=true} de outra geração não impede o pulo: é estado dela, não da geração em exclusão.
+     *
+     * <p>Roda sob o {@code driveLock} da série, com o mesmo prazo de {@link #recoverWithoutPlacement}, e só no
+     * caminho de falha: o caminho feliz não ganha RPC.</p>
+     */
+    private void skipIfAbsent(String key, SeriesPlacement placement, String node, String command,
+            RuntimeException failure, Set<String> skipped) {
+        SeriesInspectResponse inspected;
+        try {
+            ensureLeader();
+            inspected = rpc.call(NodeId.of(node), Commands.SERIES_INSPECT, new SeriesCommandRequest(key),
+                    SeriesInspectResponse.class, placementInspectTimeout);
+        } catch (RuntimeException probeFailure) {
+            failure.addSuppressed(probeFailure);
+            throw failure;
+        }
+        String generation = placement.generationId();
+        if (inspected == null || generation.equals(inspected.generationId())) throw failure;
+        String operation = placement.deletion().operationId();
+        if (inspected.exists()) {
+            String alarm = "NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=" + key + " nó=" + node
+                    + " geração=" + generation + " geraçãoLocal=" + inspected.generationId()
+                    + " quarentena=" + inspected.quarantined() + " operação=" + operation + " fase=" + command
+                    + " ação='ver doc/oss/ngrrd-cluster.md#exclusão-em-conflito'";
+            LOG.log(Level.SEVERE, alarm);
+            var conflict = new DeleteFailureCause.GenerationConflictException(alarm);
+            conflict.addSuppressed(failure);
+            throw conflict;
+        }
+        skipped.add(node);
+        lifecycle.recordParticipantSkipped();
+        LOG.log(Level.WARNING, "NGRRD_DELETE_PARTICIPANT_ABSENT série=" + key + " nó=" + node
+                + " geração=" + generation + " geraçãoLocal=" + inspected.generationId()
+                + " existe=false emExclusãoLocal=" + inspected.deleting() + " operação=" + operation
+                + " fase=" + command + " falha=" + failure.getMessage());
+    }
+
+    /** Atualiza {@link #conflicted} com o desfecho da tentativa e publica o gauge {@code seriesDelete.conflicted}. */
+    private void noteConflict(RecoveryKey operation, boolean conflict) {
+        if (conflict) conflicted.add(operation);
+        else conflicted.remove(operation);
+        lifecycle.conflictedDeletes(conflicted.size());
     }
 
     private void requireSame(SeriesPlacement current, SeriesPlacement expected) {
@@ -550,6 +636,8 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
                     pendingOperations.add(new RecoveryKey(item.getKey(), item.getValue().deletion().operationId()));
                 }
                 recoveryBackoff.keySet().retainAll(pendingOperations);
+                conflicted.retainAll(pendingOperations);
+                lifecycle.conflictedDeletes(conflicted.size());
                 for (var item : pending) {
                     SeriesDeletion deletion = item.getValue().deletion();
                     RecoveryKey operation = new RecoveryKey(item.getKey(), deletion.operationId());
@@ -562,6 +650,8 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
             } else {
                 pendingIndexRebuiltAtMs = NEVER_REBUILT;
                 recoveryBackoff.clear();
+                conflicted.clear();
+                lifecycle.conflictedDeletes(0);
                 trackPending(List.of());
             }
         } catch (RuntimeException e) { logRecoveryDeferred(e); }

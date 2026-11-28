@@ -31,6 +31,7 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesDeletion;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
@@ -40,6 +41,7 @@ import dev.nishisan.utils.oss.cluster.protocol.DeleteControlRequest;
 import dev.nishisan.utils.oss.cluster.protocol.DeleteRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesCommandRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesInspectResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -72,12 +74,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.COMMITTED;
 import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.DELETED;
 import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.FINISHED;
+import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.PREPARED;
+import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.QUARANTINED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -187,7 +198,9 @@ class SeriesDeleteCompletedRecoveryTest {
     }
 
     private long metric(SeriesDeleteHandler handler, String name) {
-        return lifecycles.get(handler).deleteMetrics().get(name);
+        Long value = lifecycles.get(handler).deleteMetrics().get(name);
+        assertNotNull(value, "métrica ausente: " + name);
+        return value;
     }
 
     private DeleteRequest request() {
@@ -476,6 +489,386 @@ class SeriesDeleteCompletedRecoveryTest {
         assertEquals(FINISHED, ownerJournal.get(KEY).phase());
     }
 
+    // --- 8.16: exclusão confirmada com participante sem a geração em exclusão ---------------------------------
+
+    /** Série nunca aberta no dono: sem entrada no journal e sem objeto. */
+    private static final String GHOST = "ghost";
+    private static final String GHOST_OPERATION = "op-ghost";
+
+    /**
+     * O estado real do incidente: placement {@code ACTIVE} de G com a reserva de exclusão já confirmada no catálogo,
+     * {@code participants} na ordem dada; o líder repete o {@code DELETE_COMMIT} e o dono responde
+     * {@code local deletion preparation missing}.
+     */
+    private SeriesPlacement committedReservation(String key, String operationId, List<String> participants) {
+        SeriesPlacement reservation = SeriesPlacement.active(OWNER, NOW - HOUR).withDeletion(
+                new SeriesDeletion(operationId, NOW - Duration.ofDays(30).toMillis(), participants, true), NOW);
+        catalog.placements.put(key, reservation);
+        return reservation;
+    }
+
+    private DeleteRequest request(String key, String operationId) {
+        return new DeleteRequest(key, new DeletePrecondition(NOW - Duration.ofDays(30).toMillis()), operationId);
+    }
+
+    private LocalReconciler ownerReconciler() {
+        return new LocalReconciler(volume, catalog, rpc, registry, OWNER, "series", Duration.ofMinutes(10),
+                Duration.ofMinutes(1), () -> false, clock);
+    }
+
+    /**
+     * Desfecho esperado de uma reserva confirmada cujo dono não tem a geração em exclusão: conclui na primeira
+     * tentativa do laço do líder, o dono é pulado sem nenhuma escrita, a cópia recebe commit e apply.
+     */
+    private void assertConcludesSkippingOwner(SeriesDeleteHandler handler, LogCapture absent) {
+        assertNull(catalog.placements.get(GHOST), "a exclusão conclui na primeira tentativa: placement removido");
+        assertEquals(0, rpc.count(Commands.DELETE_APPLY, OWNER), "o dono pulado não recebe DELETE_APPLY");
+        assertEquals(1, rpc.count(Commands.DELETE_APPLY, COPY));
+        assertEquals(FINISHED, copy.phase);
+        assertEquals(1, metric(handler, "seriesDelete.participantSkipped"));
+        assertEquals(1, completed(handler));
+        assertEquals(0, metric(handler, "seriesDelete.conflicted"));
+        assertEquals(1, absent.messages().size(), absent.messages().toString());
+        String warning = absent.messages().get(0);
+        assertTrue(warning.contains("série=" + GHOST) && warning.contains("nó=" + OWNER)
+                && warning.contains("operação=" + GHOST_OPERATION) && warning.contains("existe=false"), warning);
+    }
+
+    @Test
+    void reservaConfirmadaSemPrepareNoDonoConcluiPulandoODono() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        SeriesPlacement reservation = committedReservation(GHOST, GHOST_OPERATION, List.of(COPY, OWNER));
+        copy.phase = DELETED;
+        copy.placement = reservation;
+        try (LocalReconciler reconciler = ownerReconciler()) {
+            assertEquals(1, reconciler.reconcileOnce().missing(), "MISSING_SERIES antes: ACTIVE no catálogo, sem objeto");
+            assertEquals(SeriesStatus.MIGRATING, owner.beforeOpen(GHOST, null), "a chave presa recusa OPEN");
+
+            try (var absent = LogCapture.of(Level.WARNING, "NGRRD_DELETE_PARTICIPANT_ABSENT")) {
+                handler.recover();
+                assertConcludesSkippingOwner(handler, absent);
+                assertTrue(absent.messages().get(0).contains("geração=" + reservation.generationId()));
+                assertTrue(absent.messages().get(0).contains("geraçãoLocal=null"));
+            }
+            assertNull(ownerJournal.get(GHOST), "o journal do dono pulado não ganha entrada");
+            assertEquals(1, rpc.count(Commands.SERIES_INSPECT, OWNER), "só quem falhou é sondado");
+            assertEquals(0, rpc.count(Commands.SERIES_INSPECT, COPY));
+
+            assertEquals(0, reconciler.reconcileOnce().missing(), "MISSING_SERIES some no reconcile seguinte");
+        }
+        assertEquals(PlacementRequestHandler.CreationGateResult.OPEN, handler.creationGate(GHOST),
+                "o gate de criação abre para um PLACE novo");
+        SeriesPlacement recreated = SeriesPlacement.active(OWNER, NOW);
+        catalog.placements.put(GHOST, recreated);
+        // Mesmo caminho do OPEN no storage: a barreira local (beforeOpen) e depois a abertura no registro.
+        assertNull(owner.beforeOpen(GHOST, recreated.generationId()), "a chave volta a aceitar OPEN");
+        String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"));
+        var handle = registry.open(GHOST, yaml, Ngrrd.OpenOptions.defaults());
+        handle.write("in_octets", new Sample(NOW, 7));
+        handle.checkpoint();
+        registry.close(GHOST);
+        assertEquals(recreated.generationId(), ownerJournal.get(GHOST).generationId(), "OPEN da geração nova");
+        assertTrue(volume.storage().exists("series/" + GHOST + ".ngrr"));
+    }
+
+    @Test
+    void reservaConfirmadaComODonoPrimeiroNaOrdemAindaConduzACopia() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        SeriesPlacement reservation = committedReservation(GHOST, GHOST_OPERATION, List.of(OWNER, COPY));
+        // A cópia chegou a preparar: precisa de commit e apply mesmo com o dono, primeiro da lista, pulado.
+        copy.phase = PREPARED;
+        copy.placement = reservation;
+
+        try (var absent = LogCapture.of(Level.WARNING, "NGRRD_DELETE_PARTICIPANT_ABSENT")) {
+            handler.recover();
+            assertConcludesSkippingOwner(handler, absent);
+        }
+        assertEquals(1, rpc.count(Commands.DELETE_COMMIT, COPY));
+        assertNull(ownerJournal.get(GHOST));
+    }
+
+    @Test
+    void reservaConfirmadaComODonoEmOutraGeracaoSemObjetoConcluiPulandoODono() throws Exception {
+        for (SeriesLifecycleJournal.Phase phase : List.of(FINISHED, COMMITTED)) {
+            catalog.placements.remove(GHOST);
+            copy.phase = null;
+            rpc.calls.clear();
+            var handler = leader("leader-" + phase, new AtomicBoolean(true));
+            SeriesPlacement reservation = committedReservation(GHOST, GHOST_OPERATION, List.of(COPY, OWNER));
+            copy.phase = DELETED;
+            copy.placement = reservation;
+            // Entrada de uma geração anterior G0, sem objeto. COMMITTED de G0 responde deleting=true na sonda, que é
+            // estado de G0 e não impede o pulo de G.
+            SeriesPlacement previous = SeriesPlacement.active(OWNER, NOW - 2 * HOUR).withDeletion(
+                    new SeriesDeletion("op-g0", NOW - HOUR, List.of(COPY, OWNER), true), NOW - HOUR);
+            ownerJournal.put(GHOST, new SeriesLifecycleJournal.Entry(previous.generationId(), NOW - HOUR, phase, previous));
+            var g0 = ownerJournal.get(GHOST);
+
+            try (var absent = LogCapture.of(Level.WARNING, "NGRRD_DELETE_PARTICIPANT_ABSENT")) {
+                handler.recover();
+                assertConcludesSkippingOwner(handler, absent);
+                assertTrue(absent.messages().get(0).contains("geraçãoLocal=" + previous.generationId()),
+                        absent.messages().get(0));
+                assertTrue(absent.messages().get(0).contains("emExclusãoLocal=" + (phase == COMMITTED)),
+                        absent.messages().get(0));
+            }
+            assertEquals(g0, ownerJournal.get(GHOST), phase + ": a entrada de G0 fica intocada");
+        }
+    }
+
+    @Test
+    void objetoDeOutraGeracaoParaEAlarma() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        // O dono tem o objeto e a entrada ACTIVE de G' (a geração do setUp); o catálogo mostra a reserva de G.
+        owner.initialize(KEY, original);
+        String live = original.generationId();
+        SeriesPlacement reservation = committedReservation(KEY, "op-conflict", List.of(COPY, OWNER));
+        copy.phase = DELETED;
+        copy.placement = reservation;
+        String object = "series/" + KEY + ".ngrr";
+
+        try (var stuck = LogCapture.of(Level.SEVERE, "NGRRD_DELETE_STUCK")) {
+            DeleteResult result = handler.delete(request(KEY, "op-conflict"));
+            assertEquals(DeleteStatus.ERROR, result.status());
+            assertEquals(ErrorCode.REMOTE_ERROR, result.errorCode());
+            assertTrue(result.message().startsWith("NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT"), result.message());
+            assertEquals(1, stuck.messages().size());
+            String alarm = stuck.messages().get(0);
+            assertTrue(alarm.contains("série=" + KEY) && alarm.contains("nó=" + OWNER)
+                    && alarm.contains("geração=" + reservation.generationId()) && alarm.contains("geraçãoLocal=" + live)
+                    && alarm.contains("quarentena=true") && alarm.contains("operação=op-conflict")
+                    && alarm.contains("fase=" + Commands.DELETE_COMMIT)
+                    && alarm.contains("doc/oss/ngrrd-cluster.md#exclusão-em-conflito"), alarm);
+        }
+        assertEquals(reservation, catalog.placements.get(KEY), "a reserva continua no catálogo");
+        assertTrue(volume.storage().exists(object), "nada é apagado no conflito");
+        assertEquals(QUARANTINED, ownerJournal.get(KEY).phase(), "efeito da sonda (inspect), documentado");
+        assertEquals(1, metric(handler, "seriesDelete.attemptFailed.GENERATION_CONFLICT"));
+        assertEquals(1, metric(handler, "seriesDelete.conflicted"));
+        assertEquals(0, metric(handler, "seriesDelete.participantSkipped"));
+        assertEquals(0, rpc.count(Commands.DELETE_APPLY, OWNER) + rpc.count(Commands.DELETE_APPLY, COPY),
+                "o conflito para na hora, sem apply em ninguém");
+
+        handler.recover();
+        assertEquals(2, metric(handler, "seriesDelete.attemptFailed.GENERATION_CONFLICT"));
+        assertEquals(1, metric(handler, "seriesDelete.conflicted"), "gauge de estado, não de taxa");
+        assertTrue(volume.storage().exists(object));
+
+        // O operador tira o objeto do volume (cópia de segurança fora dele): a próxima tentativa conclui.
+        volume.storage().delete(object);
+        clock.advance(SeriesDeleteHandler.RECOVERY_BACKOFF_MAX.plusSeconds(1));
+        handler.recover();
+        assertNull(catalog.placements.get(KEY));
+        assertEquals(0, metric(handler, "seriesDelete.conflicted"));
+        assertEquals(1, metric(handler, "seriesDelete.participantSkipped"));
+        assertEquals(1, completed(handler));
+        assertEquals(FINISHED, copy.phase);
+    }
+
+    @Test
+    void objetoSemEntradaNoJournalEConflitoComGeracaoLocalNula() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        byte[] bytes = volume.storage().get("series/" + KEY + ".ngrr").orElseThrow();
+        String object = "series/" + GHOST + ".ngrr";
+        volume.storage().put(object, bytes);
+        SeriesPlacement reservation = committedReservation(GHOST, GHOST_OPERATION, List.of(OWNER, COPY));
+
+        try (var stuck = LogCapture.of(Level.SEVERE, "NGRRD_DELETE_STUCK")) {
+            assertEquals(DeleteStatus.ERROR, handler.delete(request(GHOST, GHOST_OPERATION)).status());
+            assertEquals(1, stuck.messages().size());
+            assertTrue(stuck.messages().get(0).contains("geraçãoLocal=null quarentena=false"), stuck.messages().get(0));
+        }
+        assertEquals(reservation, catalog.placements.get(GHOST));
+        assertTrue(volume.storage().exists(object), "bytes sem journal não provam a geração: nada é apagado");
+        assertEquals(1, metric(handler, "seriesDelete.attemptFailed.GENERATION_CONFLICT"));
+        assertEquals(1, metric(handler, "seriesDelete.conflicted"));
+        assertEquals(0, rpc.count(Commands.DELETE_COMMIT, COPY), "parou no primeiro participante, sem seguir");
+    }
+
+    @Test
+    void participanteInalcancavelNaoEPulado() throws Exception {
+        AtomicBoolean isLeader = new AtomicBoolean(true);
+        var handler = leader("leader", isLeader);
+        SeriesPlacement reservation = committedReservation(GHOST, GHOST_OPERATION, List.of(OWNER, COPY));
+        NgrrdClusterException timeout = new NgrrdClusterException(ErrorCode.TIMEOUT, "commit sem resposta");
+        record Scenario(String name, BiConsumer<String, String> beforeCall, Supplier<SeriesInspectResponse> answer) { }
+        List<Scenario> scenarios = List.of(
+                new Scenario("sonda com timeout", (node, command) -> {
+                    if (OWNER.equals(node)) throw new NgrrdClusterException(ErrorCode.TIMEOUT, command + " sem resposta");
+                }, null),
+                new Scenario("sonda sem resposta", (node, command) -> {
+                    if (OWNER.equals(node) && Commands.DELETE_COMMIT.equals(command)) throw timeout;
+                }, () -> null),
+                new Scenario("sonda com erro remoto", (node, command) -> {
+                    if (!OWNER.equals(node)) return;
+                    if (Commands.DELETE_COMMIT.equals(command)) throw timeout;
+                    throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "inspect falhou");
+                }, null),
+                new Scenario("liderança perdida antes da sonda", (node, command) -> {
+                    if (OWNER.equals(node) && Commands.DELETE_COMMIT.equals(command)) {
+                        isLeader.set(false);
+                        throw timeout;
+                    }
+                }, null));
+        long failures = 0;
+        for (Scenario scenario : scenarios) {
+            isLeader.set(true);
+            rpc.beforeCall = scenario.beforeCall();
+            if (scenario.answer() == null) rpc.inspectAnswers.remove(OWNER);
+            else rpc.inspectAnswers.put(OWNER, scenario.answer());
+
+            DeleteResult result = handler.delete(request(GHOST, GHOST_OPERATION));
+
+            assertEquals(DeleteStatus.ERROR, result.status(), scenario.name());
+            assertEquals(ErrorCode.TIMEOUT, result.errorCode(), scenario.name() + ": a causa original da fase");
+            assertEquals(++failures, metric(handler, "seriesDelete.attemptFailed.TIMEOUT"), scenario.name());
+            assertEquals(0, metric(handler, "seriesDelete.participantSkipped"), scenario.name());
+            assertEquals(0, metric(handler, "seriesDelete.attemptFailed.GENERATION_CONFLICT"), scenario.name());
+            assertEquals(reservation, catalog.placements.get(GHOST), scenario.name() + ": placement mantido");
+        }
+        assertEquals(3, rpc.count(Commands.SERIES_INSPECT, OWNER), "sem liderança, nem sonda");
+        assertEquals(0, rpc.count(Commands.DELETE_APPLY, OWNER) + rpc.count(Commands.DELETE_APPLY, COPY));
+    }
+
+    @Test
+    void participanteQueVoltaComOObjetoDepoisDoPuloTemAExclusaoConcluida() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        // Fase 1: a cópia responde de um volume trocado (vazio, journal recriado): é pulada e a exclusão conclui.
+        rpc.beforeCall = (node, command) -> {
+            if (COPY.equals(node) && Commands.DELETE_COMMIT.equals(command))
+                throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "local deletion preparation missing");
+        };
+        rpc.inspectAnswers.put(COPY, () -> new SeriesInspectResponse(false, false, null, false));
+        assertEquals(DeleteStatus.DELETED, handler.delete(request()).status());
+        assertNull(catalog.placements.get(KEY));
+        assertEquals(1, metric(handler, "seriesDelete.participantSkipped"));
+        assertEquals(FINISHED, ownerJournal.get(KEY).phase());
+        SeriesPlacement journaled = ownerJournal.get(KEY).placement();
+        assertTrue(journaled.deletion().committed());
+
+        // Fase 2: o volume real volta, com COMMITTED de G e o objeto; o journal dela pede DELETE_RECOVER.
+        rpc.beforeCall = (node, command) -> { };
+        copy.phase = COMMITTED;
+        copy.placement = journaled;
+        rpc.inspectAnswers.put(COPY, () -> new SeriesInspectResponse(true, false, journaled.generationId(), true));
+
+        assertEquals(DeleteStatus.DELETED, recover(handler, COPY, journaled).status());
+
+        assertEquals(FINISHED, copy.phase, "a cópia aplica e fecha a exclusão de verdade");
+        assertNull(catalog.placements.get(KEY), "o placement regravado sai de novo");
+        assertEquals(FINISHED, ownerJournal.get(KEY).phase());
+    }
+
+    @Test
+    void donoQueVoltaComAGeracaoAtivaEOObjetoFicaEmQuarentena() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        // O dono nunca preparou (ACTIVE de G com o objeto), mas respondeu de um volume trocado: foi pulado.
+        owner.initialize(KEY, original);
+        SeriesPlacement reservation = original.withDeletion(new SeriesDeletion("op-swapped",
+                NOW - Duration.ofDays(30).toMillis(), List.of(COPY, OWNER), true), NOW);
+        catalog.placements.put(KEY, reservation);
+        copy.phase = DELETED;
+        copy.placement = reservation;
+        rpc.beforeCall = (node, command) -> {
+            if (OWNER.equals(node) && Commands.DELETE_COMMIT.equals(command))
+                throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "local deletion preparation missing");
+        };
+        rpc.inspectAnswers.put(OWNER, () -> new SeriesInspectResponse(false, false, null, false));
+        assertEquals(DeleteStatus.DELETED, handler.delete(request(KEY, "op-swapped")).status());
+        assertNull(catalog.placements.get(KEY));
+
+        // O volume real volta: ACTIVE de G e o objeto, sem placement. Os bytes viram quarentena, nunca série servida.
+        rpc.beforeCall = (node, command) -> { };
+        rpc.inspectAnswers.remove(OWNER);
+        assertTrue(owner.inspect(KEY).quarantined());
+        assertEquals(QUARANTINED, ownerJournal.get(KEY).phase());
+        assertEquals(original.generationId(), ownerJournal.get(KEY).generationId());
+        assertTrue(volume.storage().exists("series/" + KEY + ".ngrr"), "bytes preservados");
+        assertEquals(PlacementRequestHandler.CreationGateResult.blocked(SeriesStatus.QUARANTINED),
+                handler.creationGate(KEY));
+    }
+
+    @Test
+    void remocaoPerdidaDepoisDoPuloConvergeDeNovo() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        SeriesPlacement reservation = committedReservation(GHOST, GHOST_OPERATION, List.of(COPY, OWNER));
+        copy.phase = DELETED;
+        copy.placement = reservation;
+        handler.recover();
+        assertNull(catalog.placements.get(GHOST));
+        assertEquals(FINISHED, copy.phase);
+
+        // A remoção se perde (cauda descartada do catálogo assíncrono) e a reserva volta.
+        catalog.placements.put(GHOST, reservation);
+        clock.advance(Duration.ofSeconds(1));
+        handler.recover();
+
+        assertNull(catalog.placements.get(GHOST), "sonda, pula e remove de novo");
+        assertEquals(2, metric(handler, "seriesDelete.participantSkipped"));
+        assertEquals(FINISHED, copy.phase, "a cópia não reaplica: idempotente");
+        assertEquals(0, rpc.count(Commands.DELETE_APPLY, OWNER));
+        assertNull(ownerJournal.get(GHOST));
+    }
+
+    @Test
+    void falhaComAMesmaGeracaoNoParticipanteNuncaEPulada() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        rpc.beforeCall = (node, command) -> {
+            if (OWNER.equals(node) && Commands.DELETE_APPLY.equals(command))
+                throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "falha de I/O no volume");
+        };
+
+        DeleteResult result = handler.delete(request());
+
+        assertEquals(DeleteStatus.ERROR, result.status());
+        assertEquals("falha de I/O no volume", result.message(), "a falha original, como antes");
+        assertEquals(1, rpc.count(Commands.SERIES_INSPECT, OWNER), "sondado, mas a geração é a da reserva");
+        assertEquals(COMMITTED, ownerJournal.get(KEY).phase());
+        assertTrue(volume.storage().exists("series/" + KEY + ".ngrr"));
+        assertTrue(catalog.placements.get(KEY).deletion().committed(), "reserva mantida");
+        assertEquals(0, metric(handler, "seriesDelete.participantSkipped"));
+        assertEquals(0, metric(handler, "seriesDelete.conflicted"));
+        assertEquals(1, metric(handler, "seriesDelete.attemptFailed.PARTICIPANT"));
+    }
+
+    /** Mensagens de um nível e prefixo emitidas pelo logger de {@link SeriesDeleteHandler}. */
+    private static final class LogCapture extends Handler implements AutoCloseable {
+        private static final Logger LOGGER = Logger.getLogger(SeriesDeleteHandler.class.getName());
+        private final Level level;
+        private final String prefix;
+        private final List<String> messages = new CopyOnWriteArrayList<>();
+
+        private LogCapture(Level level, String prefix) {
+            this.level = level;
+            this.prefix = prefix;
+        }
+
+        static LogCapture of(Level level, String prefix) {
+            LogCapture capture = new LogCapture(level, prefix);
+            LOGGER.addHandler(capture);
+            return capture;
+        }
+
+        List<String> messages() {
+            return messages;
+        }
+
+        @Override
+        public void publish(LogRecord record) {
+            if (record.getLevel() == level && record.getMessage() != null && record.getMessage().startsWith(prefix))
+                messages.add(record.getMessage());
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+            LOGGER.removeHandler(this);
+        }
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             if (!latch.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("latch timed out");
@@ -589,6 +982,8 @@ class SeriesDeleteCompletedRecoveryTest {
         /** Prazo explícito de cada {@code SERIES_INSPECT}. */
         final List<Duration> inspectTimeouts = new CopyOnWriteArrayList<>();
         volatile BiConsumer<String, String> beforeCall = (node, command) -> { };
+        /** Resposta forçada à sonda ({@code SERIES_INSPECT}) por nó, inclusive {@code null}. */
+        final Map<String, Supplier<SeriesInspectResponse>> inspectAnswers = new ConcurrentHashMap<>();
 
         long count(String command, String node) {
             return calls.stream().filter((node + " " + command)::equals).count();
@@ -599,6 +994,8 @@ class SeriesDeleteCompletedRecoveryTest {
             String node = target.value();
             calls.add(node + " " + command);
             beforeCall.accept(node, command);
+            var answer = Commands.SERIES_INSPECT.equals(command) ? inspectAnswers.get(node) : null;
+            if (answer != null) return responseType.cast(answer.get());
             if (COPY.equals(node)) return responseType.cast(copy.handle(command, body));
             if (!OWNER.equals(node)) throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "nó desconhecido: " + node);
             if (Commands.SERIES_INSPECT.equals(command))

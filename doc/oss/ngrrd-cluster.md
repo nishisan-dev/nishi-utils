@@ -795,6 +795,52 @@ O custo por ciclo é O(exclusões pendentes do nó), não O(histórico do journa
 Uma exclusão presa por mais de 5 ciclos seguidos emite `NGRRD_DELETE_PENDING count=... oldestOperationId=...`
 em `WARNING`, no máximo uma vez por minuto.
 
+**Participante sem a geração em exclusão (8.16.0).** Depois que a reserva está confirmada no catálogo
+(`deletion.committed=true`), um participante pode não ter nada da geração em exclusão: nenhuma entrada dela
+no `series-lifecycle.wal` e nenhum objeto. É o caso de uma reserva ressuscitada pelo catálogo, ou de uma
+série que nunca chegou a ser preparada naquele nó. Até a 8.15, o `DELETE_COMMIT` falhava nele para sempre
+(`local deletion preparation missing`) e a exclusão ficava presa, com `MISSING_SERIES` no reconciliador e a
+chave recusando `PLACE`/`OPEN`. Na 8.16.0, quando o `DELETE_COMMIT` ou o `DELETE_APPLY` de um participante
+falha, o líder o sonda com `ngrrd.series.inspect` e decide só pelo estado durável da resposta:
+
+- **ausente** (sem objeto e sem entrada da geração em exclusão): o líder pula o participante, sem nenhuma
+  escrita nele, e conclui. Sai o `WARNING` `NGRRD_DELETE_PARTICIPANT_ABSENT` e conta
+  `seriesDelete.participantSkipped`;
+- **conflito** (objeto presente de outra geração, ou sem entrada no journal): o líder para, sem apagar nada
+  (seção "Exclusão em conflito", abaixo);
+- **sonda que falhou** (prazo, erro, sem liderança, sem resposta) ou mesma geração: a tentativa falha com a
+  causa original, como antes. Um participante inalcançável nunca é tratado como ausente; um participante
+  removido de vez (`forget-node` depois da reserva) continua prendendo a exclusão.
+
+Nada novo é persistido: a decisão é recalculada a cada tentativa a partir do catálogo e do journal do
+participante, vale igual para um líder novo, e o participante não muda (um storage 8.14/8.15 responde à
+sonda). O efeito vale enquanto o líder for 8.16. Se os bytes de um participante pulado reaparecerem depois
+(por exemplo, um disco que estava desmontado e volta), eles viram quarentena, ou a exclusão é conduzida de
+novo pelo journal dele; uma série viva nunca é apagada.
+
+#### Exclusão em conflito
+
+`NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=... nó=... geração=... geraçãoLocal=... quarentena=...
+operação=... fase=...` (`SEVERE`, uma vez por tentativa, então no máximo uma por minuto por operação) indica
+que o participante `nó` tem bytes da série que não são, comprovadamente, da geração em exclusão `geração`:
+`geraçãoLocal=<G'>` é uma entrada do journal de outra geração (a série viva pode ser G', se o catálogo
+regrediu), e `geraçãoLocal=null` são bytes sem journal. A sonda pode pôr esses bytes em quarentena
+(`quarentena=true`), pela mesma regra do prepare ("catálogo diverge do volume durável"). A exclusão continua
+pendente e a chave segue bloqueada; nada é apagado. A métrica `seriesDelete.attemptFailed.GENERATION_CONFLICT`
+conta as tentativas, e o gauge `seriesDelete.conflicted` mostra quantas exclusões pendentes estão em conflito
+agora (no líder).
+
+Saída do operador, só com o que já existe:
+
+1. Decida quem tem razão: compare `geraçãoLocal`, o `updatedAtEpochMs` do placement (`find`) e o histórico
+   da chave na aplicação.
+2. Com o nó `nó` **parado**, mova o objeto da série (`series/<chave>.ngrr`) para fora do volume, como cópia
+   de segurança, e religue o nó. A próxima tentativa (no máximo 1 min) vê o participante ausente e conclui.
+3. Para reaproveitar os bytes, devolva o objeto ao volume depois da conclusão: ele vira quarentena, e então
+   `ngrrd-admin reconcile <nó> --series <chave> --adopt` cria um placement novo com o nó como dono, ou
+   `--purge-orphans` o descarta. Se os bytes eram da geração excluída (journal perdido), descarte a cópia.
+4. **Nunca** edite o `series-lifecycle.wal`.
+
 A marca inicial de séries sem journal usa `lastUpdate` validado do `.ngrr`, incluindo CRC;
 só séries válidas vazias usam o relógio atual. Metadado ilegível bloqueia a exclusão.
 Recepções posteriores usam limites superiores arredondados para o próximo intervalo de uma
@@ -1157,9 +1203,12 @@ chaves `localCheckpoint.*` (seção 6.7).
   - `notOpen.restart`, `.clientClosed`, `.migrated`, `.reopenFailed` e `.frozen` (seção 6.3);
   - `seriesDelete.requests.<STATUS>` (resposta a cada pedido de **cliente**, uma por chave),
     `seriesDelete.completed` (exclusões concluídas, uma por operação), `seriesDelete.cancelled` (reservas
-    canceladas), `seriesDelete.attemptFailed.{NO_LEADER,TIMEOUT,PARTICIPANT,STALE,OTHER}` (tentativas que
-    falharam, por causa), `seriesDelete.recoveryAttempts` (chamadas vindas da recuperação) e
-    `seriesDelete.pending` (gauge: exclusões pendentes no último ciclo de recuperação).
+    canceladas), `seriesDelete.attemptFailed.{NO_LEADER,TIMEOUT,PARTICIPANT,STALE,GENERATION_CONFLICT,OTHER}`
+    (tentativas que falharam, por causa; `GENERATION_CONFLICT` desde a 8.16.0), `seriesDelete.recoveryAttempts`
+    (chamadas vindas da recuperação), `seriesDelete.pending` (gauge: exclusões pendentes no último ciclo de
+    recuperação) e, desde a 8.16.0, `seriesDelete.participantSkipped` (participantes pulados por não terem a
+    geração em exclusão) e `seriesDelete.conflicted` (gauge: exclusões pendentes em conflito de geração)
+    (seção 6.5).
 - **Obsoletas:** as chaves `seriesDelete.<STATUS>` sem prefixo (contam **tentativas**, inclusive as da
   recuperação a cada ciclo, então uma exclusão presa as infla) continuam preenchidas na 8.15.x e saem na
   **9.0**; use `seriesDelete.requests.*`, `completed` e `attemptFailed.*`.
@@ -1202,6 +1251,10 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
   a faixa. Os limiares não são configuráveis;
 - `NGRRD_DELETE_PENDING count=... oldestOperationId=...` (`WARNING`, no máximo uma vez por minuto):
   exclusão pendente por mais de 5 ciclos de recuperação seguidos (seção 6.5);
+- (8.16.0) `NGRRD_DELETE_PARTICIPANT_ABSENT série=... nó=... geração=... geraçãoLocal=...` (`WARNING`):
+  participante pulado numa exclusão confirmada por não ter a geração em exclusão (seção 6.5);
+- (8.16.0) `NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=... nó=...` (`SEVERE`): exclusão parada
+  por bytes de outra geração num participante (seção 6.5, "Exclusão em conflito");
 - `NGRRD_WRITER_ABANDONED seriesKey=...` (`SEVERE`): writer abandonado com force preso (seção 6.3);
 - `NGRRD_CHECKPOINT_FORCE_POOL ... dropped=N` (`WARNING`): forces em voo não terminaram no shutdown
   do pool (seção 6.7).

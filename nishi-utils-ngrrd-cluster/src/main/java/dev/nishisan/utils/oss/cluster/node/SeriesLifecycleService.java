@@ -33,6 +33,10 @@ public final class SeriesLifecycleService {
     private final LongAdder deletesCancelled = new LongAdder();
     private final LongAdder recoveryAttempts = new LongAdder();
     private final java.util.concurrent.atomic.AtomicLong pendingDeletes = new java.util.concurrent.atomic.AtomicLong();
+    /** Participantes pulados pelo líder por não terem a geração em exclusão (8.16). */
+    private final LongAdder participantsSkipped = new LongAdder();
+    /** Exclusões pendentes cuja última tentativa terminou em conflito de geração (8.16). */
+    private final java.util.concurrent.atomic.AtomicLong conflictedDeletes = new java.util.concurrent.atomic.AtomicLong();
     /** Cerca por escritor (8.16); {@code null} sem ela (testes e montagens sem o committer). */
     private volatile WriterFencing fencing;
 
@@ -82,6 +86,7 @@ public final class SeriesLifecycleService {
      * Métricas de exclusão de série. As chaves {@code seriesDelete.<STATUS>} (sem prefixo) contam tentativas,
      * inclusive as da recuperação, e são obsoletas até a 9.0; valem as chaves {@code seriesDelete.requests.*},
      * {@code completed}, {@code cancelled}, {@code attemptFailed.*}, {@code recoveryAttempts} e {@code pending}.
+     * A 8.16 acrescenta {@code participantSkipped} (contador) e {@code conflicted} (gauge).
      */
     Map<String, Long> deleteMetrics() {
         Map<String, Long> metrics = new LinkedHashMap<>();
@@ -95,6 +100,8 @@ public final class SeriesLifecycleService {
         }
         metrics.put("seriesDelete.recoveryAttempts", recoveryAttempts.sum());
         metrics.put("seriesDelete.pending", pendingDeletes.get());
+        metrics.put("seriesDelete.participantSkipped", participantsSkipped.sum());
+        metrics.put("seriesDelete.conflicted", conflictedDeletes.get());
         return metrics;
     }
     /** Resposta devolvida a um pedido de cliente. */
@@ -107,6 +114,10 @@ public final class SeriesLifecycleService {
     void recordRecoveryAttempt() { recoveryAttempts.increment(); }
     /** Placements com exclusão pendente vistos no último ciclo de recuperação. */
     void pendingDeletes(long count) { pendingDeletes.set(count); }
+    /** Participante pulado pelo líder: sem bytes e sem entrada da geração em exclusão. */
+    void recordParticipantSkipped() { participantsSkipped.increment(); }
+    /** Exclusões pendentes cuja última tentativa terminou em conflito de geração, na visão do líder. */
+    void conflictedDeletes(long count) { conflictedDeletes.set(count); }
 
     /** Contador obsoleto (tentativas por status, inclusive da recuperação); mantido até a 9.0. */
     public void record(DeleteStatus status) {
