@@ -108,11 +108,17 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
      */
     private final Map<String, ResolvedFinish> resolvedFinished = new ConcurrentHashMap<>();
     /**
-     * Operações pendentes cuja última tentativa terminou em conflito de geração ({@code NGRRD_DELETE_STUCK}); fonte
-     * do gauge {@code seriesDelete.conflicted}. Só em memória no líder: {@link #recover()} faz {@code retainAll} com
-     * as pendentes e zera ao perder a liderança, como {@link #recoveryBackoff}.
+     * Operações pendentes cuja última tentativa terminou em conflito de geração ({@code NGRRD_DELETE_STUCK}), com a
+     * marca ({@link #conflictMarks}) do conflito; fonte do gauge {@code seriesDelete.conflicted}. Só em memória no
+     * líder: {@link #recover()} faz {@code retainAll} com as pendentes, tira a operação cuja tentativa terminou sem
+     * conflito novo (qualquer desfecho, inclusive falha antes do commit) e zera ao perder a liderança, como
+     * {@link #recoveryBackoff}. Guardado por {@link #conflictedLock}, que cobre a mudança e a publicação do gauge
+     * (nenhum I/O dentro).
      */
-    private final Set<RecoveryKey> conflicted = ConcurrentHashMap.newKeySet();
+    private final Map<RecoveryKey, Long> conflicted = new HashMap<>();
+    private final java.util.concurrent.locks.ReentrantLock conflictedLock = new java.util.concurrent.locks.ReentrantLock();
+    /** Contador de conflitos registrados; só muda sob {@link #conflictedLock}. */
+    private long conflictMarks;
     /** Janela do log com taxa limitada de falha do ciclo de recuperação. */
     static final Duration RECOVERY_LOG_WINDOW = Duration.ofMinutes(1);
     /** Instante ({@link #clock}) do último log de falha do ciclo de recuperação. */
@@ -445,7 +451,10 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
             String alarm = "NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=" + key + " nó=" + node
                     + " geração=" + generation + " geraçãoLocal=" + inspected.generationId()
                     + " quarentena=" + inspected.quarantined() + " operação=" + operation + " fase=" + command
-                    + " ação='ver doc/oss/ngrrd-cluster.md#exclusão-em-conflito'";
+                    + " ação='ver doc/oss/ngrrd-cluster.md#exclusão-em-conflito"
+                    + (inspected.quarantined() ? "; com quarentena, depois da conclusão devolva o objeto e rode"
+                            + " ngrrd-admin reconcile " + node + " --series " + key + " --adopt ou --purge-orphans" : "")
+                    + "'";
             LOG.log(Level.SEVERE, alarm);
             var conflict = new DeleteFailureCause.GenerationConflictException(alarm);
             conflict.addSuppressed(failure);
@@ -461,9 +470,50 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
 
     /** Atualiza {@link #conflicted} com o desfecho da tentativa e publica o gauge {@code seriesDelete.conflicted}. */
     private void noteConflict(RecoveryKey operation, boolean conflict) {
-        if (conflict) conflicted.add(operation);
-        else conflicted.remove(operation);
-        lifecycle.conflictedDeletes(conflicted.size());
+        conflictedLock.lock();
+        try {
+            if (conflict) conflicted.put(operation, ++conflictMarks);
+            else conflicted.remove(operation);
+            lifecycle.conflictedDeletes(conflicted.size());
+        } finally {
+            conflictedLock.unlock();
+        }
+    }
+
+    /** Marca do último conflito registrado: tirada antes de uma tentativa, para {@link #clearUnlessConflictedSince}. */
+    private long conflictMark() {
+        conflictedLock.lock();
+        try {
+            return conflictMarks;
+        } finally {
+            conflictedLock.unlock();
+        }
+    }
+
+    /**
+     * Tira {@code operation} do gauge se nenhum conflito dela foi registrado depois de {@code mark}: a tentativa que
+     * acabou de terminar teve outro desfecho, mesmo que tenha falhado antes de chegar à sonda.
+     */
+    private void clearUnlessConflictedSince(RecoveryKey operation, long mark) {
+        conflictedLock.lock();
+        try {
+            Long marked = conflicted.get(operation);
+            if (marked != null && marked <= mark) conflicted.remove(operation);
+            lifecycle.conflictedDeletes(conflicted.size());
+        } finally {
+            conflictedLock.unlock();
+        }
+    }
+
+    /** {@code retainAll} de {@link #conflicted} com as operações pendentes, e publica o gauge. */
+    private void retainConflicted(Set<RecoveryKey> pendingOperations) {
+        conflictedLock.lock();
+        try {
+            conflicted.keySet().retainAll(pendingOperations);
+            lifecycle.conflictedDeletes(conflicted.size());
+        } finally {
+            conflictedLock.unlock();
+        }
     }
 
     private void requireSame(SeriesPlacement current, SeriesPlacement expected) {
@@ -636,22 +686,22 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
                     pendingOperations.add(new RecoveryKey(item.getKey(), item.getValue().deletion().operationId()));
                 }
                 recoveryBackoff.keySet().retainAll(pendingOperations);
-                conflicted.retainAll(pendingOperations);
-                lifecycle.conflictedDeletes(conflicted.size());
+                retainConflicted(pendingOperations);
                 for (var item : pending) {
                     SeriesDeletion deletion = item.getValue().deletion();
                     RecoveryKey operation = new RecoveryKey(item.getKey(), deletion.operationId());
                     RecoveryBackoff backoff = recoveryBackoff.get(operation);
                     if (!due(backoff, clock.millis())) continue;
+                    long mark = conflictMark();
                     DeleteResult result = delete(new DeleteRequest(item.getKey(),
                             new DeletePrecondition(deletion.lastWriteBefore()), deletion.operationId()), Origin.RECOVERY);
+                    clearUnlessConflictedSince(operation, mark);
                     recordRecoveryOutcome(operation, backoff, result);
                 }
             } else {
                 pendingIndexRebuiltAtMs = NEVER_REBUILT;
                 recoveryBackoff.clear();
-                conflicted.clear();
-                lifecycle.conflictedDeletes(0);
+                retainConflicted(Set.of());
                 trackPending(List.of());
             }
         } catch (RuntimeException e) { logRecoveryDeferred(e); }

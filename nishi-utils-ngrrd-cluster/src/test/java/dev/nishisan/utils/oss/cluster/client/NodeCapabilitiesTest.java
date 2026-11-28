@@ -17,10 +17,16 @@
 
 package dev.nishisan.utils.oss.cluster.client;
 
+import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.ReconcileRequest;
+import dev.nishisan.utils.oss.cluster.protocol.ReconcileResponse;
+import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -29,6 +35,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -301,6 +310,71 @@ class NodeCapabilitiesTest {
         assertEquals(ErrorCode.NO_LEADER, ex.code());
         assertEquals(0, calls.get(), "o RPC de reconcile não sai");
         assertTrue(clock.sleptMillis() < CLI_REFUSING_LIMIT.toMillis() + 1_000, "" + clock.sleptMillis());
+    }
+
+    @Test
+    void reconcileDoClienteUsaLeaderWaitTimeoutComoLimiteDeRecusa() {
+        NodeCapabilities capabilities = capabilities(id -> Optional.empty(), id -> {
+            throw new IllegalStateException("Not the leader");
+        });
+        RecordingRpc rpc = new RecordingRpc();
+        NgrrdClusterConfig config = config(Duration.ofMinutes(5), Duration.ofSeconds(7));
+
+        NgrrdClusterException ex = assertThrows(NgrrdClusterException.class, () -> DefaultNgrrdClusterClient.reconcile(
+                capabilities, rpc, config, "storage-a", new ReconcileRequest(ReconcileRequest.Action.REPORT, null)));
+
+        assertEquals(ErrorCode.NO_LEADER, ex.code());
+        assertTrue(clock.sleptMillis() >= 7_000 && clock.sleptMillis() < 8_000,
+                "cortou no leaderWaitTimeout da configuração: " + clock.sleptMillis());
+        assertTrue(rpc.timeouts.isEmpty(), "o RPC de reconcile não sai");
+    }
+
+    @Test
+    void reconcileDoClienteRepassaAoRpcASobraDoRetryTimeout() {
+        NodeCapabilities capabilities = capabilities(id -> Optional.empty(), id -> {
+            clock.advance(Duration.ofSeconds(2));
+            return Optional.of(status(id, StorageCapabilities.ALL));
+        });
+        RecordingRpc rpc = new RecordingRpc();
+        NgrrdClusterConfig config = config(Duration.ofMinutes(5), Duration.ofSeconds(7));
+
+        ReconcileResponse response = DefaultNgrrdClusterClient.reconcile(capabilities, rpc, config, "storage-a",
+                new ReconcileRequest(ReconcileRequest.Action.REPORT, null));
+
+        assertEquals(Map.of(), response.results());
+        assertEquals(List.of(Duration.ofMinutes(5).minusSeconds(2)), rpc.timeouts, "um prazo só para os dois passos");
+    }
+
+    private static NgrrdClusterConfig config(Duration retryTimeout, Duration leaderWaitTimeout) {
+        return NgrrdClusterConfig.builder().clientId("reconcile-test").host("127.0.0.1").seed("127.0.0.1:9000")
+                .retryTimeout(retryTimeout).leaderWaitTimeout(leaderWaitTimeout).build();
+    }
+
+    /** RPC que responde {@code RECONCILE} vazio e registra o prazo de cada chamada. */
+    private static final class RecordingRpc implements ClusterRpc {
+        final List<Duration> timeouts = new ArrayList<>();
+
+        @Override
+        public <R> R call(NodeId target, String command, Object body, Class<R> responseType) {
+            throw new UnsupportedOperationException("só a variante com prazo é usada");
+        }
+
+        @Override
+        public <R> R call(NodeId target, String command, Object body, Class<R> responseType, Duration timeout) {
+            assertEquals(Commands.RECONCILE, command);
+            timeouts.add(timeout);
+            return responseType.cast(new ReconcileResponse(Map.of(), 0));
+        }
+
+        @Override
+        public NodeId localId() {
+            return NodeId.of("cli");
+        }
+
+        @Override
+        public Optional<NodeId> leaderId() {
+            return Optional.of(NodeId.of("storage-a"));
+        }
     }
 
     @Test

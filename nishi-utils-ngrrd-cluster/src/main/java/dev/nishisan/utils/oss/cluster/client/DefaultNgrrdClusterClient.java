@@ -434,9 +434,17 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     public ReconcileResponse reconcile(String nodeId,
             ReconcileRequest request) {
         ensureOpen();
-        // Um prazo só (retryTimeout) para a conferência da capacidade e o RPC: o call recebe a sobra. Só aqui (comando
-        // administrativo, pelo CLI) a recusa do líder adotado é cortada em leaderWaitTimeout: o CLI que entrou por uma
-        // semente que ainda não reconhece o líder falha com NO_LEADER em vez de esperar o prazo inteiro.
+        return reconcile(capabilities, rpc, config, nodeId, request);
+    }
+
+    /**
+     * {@code reconcile} sobre os colaboradores dados (testável sem um nó NGrid). Um prazo só ({@code retryTimeout})
+     * para a conferência da capacidade e o RPC: o call recebe a sobra. Só aqui (comando administrativo, pelo CLI) a
+     * recusa do líder adotado é cortada em {@code leaderWaitTimeout}: o CLI que entrou por uma semente que ainda não
+     * reconhece o líder falha com {@code NO_LEADER} em vez de esperar o prazo inteiro.
+     */
+    static ReconcileResponse reconcile(NodeCapabilities capabilities, ClusterRpc rpc, NgrrdClusterConfig config,
+            String nodeId, ReconcileRequest request) {
         return capabilities.requireThen(nodeId, StorageCapabilities.RECONCILE, config.retryTimeout(),
                 config.leaderWaitTimeout(), remainingMs -> rpc.call(NodeId.of(nodeId), Commands.RECONCILE, request,
                         ReconcileResponse.class, Duration.ofMillis(remainingMs)));

@@ -163,6 +163,8 @@ class SeriesDeleteClusterTest {
             assertEquals(0L, metric(h, "seriesDelete.conflicted"));
             assertTrue(pending.messages().isEmpty(), pending.messages().toString());
             var ownerNode = h.nodes().stream().filter(n -> n.config().nodeId().equals(owner)).findFirst().orElseThrow();
+            // O reconciliador lê a réplica local (eventual) do dono: a remoção chega a ela com atraso.
+            await("remoção na réplica local do dono", () -> ownerNode.catalog().placementLocal(key).isEmpty());
             assertEquals(0, ownerNode.localReconciler().reconcileOnce().missing(), "sem MISSING_SERIES");
             // A chave volta a aceitar PLACE e OPEN.
             NgrrdHandle recreated = client.open(yaml(), tags("ghost"));

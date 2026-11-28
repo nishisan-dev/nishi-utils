@@ -39,6 +39,7 @@ import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.DeleteControlRequest;
 import dev.nishisan.utils.oss.cluster.protocol.DeleteRequest;
+import dev.nishisan.utils.oss.cluster.protocol.ReconcileRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesCommandRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesInspectResponse;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
@@ -666,6 +667,69 @@ class SeriesDeleteCompletedRecoveryTest {
     }
 
     @Test
+    void procedimentoDeConflitoCompletoLiberaAChaveParaGeracaoNova() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        owner.initialize(KEY, original);
+        SeriesPlacement reservation = committedReservation(KEY, "op-conflict", List.of(COPY, OWNER));
+        copy.phase = DELETED;
+        copy.placement = reservation;
+        String object = "series/" + KEY + ".ngrr";
+        assertEquals(DeleteStatus.ERROR, handler.delete(request(KEY, "op-conflict")).status());
+        assertEquals(QUARANTINED, ownerJournal.get(KEY).phase(), "alarme com quarentena=true");
+
+        // Passo 2: o operador tira o objeto do volume, e a exclusão conclui.
+        byte[] backup = volume.storage().get(object).orElseThrow();
+        volume.storage().delete(object);
+        clock.advance(SeriesDeleteHandler.RECOVERY_BACKOFF_MAX.plusSeconds(1));
+        handler.recover();
+        assertNull(catalog.placements.get(KEY));
+
+        // Sem o passo 3, a chave fica em quarentena no nó: OPEN de geração nova com ele como dono é recusado, e o
+        // reconcile não enxerga a chave sem o objeto.
+        SeriesPlacement fresh = SeriesPlacement.active(OWNER, NOW);
+        catalog.placements.put(KEY, fresh);
+        assertEquals(SeriesStatus.QUARANTINED, owner.beforeOpen(KEY, fresh.generationId()));
+        catalog.placements.remove(KEY);
+        assertTrue(owner.reconcile(new ReconcileRequest(ReconcileRequest.Action.PURGE, KEY), rpc).results().isEmpty());
+
+        // Passo 3: devolve o objeto e descarta com --purge-orphans; a chave aceita a geração nova.
+        volume.storage().put(object, backup);
+        assertEquals("PURGED", owner.reconcile(new ReconcileRequest(ReconcileRequest.Action.PURGE, KEY), rpc)
+                .results().get(KEY));
+        catalog.placements.put(KEY, fresh);
+        assertNull(owner.beforeOpen(KEY, fresh.generationId()), "a chave volta a aceitar OPEN");
+        String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"));
+        var handle = registry.open(KEY, yaml, Ngrrd.OpenOptions.defaults());
+        handle.write("in_octets", new Sample(NOW, 9));
+        handle.checkpoint();
+        registry.close(KEY);
+        assertEquals(fresh.generationId(), ownerJournal.get(KEY).generationId());
+    }
+
+    @Test
+    void gaugeDeConflitoSaiQuandoATentativaSeguinteFalhaAntesDoCommit() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        owner.initialize(KEY, original);
+        SeriesPlacement reservation = committedReservation(KEY, "op-conflict", List.of(COPY, OWNER));
+        copy.phase = DELETED;
+        copy.placement = reservation;
+        handler.recover();
+        assertEquals(1, metric(handler, "seriesDelete.conflicted"));
+
+        // A tentativa seguinte falha antes do commit (leitura forte do placement): o gauge não fica com o conflito.
+        catalog.failNextStrong.set(new NgrrdClusterException(ErrorCode.TIMEOUT, "leitura forte sem resposta"));
+        clock.advance(SeriesDeleteHandler.RECOVERY_BACKOFF_MAX.plusSeconds(1));
+        handler.recover();
+        assertEquals(0, metric(handler, "seriesDelete.conflicted"), "a última tentativa não terminou em conflito");
+        assertEquals(1, metric(handler, "seriesDelete.attemptFailed.TIMEOUT"));
+
+        clock.advance(SeriesDeleteHandler.RECOVERY_BACKOFF_MAX.plusSeconds(1));
+        handler.recover();
+        assertEquals(1, metric(handler, "seriesDelete.conflicted"), "o conflito volta na tentativa seguinte");
+        assertEquals(2, metric(handler, "seriesDelete.attemptFailed.GENERATION_CONFLICT"));
+    }
+
+    @Test
     void objetoSemEntradaNoJournalEConflitoComGeracaoLocalNula() throws Exception {
         var handler = leader("leader", new AtomicBoolean(true));
         byte[] bytes = volume.storage().get("series/" + KEY + ".ngrr").orElseThrow();
@@ -1036,8 +1100,13 @@ class SeriesDeleteCompletedRecoveryTest {
         final AtomicInteger removals = new AtomicInteger();
         volatile Runnable afterRemove = () -> { };
 
+        /** Falha a próxima leitura forte (uma vez). */
+        final AtomicReference<RuntimeException> failNextStrong = new AtomicReference<>();
+
         @Override
         public Optional<SeriesPlacement> placementStrong(String seriesKey) {
+            RuntimeException failure = failNextStrong.getAndSet(null);
+            if (failure != null) throw failure;
             return Optional.ofNullable(placements.get(seriesKey));
         }
 

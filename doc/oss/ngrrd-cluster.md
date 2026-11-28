@@ -836,9 +836,13 @@ Saída do operador, só com o que já existe:
    da chave na aplicação.
 2. Com o nó `nó` **parado**, mova o objeto da série (`series/<chave>.ngrr`) para fora do volume, como cópia
    de segurança, e religue o nó. A próxima tentativa (no máximo 1 min) vê o participante ausente e conclui.
-3. Para reaproveitar os bytes, devolva o objeto ao volume depois da conclusão: ele vira quarentena, e então
-   `ngrrd-admin reconcile <nó> --series <chave> --adopt` cria um placement novo com o nó como dono, ou
-   `--purge-orphans` o descarta. Se os bytes eram da geração excluída (journal perdido), descarte a cópia.
+3. **Obrigatório quando o alarme trouxe `quarentena=true`**, mesmo que os bytes vão ser descartados: depois da
+   conclusão, devolva o objeto ao volume e rode `ngrrd-admin reconcile <nó> --series <chave> --adopt` (cria um
+   placement novo com o nó como dono e reaproveita os bytes) ou `--purge-orphans` (descarta os bytes). Sem isso,
+   o journal do nó fica com a chave em quarentena sem objeto, e um `OPEN` de geração nova com esse nó como dono
+   responde `QUARANTINED` para sempre; o `reconcile` só enxerga a chave com o objeto no volume. Com
+   `quarentena=false` o passo é opcional: serve só para reaproveitar os bytes. Se eles eram da geração
+   excluída (journal perdido), descarte a cópia.
 4. **Nunca** edite o `series-lifecycle.wal`.
 
 A marca inicial de séries sem journal usa `lastUpdate` validado do `.ngrr`, incluindo CRC;
