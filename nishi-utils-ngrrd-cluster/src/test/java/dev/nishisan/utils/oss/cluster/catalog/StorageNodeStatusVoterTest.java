@@ -31,7 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
-/** Votante de época pegajoso ({@code writerEpochVoterSince}, 8.16.0) em {@link StorageNodeStatus}. */
+/** Espelho do votante de época ({@code writerEpochVoterSince}, 8.16.0) em {@link StorageNodeStatus}. */
 class StorageNodeStatusVoterTest {
 
     private static Set<String> with(String... extra) {
@@ -50,14 +50,14 @@ class StorageNodeStatusVoterTest {
     }
 
     @Test
-    void mergeNuncaGravaOVotanteSoAAdmissaoEPreservaODaAdmissao() {
+    void mergeNuncaGravaAMarcaDeVotanteEPreservaADoLider() {
         StorageNodeStatus announced = report(200L, with(StorageCapabilities.WRITER_EPOCH_PROVIDER), 10L)
                 .mergeInto(Optional.empty());
-        assertNull(announced.writerEpochVoterSince(), "anunciar o provider não admite o nó");
+        assertNull(announced.writerEpochVoterSince(), "anunciar o provider não marca o nó");
 
         StorageNodeStatus voter = announced.withWriterEpochVoterSince(250L);
         // Reinício com teto corrompido, reinício sem arquivo e report de um nó 8.15 em rollback (sem a
-        // capacidade nem o teto): o merge preserva a admissão.
+        // capacidade nem o teto): o merge preserva a marca gravada pelo líder.
         StorageNodeStatus corrupt = report(300L, with(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT), null)
                 .mergeInto(Optional.of(voter));
         StorageNodeStatus absent = report(400L, StorageCapabilities.ALL, null).mergeInto(Optional.of(corrupt));
@@ -72,19 +72,14 @@ class StorageNodeStatusVoterTest {
     }
 
     @Test
-    void tetoReportadoMenorQueORegistradoRebaixaOVotante() {
+    void tetoReportadoMenorQueORegistradoNaoMexeNaMarca() {
         StorageNodeStatus voter = report(200L, with(StorageCapabilities.WRITER_EPOCH_PROVIDER), 100L)
                 .mergeInto(Optional.empty()).withWriterEpochVoterSince(200L);
-        StorageNodeStatus higher = report(300L, with(StorageCapabilities.WRITER_EPOCH_PROVIDER), 150L)
+        StorageNodeStatus lower = report(300L, with(StorageCapabilities.WRITER_EPOCH_PROVIDER), 50L)
                 .mergeInto(Optional.of(voter));
-        assertEquals(200L, higher.writerEpochVoterSince());
-        assertEquals(150L, higher.writerEpochCeiling());
-
-        // Volume restaurado de backup: o teto cai, o nó perde a admissão e passa por uma nova.
-        StorageNodeStatus restored = report(400L, with(StorageCapabilities.WRITER_EPOCH_PROVIDER), 120L)
-                .mergeInto(Optional.of(higher));
-        assertNull(restored.writerEpochVoterSince());
-        assertEquals(120L, restored.writerEpochCeiling());
+        // O teto é só informativo e o merge nunca grava nem limpa a marca de votante.
+        assertEquals(200L, lower.writerEpochVoterSince());
+        assertEquals(50L, lower.writerEpochCeiling());
     }
 
     @Test

@@ -140,29 +140,26 @@ class WriterEpochClientTest {
     }
 
     @Test
-    void liderEmBootstrapQueAindaNaoAnunciaOProviderNaoEDesistidoNaHora() {
-        // O líder 8.16 ainda faz o bootstrap do próprio teto: não anuncia writer.epoch.provider, mas anuncia a
-        // capacidade fixa e responde TIMEOUT retentável até ficar pronto.
+    void recusaRetentavelDoLiderNaoEDesistidaNaHora() {
+        // O líder 8.16 anuncia a capacidade fixa e responde TIMEOUT retentável enquanto a onda não reúne a maioria.
         RecordingClusterRpc rpc = rpcWithLeader();
         rpc.respondNext((command, body) -> WriterEpochAcquireResponse.error(LEADER.value(), ErrorCode.TIMEOUT,
-                "votantes de época ainda em bootstrap"));
+                "sem maioria no PROMISE de época"));
         rpc.respondNext((command, body) -> WriterEpochAcquireResponse.ok(LEADER.value(), 9L));
 
         assertEquals(9L, acquire(rpc, providers(), "p"));
     }
 
     @Test
-    void motivoDoTetoCorrompidoChegaAoCliente() {
+    void motivoDoRegistradorNaoInicializadoChegaAoCliente() {
         RecordingClusterRpc rpc = rpcWithLeader();
         rpc.respondDefault((command, body) -> WriterEpochAcquireResponse.error(LEADER.value(),
-                ErrorCode.UNSUPPORTED_BY_NODE, "votantes de época abaixo da maioria: 0 de |V|=1 (maioria 1); "
-                        + StorageCapabilities.WRITER_EPOCH_CORRUPT_REASON + ": [storage-0]"));
+                ErrorCode.UNSUPPORTED_BY_NODE, "registrador de época não inicializado; rode writer-epoch-init"));
 
         NgrrdClusterException failure = assertThrows(NgrrdClusterException.class,
                 () -> acquire(rpc, providers(), "p"));
         assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, failure.code());
-        assertTrue(failure.getMessage().contains("teto de época corrompido, sem pares para bootstrap"),
-                failure.getMessage());
+        assertTrue(failure.getMessage().contains("rode writer-epoch-init"), failure.getMessage());
     }
 
     @Test

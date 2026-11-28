@@ -112,19 +112,6 @@ public final class Commands {
      */
     public static final String ADMIN_FORGET = "ngrrd.admin.forget";
 
-    /**
-     * Qualquer storage node: registrador de época do escritor (8.16.0, §3.3.6). Aceita o intervalo
-     * {@code [rangeStart, rangeEnd]} só se {@code rangeStart > ceiling}, gravando {@code ceiling = rangeEnd}
-     * com fsync antes de responder.
-     */
-    public static final String WRITER_EPOCH_PROMISE = "ngrrd.writerEpoch.promise";
-    /** Qualquer storage node: devolve o teto de época durável do registrador (8.16.0). */
-    public static final String WRITER_EPOCH_READ = "ngrrd.writerEpoch.read";
-    /**
-     * Qualquer storage node: grava {@code ceiling = max(ceiling, value)} com fsync (8.16.0). Idempotente; usado
-     * pelo líder no {@code forget-node}.
-     */
-    public static final String WRITER_EPOCH_SYNC = "ngrrd.writerEpoch.sync";
     /** Coordenador (líder): aloca uma época de escritor nova por quórum dos storage nodes (8.16.0). */
     public static final String WRITER_EPOCH_ACQUIRE = "ngrrd.writerEpoch.acquire";
 

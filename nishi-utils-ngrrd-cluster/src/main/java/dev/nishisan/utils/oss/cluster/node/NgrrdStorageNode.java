@@ -113,8 +113,6 @@ public final class NgrrdStorageNode implements Closeable {
     private final LocalReconciler localReconciler;
     private final GeometryService geometryService;
     private final SeriesDeleteHandler deleteHandler;
-    /** Registrador de época do escritor (8.16.0, §3.3.6). */
-    private final WriterEpochRequestHandler writerEpochHandler;
     /** {@code null} com o checkpoint local desligado ({@code ngrrd.checkpoint.enabled=false}, o padrão). */
     private final LocalCheckpointer localCheckpointer;
     /**
@@ -137,9 +135,8 @@ public final class NgrrdStorageNode implements Closeable {
             MigrationExecutor migrationExecutor, MigrationCoordinator migrationCoordinator, Rebalancer rebalancer,
             LocalReconciler localReconciler, GeometryService geometryService, SeriesDeleteHandler deleteHandler,
             LocalCheckpointer localCheckpointer, ThreadPoolExecutor forcePool, BindingCommitter bindingCommitter,
-            DefinitionStore definitionStore, WriterEpochRequestHandler writerEpochHandler) {
+            DefinitionStore definitionStore) {
         this.config = config;
-        this.writerEpochHandler = writerEpochHandler;
         this.volumeRegistry = volumeRegistry;
         this.volume = volume;
         this.node = node;
@@ -305,7 +302,6 @@ public final class NgrrdStorageNode implements Closeable {
             LocalCheckpointer startupCheckpointer = null;
             BindingCommitter startupCommitter = null;
             DefinitionStore startupStore = null;
-            WriterEpochRequestHandler startupWriterEpoch = null;
             try {
                 CatalogService catalog = CatalogService.from(node);
                 TransportClusterRpc rpc = new TransportClusterRpc(node.transport(), node.coordinator(),
@@ -432,17 +428,8 @@ public final class NgrrdStorageNode implements Closeable {
                         cfg.placementRules(), peerId -> node.decommissionPeer(NodeId.of(peerId)));
 
                 adminHandler.nodesCatchUp(nodesFence);
-                // 8.16.0 (§3.3.6): registrador de época do escritor, com o mesmo catch-up de ngrrd.nodes.
-                WriterEpochRequestHandler writerEpochHandler = WriterEpochRequestHandler.forNode(node, catalog,
-                        WriterEpochState.open(cfg.volumeDir().resolve(cfg.volumeName())), rpc, leaderView, nodesFence,
-                        cfg.requestTimeout(), STORAGE_ROLE);
-                startupWriterEpoch = writerEpochHandler;
-                adminHandler.writerEpochAllocator(writerEpochHandler.allocator(), cfg.requestTimeout());
                 rebalancer.nodesCatchUp(nodesFence);
                 statusReporter.leaderReporting(rpc);
-                statusReporter.dynamicCapabilities(writerEpochHandler::capabilities);
-                statusReporter.writerEpochMetrics(writerEpochHandler::metrics);
-                statusReporter.writerEpochCeiling(writerEpochHandler::reportedCeiling);
                 statusReporter.distribution(cfg.distributionMode(), cfg.weight());
                 statusReporter.volumeMetrics(blobMetrics);
                 // Issue #167 (item 3): cota dura e fingerprint das regras de placement em todo status.
@@ -473,16 +460,12 @@ public final class NgrrdStorageNode implements Closeable {
                 rpc.registerLocalHandler(storageHandler);
                 rpc.registerLocalHandler(adminHandler);
                 rpc.registerLocalHandler(migrationExecutor);
-                node.transport().addListener(writerEpochHandler);
-                rpc.registerLocalHandler(writerEpochHandler);
-                node.coordinator().addLeadershipListener(writerEpochHandler);
 
                 node.coordinator().addLeadershipListener(statusReporter);
                 statusReporter.start();
                 localReconciler.start();
                 geometryService.start();
                 deleteHandler.start();
-                writerEpochHandler.start();
                 if (localCheckpointer != null) {
                     localCheckpointer.start();
                 }
@@ -500,9 +483,8 @@ public final class NgrrdStorageNode implements Closeable {
                 return new NgrrdStorageNode(cfg, volumeRegistry, volume, node, catalog, rpc, registry,
                         storageHandler, placementHandler, statusReporter, adminHandler, migrationExecutor,
                         migrationCoordinator, rebalancer, localReconciler, geometryService, deleteHandler,
-                        localCheckpointer, forcePool, bindingCommitter, definitionStore, writerEpochHandler);
+                        localCheckpointer, forcePool, bindingCommitter, definitionStore);
             } catch (IOException | RuntimeException e) {
-                if (startupWriterEpoch != null) startupWriterEpoch.close();
                 if (startupCheckpointer != null) startupCheckpointer.close();
                 if (startupDeleteHandler != null) startupDeleteHandler.close();
                 if (startupCommitter != null) startupCommitter.close();
@@ -674,11 +656,6 @@ public final class NgrrdStorageNode implements Closeable {
         return localReconciler;
     }
 
-    /** Registrador de época do escritor deste nó (8.16.0); ganchos de teste e alocador. */
-    WriterEpochRequestHandler writerEpochHandler() {
-        return writerEpochHandler;
-    }
-
     /** Pool de force dos checkpoints; vazio com {@code ngrrd.checkpoint.threads=0} (o padrão). */
     Optional<ExecutorService> checkpointForcePool() {
         return Optional.ofNullable(forcePool);
@@ -755,7 +732,6 @@ public final class NgrrdStorageNode implements Closeable {
         safely("rebalancer", rebalancer::close);
         safely("migration coordinator", migrationCoordinator::close);
         safely("migration executor", migrationExecutor::close);
-        safely("writer epoch", writerEpochHandler::close);
         safely("handlers", () -> {
             node.transport().removeListener(deleteHandler);
             rpc.unregisterLocalHandler(deleteHandler);
@@ -775,9 +751,6 @@ public final class NgrrdStorageNode implements Closeable {
             rpc.unregisterLocalHandler(placementHandler);
             rpc.unregisterLocalHandler(adminHandler);
             rpc.unregisterLocalHandler(migrationExecutor);
-            node.transport().removeListener(writerEpochHandler);
-            node.coordinator().removeLeadershipListener(writerEpochHandler);
-            rpc.unregisterLocalHandler(writerEpochHandler);
         });
         // 8.16 (D-8.15-9): o committer drena os vínculos pendentes depois de nenhuma requisição nova entrar e antes
         // de o registry fechar o journal; o repositório fecha depois do registry, mesmo que ele lance a exceção

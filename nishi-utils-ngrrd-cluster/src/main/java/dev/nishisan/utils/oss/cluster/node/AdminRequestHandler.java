@@ -20,9 +20,7 @@ package dev.nishisan.utils.oss.cluster.node;
 import dev.nishisan.utils.ngrid.cluster.transport.Transport;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.cluster.admin.AdminService;
-import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
-import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRules;
@@ -42,19 +40,16 @@ import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 import dev.nishisan.utils.oss.cluster.rpc.RequestHandlerSupport;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
-import java.util.logging.Level;
 import java.util.stream.Collectors;
 
 /**
@@ -90,16 +85,6 @@ import java.util.stream.Collectors;
  * ({@code NGridNode.decommissionPeer}) e remove o nó do catálogo. Com {@code forwarded=true}, qualquer nó
  * apenas esquece o peer no seu {@code Transport}. Sem um {@code peerDecommissioner} configurado, responde
  * {@code ERROR}.</p>
- *
- * <p>Com o alocador de época ligado (8.16.0, §3.3.6), o {@code forget} no líder roda sob o lock do
- * {@link WriterEpochAllocator}: lê o teto de uma maioria de {@code V}, propaga-o com {@code WRITER_EPOCH_SYNC} a
- * uma maioria de {@code V \ {alvo}} e só então segue para a propagação aos peers e a remoção do catálogo. Sem
- * essa maioria, responde {@code ERROR} com "teto de época não propagado", sem nenhum efeito.</p>
- *
- * <p>Admissão de votantes do registrador de época (8.16.0): depois de mesclar o {@code NODE_STATUS_REPORT} de um nó
- * que anuncia {@code writer.epoch.provider} e ainda não foi admitido, o líder pede ao {@link WriterEpochAllocator}
- * que leia o teto da maioria e o propague ao nó; só então grava {@code writerEpochVoterSince}, sob o lock do nó e
- * ainda sob o lock do alocador. Uma admissão que falha não recusa o report e é tentada de novo no próximo.</p>
  */
 public final class AdminRequestHandler extends RequestHandlerSupport {
 
@@ -125,14 +110,6 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
      * status velho e apagaria um {@code state}/manutenção já gravado. Padrão: sempre pronto (testes).
      */
     private volatile BooleanSupplier nodesCaughtUp = () -> true;
-    /**
-     * Alocador de época do escritor deste nó (8.16.0, §3.3.6); {@code null} = sem registrador (testes). Com ele,
-     * o {@code forget} roda sob o lock do alocador, depois de propagar o teto de época a uma maioria de
-     * {@code V \ {alvo}}, e o registro de um nó novo pelo {@code NODE_STATUS_REPORT} é serializado com as rodadas.
-     */
-    private volatile WriterEpochAllocator writerEpochAllocator;
-    /** Espera máxima pelo lock do alocador (uma rodada em curso). */
-    private volatile Duration writerEpochLockWait = Duration.ofSeconds(10);
 
     public AdminRequestHandler(Transport transport, NodeId self, PlacementRequestHandler.LeaderView leaderView,
             CatalogService catalog, Supplier<NodeMetricsSnapshot> localMetricsSupplier, ClusterRpc rpc,
@@ -176,17 +153,6 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         this.rebalancer = Objects.requireNonNull(rebalancer, "rebalancer");
         this.adminService = Objects.requireNonNull(adminService, "adminService");
         this.migrationCoordinator = Objects.requireNonNull(migrationCoordinator, "migrationCoordinator");
-    }
-
-    /**
-     * Liga o alocador de época do escritor: o {@code forget} passa a propagar o teto de época antes de tirar o nó
-     * do catálogo, e o registro de um nó novo é serializado com as rodadas.
-     *
-     * @param lockWait espera máxima pelo lock do alocador antes de recusar o comando
-     */
-    public void writerEpochAllocator(WriterEpochAllocator allocator, Duration lockWait) {
-        this.writerEpochAllocator = allocator;
-        this.writerEpochLockWait = Objects.requireNonNull(lockWait, "lockWait");
     }
 
     /** Configura a fonte do catch-up de {@code ngrrd.nodes} do líder (ver {@link #nodesCaughtUp}). */
@@ -261,71 +227,12 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         if (!nodesCaughtUp.getAsBoolean()) {
             return nodesCatchUpInProgress();
         }
-        try {
-            WriterEpochAllocator allocator = writerEpochAllocator;
-            StorageNodeStatus merged;
-            if (allocator == null) {
-                merged = mergeStatusReport(report, true);
-            } else {
-                // Registro de um nó novo muda o V do alocador de época: serializado com as rodadas e o forget
-                // (§3.3.6). O nó já registrado é mesclado só sob o lock do nó, e a checagem "já registrado" e o put
-                // acontecem sob esse lock, sem janela para um forget no meio. Se o nó não está registrado, a
-                // checagem e o registro se repetem sob o lock do alocador (ordem: alocador -> lock do nó).
-                merged = mergeStatusReport(report, false);
-                if (merged == null) {
-                    merged = allocator.serialized(() -> mergeStatusReport(report, true), writerEpochLockWait);
-                }
-                if (merged.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER) && !merged.writerEpochVoter()) {
-                    admitWriterEpochVoter(allocator, merged.nodeId());
-                }
-            }
+        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(report.nodeId()))) {
+            StorageNodeStatus merged = report.mergeInto(catalog.nodeStatusLocal(report.nodeId()));
+            catalog.putNodeStatus(merged);
             return new AdminNodeStatusResponse(SeriesStatus.OK, self.value(), merged, null);
         } catch (RuntimeException e) {
             return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null, e.getMessage());
-        }
-    }
-
-    /**
-     * Admite {@code nodeId} como votante do registrador de época (8.16.0): o alocador lê o teto da maioria,
-     * propaga-o ao nó e só então este handler grava {@code writerEpochVoterSince}, sob o lock do nó (ordem: alocador
-     * -> lock do nó). Uma falha não recusa o report: a admissão é tentada de novo no próximo.
-     */
-    private void admitWriterEpochVoter(WriterEpochAllocator allocator, String nodeId) {
-        try {
-            allocator.admit(nodeId, this::markWriterEpochVoter, writerEpochLockWait);
-        } catch (NgrrdClusterException e) {
-            LOGGER.fine("NGRRD_WRITER_EPOCH_ADMISSION_PENDING node=" + nodeId + " motivo=" + e.getMessage());
-        } catch (RuntimeException e) {
-            // Falha inesperada (ex.: gravação do status no catálogo): o report já foi mesclado e segue OK; a
-            // admissão é tentada de novo no próximo report.
-            LOGGER.log(Level.WARNING, "NGRRD_WRITER_EPOCH_ADMISSION_FAILED node=" + nodeId
-                    + " — admissão adiada para o próximo report", e);
-        }
-    }
-
-    /** Sob o lock do alocador: grava a admissão no status de {@code nodeId}, se ele ainda não foi admitido. */
-    private void markWriterEpochVoter(String nodeId) {
-        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(nodeId))) {
-            catalog.nodeStatusLocal(nodeId)
-                    .filter(status -> !status.writerEpochVoter())
-                    .ifPresent(status -> catalog.putNodeStatus(
-                            status.withWriterEpochVoterSince(System.currentTimeMillis())));
-        }
-    }
-
-    /**
-     * Mescla o report sob o lock do nó. Com {@code register=false}, não registra nó ausente do catálogo e devolve
-     * {@code null}: o registro precisa passar pelo lock do alocador de época.
-     */
-    private StorageNodeStatus mergeStatusReport(NodeStatusReport report, boolean register) {
-        try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(report.nodeId()))) {
-            Optional<StorageNodeStatus> current = catalog.nodeStatusLocal(report.nodeId());
-            if (current.isEmpty() && !register) {
-                return null;
-            }
-            StorageNodeStatus merged = report.mergeInto(current);
-            catalog.putNodeStatus(merged);
-            return merged;
         }
     }
 
@@ -392,23 +299,6 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
                     "nó ainda tem " + owned + " série(s) e " + inbound + " migração(ões) de entrada no catálogo;"
                             + " drene-o (ngrrd.admin.drain) e aguarde DRAINED antes de esquecê-lo");
         }
-        WriterEpochAllocator allocator = writerEpochAllocator;
-        if (allocator == null) {
-            return forgetAndRemove(target);
-        }
-        // §3.3.6 ("Saída"): o teto de época vai a uma maioria de V \ {alvo} antes de o nó sair do catálogo, e tudo
-        // roda sob o lock do alocador. A propagação aos peers fica dentro do lock, limitada a um requestTimeout
-        // por peer; uma falha do SYNC recusa o forget antes de qualquer efeito.
-        try {
-            return allocator.forget(target, () -> forgetAndRemove(target), writerEpochLockWait);
-        } catch (NgrrdClusterException e) {
-            return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
-                    "teto de época não propagado: " + e.getMessage());
-        }
-    }
-
-    /** Propaga o esquecimento aos storages alcançáveis, esquece o peer localmente e tira o nó do catálogo. */
-    private AdminForgetResponse forgetAndRemove(String target) {
         List<String> forgottenOn = new ArrayList<>();
         List<String> failedOn = new ArrayList<>();
         Set<String> reachable = leaderView.reachableNodeIds();

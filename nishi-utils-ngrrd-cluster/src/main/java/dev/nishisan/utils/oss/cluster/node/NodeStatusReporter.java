@@ -40,13 +40,11 @@ import dev.nishisan.utils.oss.metrics.BlobVolumeStats;
 import java.io.Closeable;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -181,49 +179,6 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     private volatile BlobVolumeMetrics volumeMetrics;
     /** Faixa de fill sobre a capacidade declarada; só acessada pela thread do tick (publishMetrics). */
     private final VolumeFillBands fillBands = new VolumeFillBands();
-
-    /**
-     * Capacidades que dependem do estado do nó, somadas a {@link StorageCapabilities#ALL} a cada status
-     * (8.16.0: {@code writer.epoch.provider} só depois do bootstrap do teto de época); {@code null} = nenhuma.
-     */
-    private volatile Supplier<Set<String>> dynamicCapabilities;
-    /** Métricas do registrador de época ({@code writerEpoch.*}, 8.16.0); {@code null} = não configurado. */
-    private volatile Supplier<Map<String, Long>> writerEpochMetrics;
-
-    /** Teto de época reportado ao líder (8.16.0); {@code null} = não configurado ou sem teto válido. */
-    private volatile Supplier<Long> writerEpochCeiling;
-
-    /** Configura a fonte do teto de época enviado em cada status (detecção de volume restaurado no líder). */
-    public void writerEpochCeiling(Supplier<Long> supplier) {
-        this.writerEpochCeiling = supplier;
-    }
-
-    /** Configura as capacidades dinâmicas (ver {@link #dynamicCapabilities}). */
-    public void dynamicCapabilities(Supplier<Set<String>> supplier) {
-        this.dynamicCapabilities = supplier;
-    }
-
-    /** Configura a fonte das métricas do registrador de época, mescladas em {@code lifecycleMetrics}. */
-    public void writerEpochMetrics(Supplier<Map<String, Long>> supplier) {
-        this.writerEpochMetrics = supplier;
-    }
-
-    private Long currentWriterEpochCeiling() {
-        Supplier<Long> supplier = writerEpochCeiling;
-        return supplier != null ? supplier.get() : null;
-    }
-
-    /** {@link StorageCapabilities#ALL} mais as capacidades dinâmicas do momento. */
-    private Set<String> currentCapabilities() {
-        Supplier<Set<String>> supplier = dynamicCapabilities;
-        Set<String> extra = supplier != null ? supplier.get() : Set.of();
-        if (extra == null || extra.isEmpty()) {
-            return StorageCapabilities.ALL;
-        }
-        Set<String> all = new HashSet<>(StorageCapabilities.ALL);
-        all.addAll(extra);
-        return Set.copyOf(all);
-    }
 
     /** Configura a fonte das métricas do checkpoint local; {@code null} volta ao "desligado". */
     public void localCheckpointMetrics(Supplier<Map<String, Long>> supplier) {
@@ -501,10 +456,6 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
         merged.putAll(volumeMetrics());
         Supplier<Map<String, Long>> checkpointMetrics = localCheckpointMetrics;
         merged.putAll(checkpointMetrics != null ? checkpointMetrics.get() : LocalCheckpointer.disabledMetrics(registry));
-        Supplier<Map<String, Long>> epochMetrics = writerEpochMetrics;
-        if (epochMetrics != null) {
-            merged.putAll(epochMetrics.get());
-        }
         return merged;
     }
 
@@ -624,8 +575,7 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
             long usedBytes = sum(stats.shardUsedBytes());
             StorageNodeStatus measured = new StorageNodeStatus(nodeId, NodeState.ACTIVE, seriesCount, usedBytes,
                     capacityBytes, now, distributionMode, weight, volume.storage().reservedBytes(),
-                    currentCapabilities(), safeCatalogReplica(), quotaMaxSeries, quotaMaxBytes, placementRulesHash)
-                    .withWriterEpochCeiling(currentWriterEpochCeiling());
+                    StorageCapabilities.ALL, safeCatalogReplica(), quotaMaxSeries, quotaMaxBytes, placementRulesHash);
             if (reportToLeader(measured)) {
                 return;
             }
@@ -645,11 +595,9 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     /**
      * Envia ao líder o {@code NODE_STATUS_REPORT} com os campos medidos, para ele mesclar sob o lock do nó
      * (8.16.0, §4.3.2). Devolve {@code false} — e o chamador cai no caminho antigo — quando o envio não está
-     * configurado ({@link #leaderReporting}), não há líder conhecido ou o status do líder, confirmado no próprio
-     * líder quando a réplica local não o mostra com a capacidade, não anuncia
-     * {@link StorageCapabilities#NODE_STATUS_REPORT} (líder 8.15). Sem status do líder em lugar nenhum, o tick
-     * falha e vai para o backoff: o put direto nunca roda com um líder 8.16, cujo merge serializa o registro de
-     * nó novo com o alocador de época. Uma recusa do líder (catch-up de {@code ngrrd.nodes}, troca de líder)
+     * configurado ({@link #leaderReporting}), não há líder conhecido ou o líder não anuncia
+     * {@link StorageCapabilities#NODE_STATUS_REPORT} na réplica local de {@code ngrrd.nodes} (líder 8.15 ou
+     * status dele ainda não visto). Uma recusa do líder (catch-up de {@code ngrrd.nodes}, troca de líder)
      * <b>propaga</b> para o backoff de {@link #reportWithRetry}.
      */
     private boolean reportToLeader(StorageNodeStatus measured) {
@@ -658,22 +606,8 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
             return false;
         }
         Optional<NodeId> leader = rpc.leaderId();
-        if (leader.isEmpty()) {
-            return false;
-        }
-        String leaderId = leader.get().value();
-        boolean merges = leaderId.equals(nodeId) || catalog.nodeStatusLocal(leaderId)
-                .map(status -> status.advertises(StorageCapabilities.NODE_STATUS_REPORT)).orElse(false);
-        if (!merges) {
-            // A réplica local não basta para concluir que o líder é de versão anterior: um nó novo ainda sem a
-            // réplica em dia veria um líder 8.16 "sem" a capacidade e registraria o próprio status por put direto,
-            // fora do lock do alocador de época. Só o status do líder lido no próprio líder decide; sem ele, o
-            // tick falha e o backoff tenta de novo.
-            StorageNodeStatus strongLeader = catalog.nodeStatusStrong(leaderId).orElseThrow(() ->
-                    new IllegalStateException("status do líder " + leaderId + " ainda não publicado"));
-            merges = strongLeader.advertises(StorageCapabilities.NODE_STATUS_REPORT);
-        }
-        if (!merges) {
+        if (leader.isEmpty() || !catalog.nodeStatusLocal(leader.get().value())
+                .map(status -> status.advertises(StorageCapabilities.NODE_STATUS_REPORT)).orElse(false)) {
             return false;
         }
         AdminNodeStatusResponse response = rpc.call(leader.get(), Commands.NODE_STATUS_REPORT,

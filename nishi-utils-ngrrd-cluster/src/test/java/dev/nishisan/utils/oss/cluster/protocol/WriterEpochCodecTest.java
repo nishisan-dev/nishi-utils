@@ -30,8 +30,6 @@ import java.io.IOException;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /** Os payloads do registrador de época (8.16.0) sobrevivem ao codec de transporte do core. */
 class WriterEpochCodecTest {
@@ -55,19 +53,10 @@ class WriterEpochCodecTest {
     }
 
     @Test
-    void pedidosERespostasDoRegistradorSobrevivemAoCodec() throws IOException {
-        WriterEpochPromiseRequest promise = new WriterEpochPromiseRequest(1_700_000_000_000_001L, 1_700_000_000_000_008L);
-        assertEquals(promise, roundTripRequest(Commands.WRITER_EPOCH_PROMISE, promise));
-        WriterEpochSyncRequest sync = new WriterEpochSyncRequest(42L);
-        assertEquals(sync, roundTripRequest(Commands.WRITER_EPOCH_SYNC, sync));
-        assertNull(roundTripRequest(Commands.WRITER_EPOCH_READ, null));
+    void pedidoERespostaDoAcquireSobrevivemAoCodec() throws IOException {
         WriterEpochAcquireRequest acquire = new WriterEpochAcquireRequest("partição-7");
         assertEquals(acquire, roundTripRequest(Commands.WRITER_EPOCH_ACQUIRE, acquire));
 
-        for (WriterEpochVote.Outcome outcome : WriterEpochVote.Outcome.values()) {
-            WriterEpochVote vote = new WriterEpochVote(outcome, 99L);
-            assertEquals(vote, roundTripResponse(Commands.WRITER_EPOCH_PROMISE, vote));
-        }
         WriterEpochAcquireResponse ok = WriterEpochAcquireResponse.ok("storage-1", 1_700_000_000_000_123L);
         assertEquals(ok, roundTripResponse(Commands.WRITER_EPOCH_ACQUIRE, ok));
         WriterEpochAcquireResponse error = WriterEpochAcquireResponse.error("storage-1", ErrorCode.UNSUPPORTED_BY_NODE,
@@ -76,12 +65,5 @@ class WriterEpochCodecTest {
         WriterEpochAcquireResponse notLeader = new WriterEpochAcquireResponse(SeriesStatus.NOT_LEADER, "storage-2",
                 0L, null, null);
         assertEquals(notLeader, roundTripResponse(Commands.WRITER_EPOCH_ACQUIRE, notLeader));
-    }
-
-    @Test
-    void intervaloInvalidoNaoEConstruido() {
-        assertThrows(IllegalArgumentException.class, () -> new WriterEpochPromiseRequest(0, 1));
-        assertThrows(IllegalArgumentException.class, () -> new WriterEpochPromiseRequest(5, 4));
-        assertThrows(IllegalArgumentException.class, () -> new WriterEpochSyncRequest(-1));
     }
 }

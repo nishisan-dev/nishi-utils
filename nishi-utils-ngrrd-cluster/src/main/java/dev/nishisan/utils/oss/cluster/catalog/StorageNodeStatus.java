@@ -58,12 +58,13 @@ import java.util.Set;
  *                         por {@link #maintenance()}
  * @param maintenanceRequestedBy quem marcou a manutenção; {@code null} sem manutenção
  * @param maintenanceReason motivo informado pelo operador; {@code null} sem manutenção ou sem motivo
- * @param writerEpochVoterSince instante em que o líder admitiu o nó como votante do registrador de época
- *                         (8.16.0), depois de propagar a ele o teto lido da maioria; {@code null} = não admitido. O
- *                         merge do status preserva o valor; só o {@code forget-node} e o rebaixamento por teto
- *                         regredido o removem
- * @param writerEpochCeiling último teto de época reportado pelo nó (8.16.0); {@code null} = não reportado. Um teto
- *                         reportado menor que este indica volume restaurado de backup
+ * @param writerEpochVoterSince espelho (8.16.0): instante em que o líder viu o nó como membro da configuração de
+ *                         votantes comprometida do registrador de época; {@code null} = não membro. O líder o grava
+ *                         com melhor esforço depois de cada decisão de configuração e o {@code writer-epoch-reset}
+ *                         o limpa; o merge do status o preserva. Nenhuma decisão de quórum o lê — só a recusa
+ *                         conservadora do {@code writer-epoch-init}
+ * @param writerEpochCeiling último teto de época reportado pelo nó (8.16.0), só informativo; {@code null} = não
+ *                         reportado
  */
 public record StorageNodeStatus(
         String nodeId,
@@ -224,17 +225,14 @@ public record StorageNodeStatus(
     }
 
     /**
-     * Se o nó foi admitido como votante do registrador de época (8.16.0): o líder grava
-     * {@code writerEpochVoterSince} na admissão, sob o lock do alocador, depois de propagar ao nó o teto lido da
-     * maioria. O merge do status preserva o campo; só o {@code forget-node} e o rebaixamento por teto regredido o
-     * removem. Um nó admitido pode ter votado, mesmo que hoje não anuncie a capacidade (teto perdido ou
-     * corrompido).
+     * Se o espelho marca o nó como membro da configuração de votantes do registrador de época (8.16.0; ver
+     * {@code writerEpochVoterSince}). É só espelho: a configuração vale pelo que está gravado nos próprios nós.
      */
     public boolean writerEpochVoter() {
         return writerEpochVoterSince != null;
     }
 
-    /** Cópia com o votante de época {@code since} ({@code null} rebaixa o nó). */
+    /** Cópia com a marca de votante de época {@code since} ({@code null} limpa a marca). */
     public StorageNodeStatus withWriterEpochVoterSince(Long since) {
         return new StorageNodeStatus(nodeId, state, seriesCount, usedBytes, capacityBytes, reportedAtEpochMs,
                 distributionMode, weight, reservedBytes, capabilities, catalogReplica, quotaMaxSeries, quotaMaxBytes,
