@@ -158,7 +158,11 @@ public class NQueue<T> implements Closeable {
     private volatile FileChannel metaChannel;
     private final ReentrantLock lock;
     private final Condition notEmpty;
-    private final Object metaWriteLock = new Object();
+    /**
+     * Serializes writes/forces of the meta file. A {@link ReentrantLock}, not a monitor: the meta I/O
+     * runs under it, and on JDK 21 virtual threads waiting to enter a monitor pin their carriers.
+     */
+    private final ReentrantLock metaWriteLock = new ReentrantLock();
     private final Options options;
     private final AtomicLong approximateSize = new AtomicLong(0);
     private final AtomicLong globalSequence;
@@ -846,10 +850,13 @@ public class NQueue<T> implements Closeable {
         } finally {
             lock.unlock();
         }
-        synchronized (metaWriteLock) {
+        metaWriteLock.lock();
+        try {
             if (metaChannel != null && metaChannel.isOpen()) {
                 metaChannel.force(true);
             }
+        } finally {
+            metaWriteLock.unlock();
         }
     }
 
@@ -1282,9 +1289,12 @@ public class NQueue<T> implements Closeable {
     }
 
     private void persistCurrentStateLocked() throws IOException {
-        synchronized (metaWriteLock) {
+        metaWriteLock.lock();
+        try {
             NQueueQueueMeta.update(metaChannel, consumerOffset, producerOffset, recordCount, lastIndex,
                     options.withFsync);
+        } finally {
+            metaWriteLock.unlock();
         }
     }
 
