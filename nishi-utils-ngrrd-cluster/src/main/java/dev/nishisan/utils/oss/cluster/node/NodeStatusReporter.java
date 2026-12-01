@@ -183,7 +183,8 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     private final VolumeFillBands fillBands = new VolumeFillBands();
 
     /**
-     * Capacidades que dependem do estado do nó, somadas a {@link StorageCapabilities#ALL} a cada status (8.16.0:
+     * Capacidades que dependem da configuração ou do estado do nó, somadas a {@link StorageCapabilities#ALL} a cada
+     * status (8.16.0: {@code series.definition.persisted} com a persistência de definições ligada, e
      * {@code writer.epoch.provider} e {@code writer.epoch.stateCorrupt}, só informativas); {@code null} = nenhuma.
      */
     private volatile Supplier<Set<String>> dynamicCapabilities;

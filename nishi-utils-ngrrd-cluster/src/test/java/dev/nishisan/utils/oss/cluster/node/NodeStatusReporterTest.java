@@ -60,9 +60,11 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -352,6 +354,27 @@ class NodeStatusReporterTest {
             assertEquals(StorageCapabilities.ALL, catalog.published.get(0).capabilities());
         } finally {
             reporter.close();
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void statusPublicadoAnunciaDefinicaoPersistidaSoComAPersistenciaLigada() throws InterruptedException {
+        for (DefinitionSettings definitions : List.of(DefinitionSettings.defaults(), DefinitionSettings.disabled())) {
+            CatalogViewFake catalog = new CatalogViewFake();
+            NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMillis(30));
+            reporter.dynamicCapabilities(NgrrdStorageNode.dynamicCapabilities(definitions, Set::of));
+            try {
+                reporter.start();
+                awaitTrue("status deveria ter sido publicado", () -> !catalog.published.isEmpty());
+                Set<String> expected = new HashSet<>(StorageCapabilities.ALL);
+                if (definitions.persist()) {
+                    expected.add(StorageCapabilities.SERIES_DEFINITION_PERSISTED);
+                }
+                assertEquals(expected, catalog.published.get(0).capabilities(), "persist=" + definitions.persist());
+            } finally {
+                reporter.close();
+            }
         }
     }
 

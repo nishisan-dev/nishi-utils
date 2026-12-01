@@ -224,9 +224,11 @@ class StorageNodeStatusTest {
         assertEquals("series.definition.persisted", StorageCapabilities.SERIES_DEFINITION_PERSISTED);
         assertEquals("write.fencing", StorageCapabilities.WRITE_FENCING);
         assertEquals(Set.of("catalog.lookup", "open.createIfMissing", "series.exists.batch", "series.delete",
-                "series.reconcile", "series.definition.persisted", "write.fencing", "node.maintenance",
-                "node.statusReport", "writer.epoch.acquire"), StorageCapabilities.ALL);
-        // Dinâmicos do registrador de época (8.16.0): nunca fazem parte das capacidades fixas.
+                "series.reconcile", "write.fencing", "node.maintenance", "node.statusReport",
+                "writer.epoch.acquire"), StorageCapabilities.ALL);
+        // Dinâmicas (8.16.0): dependem da configuração (persistência de definições) ou do estado do registrador de
+        // época, e nunca fazem parte das capacidades fixas.
+        assertFalse(StorageCapabilities.ALL.contains(StorageCapabilities.SERIES_DEFINITION_PERSISTED));
         assertFalse(StorageCapabilities.ALL.contains(StorageCapabilities.WRITER_EPOCH_PROVIDER));
         assertFalse(StorageCapabilities.ALL.contains(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT));
     }

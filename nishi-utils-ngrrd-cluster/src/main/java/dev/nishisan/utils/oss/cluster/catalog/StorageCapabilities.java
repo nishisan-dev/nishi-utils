@@ -50,7 +50,8 @@ public final class StorageCapabilities {
     public static final String RECONCILE = "series.reconcile";
     /**
      * O nó vincula a série à definição no journal e a reabre pelo disco depois de um restart (8.16). Informativa na
-     * 8.16.
+     * 8.16; a 8.17 vai exigi-la para escolher o caminho do cliente. Dinâmica: anunciada só com a persistência de
+     * definições ligada ({@code ngrrd.definitions.persist=true}, o padrão), por isso fica fora de {@link #ALL}.
      */
     public static final String SERIES_DEFINITION_PERSISTED = "series.definition.persisted";
     /**
@@ -81,9 +82,13 @@ public final class StorageCapabilities {
      * anterior), e o cliente a exige do líder antes do {@code acquireWriterEpoch}.
      */
     public static final String WRITER_EPOCH_ACQUIRE = "writer.epoch.acquire";
-    /** Todas as capacidades anunciadas por um storage node desta versão. */
+    /**
+     * Capacidades fixas anunciadas por todo storage node desta versão. As dinâmicas
+     * ({@link #SERIES_DEFINITION_PERSISTED}, {@link #WRITER_EPOCH_PROVIDER} e o marcador
+     * {@link #WRITER_EPOCH_STATE_CORRUPT}) dependem da configuração ou do estado do nó e ficam fora.
+     */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
-            SERIES_DELETE, RECONCILE, SERIES_DEFINITION_PERSISTED, WRITE_FENCING, NODE_MAINTENANCE,
+            SERIES_DELETE, RECONCILE, WRITE_FENCING, NODE_MAINTENANCE,
             NODE_STATUS_REPORT, WRITER_EPOCH_ACQUIRE);
 
     private StorageCapabilities() {

@@ -33,6 +33,7 @@ import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.client.CatalogLookupClient;
 import dev.nishisan.utils.oss.cluster.client.NodeCapabilities;
@@ -53,9 +54,11 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -63,6 +66,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -440,7 +444,7 @@ public final class NgrrdStorageNode implements Closeable {
                 adminHandler.writerEpochAllocator(writerEpochHandler.allocator(), cfg.requestTimeout());
                 rebalancer.nodesCatchUp(nodesFence);
                 statusReporter.leaderReporting(rpc);
-                statusReporter.dynamicCapabilities(writerEpochHandler::capabilities);
+                statusReporter.dynamicCapabilities(dynamicCapabilities(cfg.definitions(), writerEpochHandler::capabilities));
                 statusReporter.writerEpochMetrics(writerEpochHandler::metrics);
                 statusReporter.writerEpochCeiling(writerEpochHandler::reportedCeiling);
                 statusReporter.distribution(cfg.distributionMode(), cfg.weight());
@@ -591,6 +595,25 @@ public final class NgrrdStorageNode implements Closeable {
         return Optional.of("ngrrd.placement.inspectTimeout=" + placementInspectTimeout
                 + " >= ngrrd.requestTimeout=" + requestTimeout + ": cada inspeção do gate de criação fica limitada a "
                 + requestTimeout + "; use um valor bem abaixo do requestTimeout e do timeout de PLACE dos clientes");
+    }
+
+    /**
+     * Capacidades dinâmicas publicadas pelo {@link NodeStatusReporter}, somadas a {@link StorageCapabilities#ALL}:
+     * {@code series.definition.persisted} só com {@code ngrrd.definitions.persist=true} (a 8.17 escolhe o caminho do
+     * cliente por ela), mais as do registrador de época do momento.
+     */
+    static Supplier<Set<String>> dynamicCapabilities(DefinitionSettings definitions,
+            Supplier<Set<String>> writerEpochCapabilities) {
+        boolean persisted = definitions.persist();
+        return () -> {
+            Set<String> writerEpoch = writerEpochCapabilities.get();
+            if (!persisted) {
+                return writerEpoch;
+            }
+            Set<String> all = new HashSet<>(writerEpoch);
+            all.add(StorageCapabilities.SERIES_DEFINITION_PERSISTED);
+            return Set.copyOf(all);
+        };
     }
 
     static NodeCapabilities leaderCapabilitiesFromLocal(Function<String, Optional<StorageNodeStatus>> localStatus) {
