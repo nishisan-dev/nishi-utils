@@ -979,7 +979,8 @@ final class WriterEpochLeader {
                 WriterEpochRegister g = reply != null ? reply.register() : null;
                 if (g == null) {
                     verifyMisses.add(node + ": sem resposta");
-                } else if (g.mv() != 0 || g.incarnation() != snap.get(node) || !g.fenceLineage().equals(lin)) {
+                } else if (g.mv() != 0 || g.incarnation() != snap.get(node) || (!g.fenceLineage().equals(lin)
+                        && !mutated(WriterEpochMutation.INIT_NO_OWN_FENCE_CHECK))) {
                     verifyMisses.add(node + ": " + (g.mv() != 0 ? "mv=" + g.mv()
                             : g.incarnation() != snap.get(node) ? "encarnação trocada" : "cerca de outro init"));
                 }

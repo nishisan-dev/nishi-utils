@@ -629,4 +629,39 @@ class WriterEpochLeaderTest {
         assertEquals("sync", view.leader().admit("C", false).action());
         assertTrue(cluster.reg("C").committed());
     }
+
+    /** Init de E = {A,B}, S = {A,B,X}, com um init concorrente cercando X entre a etapa 1 e a etapa 2. */
+    private static Object initWithForeignFence(Set<WriterEpochMutation> leaderMutations) {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "X");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids(), leaderMutations);
+        cluster.before(to("L", Commands.WRITER_EPOCH_ACCEPT, "A"), () -> assertEquals(Outcome.PROMISED,
+                cluster.node("X").prepare(new WriterEpochPrepareRequest(new WriterEpochLineage(1_000_000L, 77L), 1,
+                        1_000_000L, cluster.inc("X"))).outcome()));
+        try {
+            view.leader().init(Set.of("A", "B"), Set.of());
+        } catch (NgrrdClusterException e) {
+            return e;
+        }
+        try {
+            return view.leader().admit("X", false);
+        } catch (NgrrdClusterException e) {
+            return "formou; admit de X: " + e.getMessage();
+        }
+    }
+
+    /**
+     * M-2, decisão 20: a etapa 2 do init confere a cerca própria em S ∖ E. Verde: o init falha fechado ("cerca de
+     * outro init"). Vermelho (gancho {@code INIT_NO_OWN_FENCE_CHECK}): o init forma com X cercado por outro init, e
+     * X não entra por admit (o H2 na formação).
+     */
+    @Test
+    void decisaoVinteEtapaDoisConfereACercaPropriaEmSForaDeE() {
+        Object green = initWithForeignFence(Set.of());
+        assertTrue(green instanceof NgrrdClusterException, String.valueOf(green));
+        assertMessage((NgrrdClusterException) green, "init não formou depois do ACCEPT", "X: cerca de outro init");
+
+        Object red = initWithForeignFence(Set.of(WriterEpochMutation.INIT_NO_OWN_FENCE_CHECK));
+        assertTrue(red instanceof String && ((String) red).contains("nó cercado por outro init"),
+                "sem a conferência da cerca própria o init forma com X cercado: " + red);
+    }
 }
