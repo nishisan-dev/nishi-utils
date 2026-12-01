@@ -23,6 +23,7 @@ import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochConfig;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochLineage;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochPrepareRequest;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochReply;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochReply.Outcome;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -561,5 +562,71 @@ class WriterEpochLeaderTest {
         NgrrdClusterException failure = fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().allocate(1));
         assertTrue(failure instanceof WriterEpochLeader.NotInitializedException, failure.toString());
         view.leader().forget("B");
+    }
+
+    /** Ondas que param assim que {@code enough} aceita o prefixo das respostas, na ordem dos alvos (como a de produção). */
+    private static WriterEpochLeader.Waves stoppingEarly(WriterEpochLeader.Waves inner) {
+        return (calls, enough) -> {
+            Map<String, WriterEpochReply> all = inner.send(calls, enough);
+            Map<String, WriterEpochReply> prefix = new TreeMap<>();
+            for (Map.Entry<String, WriterEpochReply> entry : all.entrySet()) {
+                if (enough.test(prefix)) {
+                    break;
+                }
+                prefix.put(entry.getKey(), entry.getValue());
+            }
+            return prefix;
+        };
+    }
+
+    /**
+     * B-1: alvo que a onda nem esperou (parou na maioria) não conta como falta para o K, e a mensagem de onda sem
+     * maioria não lista resposta útil como "sem resposta útil".
+     */
+    @Test
+    void faltaSoContaParaQuemFoiEsperadoEMensagemNaoListaRespostaUtil() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "C");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        WriterEpochLeader leader = new WriterEpochLeader(stoppingEarly(view.waves()), view.environment("A"), Set.of());
+        leader.init(cluster.ids(), Set.of());
+        for (int i = 0; i < 2 * WriterEpochLeader.K_MISSES; i++) {
+            leader.allocate(1);
+        }
+        assertFalse(leader.snapshot().misses().containsKey("C"),
+                "C, lento mas sadio, nunca foi esperado: " + leader.snapshot().misses());
+
+        cluster.kill("B");
+        cluster.kill("C");
+        NgrrdClusterException failure = fails(ErrorCode.TIMEOUT, () -> leader.allocate(1));
+        assertMessage(failure, "sem resposta útil: [B, C]");
+        assertFalse(failure.getMessage().contains("ACCEPTED"), failure.getMessage());
+    }
+
+    /** B-2: reencarnação do único votante não é decidível; a recusa manda reset + init, não admit. */
+    @Test
+    void reencarnacaoDoUnicoVotanteMandaResetEInit() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        view.leader().init(Set.of("B"), Set.of());
+        cluster.loseFile("B");
+        NgrrdClusterException failure = fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().admit("B", false));
+        assertMessage(failure, "único votante", "writer-epoch-reset --expect B", "writer-epoch-init");
+        assertFalse(failure.getMessage().contains("rode writer-epoch-admit B"), failure.getMessage());
+    }
+
+    /** B-3: o admit de um membro atrasado confere a resposta do SYNC. */
+    @Test
+    void admitDeMembroAtrasadoConfereARespostaDoSync() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "C", "D");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        view.leader().init(Set.of("A", "B", "C"), Set.of());
+        cluster.hold(to("L", Commands.WRITER_EPOCH_SYNC, "C"));
+        view.leader().admit("D", false);
+        cluster.hold(to("L", Commands.WRITER_EPOCH_SYNC, "C"));
+        assertMessage(fails(ErrorCode.TIMEOUT, () -> view.leader().admit("C", false)), "SYNC do admit",
+                "writer-epoch-admit C");
+        assertFalse(cluster.reg("C").committed(), "C continua atrasado");
+        assertEquals("sync", view.leader().admit("C", false).action());
+        assertTrue(cluster.reg("C").committed());
     }
 }

@@ -375,11 +375,14 @@ final class WriterEpochLeader {
                 sorted.put(entry.getKey(), entry.getValue());
             }
         }
+        // Uma onda que parou porque já bastava não esperou os demais alvos: a falta deles não conta para o K. Só
+        // conta quem foi esperado até o prazo (onda sem o bastante) e não respondeu, ou respondeu FAILED.
+        boolean stoppedEarly = enough.test(sorted);
         for (String target : calls.keySet()) {
             WriterEpochReply reply = sorted.get(target);
             if (reply != null && reply.outcome() != Outcome.FAILED) {
                 misses.remove(target);
-            } else {
+            } else if (reply != null || !stoppedEarly) {
                 misses.merge(target, 1, Integer::sum);
             }
         }
@@ -473,10 +476,13 @@ final class WriterEpochLeader {
                             + node + ")");
                     case NOT_MEMBER, STALE -> {
                         if (register != null && expected != null && register.incarnation() != expected) {
-                            stable.add(node + ": encarnação nova (rode writer-epoch-admit " + node + ")");
+                            stable.add(node + ": encarnação nova (" + reincarnationExit(node, listed) + ")");
                         } else {
                             transientMisses.add(node + "(" + reply.outcome() + ")");
                         }
+                    }
+                    // Resposta útil: conta para a maioria e não é falta.
+                    case ACCEPTED, PROMISED, OK -> {
                     }
                     default -> transientMisses.add(node + "(" + reply.outcome() + ")");
                 }
@@ -490,6 +496,18 @@ final class WriterEpochLeader {
         return new NgrrdClusterException(ErrorCode.TIMEOUT, what + " sem maioria nesta onda (maioria " + need + " de "
                 + targets.size() + "); sem resposta útil: " + transientMisses
                 + (stable.isEmpty() ? "" : "; fora: " + String.join("; ", stable)) + "; tente de novo");
+    }
+
+    /**
+     * Saída para um membro reencarnado: {@code writer-epoch-admit} dele, salvo quando ele é o único votante — a
+     * reencarnação precisa dos outros membros utilizáveis (Corolário 6.2) e com um só não é decidível.
+     */
+    private static String reincarnationExit(String node, Map<String, Long> listed) {
+        if (listed != null && listed.size() == 1 && listed.containsKey(node)) {
+            return "único votante reencarnado: a reencarnação não é decidível; rode writer-epoch-reset --expect "
+                    + node + " e writer-epoch-init --expect <nós>";
+        }
+        return "rode writer-epoch-admit " + node;
     }
 
     // ------------------------------------------------------------------------------------------------ §4.1
@@ -1121,11 +1139,25 @@ final class WriterEpochLeader {
                 boolean behind = g.mv() < current.mv() || (g.mv() == current.mv() && !g.committed());
                 if (behind && (g.lineage().none() || g.lineage().equals(lin))) {
                     long floor = Math.max(current.ballot(), maxSeen);
-                    wave(Commands.WRITER_EPOCH_SYNC, List.of(node), n -> new WriterEpochSyncRequest(current, floor),
-                            ALL);
+                    WriterEpochReply synced = wave(Commands.WRITER_EPOCH_SYNC, List.of(node),
+                            n -> new WriterEpochSyncRequest(current, floor), ALL).get(node);
+                    if (synced == null) {
+                        throw new NgrrdClusterException(ErrorCode.TIMEOUT, "sem resposta de " + node + " ao SYNC do"
+                                + " admit; repita writer-epoch-admit " + node);
+                    }
+                    if (synced.outcome() != Outcome.OK) {
+                        throw refused("SYNC do admit de " + node + " recusado (" + synced.outcome()
+                                + (synced.register() != null ? ", " + synced.register() : "") + "); "
+                                + (synced.outcome() == Outcome.FENCED ? "rode writer-epoch-reset --expect " + node
+                                        + " e repita o admit" : synced.outcome() == Outcome.FAILED
+                                        ? "reinicie o nó e repita o admit" : "repita writer-epoch-admit " + node));
+                    }
                     return new AdmitResult(node, current, "sync");
                 }
                 return new AdmitResult(node, current, "jaMembro");
+            }
+            if (listed != null && current.voters().size() == 1) {
+                throw refused("reencarnação de " + node + ": " + reincarnationExit(node, current.voters()));
             }
             if (listed != null && !mutated(WriterEpochMutation.ADMIT_NO_PRECHECK)) {
                 // Reencarnação: os outros membros todos utilizáveis (premissa do Corolário 6.2).
