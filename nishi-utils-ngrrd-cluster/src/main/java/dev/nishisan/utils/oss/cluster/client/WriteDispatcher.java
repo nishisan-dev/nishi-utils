@@ -229,9 +229,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     private volatile NodeMaintenanceView maintenanceView = NodeMaintenanceView.NONE;
 
-    /** Configura a fonte da manutenção dos nós ({@code null} volta a {@link NodeMaintenanceView#NONE}). */
+    /**
+     * Configura a fonte da manutenção dos nós ({@code null} volta a {@link NodeMaintenanceView#NONE}). A view é
+     * isolada ({@link FailSafeMaintenanceView}): uma exceção dela vira "sem manutenção" e não derruba o
+     * {@code tickLoop} nem escapa do envio.
+     */
     void maintenanceView(NodeMaintenanceView view) {
-        this.maintenanceView = view != null ? view : NodeMaintenanceView.NONE;
+        this.maintenanceView = FailSafeMaintenanceView.of(view);
     }
 
     /** Configuração do spill; {@code null} fora da política {@code SPILL}. */

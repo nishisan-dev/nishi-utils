@@ -233,6 +233,17 @@ class RemoteSeriesMaintenanceTest {
     }
 
     @Test
+    void viewQueLancaNaoFalhaAOperacaoENaoEstende() {
+        ClientMaintenance failing = new ClientMaintenance(nodeId -> {
+            throw new IllegalStateException("view com defeito (simulado)");
+        }, MAINTENANCE_TIMEOUT);
+        OperationDeadline deadline = failing.extendable(clock, Duration.ofMillis(RETRY_TIMEOUT_MS));
+
+        assertEquals(RETRY_TIMEOUT_MS, deadline.remainingMs("a"));
+        assertFalse(deadline.extended());
+    }
+
+    @Test
     void reaberturaForaDeManutencaoContinuaComWarning() {
         RemoteSeriesHandle handle = handle();
         responder = command -> {

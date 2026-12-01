@@ -257,6 +257,26 @@ class WriteDispatcherMaintenanceTest {
         dispatcher = null;
     }
 
+    @Test
+    void viewQueLancaNaoDerrubaOTickNemOEnvioEViraForaDeManutencao() {
+        newDispatcher();
+        dispatcher.maintenanceView(nodeId -> {
+            throw new IllegalStateException("view com defeito (simulado)");
+        });
+        nodeDown = true;
+        enqueue(5);
+
+        Await.untilTrue("WARN de transporte como fora de manutenção", Duration.ofSeconds(10),
+                () -> log.count(Level.WARNING, "Falha de transporte ao enviar WRITE_BATCH para storage-a") >= 1);
+        dispatcher.refreshOfferedRates();
+        assertEquals(0, dispatcher.maintenanceHeldNodes());
+
+        nodeDown = false;
+        dispatcher.flushAllSync();
+        assertEquals(5L, dispatcher.samplesSent(), "o tick e o envio continuaram");
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
     /** Captura nível e mensagem dos registros de um logger, com o logger em {@code FINE} durante o teste. */
     static final class LevelLog extends Handler {
         private final Logger logger;

@@ -45,7 +45,7 @@ final class ClientMaintenance {
      * @param maintenanceTimeout prazo de {@code checkpoint}/{@code flush}/{@code open} com o dono em manutenção
      */
     ClientMaintenance(NodeMaintenanceView view, Duration maintenanceTimeout) {
-        this.view = Objects.requireNonNull(view, "view");
+        this.view = FailSafeMaintenanceView.of(Objects.requireNonNull(view, "view"));
         this.maintenanceTimeout = Objects.requireNonNull(maintenanceTimeout, "maintenanceTimeout");
         if (maintenanceTimeout.isNegative()) {
             throw new IllegalArgumentException("maintenanceTimeout deve ser >= 0: " + maintenanceTimeout);
