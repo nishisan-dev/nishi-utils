@@ -116,16 +116,27 @@ class ForgetNodeClusterTest {
         }
     }
 
-    /** O LEAVE do nó parado chega antes ou depois do comando: repete enquanto o líder recusar por alcançabilidade. */
+    /**
+     * O LEAVE do nó parado chega antes ou depois do comando: repete enquanto o líder recusar por alcançabilidade.
+     * Este cluster nunca rodou {@code writer-epoch-init} e o nó esquecido está parado, então o líder não sabe se o
+     * registrador de época foi inicializado: a recusa ensina {@code --assume-uninitialized} (8.16.0), e só então o
+     * teste repete com a flag.
+     */
     private static AdminForgetResponse forgetWhenAccepted(NgrrdClusterClient client, String nodeId)
             throws InterruptedException {
         long deadline = System.currentTimeMillis() + AWAIT_TIMEOUT.toMillis();
         NgrrdClusterException last = null;
+        boolean assumeUninitialized = false;
         while (System.currentTimeMillis() < deadline) {
             try {
-                return client.forgetNode(nodeId);
+                return client.forgetNode(nodeId, assumeUninitialized);
             } catch (NgrrdClusterException e) {
                 last = e;
+                if (!assumeUninitialized && e.getMessage() != null
+                        && e.getMessage().contains("--assume-uninitialized")) {
+                    assumeUninitialized = true;
+                    continue;
+                }
                 Thread.sleep(500);
             }
         }
