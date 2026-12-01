@@ -94,10 +94,11 @@ import java.util.logging.Logger;
  * ({@code NgrrdClusterClient#mark()}).</p>
  *
  * <p><strong>Manutenção (8.16).</strong> Com o dono em manutenção ({@link NodeMaintenanceView}), o prazo de
- * {@link #flush}, {@link #checkpoint} e da abertura vira {@code início + max(retryTimeout, maintenanceTimeout)},
- * conferido a cada volta e pegajoso até o fim da operação; nesse caso só esse prazo limita a retentativa de
- * transporte, e o estouro é {@code TIMEOUT} com a mensagem de manutenção. Leituras e o fechamento
- * ({@link #close(Duration)}) nunca são estendidos.</p>
+ * {@link #flush}, {@link #checkpoint} e da abertura pelo cliente vira
+ * {@code início + max(retryTimeout, maintenanceTimeout)}, conferido a cada volta e pegajoso até o fim da operação;
+ * nesse caso só esse prazo limita a retentativa de transporte, e o estouro é {@code TIMEOUT} com a mensagem de
+ * manutenção. Leituras, o fechamento ({@link #close(Duration)}) e a reabertura pedida pelo dispatcher
+ * ({@link #reopen()}) nunca são estendidos.</p>
  */
 public final class RemoteSeriesHandle implements NgrrdHandle {
 
@@ -342,7 +343,10 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             return false;
         }
         try {
-            open(new OperationRetry(Commands.OPEN, true));
+            // Sem extensão por manutenção: a reabertura roda no pool de reabertura do dispatcher, que fica com as
+            // escritas pausadas e tenta de novo depois de uma falha; estender prenderia as threads do pool, que
+            // atendem todos os nós, por até maintenanceTimeout.
+            open(new OperationRetry(Commands.OPEN, false));
             return true;
         } catch (RuntimeException e) {
             LOGGER.log(Level.WARNING, "Falha ao reabrir a série " + seriesKey, e);

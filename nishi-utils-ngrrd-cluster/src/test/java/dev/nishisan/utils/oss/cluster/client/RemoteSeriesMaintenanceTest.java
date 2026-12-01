@@ -188,6 +188,21 @@ class RemoteSeriesMaintenanceTest {
     }
 
     @Test
+    void reaberturaPedidaPeloDispatcherNaoEEstendida() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(50L);
+            throw transportFailure();
+        };
+
+        assertFalse(handle.reopen(), "a reabertura desiste no retryTimeout; o dispatcher tenta de novo depois");
+
+        assertTrue(clock.millis() <= RETRY_TIMEOUT_MS + 50L, "reabertura sem extensão: " + clock.millis());
+        assertEquals(0L, maintenance.extendedOperations());
+    }
+
+    @Test
     void fechamentoComODonoEmManutencaoRespeitaOOrcamento() {
         RemoteSeriesHandle handle = handle();
         inMaintenance.add("a");
