@@ -64,6 +64,7 @@ public final class WriterEpochAllocator implements AutoCloseable {
 
     private final AtomicLong acquired = new AtomicLong();
     private final AtomicLong timeouts = new AtomicLong();
+    private final AtomicLong forgetsAssumedUninitialized = new AtomicLong();
     private final LatencyHistogram roundLatency = new LatencyHistogram();
     private volatile Snapshot snapshot = Snapshot.EMPTY;
 
@@ -236,9 +237,21 @@ public final class WriterEpochAllocator implements AutoCloseable {
      * (espera do lock e {@code decide}); {@code action} roda sem esse prazo.
      */
     public <T> T forget(String target, Supplier<T> action, Duration lockWait, Duration budget) {
+        return forget(target, false, action, lockWait, budget);
+    }
+
+    /**
+     * Como {@link #forget(String, Supplier, Duration, Duration)}, com {@code forget-node --assume-uninitialized} (ver
+     * {@link WriterEpochLeader#forget(String, boolean)}); cada uso conta em
+     * {@code writerEpoch.forgetAssumedUninitialized}.
+     */
+    public <T> T forget(String target, boolean assumeUninitialized, Supplier<T> action, Duration lockWait,
+            Duration budget) {
         Objects.requireNonNull(action, "action");
         return underLock(lockWait, budget, "forget-node de " + target, () -> {
-            leader.forget(target);
+            if (leader.forget(target, assumeUninitialized)) {
+                forgetsAssumedUninitialized.incrementAndGet();
+            }
             leader.deadline(0L);
             return action.get();
         });
@@ -324,6 +337,7 @@ public final class WriterEpochAllocator implements AutoCloseable {
         metrics.put("writerEpoch.configMv", current.mv());
         metrics.put("writerEpoch.configVoters", (long) current.voters());
         metrics.put("writerEpoch.pendingAdmit", (long) current.pendingAdmit().size());
+        metrics.put("writerEpoch.forgetAssumedUninitialized", forgetsAssumedUninitialized.get());
         return metrics;
     }
 

@@ -781,6 +781,11 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
 
     @Override
     public AdminForgetResponse forgetNode(String nodeId) {
+        return forgetNode(nodeId, false);
+    }
+
+    @Override
+    public AdminForgetResponse forgetNode(String nodeId, boolean assumeUninitialized) {
         ensureOpen();
         Objects.requireNonNull(nodeId, "nodeId");
         int attempt = 0;
@@ -789,8 +794,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             attempt++;
             NodeId leader = leaderHint != null ? leaderHint : awaitLeaderIdOrThrow();
             leaderHint = null;
-            AdminForgetResponse response = rpc.call(leader, Commands.ADMIN_FORGET, new AdminNodeRequest(nodeId, false),
-                    AdminForgetResponse.class);
+            AdminForgetResponse response = rpc.call(leader, Commands.ADMIN_FORGET,
+                    new AdminNodeRequest(nodeId, false, assumeUninitialized), AdminForgetResponse.class);
             if (response.status() == SeriesStatus.OK) {
                 return response;
             }

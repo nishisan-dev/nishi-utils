@@ -487,6 +487,23 @@ public interface NgrrdClusterClient extends Closeable {
         throw new UnsupportedOperationException("forgetNode não suportado por " + getClass().getName());
     }
 
+    /**
+     * Como {@link #forgetNode(String)}, com {@code --assume-uninitialized} (8.16.0): o operador afirma que o cluster
+     * nunca rodou {@code writer-epoch-init}. Só serve ao forget de um nó parado antes do init, quando o líder não
+     * pode afirmar sozinho que o registrador de época não existe (nó em silêncio); é recusado se o espelho marca o
+     * alvo como votante, e não muda nada com o registrador inicializado. Cada uso gera WARN
+     * {@code NGRRD_WRITER_EPOCH_FORGET_ASSUMED_UNINITIALIZED} no líder.
+     *
+     * @since 8.16.0
+     */
+    default AdminForgetResponse forgetNode(String nodeId, boolean assumeUninitialized) {
+        if (!assumeUninitialized) {
+            return forgetNode(nodeId);
+        }
+        throw new UnsupportedOperationException("forgetNode --assume-uninitialized não suportado por "
+                + getClass().getName());
+    }
+
     /** Identificador deste cliente no cluster NGrid. */
     NodeId clientNodeId();
 

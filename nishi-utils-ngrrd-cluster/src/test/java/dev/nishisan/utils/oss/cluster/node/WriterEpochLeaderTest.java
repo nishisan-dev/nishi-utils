@@ -926,4 +926,60 @@ class WriterEpochLeaderTest {
         env.backoff(System.nanoTime() + 1_000_000_000L);
         assertEquals(List.of(-1L, -1L), seen);
     }
+
+    // ------------------------------------------------------------------------------------------------ B-a
+
+    /** B-a: sem a flag, o forget de nó parado antes do init recusa com o motivo e as duas saídas. */
+    @Test
+    void forgetDeNoParadoAntesDoInitSemAFlagRecusaComAsDuasSaidas() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "X");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        cluster.kill("X");
+        NgrrdClusterException failure = fails(ErrorCode.TIMEOUT, () -> view.leader().forget("X", false));
+        assertMessage(failure, "não dá para saber se o registrador foi inicializado",
+                "writer-epoch-init --expect <nós vivos> --absent X", "forget-node X --assume-uninitialized",
+                "só é seguro nesse caso", "nunca rodou writer-epoch-init");
+    }
+
+    /** B-a: com a flag, segue só com o catálogo, com WARN e métrica. */
+    @Test
+    void forgetComAssumeUninitializedSegueComWarnEMetrica() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "X");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        cluster.kill("X");
+        WriterEpochAllocator allocator = new WriterEpochAllocator(view.leader());
+        List<String> logged = capture(WriterEpochLeader.class, () -> assertEquals("removido", allocator.forget("X",
+                true, () -> "removido", java.time.Duration.ofSeconds(5), null)));
+        assertTrue(logged.stream().anyMatch(line -> line.contains("NGRRD_WRITER_EPOCH_FORGET_ASSUMED_UNINITIALIZED")
+                && line.contains("node=X")), String.valueOf(logged));
+        assertEquals(1L, allocator.metrics().get("writerEpoch.forgetAssumedUninitialized"));
+    }
+
+    /** B-a: com a marca de votante no espelho, a flag não basta; a saída é init/reset. */
+    @Test
+    void forgetComAssumeUninitializedRecusaQuandoOEspelhoMarcaOAlvo() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "X");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        cluster.kill("X");
+        cluster.mirror("X", true);
+        WriterEpochAllocator allocator = new WriterEpochAllocator(view.leader());
+        NgrrdClusterException failure = fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> allocator.forget("X", true,
+                () -> "removido", java.time.Duration.ofSeconds(5), null));
+        assertMessage(failure, "o espelho marca X como votante", "--assume-uninitialized não basta",
+                "writer-epoch-reset", "writer-epoch-init");
+        assertEquals(0L, allocator.metrics().get("writerEpoch.forgetAssumedUninitialized"));
+    }
+
+    /** B-a: com o registrador inicializado, a flag não muda nada: o forget de um votante segue pelo decide. */
+    @Test
+    void assumeUninitializedNaoMudaOForgetComRegistradorInicializado() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "C", "X");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        view.leader().init(Set.of("A", "B", "C", "X"), Set.of());
+        cluster.kill("X");
+        WriterEpochAllocator allocator = new WriterEpochAllocator(view.leader());
+        allocator.forget("X", true, () -> "removido", java.time.Duration.ofSeconds(5), null);
+        assertEquals(Set.of("A", "B", "C"), cluster.reg("A").voters().keySet(), "decidiu C_s sem X");
+        assertEquals(0L, allocator.metrics().get("writerEpoch.forgetAssumedUninitialized"));
+    }
 }

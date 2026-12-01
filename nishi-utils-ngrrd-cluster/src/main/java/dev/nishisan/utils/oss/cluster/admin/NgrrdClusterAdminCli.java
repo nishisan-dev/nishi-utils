@@ -47,7 +47,7 @@ import java.util.stream.Collectors;
 /**
  * CLI de administração do cluster ngrrd (seção 4 da spec do M4):
  * {@code java -cp ... dev.nishisan.utils.oss.cluster.admin.NgrrdClusterAdminCli --seed host:port
- * [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason "<texto>"|--off]|forget-node <nodeId>|writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]|writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]>}.
+ * [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason "<texto>"|--off]|forget-node <nodeId> [--assume-uninitialized]|writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]|writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]>}.
  *
  * <p>Entra na malha como cliente transparente ({@code roles client+leader-ineligible}, o mesmo papel de
  * {@link NgrrdClusterClient}), executa um único comando e sai — sem dependência de nenhuma biblioteca de
@@ -57,7 +57,7 @@ import java.util.stream.Collectors;
 public final class NgrrdClusterAdminCli {
 
     private static final String USAGE = "uso: NgrrdClusterAdminCli --seed host:port [--client-id x] "
-            + "<status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason \"<texto>\"|--off]|forget-node <nodeId>|writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]|writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]>";
+            + "<status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason \"<texto>\"|--off]|forget-node <nodeId> [--assume-uninitialized]|writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]|writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]>";
 
     public static void main(String[] args) {
         int exitCode = new NgrrdClusterAdminCli().run(args, System.out, System.err);
@@ -144,7 +144,8 @@ public final class NgrrdClusterAdminCli {
                     return 0;
                 }
                 case "forget-node" -> {
-                    return printForget(client.forgetNode(parsed.nodeId), out, err);
+                    return printForget(parsed.assumeUninitialized ? client.forgetNode(parsed.nodeId, true)
+                            : client.forgetNode(parsed.nodeId), out, err);
                 }
                 case "writer-epoch-init" -> {
                     printWriterEpoch("writer-epoch-init", client.writerEpochInit(new TreeSet<>(parsed.expect),
@@ -333,7 +334,7 @@ public final class NgrrdClusterAdminCli {
     private record ParsedArgs(String seed, String clientId, String command, String nodeId,
                               long cutoff, ReconcileRequest.Action reconcileAction, String series,
                               String reason, boolean maintenanceOff, List<String> expect, List<String> absent,
-                              boolean force) {
+                              boolean force, boolean assumeUninitialized) {
 
         private static final List<String> NODE_ID_COMMANDS = List.of("metrics", "drain", "activate", "maintenance", "forget-node", "reconcile", "series-delete", "writer-epoch-admit");
 
@@ -352,6 +353,7 @@ public final class NgrrdClusterAdminCli {
             List<String> expect = null;
             List<String> absent = null;
             boolean force = false;
+            boolean assumeUninitialized = false;
             List<String> positional = new ArrayList<>();
             int i = 0;
             while (i < args.length) {
@@ -372,6 +374,8 @@ public final class NgrrdClusterAdminCli {
                     expect = nodeList(requireValue(args, i + 1, arg), arg); i += 2;
                 } else if ("--absent".equals(arg)) {
                     absent = nodeList(requireValue(args, i + 1, arg), arg); i += 2;
+                } else if ("--assume-uninitialized".equals(arg)) {
+                    assumeUninitialized = true; i++;
                 } else if ("--force".equals(arg)) {
                     force = true; i++;
                 } else if ("--series".equals(arg)) {
@@ -419,6 +423,8 @@ public final class NgrrdClusterAdminCli {
                 throw new IllegalArgumentException("--expect exige writer-epoch-init ou writer-epoch-reset");
             if (absent != null && !init)
                 throw new IllegalArgumentException("--absent exige writer-epoch-init");
+            if (assumeUninitialized && !"forget-node".equals(command))
+                throw new IllegalArgumentException("--assume-uninitialized exige forget-node");
             if (force && !"writer-epoch-admit".equals(command))
                 throw new IllegalArgumentException("--force exige writer-epoch-admit");
             if ((init || reset) && positional.size() != 1)
@@ -426,7 +432,8 @@ public final class NgrrdClusterAdminCli {
             if ("writer-epoch-admit".equals(command) && positional.size() != 2)
                 throw new IllegalArgumentException("unexpected arguments for " + command);
             return new ParsedArgs(seed, resolvedClientId, command, nodeId, cutoff, action, series, reason, maintenanceOff,
-                    expect == null ? List.of() : expect, absent == null ? List.of() : absent, force);
+                    expect == null ? List.of() : expect, absent == null ? List.of() : absent, force,
+                    assumeUninitialized);
         }
 
         /** Lista de nós separada por vírgula, sem vazios. */

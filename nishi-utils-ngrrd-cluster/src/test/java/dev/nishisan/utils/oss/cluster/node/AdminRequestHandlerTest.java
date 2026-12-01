@@ -839,6 +839,32 @@ class AdminRequestHandlerTest {
         assertTrue(cluster.reg("storage-a").voters().containsKey("storage-old"));
     }
 
+    /**
+     * B-a: o forget de um nó parado antes do init, com nó em silêncio, é recusado sem a flag e segue com
+     * {@code assumeUninitialized} no pedido (só o catálogo).
+     */
+    @Test
+    void forgetAntesDoInitComNoSilenciosoSoSegueComAssumeUninitialized() {
+        leaderView.leader = true;
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster(SELF.value(), "storage-a", "storage-old");
+        cluster.kill("storage-old");
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        AdminRequestHandler epoch = epochHandler(new WriterEpochAllocator(epochLeader(cluster).leader()),
+                new CopyOnWriteArrayList<>());
+
+        AdminForgetResponse refused = (AdminForgetResponse) epoch.handle(Commands.ADMIN_FORGET,
+                new AdminNodeRequest("storage-old", false), CLIENT);
+        assertEquals(SeriesStatus.ERROR, refused.status());
+        assertTrue(refused.message().contains("--absent storage-old")
+                && refused.message().contains("forget-node storage-old --assume-uninitialized"), refused.message());
+        assertTrue(catalog.nodeStatusLocal("storage-old").isPresent());
+
+        AdminForgetResponse assumed = (AdminForgetResponse) epoch.handle(Commands.ADMIN_FORGET,
+                new AdminNodeRequest("storage-old", false, true), CLIENT);
+        assertEquals(SeriesStatus.OK, assumed.status(), assumed.message());
+        assertTrue(catalog.nodeStatusLocal("storage-old").isEmpty());
+    }
+
     /** B-7: o prazo total do comando do registrador no líder fica abaixo do requestTimeout (espera do lock). */
     @Test
     void prazoTotalDoComandoDoRegistradorFicaAbaixoDoRequestTimeout() {

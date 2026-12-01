@@ -26,6 +26,15 @@ package dev.nishisan.utils.oss.cluster.protocol;
  * @param forwarded {@code ngrrd.admin.metrics} apenas: {@code true} quando este pedido já é o
  *                  encaminhamento de um nó que não era o alvo — impede um segundo encaminhamento
  *                  (um salto no máximo) caso o catálogo local do nó intermediário estivesse errado
+ * @param assumeUninitialized {@code ngrrd.admin.forget} apenas (8.16.0): {@code forget-node --assume-uninitialized};
+ *                  o operador afirma que o cluster nunca rodou {@code writer-epoch-init}, e o forget de um nó parado
+ *                  segue só com o catálogo mesmo sem ouvir todos os nós. Campo opcional: ausente (líder ou cliente
+ *                  anterior) vale {@code false}
  */
-public record AdminNodeRequest(String nodeId, boolean forwarded) {
+public record AdminNodeRequest(String nodeId, boolean forwarded, boolean assumeUninitialized) {
+
+    /** Forma anterior à 8.16.0, sem {@code assumeUninitialized} (falso). */
+    public AdminNodeRequest(String nodeId, boolean forwarded) {
+        this(nodeId, forwarded, false);
+    }
 }

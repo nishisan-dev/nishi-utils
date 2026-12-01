@@ -494,6 +494,28 @@ class NgrrdClusterAdminCliTest {
     }
 
     @Test
+    void forgetNodeComAssumeUninitializedPassaAFlagSoNoForget() {
+        ClientFake client = new ClientFake();
+        client.forgetResponse = new AdminForgetResponse(SeriesStatus.OK, "storage-1", "storage-old",
+                List.of("storage-1"), List.of(), null);
+        Capture capture = run(new String[] {"--seed", "127.0.0.1:9000", "forget-node", "storage-old",
+                "--assume-uninitialized"}, cfg -> client);
+        assertEquals(0, capture.exitCode, capture.err);
+        assertTrue(client.forgetAssumeUninitialized);
+
+        ClientFake plain = new ClientFake();
+        plain.forgetResponse = client.forgetResponse;
+        assertEquals(0, run(new String[] {"--seed", "127.0.0.1:9000", "forget-node", "storage-old"},
+                cfg -> plain).exitCode);
+        assertFalse(plain.forgetAssumeUninitialized);
+
+        Capture misplaced = run(new String[] {"--seed", "127.0.0.1:9000", "drain", "x", "--assume-uninitialized"},
+                cfg -> new ClientFake());
+        assertEquals(1, misplaced.exitCode);
+        assertTrue(misplaced.err.contains("--assume-uninitialized exige forget-node"), misplaced.err);
+    }
+
+    @Test
     void forgetNodeImprimeOndeFoiEsquecidoERetornaZero() {
         ClientFake client = new ClientFake();
         client.forgetResponse = new AdminForgetResponse(SeriesStatus.OK, "storage-1", "storage-old",
@@ -603,6 +625,7 @@ class NgrrdClusterAdminCliTest {
         RuntimeException epochFailure;
         RuntimeException forgetFailure;
         String forgetRequestedNodeId;
+        boolean forgetAssumeUninitialized;
         RuntimeException drainFailure;
         String metricsRequestedNodeId;
         String drainRequestedNodeId;
@@ -736,6 +759,12 @@ class NgrrdClusterAdminCliTest {
             }
             return new AdminWriterEpochResponse(SeriesStatus.OK, "storage-1", null, null, null, 0L, Map.of(),
                     List.copyOf(expect), "reset");
+        }
+
+        @Override
+        public AdminForgetResponse forgetNode(String nodeId, boolean assumeUninitialized) {
+            forgetAssumeUninitialized = assumeUninitialized;
+            return forgetNode(nodeId);
         }
 
         @Override

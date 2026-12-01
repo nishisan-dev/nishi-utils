@@ -343,7 +343,8 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         // §4.6: alvo membro de C_s sai por decide(s+1, C_s, C_s \ {alvo}) sob o lock do alocador, antes de qualquer
         // efeito; fora de C_s, ou sem registrador inicializado, só o catálogo.
         try {
-            return allocator.forget(target, () -> forgetAndRemove(target), writerEpochLockWait, writerEpochBudget());
+            return allocator.forget(target, request.assumeUninitialized(), () -> forgetAndRemove(target),
+                    writerEpochLockWait, writerEpochBudget());
         } catch (NgrrdClusterException e) {
             return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
                     "teto de época não propagado: " + e.getMessage());

@@ -1394,16 +1394,47 @@ final class WriterEpochLeader {
      *                               deve ser removido do catálogo
      */
     void forget(String target) {
+        forget(target, false);
+    }
+
+    /**
+     * Como {@link #forget(String)}, com {@code forget-node --assume-uninitialized}: quando a leitura não pode
+     * afirmar que o registrador não foi inicializado (nó em silêncio), o operador afirma que o cluster nunca rodou
+     * {@code writer-epoch-init} e o forget segue só com o catálogo, com WARN
+     * {@code NGRRD_WRITER_EPOCH_FORGET_ASSUMED_UNINITIALIZED}. A afirmação não basta se o espelho marca o alvo como
+     * votante. Com o registrador inicializado (configuração lida), a flag não muda nada: o forget segue pelo
+     * {@code decide}.
+     *
+     * @return {@code true} se seguiu pela afirmação do operador (para a métrica)
+     */
+    boolean forget(String target, boolean assumeUninitialized) {
         Objects.requireNonNull(target, "target");
         for (int attempt = 1; attempt <= 2; attempt++) {
             WriterEpochConfig current;
             try {
                 current = ensureConfig();
             } catch (NotInitializedException e) {
-                return;
+                return false;
+            } catch (UnknownConfigException e) {
+                if (!assumeUninitialized) {
+                    throw new UnknownConfigException(e.getMessage() + "; ou, se este cluster nunca rodou"
+                            + " writer-epoch-init, forget-node " + target + " --assume-uninitialized (só é seguro"
+                            + " nesse caso: com registrador inicializado, tirar um votante sem decidir deixa a"
+                            + " configuração dependente dele)");
+                }
+                if (env.mirrorVoter(target)) {
+                    throw refused("o espelho marca " + target + " como votante do registrador de época: o cluster já"
+                            + " rodou writer-epoch-init, e --assume-uninitialized não basta; suba os nós em silêncio"
+                            + " e repita o forget, ou rode writer-epoch-reset --expect <nós vivos> e"
+                            + " writer-epoch-init --expect <nós vivos> --absent " + target);
+                }
+                LOGGER.warning("NGRRD_WRITER_EPOCH_FORGET_ASSUMED_UNINITIALIZED node=" + target + " motivo=\""
+                        + e.getMessage() + "\" — forget só no catálogo pela afirmação do operador de que o cluster"
+                        + " nunca rodou writer-epoch-init");
+                return true;
             }
             if (!current.voters().containsKey(target)) {
-                return;
+                return false;
             }
             if (current.voters().size() == 1) {
                 throw refused(target + " é o único votante do registrador de época; suba o nó ou rode"
@@ -1414,7 +1445,7 @@ final class WriterEpochLeader {
             WriterEpochConfig decided = decide(current.lineage(), current.mv() + 1, current.voters(), proposal, 0);
             if (!decided.voters().containsKey(target)) {
                 pendingAdmit.remove(target);
-                return;
+                return false;
             }
         }
         throw new NgrrdClusterException(ErrorCode.TIMEOUT, "o forget de " + target + " encontrou outra mudança de"
