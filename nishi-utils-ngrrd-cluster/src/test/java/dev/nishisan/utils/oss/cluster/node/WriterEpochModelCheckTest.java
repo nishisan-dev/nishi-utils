@@ -81,21 +81,22 @@ class WriterEpochModelCheckTest {
     static final Map<String, long[]> EXPECTED = new LinkedHashMap<>();
 
     static {
-        // Medido em 01/12/2026 (granularidade de onda, READ no envio, retidos em trânsito; ver WriterEpochWorld).
-        measured("a-init-concorrentes", 142_521, 271_758);
-        measured("b-admit-x-forget", 5_920_772, 9_822_078);
-        measured("c-bump-parcial", 20_514, 44_024);
-        measured("d-reset-init-x-antigo", 13_493, 21_685);
-        measured("e-g1-rotacao", 4_068_981, 8_291_184);
-        measured("e-g1-admit-na-cerca", 3_694, 5_682);
-        measured("f-h1-perda", 4_592_043, 10_361_457);
-        measured("f-h1-absent", 43_219, 86_268);
-        measured("g-prepare-reentregue", 5_081_246, 11_027_922);
+        // Medido em 01/12/2026 no 34345b2 (granularidade de onda, READ no envio, retidos em trânsito; ver
+        // WriterEpochWorld). O SYNC no lugar com FENCED deixou de contar como reinstalado (M-a): f e g encolheram.
+        measured("a-init-concorrentes", 142_313, 271_358);
+        measured("b-admit-x-forget", 5_918_213, 9_920_006);
+        measured("c-bump-parcial", 20_384, 43_809);
+        measured("d-reset-init-x-antigo", 13_364, 21_625);
+        measured("e-g1-rotacao", 4_068_184, 8_290_595);
+        measured("e-g1-admit-na-cerca", 3_618, 5_556);
+        measured("f-h1-perda", 3_793_902, 8_363_367);
+        measured("f-h1-absent", 35_295, 66_142);
+        measured("g-prepare-reentregue", 4_478_866, 9_466_710);
         measured("h-h2-admit-cercado", 36, 41);
-        measured("i-morto-e-particao", 133_493, 243_618);
+        measured("i-morto-e-particao", 131_247, 239_909);
         measured("j-mudanca-dupla", 1_141, 1_819);
-        measured("k-reset-abandonado", 33_175, 69_614);
-        measured("mc-mudanca-dupla", 577, 832);
+        measured("k-reset-abandonado", 33_064, 69_422);
+        measured("mc-mudanca-dupla", 559, 826);
     }
 
     private static void measured(String scenario, long states, long transitions) {
