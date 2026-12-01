@@ -169,7 +169,12 @@ public final class WriterEpochState {
 
     /**
      * Abre o registrador de {@code directory} para o nó {@code self} (ver o Javadoc da classe). Uma falha de I/O na
-     * leitura ou na gravação inicial não impede a subida do nó: o registrador fica em {@link Outcome#FAILED}.
+     * leitura do arquivo ou na gravação (ou no fsync) inicial não impede a subida do nó: o registrador fica em
+     * {@link Outcome#FAILED} até reiniciar. Já a falha ao criar o diretório, ao renomear o arquivo ilegível para
+     * {@code writer-epoch.state.corrupt-<ms>} ou ao listar o diretório em busca de {@code .corrupt-*} propaga como
+     * {@link IOException} e impede a subida do storage node.
+     *
+     * @throws IOException ao criar ou listar o diretório, ou ao renomear o arquivo ilegível
      */
     public static WriterEpochState open(Path directory, String self) throws IOException {
         SecureRandom random = new SecureRandom();
