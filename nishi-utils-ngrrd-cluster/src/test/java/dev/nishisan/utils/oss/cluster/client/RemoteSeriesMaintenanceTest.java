@@ -417,6 +417,28 @@ class RemoteSeriesMaintenanceTest {
     }
 
     @Test
+    void limitadorDoWarningEPorNo() {
+        maintenance = new ClientMaintenance(view, MAINTENANCE_TIMEOUT, 1);
+        inMaintenance.add("a");
+        inMaintenance.add("b");
+        maintenance.noteDeferred("s-a1", this, "a", INFO, 0L);
+        maintenance.noteDeferred("s-a2", this, "a", INFO, 0L);
+        maintenance.noteDeferred("s-b1", this, "b", INFO, 0L);
+        WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
+                RemoteSeriesHandle.class);
+        try {
+            maintenance.sweep(MAINTENANCE_TIMEOUT.toMillis(), (key, holder) -> true);
+
+            assertEquals(3L, maintenance.extendedOperations(), "a métrica conta todas as séries");
+            assertEquals(2L, log.count(Level.WARNING, "Falha ao reabrir a série s-"),
+                    "um WARNING por nó: o primeiro D12 de b não cai para FINE por causa de a");
+            assertEquals(1L, log.count(Level.FINE, "Falha ao reabrir a série s-a"));
+        } finally {
+            log.close();
+        }
+    }
+
+    @Test
     void reaberturaForaDeManutencaoContinuaComWarning() {
         RemoteSeriesHandle handle = handle();
         responder = command -> {

@@ -69,10 +69,10 @@ final class ClientMaintenance {
     private final ConcurrentMap<String, DeferredEpisode> deferredEpisodes = new ConcurrentHashMap<>();
     /** Portão por dono em manutenção da tentativa única de reabertura sem vaga (sonda). */
     private final ConcurrentMap<String, OwnerGate> ownerGates = new ConcurrentHashMap<>();
-    /** {@link System#nanoTime()} do último WARNING do modo degradado; {@code 0} = nenhum ainda. */
-    private final AtomicLong lastDegradedWarnNanos = new AtomicLong();
+    /** {@link System#nanoTime()} do último WARNING do modo degradado, por nó. */
+    private final ConcurrentMap<String, AtomicLong> lastDegradedWarnNanos = new ConcurrentHashMap<>();
 
-    /** Intervalo mínimo entre dois WARNING de estouro do modo degradado (os demais vão para FINE). */
+    /** Intervalo mínimo entre dois WARNING de estouro do modo degradado do mesmo nó (os demais vão para FINE). */
     static final long DEGRADED_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
 
     /** O WARNING do estouro sai no logger do handle, o mesmo do estouro do caminho estendido. */
@@ -274,7 +274,7 @@ final class ClientMaintenance {
     /**
      * Estouro do episódio, uma vez: passado o {@code maintenanceTimeout} desde o primeiro adiamento, conta em
      * {@code maintenance.extendedOperations} e loga o mesmo {@code TIMEOUT} D12 do caminho estendido, em WARNING (no
-     * máximo um a cada {@link #DEGRADED_WARN_INTERVAL_NANOS}; os demais em FINE).
+     * máximo um por nó a cada {@link #DEGRADED_WARN_INTERVAL_NANOS}; os demais em FINE).
      */
     private void expireIfDue(String seriesKey, long nowMs) {
         DeferredEpisode episode = deferredEpisodes.get(seriesKey);
@@ -288,7 +288,7 @@ final class ClientMaintenance {
         }
         recordExtended();
         NgrrdClusterException timeout = timeoutException(episode.nodeId(), episode.maintenance(), null);
-        REOPEN_LOGGER.log(allowDegradedWarning() ? Level.WARNING : Level.FINE,
+        REOPEN_LOGGER.log(allowDegradedWarning(episode.nodeId()) ? Level.WARNING : Level.FINE,
                 "Falha ao reabrir a série " + seriesKey, timeout);
     }
 
@@ -312,14 +312,15 @@ final class ClientMaintenance {
     }
 
     /**
-     * {@code true} se o WARNING do estouro do modo degradado pode sair agora: no máximo um a cada
-     * {@link #DEGRADED_WARN_INTERVAL_NANOS}; os demais vão para FINE (a métrica conta todos).
+     * {@code true} se o WARNING do estouro do modo degradado de {@code nodeId} pode sair agora: no máximo um por nó a
+     * cada {@link #DEGRADED_WARN_INTERVAL_NANOS}; os demais vão para FINE (a métrica conta todos).
      */
-    boolean allowDegradedWarning() {
+    boolean allowDegradedWarning(String nodeId) {
+        AtomicLong last = lastDegradedWarnNanos.computeIfAbsent(nodeId, ignored -> new AtomicLong());
         long now = System.nanoTime();
-        long last = lastDegradedWarnNanos.get();
-        return (last == 0L || now - last >= DEGRADED_WARN_INTERVAL_NANOS)
-                && lastDegradedWarnNanos.compareAndSet(last, now == 0L ? 1L : now);
+        long previous = last.get();
+        return (previous == 0L || now - previous >= DEGRADED_WARN_INTERVAL_NANOS)
+                && last.compareAndSet(previous, now == 0L ? 1L : now);
     }
 
     /** {@code TIMEOUT} da D12: nó, início da manutenção e o {@code maintenanceTimeout}. */
