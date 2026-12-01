@@ -439,7 +439,40 @@ class WriterEpochLeaderTest {
         assertMessage(first, "tente de novo");
         fails(ErrorCode.TIMEOUT, () -> view.leader().allocate(1));
         NgrrdClusterException stable = fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().allocate(1));
-        assertMessage(stable, "B: sem resposta em 3 ondas seguidas", "forget-node B");
+        // Sem maioria possível, forget-node B não decide (precisa da maioria de {A,B,C}): a saída é subir os nós ou,
+        // se estão parados para sempre, reset dos vivos e init com eles em --absent.
+        assertMessage(stable, "B: sem resposta em 3 ondas seguidas", "saída: suba B,C",
+                "rode writer-epoch-reset --expect A e writer-epoch-init --expect A --absent B,C");
+        assertFalse(stable.getMessage().contains("forget-node B"), stable.getMessage());
+        assertFalse(stable.getMessage().contains("forget-node C"), stable.getMessage());
+
+        view.leader().reset(Set.of("A"), "parados");
+        assertEquals(Set.of("A"), view.leader().init(Set.of("A"), Set.of("B", "C")).config().voters().keySet());
+        assertNotNull(view.allocate(1), String.valueOf(view.lastFailure));
+    }
+
+    /**
+     * Com maioria ainda possível sem o nó parado, {@code forget-node} dele decide: a sugestão continua na recusa
+     * transitória, e segui-la funciona.
+     */
+    @Test
+    void forgetNodeDoParadoContinuaSugeridoEnquantoHaMaioriaSemEle() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "C");
+        WriterEpochTestCluster.LeaderView view = formed(cluster);
+        cluster.kill("C");
+        for (int i = 0; i < WriterEpochLeader.K_MISSES; i++) {
+            assertNotNull(view.allocate(1), String.valueOf(view.lastFailure));
+        }
+        assertTrue(view.leader().snapshot().misses().getOrDefault("C", 0) >= WriterEpochLeader.K_MISSES,
+                String.valueOf(view.leader().snapshot().misses()));
+        view.unreachable.add("B");
+        NgrrdClusterException failure = fails(ErrorCode.TIMEOUT, () -> view.leader().allocate(1));
+        assertMessage(failure, "C: sem resposta em", "rode forget-node C", "sem resposta útil: [B]");
+
+        view.unreachable.clear();
+        view.leader().forget("C");
+        assertEquals(Set.of("A", "B"), cluster.reg("A").voters().keySet());
+        assertNotNull(view.allocate(1), String.valueOf(view.lastFailure));
     }
 
     @Test
@@ -898,6 +931,78 @@ class WriterEpochLeaderTest {
             assertFalse(failure.getMessage().contains("rode writer-epoch-admit Y"), failure.getMessage());
         }
         followExactExit(cluster, view);
+    }
+
+    private static final String STOPPED_Y_EXIT =
+            "rode writer-epoch-reset --expect A e writer-epoch-init --expect A --absent Y";
+
+    /**
+     * Resíduo da M-4 com Y parado: forget e acquire repetidos recusam sem mandar {@code forget-node Y} (o forget
+     * decide com a maioria de {A,Y}, impossível sem Y) e dão a saída que funciona: subir Y ou, se ele está parado
+     * para sempre, reset de A e init com Y em --absent.
+     */
+    private static void assertStoppedResidue(WriterEpochTestCluster.LeaderView view, String entry) {
+        view.unreachable.add("Y");
+        NgrrdClusterException last = null;
+        int unsupported = 0;
+        for (int i = 0; i < 4; i++) {
+            boolean forget = entry.equals("forget") || (entry.equals("alternado") && i % 2 == 1);
+            Executable call = forget ? () -> view.leader().forget("Y") : () -> view.leader().allocate(1);
+            last = assertThrows(NgrrdClusterException.class, call);
+            String message = last.getMessage();
+            assertFalse(message.contains("forget-node Y"), entry + " #" + i + ": " + message);
+            if (last.code() == ErrorCode.UNSUPPORTED_BY_NODE) {
+                unsupported++;
+                assertMessage(last, "Y: sem resposta em", "saída: suba Y", STOPPED_Y_EXIT);
+            } else {
+                assertEquals(ErrorCode.TIMEOUT, last.code(), message);
+            }
+        }
+        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, last.code(), last.getMessage());
+        assertTrue(unsupported >= 3, entry + ": " + unsupported + " recusas estáveis em 4");
+    }
+
+    /**
+     * Resíduo da M-4 com Y parado: a recusa, com forget e acquire repetidos, manda subir Y e não rodar
+     * {@code forget-node Y}; seguindo a saída (Y sobe), a resposta seguinte é a saída exata do resíduo, que recupera
+     * {A,Y}.
+     */
+    @Test
+    void m4ResiduoComYParadoMandaSubirYENaoForgetNodeESubirRecupera() {
+        for (String entry : List.of("acquire", "forget", "alternado")) {
+            WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "Y");
+            WriterEpochTestCluster.LeaderView view = m4Residue(cluster);
+            assertStoppedResidue(view, entry);
+
+            view.unreachable.clear();
+            NgrrdClusterException failure = fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().allocate(1));
+            assertMessage(failure, M4_EXACT_EXIT, "não há saída por admit nem por forget");
+            followExactExit(cluster, view);
+        }
+    }
+
+    /**
+     * Resíduo da M-4 com Y parado para sempre: a alternativa da recusa (reset de A e init com Y em --absent) forma
+     * {A}, que aloca; Y, quando volta, entra por reset dele e admit.
+     */
+    @Test
+    void m4ResiduoComYParadoParaSempreSaiPorResetEInitComAbsent() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "Y");
+        WriterEpochTestCluster.LeaderView view = m4Residue(cluster);
+        assertStoppedResidue(view, "alternado");
+
+        view.leader().reset(Set.of("A"), "parado");
+        assertEquals(Set.of("A"), view.leader().init(Set.of("A"), Set.of("Y")).config().voters().keySet());
+        assertNotNull(view.allocate(1), String.valueOf(view.lastFailure));
+
+        view.unreachable.clear();
+        assertMessage(fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().admit("Y", false)),
+                "writer-epoch-reset --expect Y");
+        view.leader().reset(Set.of("Y"), "volta");
+        assertEquals("admitido", view.leader().admit("Y", false).action());
+        assertNotNull(view.allocate(1), String.valueOf(view.lastFailure));
+        assertEquals(Set.of("A", "Y"), cluster.reg("Y").voters().keySet());
+        assertFalse(cluster.repeated());
     }
 
     /** B-b: o backoff de uma rodada recusada respeita o prazo total do comando (não dorme depois dele). */

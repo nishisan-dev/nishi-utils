@@ -499,11 +499,16 @@ final class WriterEpochLeader {
 
     /**
      * Classifica uma onda sem maioria entre {@code targets} (maioria {@code need}): {@code UNSUPPORTED_BY_NODE} se
-     * as faltas estáveis já impedem a maioria, com a ação de cada uma; senão {@code TIMEOUT}.
+     * as faltas estáveis já impedem a maioria, com a ação de cada uma; senão {@code TIMEOUT}. Um membro sem resposta
+     * em {@value #K_MISSES} ondas só recebe a sugestão de {@code forget-node} enquanto a maioria ainda é possível sem
+     * ele: o forget decide com a maioria de {@code C_s} e, sem ela, a saída é subir o nó ({@link #silentExit}).
      */
     private NgrrdClusterException classify(String what, Collection<String> targets, int need,
             Map<String, WriterEpochReply> replies, Map<String, Long> listed, WriterEpochLineage lin) {
-        List<String> stable = new ArrayList<>();
+        // Motivo de cada falta estável, por nó (na ordem dos nós).
+        Map<String, String> stable = new TreeMap<>();
+        // Faltas estáveis por silêncio (K ondas sem resposta): a ação delas depende de a maioria ainda ser possível.
+        List<String> silent = new ArrayList<>();
         List<String> transientMisses = new ArrayList<>();
         // Membros listados que só voltam com reset: cercados por outro init ou reencarnados (com o motivo).
         List<String> stuck = new ArrayList<>();
@@ -512,11 +517,11 @@ final class WriterEpochLeader {
             WriterEpochReply reply = replies.get(node);
             int missed = misses.getOrDefault(node, 0);
             if (!env.supportsRegister(node)) {
-                stable.add(node + ": versão anterior (atualize o nó para a 8.16)");
+                stable.put(node, node + ": versão anterior (atualize o nó para a 8.16)");
             } else if (reply == null) {
                 if (missed >= K_MISSES) {
-                    stable.add(node + ": sem resposta em " + missed + " ondas seguidas (suba o nó ou rode forget-node "
-                            + node + ")");
+                    silent.add(node);
+                    stable.put(node, node + ": sem resposta em " + missed + " ondas seguidas");
                 } else {
                     transientMisses.add(node);
                 }
@@ -524,11 +529,11 @@ final class WriterEpochLeader {
                 WriterEpochRegister register = reply.register();
                 Long expected = listed != null ? listed.get(node) : null;
                 switch (reply.outcome()) {
-                    case FAILED -> stable.add(node + ": falha de gravação do writer-epoch.state (reinicie o nó)");
-                    case FOREIGN -> stable.add(node + ": registrador de outra linhagem (rode writer-epoch-reset"
+                    case FAILED -> stable.put(node, node + ": falha de gravação do writer-epoch.state (reinicie o nó)");
+                    case FOREIGN -> stable.put(node, node + ": registrador de outra linhagem (rode writer-epoch-reset"
                             + " --expect " + node + " e writer-epoch-admit " + node + ")");
                     case FENCED -> {
-                        stable.add(node + ": cercado por outro init (rode writer-epoch-reset --expect " + node
+                        stable.put(node, node + ": cercado por outro init (rode writer-epoch-reset --expect " + node
                                 + " e writer-epoch-admit " + node + ")");
                         if (expected != null) {
                             stuck.add(node);
@@ -537,11 +542,11 @@ final class WriterEpochLeader {
                     }
                     case NOT_MEMBER, STALE -> {
                         if (register != null && expected != null && register.incarnation() != expected) {
-                            stable.add(node + ": encarnação nova (" + reincarnationExit(node, listed) + ")");
+                            stable.put(node, node + ": encarnação nova (" + reincarnationExit(node, listed) + ")");
                             stuck.add(node);
                             stuckReasons.add(node + ": encarnação nova");
                         } else if (register != null && expected != null && fencedByOther(register, lin)) {
-                            stable.add(node + ": cercado por outro init (rode writer-epoch-reset --expect " + node
+                            stable.put(node, node + ": cercado por outro init (rode writer-epoch-reset --expect " + node
                                     + " e writer-epoch-admit " + node + ")");
                             stuck.add(node);
                             stuckReasons.add(node + ": cercado por outro init");
@@ -556,20 +561,47 @@ final class WriterEpochLeader {
                 }
             }
         }
-        if (targets.size() - stable.size() < need && listed != null && !stuck.isEmpty()
+        boolean impossible = targets.size() - stable.size() < need;
+        for (String node : silent) {
+            // forget-node X decide com a maioria de C_s: só é saída enquanto essa maioria existe sem X.
+            stable.merge(node, impossible ? " (suba o nó)" : " (suba o nó ou rode forget-node " + node + ")",
+                    String::concat);
+        }
+        if (impossible && listed != null && !stuck.isEmpty()
                 && listed.size() - stuck.size() < majority(listed.size())) {
             // Os outros membros não formam maioria sem os que só voltam com reset: admit e forget precisam deles.
             return new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, what + " sem maioria possível: "
                     + structuralExit(listed, stuck) + " (" + String.join("; ", stuckReasons) + ")");
         }
-        if (targets.size() - stable.size() < need) {
+        if (impossible) {
             return new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, what + " sem maioria possível (maioria "
-                    + need + " de " + targets.size() + "): " + String.join("; ", stable)
-                    + (transientMisses.isEmpty() ? "" : "; sem resposta útil agora: " + transientMisses));
+                    + need + " de " + targets.size() + "): " + String.join("; ", stable.values())
+                    + (transientMisses.isEmpty() ? "" : "; sem resposta útil agora: " + transientMisses)
+                    + (silent.isEmpty() ? "" : "; " + silentExit(listed != null ? listed.keySet() : targets, silent)));
         }
         return new NgrrdClusterException(ErrorCode.TIMEOUT, what + " sem maioria nesta onda (maioria " + need + " de "
                 + targets.size() + "); sem resposta útil: " + transientMisses
-                + (stable.isEmpty() ? "" : "; fora: " + String.join("; ", stable)) + "; tente de novo");
+                + (stable.isEmpty() ? "" : "; fora: " + String.join("; ", stable.values())) + "; tente de novo");
+    }
+
+    /**
+     * Saída quando a maioria de {@code members} é impossível e {@code silent} (membros sem resposta em
+     * {@value #K_MISSES} ondas) estão entre as faltas: {@code forget-node} e {@code writer-epoch-admit} decidem com a
+     * maioria de {@code C_s} e não andam sem eles, então a saída é subi-los. Se estão parados para sempre (O1), o
+     * procedimento de perda de maioria do desenho (§4.5 F6, §4.4 G5 e §4.6): {@code reset} dos vivos e {@code init}
+     * com os parados em {@code --absent}; quem fica em {@code --absent} só volta por {@code reset} dele e
+     * {@code admit}.
+     */
+    static String silentExit(Collection<String> members, Collection<String> silent) {
+        String down = String.join(",", new TreeSet<>(silent));
+        Set<String> alive = new TreeSet<>(members);
+        alive.removeAll(silent);
+        String expect = alive.isEmpty() ? "<nós vivos>" : String.join(",", alive);
+        return "saída: suba " + down + " (forget-node e writer-epoch-admit decidem com a maioria da configuração e"
+                + " não andam sem " + (silent.size() == 1 ? "ele" : "eles") + "); só se " + down + " não "
+                + (silent.size() == 1 ? "voltar" : "voltarem") + " nunca mais: rode writer-epoch-reset --expect "
+                + expect + " e writer-epoch-init --expect " + expect + " --absent " + down + " (quem fica em --absent"
+                + " só volta com writer-epoch-reset --expect <nó> e writer-epoch-admit <nó>)";
     }
 
     /**

@@ -427,7 +427,8 @@ class WriterEpochProviderClusterTest {
             return;
         }
         assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, failure.code(), failure.getMessage());
-        assertTrue(failure.getMessage().contains("sem resposta em") && failure.getMessage().contains("forget-node"),
+        // Sem maioria possível, forget-node não decide: a saída é subir os nós em silêncio.
+        assertTrue(failure.getMessage().contains("sem resposta em") && failure.getMessage().contains("saída: suba"),
                 failure.getMessage());
     }
 
