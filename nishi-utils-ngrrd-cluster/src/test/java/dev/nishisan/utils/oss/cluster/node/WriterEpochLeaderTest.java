@@ -544,7 +544,8 @@ class WriterEpochLeaderTest {
 
         NgrrdClusterException forget = fails(ErrorCode.TIMEOUT, () -> d.leader().forget("T"));
         assertTrue(forget instanceof WriterEpochLeader.UnknownConfigException, forget.toString());
-        assertMessage(forget, "sem resposta de [A, B, C, T]", "não dá para saber");
+        assertMessage(forget, "sem resposta de [A, B, C, T]", "não dá para saber",
+                "writer-epoch-init --expect <nós vivos> --absent A,B,C,T");
         assertEquals(Set.of("A", "B", "C", "T"), cluster.reg("A").voters().keySet(), "nada foi decidido");
         assertMessage(fails(ErrorCode.TIMEOUT, () -> d.leader().allocate(1)), "sem resposta de");
 
@@ -700,5 +701,24 @@ class WriterEpochLeaderTest {
         deadlines.clear();
         allocator.acquire("t", java.time.Duration.ofSeconds(5));
         assertTrue(deadlines.stream().allMatch(deadline -> deadline == 0L), "alocação sem prazo total: " + deadlines);
+    }
+
+    /**
+     * M-1, antes do init: um nó do catálogo parado faz o acquire e o forget pedirem o init com {@code --absent}; a
+     * saída indicada funciona.
+     */
+    @Test
+    void antesDoInitNoParadoPedeInitComAbsentEASaidaFunciona() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "X");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        cluster.kill("X");
+        String exit = "writer-epoch-init --expect <nós vivos> --absent X";
+        assertMessage(fails(ErrorCode.TIMEOUT, () -> view.leader().allocate(1)), "sem resposta de [X]", exit);
+        assertMessage(fails(ErrorCode.TIMEOUT, () -> view.leader().forget("X")), "sem resposta de [X]", exit);
+
+        view.unreachable.add("X");
+        view.leader().init(Set.of("A", "B"), Set.of("X"));
+        view.leader().forget("X");
+        assertNotNull(view.allocate(1));
     }
 }

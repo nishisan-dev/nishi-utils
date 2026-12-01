@@ -832,7 +832,8 @@ class AdminRequestHandlerTest {
 
         assertEquals(SeriesStatus.ERROR, response.status());
         assertTrue(response.message().startsWith("teto de época não propagado: ")
-                && response.message().contains("sem resposta de"), response.message());
+                && response.message().contains("sem resposta de")
+                && response.message().contains("writer-epoch-init --expect <nós vivos> --absent"), response.message());
         assertTrue(decommissioned.isEmpty());
         assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "nada é removido");
         assertTrue(cluster.reg("storage-a").voters().containsKey("storage-old"));
