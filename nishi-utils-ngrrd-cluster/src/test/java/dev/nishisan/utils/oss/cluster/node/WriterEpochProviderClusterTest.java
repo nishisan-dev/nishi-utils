@@ -93,6 +93,8 @@ class WriterEpochProviderClusterTest {
     private NgrrdClusterClient admin;
     private final List<WriterEpochAllocator> rogues = new ArrayList<>();
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+    /** Mensagens das chamadas que falharam nas rajadas (diagnóstico nas asserções de "0 falhas"). */
+    private final List<String> failureMessages = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     @AfterEach
     void tearDown() {
@@ -116,14 +118,14 @@ class WriterEpochProviderClusterTest {
         NgrrdClusterClient second = connectClient(ACQUIRE_BUDGET);
         burst(List.of(() -> first.acquireWriterEpoch("partição-1"), () -> second.acquireWriterEpoch("partição-2")), 8,
                 150, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         assertEquals(2 * 8 * 150, history.size());
         history.assertLinearizable();
 
         // O mesmo pelo protocolo, de dois storage nodes diferentes.
         burst(List.of(() -> acquireVia(followers.get(0)), () -> acquireVia(followers.get(1))), 8, 50, history,
                 failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         history.assertLinearizable();
         var leaderMetrics = leader.writerEpochHandler().allocator().metrics();
         assertTrue(leaderMetrics.get("writerEpoch.rounds") < leaderMetrics.get("writerEpoch.acquired"),
@@ -133,7 +135,7 @@ class WriterEpochProviderClusterTest {
         WriterEpochAllocator rogue = rogueOn(followers.get(0));
         burst(List.of(() -> acquireVia(followers.get(1)),
                 () -> retrying(() -> rogue.acquire("rebelde", REQUEST_TIMEOUT))), 6, 100, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         history.assertLinearizable();
         assertTrue(rogue.metrics().get("writerEpoch.rounds") < rogue.metrics().get("writerEpoch.acquired"),
                 "commit em grupo no segundo líder: " + rogue.metrics());
@@ -156,7 +158,7 @@ class WriterEpochProviderClusterTest {
         // Um votante isolado: o líder segue com a maioria.
         isolate(leader, Set.of(c.nodeId()));
         burst(List.of(() -> acquireVia(b)), 4, 30, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
 
         // O líder isolado dos dois votantes (minoria): sem maioria, TIMEOUT; depois de K ondas seguidas sem resposta
         // a falta vira estável (UNSUPPORTED_BY_NODE com a ação). O lado majoritário segue alocando.
@@ -168,13 +170,13 @@ class WriterEpochProviderClusterTest {
         WriterEpochAllocator majoritySide = rogueOn(b);
         burst(List.of(() -> retrying(() -> majoritySide.acquire("maioria", REQUEST_TIMEOUT))), 4, 10, history,
                 failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         heal(leader);
         heal(b);
         majoritySide.close();
         // O líder volta a alcançar a maioria e é corrigido pela recusa dos votantes que subiram no outro lado.
         burst(List.of(() -> acquireVia(b)), 4, 10, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         history.assertLinearizable();
 
         // Troca de líder entre o PROMISE aceito pela maioria e a resposta.
@@ -212,7 +214,7 @@ class WriterEpochProviderClusterTest {
         assertTrue(retried > maxBeforeCrash);
         burst(List.of(() -> acquireVia(b), () -> patient.acquireWriterEpoch("depois-da-troca")), 4, 20, history,
                 failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         history.assertLinearizable();
         for (long value : history.values()) {
             assertFalse(value >= reservedStart.get() && value <= reservedEnd.get(),
@@ -238,7 +240,7 @@ class WriterEpochProviderClusterTest {
                         .resolve(WriterEpochState.FILE_NAME)), lookup -> lookup);
         assertEquals(0L, recovered.writerEpochHandler().state().register().mv(), "arquivo novo: sem configuração");
         burst(List.of(() -> acquireVia(harness.leaderNode())), 4, 10, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         awaitTrue("status do admin lista " + lostId + " pendente de admit",
                 () -> pendingAdmitQuietly().contains(lostId));
 
@@ -249,7 +251,7 @@ class WriterEpochProviderClusterTest {
         awaitProviders(allIds());
         burst(List.of(() -> acquireVia(recovered), () -> acquireVia(harness.leaderNode())), 4, 10, history, failures,
                 null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         history.assertLinearizable();
 
         // Restart de todos os nós: para todos e só então sobe todos; a configuração vive nos arquivos.
@@ -265,7 +267,7 @@ class WriterEpochProviderClusterTest {
         long first = history.record(() -> client.acquireWriterEpoch("depois-do-restart"));
         assertTrue(first > lastBefore, "a primeira época depois do restart é maior que a última de antes");
         burst(List.of(() -> acquireVia(harness.nodes().get(1))), 4, 10, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         history.assertLinearizable();
     }
 
@@ -290,7 +292,7 @@ class WriterEpochProviderClusterTest {
         assertEquals(incarnation, restarted.writerEpochHandler().state().register().incarnation());
         assertTrue(restarted.writerEpochHandler().state().register().committed());
         burst(List.of(() -> client.acquireWriterEpoch("com-um-fora")), 4, 10, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         history.assertLinearizable();
     }
 
@@ -310,7 +312,7 @@ class WriterEpochProviderClusterTest {
         List<AdminForgetResponse> forgot = new ArrayList<>();
         burst(List.of(() -> acquireVia(alive.get(1)), () -> admin.acquireWriterEpoch("rajada")), 6, 60, history,
                 failures, () -> forgot.add(forgetWhenAccepted(gone.nodeId())));
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         assertEquals(SeriesStatus.OK, forgot.get(0).status(), String.valueOf(forgot.get(0)));
         awaitTrue("forget de " + gone.nodeId() + " no catálogo do líder",
                 () -> leader.catalog().nodeStatusLocal(gone.nodeId()).isEmpty());
@@ -343,7 +345,7 @@ class WriterEpochProviderClusterTest {
             }
             return missing.isEmpty();
         });
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         history.assertLinearizable();
     }
 
@@ -361,7 +363,7 @@ class WriterEpochProviderClusterTest {
         History history = new History();
         AtomicInteger failures = new AtomicInteger();
         burst(List.of(() -> client.acquireWriterEpoch("depois-do-init")), 4, 20, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
 
         // Init duplicado: recusado com o comando de saída.
         NgrrdClusterException duplicate = assertThrows(NgrrdClusterException.class,
@@ -408,12 +410,12 @@ class WriterEpochProviderClusterTest {
                         .map(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT))
                         .orElse(false));
         burst(List.of(() -> client.acquireWriterEpoch("com-corrompido")), 4, 10, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
 
         AdminWriterEpochResponse admitted = admitWhenAccepted(corruptId);
         assertEquals("admitido", admitted.action(), String.valueOf(admitted));
         burst(List.of(() -> acquireVia(corrupt)), 4, 10, history, failures, null);
-        assertEquals(0, failures.get());
+        assertEquals(0, failures.get(), () -> "falhas: " + failureMessages.stream().limit(5).toList());
         history.assertLinearizable();
     }
 
@@ -674,6 +676,7 @@ class WriterEpochProviderClusterTest {
                             history.record(source);
                         } catch (NgrrdClusterException e) {
                             failures.incrementAndGet();
+                            failureMessages.add(e.code() + ": " + e.getMessage());
                             System.out.println("WRITER_EPOCH_CLUSTER falha " + e.code() + ": " + e.getMessage());
                         }
                         done.incrementAndGet();
