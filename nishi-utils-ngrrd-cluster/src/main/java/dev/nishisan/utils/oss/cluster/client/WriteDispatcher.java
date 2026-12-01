@@ -242,6 +242,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
+     * Tarefa da manutenção rodada a cada volta do {@code tickLoop} (varredura dos episódios de reabertura adiada, que
+     * emite o estouro do {@code maintenanceTimeout} sem depender de outro adiamento). Precisa ser rápida; uma exceção
+     * dela vai para o log e não derruba o tick.
+     */
+    private volatile Runnable maintenanceSweep = () -> { };
+
+    void maintenanceSweep(Runnable sweep) {
+        this.maintenanceSweep = sweep != null ? sweep : () -> { };
+    }
+
+    /**
      * Configura a fonte da manutenção dos nós ({@code null} volta a {@link NodeMaintenanceView#NONE}). A view é
      * isolada ({@link FailSafeMaintenanceView}): uma exceção dela vira "sem manutenção" e não derruba o
      * {@code tickLoop} nem escapa do envio.
@@ -1961,6 +1972,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 return;
             }
             refreshOfferedRates();
+            try {
+                maintenanceSweep.run();
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.WARNING, "Falha na varredura da manutenção no cliente", e);
+            }
             releaseStuckSpillPauses();
             try {
                 refreshSpillSizing();

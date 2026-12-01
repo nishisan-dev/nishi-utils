@@ -25,7 +25,9 @@ import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -33,6 +35,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BiPredicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -59,8 +62,9 @@ final class ClientMaintenance {
     private final Semaphore extendedReopens;
     /**
      * Modo degradado: episódios de reabertura adiada por manutenção, por série. Um episódio começa no primeiro
-     * adiamento (ou tentativa única que falhou) e termina no primeiro sucesso da série ({@link #endDeferredEpisode})
-     * ou quando a manutenção muda.
+     * adiamento (ou tentativa única que falhou) e termina no primeiro sucesso da série ({@link #endDeferredEpisode}),
+     * no fechamento do handle ({@link #discardDeferredEpisode}) ou na varredura ({@link #sweep}), quando a manutenção
+     * muda ou a série não existe mais.
      */
     private final ConcurrentMap<String, DeferredEpisode> deferredEpisodes = new ConcurrentHashMap<>();
     /** Portão por dono em manutenção da tentativa única de reabertura sem vaga (sonda). */
@@ -231,7 +235,7 @@ final class ClientMaintenance {
      * Modo degradado: a reabertura de {@code seriesKey} foi adiada (ou a tentativa única falhou) porque
      * {@code nodeId} está em manutenção e não havia vaga para estendê-la (vaga do nó ocupada, {@code reopenParallelism
      * = 1} ou teto global ocupado). Registra o primeiro adiamento do episódio; o estouro do {@code maintenanceTimeout}
-     * desde ele é emitido aqui, uma vez por episódio. Uma marca de manutenção nova
+     * desde ele é emitido aqui ou na varredura ({@link #sweep}), uma vez por episódio. Uma marca de manutenção nova
      * (outro {@code sinceEpochMs} ou outro nó) ou outro handle começa outro episódio.
      */
     void noteDeferred(String seriesKey, Object holder, String nodeId, MaintenanceInfo info, long nowMs) {
@@ -243,6 +247,28 @@ final class ClientMaintenance {
             return current;
         });
         expireIfDue(seriesKey, nowMs);
+    }
+
+    /**
+     * Varredura periódica (tick do dispatcher): emite o estouro dos episódios vencidos sem depender de outro adiamento
+     * (o nó pode ter caído depois do {@code NOT_OPEN}, e daí só há falha de transporte), e descarta os episódios cuja
+     * manutenção sumiu ou mudou e os de séries que não existem mais ({@code alive} falso para a chave e o handle).
+     * Também esquece o portão dos donos que saíram de manutenção.
+     */
+    void sweep(long nowMs, BiPredicate<String, Object> alive) {
+        for (Map.Entry<String, DeferredEpisode> entry : deferredEpisodes.entrySet()) {
+            DeferredEpisode episode = entry.getValue();
+            Optional<MaintenanceInfo> current = view.maintenance(episode.nodeId());
+            boolean gone = current.isEmpty()
+                    || current.get().sinceEpochMs() != episode.maintenance().sinceEpochMs()
+                    || !alive.test(entry.getKey(), episode.holder());
+            if (gone) {
+                deferredEpisodes.remove(entry.getKey(), episode);
+            } else {
+                expireIfDue(entry.getKey(), nowMs);
+            }
+        }
+        ownerGates.keySet().removeIf(nodeId -> view.maintenance(nodeId).isEmpty());
     }
 
     /**
@@ -270,6 +296,13 @@ final class ClientMaintenance {
     void endDeferredEpisode(String seriesKey) {
         if (!deferredEpisodes.isEmpty()) {
             deferredEpisodes.remove(seriesKey);
+        }
+    }
+
+    /** Descarta o episódio da série se ele pertence a {@code holder} (fechamento ou descarte do handle). */
+    void discardDeferredEpisode(String seriesKey, Object holder) {
+        if (!deferredEpisodes.isEmpty()) {
+            deferredEpisodes.computeIfPresent(seriesKey, (key, episode) -> episode.holder() == holder ? null : episode);
         }
     }
 

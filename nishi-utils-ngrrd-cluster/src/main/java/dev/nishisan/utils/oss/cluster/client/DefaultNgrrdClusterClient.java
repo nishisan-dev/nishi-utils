@@ -157,6 +157,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         this.maintenance = maintenance;
         dispatcher.maintenanceView(maintenance.view());
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
+        dispatcher.maintenanceSweep(() -> maintenance.sweep(Clock.systemUTC().millis(),
+                (key, holder) -> handles.get(key) == holder));
         this.releaser = new SeriesReleaser(handles, dispatcher, resolver, config.closeTimeout(), () -> closed);
         dispatcher.terminalListener((write, failure) -> {
             if (failure.code() == ErrorCode.SERIES_DELETED) resolver.noteDeleted(write.seriesKey(), write.generationId());

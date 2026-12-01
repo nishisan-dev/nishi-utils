@@ -166,6 +166,8 @@ class MaintenanceReopenPoolTest {
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, 1);
         dispatcher.maintenanceView(maintenance.view());
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
+        dispatcher.maintenanceSweep(() -> maintenance.sweep(Clock.systemUTC().millis(),
+                (key, holder) -> handles.get(key) == holder));
         List<RemoteSeriesHandle> xHandles = new ArrayList<>();
         for (int i = 0; i < seriesPerOwner; i++) {
             xHandles.add(open("x0-" + i));

@@ -417,6 +417,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 return;
             }
             if (state.compareAndSet(current, current.closedByTerminalFailure(cause))) {
+                maintenance.discardDeferredEpisode(seriesKey, this);
                 releaseRoute(current);
                 onClose.accept(seriesKey, this);
                 return;
@@ -697,6 +698,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 return null;
             }
             if (state.compareAndSet(current, current.closedByCaller())) {
+                maintenance.discardDeferredEpisode(seriesKey, this);
                 return current;
             }
         }

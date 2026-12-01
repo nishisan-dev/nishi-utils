@@ -287,6 +287,23 @@ class RemoteSeriesMaintenanceTest {
     }
 
     @Test
+    void episodioDaSerieEDescartadoNoFechamentoDoHandle() {
+        maintenance = new ClientMaintenance(view, MAINTENANCE_TIMEOUT, 1);
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(10L);
+            throw transportFailure();
+        };
+        assertFalse(handle.reopen());
+        assertEquals(1, maintenance.deferredEpisodes());
+
+        handle.close(Duration.ofMillis(50));
+
+        assertEquals(0, maintenance.deferredEpisodes(), "o fechamento do handle descarta o episódio");
+    }
+
+    @Test
     void viewQueLancaNaoFalhaAOperacaoENaoEstende() {
         ClientMaintenance failing = new ClientMaintenance(nodeId -> {
             throw new IllegalStateException("view com defeito (simulado)");
@@ -364,6 +381,36 @@ class RemoteSeriesMaintenanceTest {
             assertEquals(MAINTENANCE_MESSAGE, warnings.get(0).getMessage());
             assertEquals(1L, maintenance.extendedOperations());
             assertEquals(2, commands.size(), "só as sondas, uma por intervalo de backoff");
+        } finally {
+            log.close();
+        }
+    }
+
+    @Test
+    void varreduraEmiteOEstouroSemNovoAdiamentoEDescartaEpisodiosMortos() {
+        maintenance = new ClientMaintenance(view, MAINTENANCE_TIMEOUT, 1);
+        inMaintenance.add("a");
+        Object vivo = new Object();
+        Object fechado = new Object();
+        maintenance.noteDeferred("s-viva", vivo, "a", INFO, 0L);
+        maintenance.noteDeferred("s-fechada", fechado, "a", INFO, 0L);
+        WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
+                RemoteSeriesHandle.class);
+        try {
+            maintenance.sweep(MAINTENANCE_TIMEOUT.toMillis() - 1, (key, holder) -> holder == vivo);
+            assertEquals(1, maintenance.deferredEpisodes(), "a série que não existe mais sai na varredura");
+            assertEquals(0L, maintenance.extendedOperations());
+
+            maintenance.sweep(MAINTENANCE_TIMEOUT.toMillis(), (key, holder) -> true);
+            assertEquals(1L, maintenance.extendedOperations(), "o estouro sai sem outro adiamento");
+            assertEquals(MAINTENANCE_MESSAGE, log.thrown(Level.WARNING, "Falha ao reabrir a série s-viva").get(0)
+                    .getMessage());
+            maintenance.sweep(MAINTENANCE_TIMEOUT.toMillis() * 2, (key, holder) -> true);
+            assertEquals(1L, maintenance.extendedOperations(), "uma vez por episódio");
+
+            inMaintenance.clear();
+            maintenance.sweep(MAINTENANCE_TIMEOUT.toMillis() * 3, (key, holder) -> true);
+            assertEquals(0, maintenance.deferredEpisodes(), "a manutenção sumiu: o episódio sai");
         } finally {
             log.close();
         }
