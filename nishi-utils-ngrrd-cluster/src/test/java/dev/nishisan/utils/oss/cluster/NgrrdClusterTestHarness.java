@@ -357,6 +357,21 @@ public final class NgrrdClusterTestHarness implements Closeable {
     }
 
     /**
+     * Fecha o storage node em {@code index} sem subir outro processo; {@link #startStorageNode} o sobe de novo com
+     * a mesma configuração. Permite parar todos os nós antes de subir qualquer um.
+     */
+    public void stopStorageNode(int index) {
+        storageNodes.get(index).close();
+    }
+
+    /** Sobe de novo, com a mesma {@link StorageNodeConfig}, o storage node em {@code index} parado por {@link #stopStorageNode}. */
+    public NgrrdStorageNode startStorageNode(int index) throws IOException {
+        NgrrdStorageNode started = NgrrdStorageNode.start(configs.get(index));
+        storageNodes.set(index, started);
+        return started;
+    }
+
+    /**
      * Espera a malha convergir de verdade do ponto de vista dos storage nodes: o mesmo líder visto por
      * todos eles e a mesma contagem de membros ativos entre si, por {@value #STABLE_CHECKS_REQUIRED}
      * checagens seguidas — não apenas uma vez (mesmo critério de {@code StorageNodeClusterTest.awaitClusterStable},

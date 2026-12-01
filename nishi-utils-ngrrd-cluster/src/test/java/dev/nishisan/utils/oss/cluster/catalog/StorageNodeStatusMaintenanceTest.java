@@ -39,6 +39,7 @@ import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Set;
+import java.util.TreeSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -195,6 +196,20 @@ class StorageNodeStatusMaintenanceTest {
         StorageNodeStatus voter = new StorageNodeStatus("storage-c", NodeState.ACTIVE, 1, 2, 3, 4L,
                 DistributionMode.COUNT, 1.0, 0L, StorageCapabilities.ALL, null, 0L, 0L, null, null, null, null, 4L);
         assertEquals("storage-c", legacyClass.getMethod("nodeId").invoke(javaRoundTrip(voter, legacyLoader)));
+
+        // 8.16 com o teto de época reportado e as capacidades dinâmicas do registrador (writer.epoch.provider e
+        // writer.epoch.stateCorrupt) também é lido pela classe da 8.15, que ignora o campo novo.
+        Set<String> dynamic = new TreeSet<>(StorageCapabilities.ALL);
+        dynamic.add(StorageCapabilities.WRITER_EPOCH_PROVIDER);
+        dynamic.add(StorageCapabilities.WRITER_EPOCH_STATE_CORRUPT);
+        StorageNodeStatus withCeiling = new StorageNodeStatus("storage-d", NodeState.ACTIVE, 1, 2, 3, 4L,
+                DistributionMode.COUNT, 1.0, 0L, Set.copyOf(dynamic), null, 0L, 0L, null, null, null, null, 4L)
+                .withWriterEpochCeiling(1_234L);
+        assertEquals(1_234L, withCeiling.writerEpochCeiling());
+        Object readCeiling = javaRoundTrip(withCeiling, legacyLoader);
+        assertEquals(legacyClass, readCeiling.getClass());
+        assertEquals("storage-d", legacyClass.getMethod("nodeId").invoke(readCeiling));
+        assertEquals(Set.copyOf(dynamic), legacyClass.getMethod("capabilities").invoke(readCeiling));
     }
 
     // ---------------------------------------------------------------- apoio
