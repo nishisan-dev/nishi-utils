@@ -85,6 +85,12 @@ import java.util.function.Function;
  *                                  {@code dataDir}. O teto vale sobre o uso físico mais a reserva da compactação
  * @param spillMaxBytesTotal        teto da soma dos spills, em bytes; {@value #SPILL_MAX_BYTES_AUTO} = {@code auto}:
  *                                  50% do disco de {@code dataDir}
+ * @param maintenanceTimeout        prazo de {@code checkpoint}/{@code flush}/{@code open} com o dono da série em
+ *                                  manutenção ({@code ngrrd-admin maintenance}): a operação espera até
+ *                                  {@code início + max(retryTimeout, maintenanceTimeout)} e o estouro é
+ *                                  {@code TIMEOUT}. Sem manutenção não tem efeito; leituras e o fechamento nunca são
+ *                                  estendidos. Também é o prazo que o teto {@code auto} do spill deve cobrir. Padrão
+ *                                  {@link #DEFAULT_MAINTENANCE_TIMEOUT}
  */
 public record NgrrdClusterConfig(
         String clientId,
@@ -108,7 +114,8 @@ public record NgrrdClusterConfig(
         WriteFailureReporting writeFailureReporting,
         int reopenParallelism,
         long spillMaxBytesPerNode,
-        long spillMaxBytesTotal) {
+        long spillMaxBytesTotal,
+        Duration maintenanceTimeout) {
 
     /** Menor {@code catalogLookupBatchSize} aceito. */
     public static final int MIN_CATALOG_LOOKUP_BATCH_SIZE = 1;
@@ -122,13 +129,20 @@ public record NgrrdClusterConfig(
     /** Valor de {@code spillMaxBytesPerNode}/{@code spillMaxBytesTotal} que pede o teto derivado ({@code auto}). */
     public static final long SPILL_MAX_BYTES_AUTO = 0L;
 
+    /**
+     * Padrão de {@code maintenanceTimeout}: 15 min. Referência medida em produção: uma parada graciosa de nó com
+     * carga leve leva ~4 min.
+     */
+    public static final Duration DEFAULT_MAINTENANCE_TIMEOUT = Duration.ofMinutes(15);
+
     /** Capacidade padrão do buffer por nó, em amostras. */
     public static final long DEFAULT_MAX_BUFFERED_SAMPLES_PER_NODE = 100_000L;
 
     /**
      * Compatibilidade com a assinatura anterior à 8.16.0: o limite do buffer é só em amostras
      * ({@link BufferLimit.Samples}), {@code reopenParallelism} fica no padrão
-     * ({@value #DEFAULT_REOPEN_PARALLELISM}) e os tetos do spill ficam em {@code auto}.
+     * ({@value #DEFAULT_REOPEN_PARALLELISM}), os tetos do spill ficam em {@code auto} e {@code maintenanceTimeout}
+     * fica no padrão ({@link #DEFAULT_MAINTENANCE_TIMEOUT}).
      */
     public NgrrdClusterConfig(String clientId, String host, int port, String seed, List<String> peers,
             Path dataDir, int batchMaxSamples, Duration batchMaxDelay, long maxBufferedSamplesPerNode,
@@ -140,7 +154,7 @@ public record NgrrdClusterConfig(
                 legacySamples(maxBufferedSamplesPerNode), bufferFullPolicy, requestTimeout, retryTimeout,
                 retryBackoffMin, retryBackoffMax, leaderWaitTimeout, closeTimeout, catalogLookupBatchSize,
                 metricsListener, writeFailureReporting, DEFAULT_REOPEN_PARALLELISM, SPILL_MAX_BYTES_AUTO,
-                SPILL_MAX_BYTES_AUTO);
+                SPILL_MAX_BYTES_AUTO, DEFAULT_MAINTENANCE_TIMEOUT);
     }
 
     private static BufferLimit legacySamples(long maxBufferedSamplesPerNode) {
@@ -211,6 +225,10 @@ public record NgrrdClusterConfig(
         }
         if (spillMaxBytesTotal < 0) {
             throw new IllegalArgumentException("spillMaxBytesTotal deve ser >= 0 (0 = auto): " + spillMaxBytesTotal);
+        }
+        Objects.requireNonNull(maintenanceTimeout, "maintenanceTimeout é obrigatório");
+        if (maintenanceTimeout.isNegative() || maintenanceTimeout.isZero()) {
+            throw new IllegalArgumentException("maintenanceTimeout deve ser > 0");
         }
         if (bufferFullPolicy == BufferFullPolicy.SPILL && dataDir == null) {
             throw new IllegalArgumentException("bufferFullPolicy=SPILL exige dataDir explícito: o spill grava em "
@@ -376,6 +394,7 @@ public record NgrrdClusterConfig(
             applyDuration(client.retryTimeout, "client.retryTimeout", builder::retryTimeout);
             applyDuration(client.closeTimeout, "client.closeTimeout", builder::closeTimeout);
             applyDuration(client.leaderWaitTimeout, "client.leaderWaitTimeout", builder::leaderWaitTimeout);
+            applyDuration(client.maintenanceTimeout, "client.maintenanceTimeout", builder::maintenanceTimeout);
             if (client.catalogLookupBatchSize != null) {
                 builder.catalogLookupBatchSize(client.catalogLookupBatchSize);
             }
@@ -464,6 +483,7 @@ public record NgrrdClusterConfig(
         public String retryTimeout;
         public String closeTimeout;
         public String leaderWaitTimeout;
+        public String maintenanceTimeout;
         public Integer catalogLookupBatchSize;
         public String writeFailureReporting;
         public SpillSection spill;
@@ -504,6 +524,7 @@ public record NgrrdClusterConfig(
         private int reopenParallelism = DEFAULT_REOPEN_PARALLELISM;
         private long spillMaxBytesPerNode = SPILL_MAX_BYTES_AUTO;
         private long spillMaxBytesTotal = SPILL_MAX_BYTES_AUTO;
+        private Duration maintenanceTimeout = DEFAULT_MAINTENANCE_TIMEOUT;
 
         private Builder() {
         }
@@ -646,12 +667,21 @@ public record NgrrdClusterConfig(
             return this;
         }
 
+        /**
+         * Prazo de {@code checkpoint}/{@code flush}/{@code open} com o dono da série em manutenção; padrão
+         * {@link #DEFAULT_MAINTENANCE_TIMEOUT}.
+         */
+        public Builder maintenanceTimeout(Duration maintenanceTimeout) {
+            this.maintenanceTimeout = maintenanceTimeout;
+            return this;
+        }
+
         public NgrrdClusterConfig build() {
             return new NgrrdClusterConfig(clientId, host, port, seed, peers, dataDir, batchMaxSamples,
                     batchMaxDelay, maxBufferedPerNode, bufferFullPolicy, requestTimeout, retryTimeout,
                     retryBackoffMin, retryBackoffMax, leaderWaitTimeout, closeTimeout, catalogLookupBatchSize,
                     metricsListener, writeFailureReporting, reopenParallelism, spillMaxBytesPerNode,
-                    spillMaxBytesTotal);
+                    spillMaxBytesTotal, maintenanceTimeout);
         }
     }
 }
