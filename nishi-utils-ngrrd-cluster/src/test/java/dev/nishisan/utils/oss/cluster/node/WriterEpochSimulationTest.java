@@ -58,8 +58,8 @@ class WriterEpochSimulationTest {
 
     private static final int SEEDS = Integer.getInteger("writerEpoch.sim.seeds", 2000);
     private static final long SEED0 = Long.getLong("writerEpoch.sim.seed0", 0L);
-    private static final int MUTANT_SEEDS = Integer.getInteger("writerEpoch.sim.mutantSeeds", 2000);
-    private static final int RATE_SEEDS = Integer.getInteger("writerEpoch.sim.rateSeeds", 20000);
+    /** Sementes por mutante na medida de taxa (sem asserção). */
+    private static final int RATE_SEEDS = Integer.getInteger("writerEpoch.sim.rateSeeds", 2000);
     private static ExecutorService executor;
 
     @BeforeAll
@@ -197,26 +197,6 @@ class WriterEpochSimulationTest {
         assertTrue(summary.allocations > 0, "a simulação precisa alocar: " + summary);
     }
 
-    /**
-     * Taxa de detecção de {@code sync_sem_piso + mut_multichange} (o model check limitado não o pega): roda
-     * {@value #RATE_SEEDS} sementes sem parar na primeira e registra violações por semente. A detecção determinística
-     * fica no roteiro dirigido
-     * {@code WriterEpochInitFenceTest#pisoDoSyncSoESuperfluoComUmaMudancaPorSlotEOMutanteComMultichangeRepete}.
-     */
-    @org.junit.jupiter.api.Test
-    void taxaDeDeteccaoDeSyncSemPisoComMultichange() {
-        WriterEpochSimulation.Params p = params("m-piso-mc-taxa", x -> {
-            x.amnesic = true;
-            x.multi = true;
-        });
-        p.mutations = mutations(SYNC_NO_FLOOR, MULTI_CHANGE);
-        WriterEpochSimulation.Summary summary = run(p, RATE_SEEDS, false);
-        System.out.println("WRITER_EPOCH_SIM_TAXA m-piso-mc violações=" + summary.violations + " sementes="
-                + summary.seeds + " taxa=" + String.format(java.util.Locale.ROOT, "%.5f",
-                        (double) summary.violations / Math.max(1, summary.seeds)));
-        assertTrue(summary.violations > 0, summary::toString);
-    }
-
     static Stream<Arguments> mutants() {
         List<Arguments> out = new ArrayList<>();
         out.add(Arguments.of("accept_ignora_teto", params("m-accept", p -> {
@@ -243,13 +223,22 @@ class WriterEpochSimulationTest {
         return out.stream();
     }
 
+    /**
+     * Taxa de violação de cada mutante na simulação, <b>só medida, sem asserção</b>: o passeio aleatório muda com
+     * qualquer onda nova do líder, então "o mutante viola em N sementes" não serve de gate. A sensibilidade que vale
+     * como gate é a determinística (spec §12.1): {@code accept_ignora_teto} e {@code --naive} no cenário (b) do model
+     * check, {@code sync_sem_encarnacao} no (d) com perda, {@code promise_sem_mv + mut_multichange} no (mc),
+     * {@code sync_sem_piso + mut_multichange} no roteiro dirigido de {@code WriterEpochInitFenceTest}.
+     */
     @ParameterizedTest(name = "{0}")
     @MethodSource("mutants")
-    void mutanteESensivelNaSimulacao(String name, WriterEpochSimulation.Params params,
+    void taxaDeViolacaoDoMutanteNaSimulacao(String name, WriterEpochSimulation.Params params,
             Set<WriterEpochMutation> mutations) {
         params.mutations = mutations;
-        WriterEpochSimulation.Summary summary = run(params, MUTANT_SEEDS, true);
-        assertTrue(summary.violations > 0, () -> "mutante " + name + " não detectado em " + MUTANT_SEEDS
-                + " sementes: " + summary);
+        WriterEpochSimulation.Summary summary = run(params, RATE_SEEDS, false);
+        System.out.println("WRITER_EPOCH_SIM_TAXA " + name + " violações=" + summary.violations + " sementes="
+                + summary.seeds + " taxa=" + String.format(java.util.Locale.ROOT, "%.5f",
+                        (double) summary.violations / Math.max(1, summary.seeds)));
+        assertEquals(RATE_SEEDS, summary.seeds);
     }
 }
