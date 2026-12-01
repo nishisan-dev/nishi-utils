@@ -815,7 +815,9 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 recordError(SeriesStatus.ERROR);
             }
         }
-        return new WriteBatchResponse(statusBySeries, ownerBySeries, errorBySeries);
+        // D40: eco da cerca para o lote inteiro, só a quem mandou writerEpochs (cliente 8.16) e com o gate ativo.
+        return new WriteBatchResponse(statusBySeries, ownerBySeries, errorBySeries,
+                writerEpochs != null && fencing != null ? Boolean.TRUE : null);
     }
 
     private Object handleCheckpoint(SeriesCommandRequest request) {

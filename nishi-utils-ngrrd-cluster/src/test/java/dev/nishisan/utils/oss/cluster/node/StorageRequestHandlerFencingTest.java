@@ -17,6 +17,7 @@
 
 package dev.nishisan.utils.oss.cluster.node;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.nishisan.utils.ngrid.cluster.transport.Transport;
 import dev.nishisan.utils.ngrid.cluster.transport.TransportListener;
@@ -372,6 +373,45 @@ class StorageRequestHandlerFencingTest {
                 new WriteBatchRequest(writes, Map.of("k", 3L))), WriteBatchRequest.class).writerEpochs());
         assertEquals(Map.of(), mapper.readValue(mapper.writeValueAsBytes(
                 new WriteBatchRequest(writes, Map.of())), WriteBatchRequest.class).writerEpochs());
+    }
+
+    @Test
+    void ecoDoLoteSaiSoParaQuemMandouWriterEpochs() throws Exception {
+        String key = "s-echo";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+        WriteBatchResponse fenced = write(key, Map.of(key, 5L));
+        assertEquals(SeriesStatus.OK, fenced.statusBySeries().get(key));
+        assertEquals(Boolean.TRUE, fenced.writerEpochsHonored(), "cliente 8.16 com epoch: eco no lote");
+        WriteBatchResponse refused = write(key, Map.of(key, 4L));
+        assertEquals(SeriesStatus.FENCED, refused.statusBySeries().get(key));
+        assertEquals(Boolean.TRUE, refused.writerEpochsHonored(), "o gate rodou também na série recusada");
+
+        String plain = "s-echo-plain";
+        place(plain);
+        assertEquals(SeriesStatus.OK, open(plain, null).status());
+        assertEquals(Boolean.TRUE, write(plain, Map.of()).writerEpochsHonored(), "campo presente e vazio: eco");
+        WriteBatchResponse legacy = write(plain, null);
+        assertEquals(SeriesStatus.OK, legacy.statusBySeries().get(plain));
+        assertNull(legacy.writerEpochsHonored(), "cliente 8.15 (sem writerEpochs) nunca recebe o eco");
+
+        // Compatível nos dois sentidos: o campo novo some para um leitor da 8.15 e chega nulo da resposta da 8.15.
+        ObjectMapper mapper = new ObjectMapper()
+                .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        byte[] json = mapper.writeValueAsBytes(fenced);
+        assertEquals(Map.of(key, SeriesStatus.OK),
+                mapper.readValue(json, LegacyWriteBatchResponse.class).statusBySeries());
+        byte[] legacyJson = mapper.writeValueAsBytes(new LegacyWriteBatchResponse(Map.of(key, SeriesStatus.OK),
+                Map.of(), Map.of()));
+        assertNull(mapper.readValue(legacyJson, WriteBatchResponse.class).writerEpochsHonored());
+        assertEquals(Boolean.TRUE, mapper.readValue(json, WriteBatchResponse.class).writerEpochsHonored());
+        assertNull(new WriteBatchResponse(Map.of(), Map.of(), Map.of()).writerEpochsHonored(),
+                "construtor da 8.15 sem eco");
+    }
+
+    /** Forma da resposta na 8.15, sem o eco. */
+    record LegacyWriteBatchResponse(Map<String, SeriesStatus> statusBySeries, Map<String, String> ownerBySeries,
+            Map<String, String> errorBySeries) {
     }
 
     // ------------------------------------------------------------------ helpers

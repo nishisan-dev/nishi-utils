@@ -33,15 +33,27 @@ import java.util.Objects;
  * @param statusBySeries status de cada série presente no lote; nunca {@code null}
  * @param ownerBySeries  dono atual reportado para séries com {@code WRONG_OWNER}; nunca {@code null}
  * @param errorBySeries  mensagem de erro para séries com {@code status == ERROR}; nunca {@code null}
+ * @param writerEpochsHonored eco da cerca por escritor (8.16, D40): {@code TRUE} quando o pedido trouxe
+ *                       {@code writerEpochs} (mesmo vazio) e o dono rodou o gate de epoch em todas as séries do lote;
+ *                       {@code null} nos outros casos (dono 8.15, dono sem journal de lifecycle, pedido de cliente
+ *                       8.15). Vale para o lote inteiro: com ele, um {@code OK} confirma que a série foi escrita sob a
+ *                       cerca
  */
 public record WriteBatchResponse(
         Map<String, SeriesStatus> statusBySeries,
         Map<String, String> ownerBySeries,
-        Map<String, String> errorBySeries) {
+        Map<String, String> errorBySeries,
+        Boolean writerEpochsHonored) {
 
     public WriteBatchResponse {
         statusBySeries = Map.copyOf(Objects.requireNonNullElse(statusBySeries, Map.of()));
         ownerBySeries = Map.copyOf(Objects.requireNonNullElse(ownerBySeries, Map.of()));
         errorBySeries = Map.copyOf(Objects.requireNonNullElse(errorBySeries, Map.of()));
+    }
+
+    /** Resposta sem o eco da cerca por escritor (assinatura da 8.15). */
+    public WriteBatchResponse(Map<String, SeriesStatus> statusBySeries, Map<String, String> ownerBySeries,
+            Map<String, String> errorBySeries) {
+        this(statusBySeries, ownerBySeries, errorBySeries, null);
     }
 }
