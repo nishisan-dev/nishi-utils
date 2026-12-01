@@ -170,6 +170,8 @@ class MaintenanceReopenPoolTest {
         }
         RemoteSeriesHandle yHandle = open(Y + "-0");
         initialOpen = false;
+        // A abertura inicial pelo cliente já é estendida (x0 em manutenção) e conta na métrica; a base fica aqui.
+        long extendedBefore = maintenance.extendedOperations();
         WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
                 RemoteSeriesHandle.class);
         try {
@@ -178,8 +180,8 @@ class MaintenanceReopenPoolTest {
 
             // Passado o maintenanceTimeout desde o primeiro adiamento: o mesmo D12 e a mesma métrica, por série.
             Await.untilTrue("estouro do modo degradado nas séries de x0", Duration.ofSeconds(15),
-                    () -> maintenance.extendedOperations() >= seriesPerOwner);
-            assertEquals((long) seriesPerOwner, maintenance.extendedOperations());
+                    () -> maintenance.extendedOperations() >= extendedBefore + seriesPerOwner);
+            assertEquals(extendedBefore + seriesPerOwner, maintenance.extendedOperations());
             List<Throwable> expired = new ArrayList<>(log.thrown(Level.WARNING, "Falha ao reabrir a série x0-"));
             expired.addAll(log.thrown(Level.FINE, "Falha ao reabrir a série x0-").stream()
                     .filter(t -> t.getMessage().contains("esgotado")).toList());
@@ -199,7 +201,7 @@ class MaintenanceReopenPoolTest {
             Await.untilTrue("escritas de x0 confirmadas depois do --off", Duration.ofSeconds(15),
                     () -> dispatcher.samplesSent() == seriesPerOwner + 1L);
             assertEquals(0L, dispatcher.samplesFailed());
-            assertEquals((long) seriesPerOwner, maintenance.extendedOperations());
+            assertEquals(extendedBefore + seriesPerOwner, maintenance.extendedOperations());
         } finally {
             log.close();
         }
