@@ -200,7 +200,8 @@ class WriterEpochSimulationTest {
     /**
      * Taxa de detecção de {@code sync_sem_piso + mut_multichange} (o model check limitado não o pega): roda
      * {@value #RATE_SEEDS} sementes sem parar na primeira e registra violações por semente. A detecção determinística
-     * fica em {@link WriterEpochSimulationRegressionTest} (sementes fixas).
+     * fica no roteiro dirigido
+     * {@code WriterEpochInitFenceTest#pisoDoSyncSoESuperfluoComUmaMudancaPorSlotEOMutanteComMultichangeRepete}.
      */
     @org.junit.jupiter.api.Test
     void taxaDeDeteccaoDeSyncSemPisoComMultichange() {

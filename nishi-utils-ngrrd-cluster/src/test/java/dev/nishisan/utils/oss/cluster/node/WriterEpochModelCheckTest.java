@@ -257,8 +257,8 @@ class WriterEpochModelCheckTest {
      * fica em outra camada e é registrada aqui, para que uma mudança no modelo que passe a detectá-los obrigue a
      * movê-los para a tabela: {@code mut_noverify + mut_prepare_noinc} na c2 do G1 pelo roteiro
      * {@code WriterEpochInitFenceTest#g1VarianteC2SoRepeteSemAVerificacaoESemAEncarnacaoAlvo} (a rotação precisa de
-     * leituras fora de ordem dentro da onda); {@code sync_sem_piso + mut_multichange} pela simulação
-     * ({@code WriterEpochSimulationTest}, {@code m-piso-mc}).
+     * leituras fora de ordem dentro da onda); {@code sync_sem_piso + mut_multichange} pelo roteiro
+     * dirigido {@code WriterEpochInitFenceTest#pisoDoSyncSoESuperfluoComUmaMudancaPorSlotEOMutanteComMultichangeRepete}).
      */
     @Test
     void mutantesForaDoAlcanceDoModeloSaoCobertosPorRoteiroOuSimulacao() {

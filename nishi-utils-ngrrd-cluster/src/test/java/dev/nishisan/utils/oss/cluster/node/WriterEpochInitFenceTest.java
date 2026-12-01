@@ -45,6 +45,7 @@ import static dev.nishisan.utils.oss.cluster.node.WriterEpochMutation.INIT_NO_VE
 import static dev.nishisan.utils.oss.cluster.node.WriterEpochMutation.MULTI_CHANGE;
 import static dev.nishisan.utils.oss.cluster.node.WriterEpochMutation.PREPARE_NO_INCARNATION;
 import static dev.nishisan.utils.oss.cluster.node.WriterEpochMutation.RESET_NO_EXPECTED;
+import static dev.nishisan.utils.oss.cluster.node.WriterEpochMutation.SYNC_NO_FLOOR;
 import static dev.nishisan.utils.oss.cluster.node.WriterEpochTestCluster.to;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -541,5 +542,53 @@ class WriterEpochInitFenceTest {
     void mudancaDuplaERecusadaESoUmRevividoEOMutanteAlocaDepoisDeTEstrela() {
         assertFalse(multichange(none()));
         assertTrue(multichange(of(MULTI_CHANGE)), "mut_multichange deveria alocar depois de t*");
+    }
+
+    // ------------------------------------------------------------------------------------------------ piso do SYNC
+
+    /**
+     * {@code sync_sem_piso} combinado com {@code mut_multichange} (roteiro dirigido; o model check limitado esgota
+     * esse par sem violação). C_1 = {A,B,C} aloca; o slot 2 troca para {C,D,E} de uma vez; um líder novo em D, que só
+     * ouve D e E, aloca no slot 2. Com o piso do SYNC, D e E herdam o teto do slot anterior e a alocação nova começa
+     * acima; sem ele, D e E ficam com teto 0 e a alocação repete época. Devolve se houve repetição.
+     */
+    static Object syncFloorMultichange(Set<WriterEpochMutation> nodeMutations,
+            Set<WriterEpochMutation> leaderMutations) {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster(nodeMutations, "A", "B", "C", "D", "E");
+        WriterEpochTestCluster.LeaderView l0 = cluster.leader("L0", "A", cluster.ids(), leaderMutations);
+        WriterEpochConfig c1 = l0.leader().init(Set.of("A", "B", "C"), Set.of()).config();
+        assertNotNull(l0.allocate(5));
+        Map<String, Long> next = new TreeMap<>();
+        for (String node : List.of("C", "D", "E")) {
+            next.put(node, cluster.inc(node));
+        }
+        try {
+            l0.leader().decide(c1.lineage(), 2, c1.voters(), next, 0);
+        } catch (RuntimeException e) {
+            return e.getMessage();
+        }
+        WriterEpochTestCluster.LeaderView l1 = cluster.leader("L1", "D", List.of("D", "E"), leaderMutations);
+        l1.unreachable.add("C");
+        assertNotNull(l1.allocate(5), () -> String.valueOf(l1.lastFailure));
+        boolean repeated = false;
+        for (WriterEpochTestCluster.Allocation a : cluster.allocations) {
+            for (WriterEpochTestCluster.Allocation b : cluster.allocations) {
+                repeated |= a != b && a.overlaps(b);
+            }
+        }
+        log("sync_sem_piso+multichange", nodeMutations, repeated, cluster);
+        return repeated;
+    }
+
+    @Test
+    void pisoDoSyncSoESuperfluoComUmaMudancaPorSlotEOMutanteComMultichangeRepete() {
+        // Regras completas: a mudança dupla nem é decidida.
+        Object rules = syncFloorMultichange(none(), none());
+        assertTrue(rules instanceof String && ((String) rules).contains("uma mudança de membro por slot"),
+                String.valueOf(rules));
+        // Só mut_multichange: o piso do SYNC ainda protege.
+        assertEquals(false, syncFloorMultichange(none(), of(MULTI_CHANGE)));
+        // sync_sem_piso + mut_multichange: repete época, em toda execução.
+        assertEquals(true, syncFloorMultichange(of(SYNC_NO_FLOOR), of(MULTI_CHANGE)));
     }
 }
