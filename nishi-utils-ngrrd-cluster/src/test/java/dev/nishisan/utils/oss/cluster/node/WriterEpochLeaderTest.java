@@ -524,4 +524,42 @@ class WriterEpochLeaderTest {
         }
         return lines;
     }
+
+    // ------------------------------------------------------------------------------------------------ revisão do Refuter
+
+    /**
+     * M-1: votantes sem resposta não são "registrador não inicializado". C_s = {A,B,C,T}, T morto, líder D fora de
+     * C_s e sem resposta de A, B e C: o {@code forget} de T não pode seguir só com o catálogo, e a alocação é
+     * transitória, não UNSUPPORTED.
+     */
+    @Test
+    void silencioDosVotantesNaoEAusenciaDeRegistradorNoForgetNemNaAlocacao() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "C", "T", "D");
+        WriterEpochTestCluster.LeaderView first = cluster.leader("L", "A", cluster.ids());
+        first.leader().init(Set.of("A", "B", "C", "T"), Set.of());
+        cluster.kill("T");
+        WriterEpochTestCluster.LeaderView d = cluster.leader("LD", "D", cluster.ids());
+        d.unreachable.addAll(Set.of("A", "B", "C"));
+
+        NgrrdClusterException forget = fails(ErrorCode.TIMEOUT, () -> d.leader().forget("T"));
+        assertTrue(forget instanceof WriterEpochLeader.UnknownConfigException, forget.toString());
+        assertMessage(forget, "sem resposta de [A, B, C, T]", "não dá para saber");
+        assertEquals(Set.of("A", "B", "C", "T"), cluster.reg("A").voters().keySet(), "nada foi decidido");
+        assertMessage(fails(ErrorCode.TIMEOUT, () -> d.leader().allocate(1)), "sem resposta de");
+
+        // Com os votantes de volta, o forget decide C_s sem T.
+        d.unreachable.clear();
+        d.leader().forget("T");
+        assertEquals(Set.of("A", "B", "C"), cluster.reg("A").voters().keySet());
+    }
+
+    /** Sem silêncio e sem registrador formado, continua "não inicializado" (e o forget é só catálogo). */
+    @Test
+    void semSilencioESemRegistradorContinuaNaoInicializado() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        NgrrdClusterException failure = fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().allocate(1));
+        assertTrue(failure instanceof WriterEpochLeader.NotInitializedException, failure.toString());
+        view.leader().forget("B");
+    }
 }

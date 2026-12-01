@@ -810,6 +810,34 @@ class AdminRequestHandlerTest {
         assertEquals(Set.of(SELF.value(), "storage-a"), cluster.reg("storage-a").voters().keySet());
     }
 
+    /**
+     * M-1 do Refuter: um líder novo (sem configuração em cache) que não ouve os votantes não pode concluir "não
+     * inicializado" e tirar o votante do catálogo sem decidir C_s sem ele.
+     */
+    @Test
+    void forgetComVotantesSilenciososNaoRemoveNadaDoCatalogo() {
+        leaderView.leader = true;
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster(SELF.value(), "storage-a", "storage-b",
+                "storage-old");
+        cluster.leader("L0", "storage-a", cluster.ids()).leader()
+                .init(Set.of("storage-a", "storage-b", "storage-old"), Set.of());
+        cluster.kill("storage-old");
+        WriterEpochTestCluster.LeaderView fresh = epochLeader(cluster);
+        fresh.unreachable.addAll(Set.of("storage-a", "storage-b"));
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+
+        AdminForgetResponse response = (AdminForgetResponse) epochHandler(new WriterEpochAllocator(fresh.leader()),
+                decommissioned).handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(response.message().startsWith("teto de época não propagado: ")
+                && response.message().contains("sem resposta de"), response.message());
+        assertTrue(decommissioned.isEmpty());
+        assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "nada é removido");
+        assertTrue(cluster.reg("storage-a").voters().containsKey("storage-old"));
+    }
+
     @Test
     void forgetComDecideSemMaioriaRespondeErroENaoRemoveNada() {
         leaderView.leader = true;

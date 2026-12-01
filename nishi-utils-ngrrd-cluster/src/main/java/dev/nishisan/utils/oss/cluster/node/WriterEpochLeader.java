@@ -95,6 +95,7 @@ final class WriterEpochLeader {
          * de transporte) fica fora do mapa.
          */
         Map<String, WriterEpochReply> send(Map<String, Call> calls, Predicate<Map<String, WriterEpochReply>> enough);
+
     }
 
     /** Dados externos do líder. */
@@ -160,6 +161,17 @@ final class WriterEpochLeader {
     static final class NotInitializedException extends NgrrdClusterException {
         NotInitializedException(String message) {
             super(ErrorCode.UNSUPPORTED_BY_NODE, message);
+        }
+    }
+
+    /**
+     * Nenhum registrador formado entre os que responderam, mas algum nó lido ficou sem responder: não dá para afirmar
+     * que o registrador não foi inicializado (o silencioso pode ser votante). Transitória ({@code TIMEOUT}); o
+     * {@code forget} não remove nada diante dela.
+     */
+    static final class UnknownConfigException extends NgrrdClusterException {
+        UnknownConfigException(String message) {
+            super(ErrorCode.TIMEOUT, message);
         }
     }
 
@@ -525,6 +537,17 @@ final class WriterEpochLeader {
         });
         List<WriterEpochRegister> formed = registers.values().stream()
                 .filter(g -> g.mv() >= 2 || (g.mv() == 1 && g.committed())).toList();
+        Set<String> silent = new TreeSet<>(seeds);
+        silent.addAll(extra);
+        silent.removeIf(node -> registers.containsKey(node) || !env.supportsRegister(node));
+        if (formed.isEmpty() && !silent.isEmpty()) {
+            // Silêncio não é ausência: um nó sem resposta pode ser votante de uma configuração formada.
+            throw new UnknownConfigException("nenhum registrador de época formado entre os que responderam, mas sem"
+                    + " resposta de " + silent + ": não dá para saber se o registrador foi inicializado; suba-os e"
+                    + " tente de novo (se o registrador nunca foi inicializado e " + silent + " estão parados para"
+                    + " sempre, rode writer-epoch-init --expect <nós vivos> --absent " + String.join(",", silent)
+                    + ")");
+        }
         if (formed.isEmpty()) {
             List<String> pending = registers.entrySet().stream().filter(e -> e.getValue().mv() >= 1)
                     .map(Map.Entry::getKey).toList();
