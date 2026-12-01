@@ -222,6 +222,18 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     private volatile boolean closed;
 
+    /**
+     * Manutenção dos nós de destino (8.16, T9): com o dono em manutenção, a falha de transporte retém o lote sem
+     * WARN ({@code NGRRD_CLIENT_NODE_MAINTENANCE}), e a taxa ofertada e o teto do spill ficam congelados.
+     * {@link NodeMaintenanceView#NONE} até {@link #maintenanceView(NodeMaintenanceView)}.
+     */
+    private volatile NodeMaintenanceView maintenanceView = NodeMaintenanceView.NONE;
+
+    /** Configura a fonte da manutenção dos nós ({@code null} volta a {@link NodeMaintenanceView#NONE}). */
+    void maintenanceView(NodeMaintenanceView view) {
+        this.maintenanceView = view != null ? view : NodeMaintenanceView.NONE;
+    }
+
     /** Configuração do spill; {@code null} fora da política {@code SPILL}. */
     private final SpillSettings spillSettings;
     /** Teto da soma dos spills ({@link SpillSizing#totalCeiling}); recalculado a cada minuto. */
@@ -489,6 +501,31 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /** Barreira da geração de um handle gravável; sem rota, como {@link #checkGeneration}, lança {@link RouteClosedException}. */
     @Override public void flushGenerationSync(String key, String generation, String owner, Duration wait) {
+        awaitGeneration(key, generation, budget(wait));
+    }
+
+    /**
+     * Barreira da geração de um handle gravável dentro do prazo da operação ({@code flush}/{@code checkpoint}): a
+     * cada volta da espera o prazo confere se o dono atual da rota está em manutenção e, se estiver, se estende (e
+     * continua estendido). Só este caminho estende; o fechamento ({@link #flushSeriesSync}, {@link #flushAllSync})
+     * continua limitado pelo próprio orçamento.
+     */
+    @Override public void flushGenerationSync(String key, String generation, String owner,
+            OperationDeadline deadline) {
+        awaitGeneration(key, generation, new BarrierDeadline() {
+            @Override
+            public long remainingNanos(String routeOwner) {
+                return TimeUnit.MILLISECONDS.toNanos(deadline.remainingMs(routeOwner));
+            }
+
+            @Override
+            public NgrrdClusterException expired() {
+                return deadline.barrierTimeout();
+            }
+        });
+    }
+
+    private void awaitGeneration(String key, String generation, BarrierDeadline deadline) {
         SeriesRoute route = routes.get(key);
         if (route == null) throw closedRoute(key);
         long boundary;
@@ -498,7 +535,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 throw new NgrrdClusterException(ErrorCode.SERIES_DELETED, "generation replaced: " + key);
             boundary = route.submitted;
         } finally { route.lock.unlock(); }
-        awaitBarriers(Map.of(route, boundary), wait, true);
+        awaitBarriers(Map.of(route, boundary), true, deadline);
     }
 
     /**
@@ -1216,36 +1253,70 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * ({@code perSeries}) lança se a série estiver terminal ({@code SERIES_DELETED}/{@code QUARANTINED}).
      */
     private void awaitBarriers(Map<SeriesRoute, Long> barriers, Duration maxWait, boolean perSeries) {
+        awaitBarriers(barriers, perSeries, budget(maxWait));
+    }
+
+    /** Prazo de uma espera por escritas: quanto falta, dado o dono atual da rota, e a exceção do estouro. */
+    private interface BarrierDeadline {
+        long remainingNanos(String routeOwner);
+
+        NgrrdClusterException expired();
+    }
+
+    /** Orçamento fixo {@code maxWait} contado a partir de agora, no relógio monotônico. */
+    private static BarrierDeadline budget(Duration maxWait) {
         long startedAt = System.nanoTime();
         long budgetNanos = Math.max(0L, maxWait.toNanos());
+        return new BarrierDeadline() {
+            @Override
+            public long remainingNanos(String routeOwner) {
+                return budgetNanos - (System.nanoTime() - startedAt);
+            }
+
+            @Override
+            public NgrrdClusterException expired() {
+                return new NgrrdClusterException(ErrorCode.TIMEOUT,
+                        "escritas anteriores ao flush não confirmadas dentro de " + maxWait);
+            }
+        };
+    }
+
+    /**
+     * Espera cada rota alcançar a fronteira dentro de {@code deadline}. O prazo é consultado fora do
+     * {@code route.lock} (pode ler a manutenção do dono na réplica do catálogo), e a espera pelo ACK volta a conferir
+     * a fronteira sob o lock antes de dormir, para não perder um sinal.
+     */
+    private void awaitBarriers(Map<SeriesRoute, Long> barriers, boolean perSeries, BarrierDeadline deadline) {
         for (Map.Entry<SeriesRoute, Long> entry : barriers.entrySet()) {
             SeriesRoute route = entry.getKey();
+            long boundary = entry.getValue();
             for (;;) {
+                String owner;
                 route.lock.lock();
                 try {
-                    if (marksMode) {
-                        if (perSeries && isLifecycleTerminal(route.failureCode)) {
-                            throw new NgrrdClusterException(route.failureCode, route.failureMessage);
-                        }
-                    } else if (route.firstFailedSequence <= entry.getValue()) {
-                        throw new NgrrdClusterException(route.failureCode, route.failureMessage);
-                    }
-                    if (route.completed >= entry.getValue()) {
+                    if (barrierReached(route, boundary, perSeries)) {
                         break;
                     }
                     if (Thread.currentThread().isInterrupted()) {
                         throw new NgrrdClusterException(ErrorCode.CLOSED, "flush interrompido");
                     }
-                    long remaining = budgetNanos - (System.nanoTime() - startedAt);
-                    if (remaining <= 0) {
-                        throw new NgrrdClusterException(ErrorCode.TIMEOUT,
-                                "escritas anteriores ao flush não confirmadas dentro de " + maxWait);
+                    owner = route.owner;
+                } finally {
+                    route.lock.unlock();
+                }
+                long remaining = deadline.remainingNanos(owner);
+                if (remaining <= 0) {
+                    throw deadline.expired();
+                }
+                scheduleFlush(owner, buffers.get(owner));
+                route.lock.lock();
+                try {
+                    if (!barrierReached(route, boundary, perSeries)) {
+                        // ACK/error signals wake waiters immediately. Keep a bounded retry
+                        // fallback for transport backoff/rerouting when no final ACK exists yet.
+                        // await releases route.lock atomically, so an ACK cannot be missed.
+                        route.progress.awaitNanos(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(DRAIN_POLL_MS)));
                     }
-                    scheduleFlush(route.owner, buffers.get(route.owner));
-                    // ACK/error signals wake waiters immediately. Keep a bounded retry
-                    // fallback for transport backoff/rerouting when no final ACK exists yet.
-                    // await releases route.lock atomically, so an ACK cannot be missed.
-                    route.progress.awaitNanos(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(DRAIN_POLL_MS)));
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw new NgrrdClusterException(ErrorCode.CLOSED, "flush interrompido", e);
@@ -1254,6 +1325,21 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 }
             }
         }
+    }
+
+    /**
+     * A rota alcançou {@code boundary}; lança a falha de escrita coberta ({@code BARRIER}) ou a série terminal
+     * ({@code MARKS} com {@code perSeries}). Chamado sob {@code route.lock}.
+     */
+    private boolean barrierReached(SeriesRoute route, long boundary, boolean perSeries) {
+        if (marksMode) {
+            if (perSeries && isLifecycleTerminal(route.failureCode)) {
+                throw new NgrrdClusterException(route.failureCode, route.failureMessage);
+            }
+        } else if (route.firstFailedSequence <= boundary) {
+            throw new NgrrdClusterException(route.failureCode, route.failureMessage);
+        }
+        return route.completed >= boundary;
     }
 
     @Override
@@ -1547,14 +1633,41 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * Recalcula, no máximo uma vez por segundo por nó, a média móvel exponencial (constante de tempo de 10 s) da
      * taxa ofertada e, com limite por tempo, a capacidade {@code ceil(taxa × janela)} com piso de
      * {@link BufferLimit#MIN_TIME_CAPACITY_SAMPLES}. A capacidade fica <strong>congelada</strong> no último valor
-     * enquanto o nó está em backoff de transporte, para a taxa ofertada não ser contaminada pela parada. Chamado
-     * pelo {@code tickLoop}; visível ao pacote para os testes, que controlam o relógio.
+     * enquanto o nó está em backoff de transporte ou em manutenção, para a taxa ofertada não ser contaminada pela
+     * parada. Chamado pelo {@code tickLoop}; visível ao pacote para os testes, que controlam o relógio.
      */
     void refreshOfferedRates() {
         long now = clock.millis();
-        for (NodeBuffer buf : buffers.values()) {
+        NodeMaintenanceView view = maintenanceView;
+        for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
+            NodeBuffer buf = entry.getValue();
+            buf.maintenance = view.maintenance(entry.getKey()).isPresent();
             buf.refreshRate(now, timeWindowSeconds);
         }
+    }
+
+    /** Nós com escrita retida por manutenção agora (gauge {@code maintenance.heldNodes}). */
+    public int maintenanceHeldNodes() {
+        int held = 0;
+        for (NodeBuffer buf : buffers.values()) {
+            if (buf.maintenanceHeld.get()) {
+                held++;
+            }
+        }
+        return held;
+    }
+
+    /** Amostras do nó à espera de envio: memória mais spill. */
+    private long pendingSamples(NodeBuffer buf) {
+        long queued;
+        buf.lock.lock();
+        try {
+            queued = buf.queue.size();
+        } finally {
+            buf.lock.unlock();
+        }
+        NodeSpill spill = buf.spill;
+        return queued + (spill == null ? 0L : spill.liveSamples());
     }
 
     /** {@code true} se o nó está em backoff de transporte (houve falha de envio sem sucesso depois). Visível ao pacote para os testes. */
@@ -1747,7 +1860,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /**
      * Recalcula, no máximo a cada minuto por nó, o teto efetivo do spill (D24), a cobertura projetada e o WARN
      * {@code NGRRD_CLIENT_SPILL_UNDERSIZED} (no máximo um a cada 10 min por nó). O teto e a cobertura ficam
-     * <strong>congelados</strong> enquanto o nó está em backoff, como a taxa ofertada. Chamado pelo
+     * <strong>congelados</strong> enquanto o nó está em backoff ou em manutenção, como a taxa ofertada. Chamado pelo
      * {@code tickLoop}; visível ao pacote para os testes, que controlam o relógio.
      */
     void refreshSpillSizing() {
@@ -1945,16 +2058,37 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         } catch (NgrrdClusterException e) {
             requeueFront(buf, batch);
             buf.backoffUntilMs = clock.millis() + retryPolicy.backoffFor(buf.nextBackoffAttempt()).toMillis();
-            LOGGER.log(Level.WARNING, "Falha de transporte ao enviar WRITE_BATCH para " + owner, e);
+            onTransportFailure(owner, buf, e);
             return;
         }
         batchesSentCount.increment();
         buf.resetBackoffAttempts();
+        if (buf.maintenanceHeld.compareAndSet(true, false)) {
+            LOGGER.info("NGRRD_CLIENT_NODE_MAINTENANCE_END nó=" + owner);
+        }
 
         Map<String, List<SeriesWrite>> bySeries = batch.stream()
                 .collect(Collectors.groupingBy(SeriesWrite::seriesKey, LinkedHashMap::new, Collectors.toList()));
         for (Map.Entry<String, List<SeriesWrite>> entry : bySeries.entrySet()) {
             applyStatus(owner, buf, entry.getKey(), entry.getValue(), response);
+        }
+    }
+
+    /**
+     * Falha de transporte de um lote já reenfileirado. Com o dono em manutenção a parada é esperada: o lote fica
+     * retido, o log é {@code FINE} e só a entrada no estado é anunciada ({@code INFO NGRRD_CLIENT_NODE_MAINTENANCE}),
+     * até o primeiro sucesso ({@code NGRRD_CLIENT_NODE_MAINTENANCE_END}). Fora de manutenção, WARN por tentativa.
+     */
+    private void onTransportFailure(String owner, NodeBuffer buf, NgrrdClusterException failure) {
+        if (maintenanceView.maintenance(owner).isEmpty()) {
+            LOGGER.log(Level.WARNING, "Falha de transporte ao enviar WRITE_BATCH para " + owner, failure);
+            return;
+        }
+        buf.maintenance = true;
+        LOGGER.log(Level.FINE, failure,
+                () -> "Falha de transporte ao enviar WRITE_BATCH para " + owner + " (nó em manutenção; lote retido)");
+        if (buf.maintenanceHeld.compareAndSet(false, true)) {
+            LOGGER.info("NGRRD_CLIENT_NODE_MAINTENANCE nó=" + owner + " retidas=" + pendingSamples(buf));
         }
     }
 
@@ -3627,6 +3761,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private final AtomicBoolean inFlight = new AtomicBoolean(false);
         private final AtomicInteger backoffAttempts = new AtomicInteger(0);
         private volatile long backoffUntilMs = 0L;
+        /** Nó em manutenção na última consulta à {@link NodeMaintenanceView}: congela taxa e teto do spill. */
+        private volatile boolean maintenance;
+        /**
+         * Escrita retida por manutenção: de uma falha de transporte com o nó em manutenção até o primeiro envio com
+         * sucesso. Delimita o par {@code NGRRD_CLIENT_NODE_MAINTENANCE}/{@code _END} e o gauge
+         * {@code maintenance.heldNodes}.
+         */
+        private final AtomicBoolean maintenanceHeld = new AtomicBoolean(false);
         /** Tentativas de admissão acumuladas (amostras que entraram, bloquearam ou falharam por buffer cheio). */
         private final LongAdder offered = new LongAdder();
         private final LongAdder blockedNanos = new LongAdder();
@@ -3680,12 +3822,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
 
         /**
-         * A taxa ofertada e a capacidade por tempo não são atualizadas enquanto o nó está em backoff de
-         * transporte: a taxa cairia pela própria parada. Ponto único para a manutenção (T9) acrescentar
-         * {@code || maintenance} à mesma condição.
+         * A taxa ofertada, a capacidade por tempo e o teto do spill não são atualizados enquanto o nó está em backoff
+         * de transporte ou em manutenção: a taxa cairia pela própria parada (ou pelo back-pressure a montante).
          */
         private boolean isRateFrozen() {
-            return backoffAttempts.get() > 0;
+            return backoffAttempts.get() > 0 || maintenance;
         }
         private final ReentrantLock rateLock = new ReentrantLock();
 

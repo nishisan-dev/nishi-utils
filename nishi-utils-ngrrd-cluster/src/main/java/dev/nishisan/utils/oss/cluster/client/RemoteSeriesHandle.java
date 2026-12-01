@@ -92,6 +92,12 @@ import java.util.logging.Logger;
  * {@link dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig.WriteFailureReporting#MARKS}, a falha de uma
  * escrita (amostra perdida) não lança em {@link #flush}/{@link #checkpoint}: ela é reportada pela marca
  * ({@code NgrrdClusterClient#mark()}).</p>
+ *
+ * <p><strong>Manutenção (8.16).</strong> Com o dono em manutenção ({@link NodeMaintenanceView}), o prazo de
+ * {@link #flush}, {@link #checkpoint} e da abertura vira {@code início + max(retryTimeout, maintenanceTimeout)},
+ * conferido a cada volta e pegajoso até o fim da operação; nesse caso só esse prazo limita a retentativa de
+ * transporte, e o estouro é {@code TIMEOUT} com a mensagem de manutenção. Leituras e o fechamento
+ * ({@link #close(Duration)}) nunca são estendidos.</p>
  */
 public final class RemoteSeriesHandle implements NgrrdHandle {
 
@@ -131,6 +137,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
      * destacado, ou o gravável por trás de uma vista), em vez de retentar sobre um transporte fechado.
      */
     private final BooleanSupplier clientClosed;
+    /** Manutenção dos donos: estende o prazo de {@code flush}/{@code checkpoint}/{@code open}. */
+    private final ClientMaintenance maintenance;
 
     private volatile String owner;
     /**
@@ -191,6 +199,17 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             RetryPolicy retryPolicy, Duration requestTimeout, Duration closeTimeout, Clock clock,
             BiConsumer<String, RemoteSeriesHandle> onClose, NodeCapabilities capabilities,
             BooleanSupplier clientClosed, GeometryDescriptor geometry, String definitionName) {
+        this(seriesKey, yaml, definitionHashHex, tags, options, resolver, rpc, dispatcher, retryPolicy,
+                requestTimeout, closeTimeout, clock, onClose, capabilities, clientClosed, geometry, definitionName,
+                ClientMaintenance.NONE);
+    }
+
+    RemoteSeriesHandle(String seriesKey, String yaml, String definitionHashHex, Map<String, String> tags,
+            Ngrrd.OpenOptions options, PlacementLookup resolver, ClusterRpc rpc, WriteBuffer dispatcher,
+            RetryPolicy retryPolicy, Duration requestTimeout, Duration closeTimeout, Clock clock,
+            BiConsumer<String, RemoteSeriesHandle> onClose, NodeCapabilities capabilities,
+            BooleanSupplier clientClosed, GeometryDescriptor geometry, String definitionName,
+            ClientMaintenance maintenance) {
         this.seriesKey = Objects.requireNonNull(seriesKey, "seriesKey");
         this.yaml = Objects.requireNonNull(yaml, "yaml");
         this.geometry = geometry;
@@ -208,6 +227,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         this.onClose = Objects.requireNonNull(onClose, "onClose");
         this.capabilities = Objects.requireNonNull(capabilities, "capabilities");
         this.clientClosed = Objects.requireNonNull(clientClosed, "clientClosed");
+        this.maintenance = Objects.requireNonNull(maintenance, "maintenance");
         this.state = new AtomicReference<>(State.opened(this.options.createIfMissing()));
     }
 
@@ -229,7 +249,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
      */
     void open() {
         try {
-            open(new OperationRetry(Commands.OPEN));
+            open(new OperationRetry(Commands.OPEN, true));
         } catch (RuntimeException e) {
             discard();
             throw e;
@@ -249,9 +269,9 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             }
             OpenRequest request = new OpenRequest(seriesKey, yaml, tags, options.durability(),
                     options.onGeometryChange(), placement, writable ? null : Boolean.FALSE);
-            retry.remaining();
+            retry.remaining(candidateOwner);
             SeriesStatusResponse response = callWithTransportRetry(NodeId.of(candidateOwner), Commands.OPEN, request,
-                    SeriesStatusResponse.class, retry.deadlineMs);
+                    SeriesStatusResponse.class, retry.deadline);
             if (response.status() == SeriesStatus.OK) {
                 if (!writable && !Boolean.TRUE.equals(response.createIfMissingHonored())) {
                     // Terminal: o dono é um storage que não honra createIfMissing=false; o handle sai do mapa
@@ -322,7 +342,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             return false;
         }
         try {
-            open(new OperationRetry(Commands.OPEN));
+            open(new OperationRetry(Commands.OPEN, true));
             return true;
         } catch (RuntimeException e) {
             LOGGER.log(Level.WARNING, "Falha ao reabrir a série " + seriesKey, e);
@@ -451,8 +471,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     @Override
     public void flush() {
         ensureWritable();
-        OperationRetry retry = new OperationRetry(Commands.FLUSH);
-        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.remaining()); }
+        OperationRetry retry = new OperationRetry(Commands.FLUSH, true);
+        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline); }
         catch (NgrrdClusterException e) { markTerminal(e); throw e; }
         executeSeriesCommand(Commands.FLUSH, retry);
     }
@@ -460,8 +480,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     @Override
     public void checkpoint() {
         ensureWritable();
-        OperationRetry retry = new OperationRetry(Commands.CHECKPOINT);
-        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.remaining()); }
+        OperationRetry retry = new OperationRetry(Commands.CHECKPOINT, true);
+        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline); }
         catch (NgrrdClusterException e) { markTerminal(e); throw e; }
         executeSeriesCommand(Commands.CHECKPOINT, retry);
     }
@@ -479,12 +499,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     private SeriesResult read(String dsName, ViewQuery query, Long endExclusiveEpochMs) {
         ensureOpen();
         ReadRequest request = ReadRequest.of(seriesKey, dsName, query, endExclusiveEpochMs).withGeneration(generation);
-        OperationRetry retry = new OperationRetry(Commands.READ);
+        OperationRetry retry = new OperationRetry(Commands.READ, false);
         for (;;) {
             retry.remaining();
             String target = owner;
             ReadResponse response = callWithTransportRetry(NodeId.of(target), Commands.READ, request,
-                    ReadResponse.class, retry.deadlineMs);
+                    ReadResponse.class, retry.deadline);
             if (response.status() == SeriesStatus.OK) {
                 return response.result();
             }
@@ -506,12 +526,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     private Map<String, SeriesResult> readPreset(String presetName, Long endExclusiveEpochMs) {
         ensureOpen();
         ReadPresetRequest request = new ReadPresetRequest(seriesKey, presetName, endExclusiveEpochMs, generation);
-        OperationRetry retry = new OperationRetry(Commands.READ_PRESET);
+        OperationRetry retry = new OperationRetry(Commands.READ_PRESET, false);
         for (;;) {
             retry.remaining();
             String target = owner;
             ReadPresetResponse response = callWithTransportRetry(NodeId.of(target), Commands.READ_PRESET, request,
-                    ReadPresetResponse.class, retry.deadlineMs);
+                    ReadPresetResponse.class, retry.deadline);
             if (response.status() == SeriesStatus.OK) {
                 return response.results();
             }
@@ -593,7 +613,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         }
         try {
             callWithTransportRetry(ownerNodeId, Commands.CLOSE, new SeriesCommandRequest(seriesKey, generation),
-                    SeriesStatusResponse.class, deadlineMs);
+                    SeriesStatusResponse.class, OperationDeadline.fixed(clock, deadlineMs));
         } catch (RuntimeException e) {
             LOGGER.log(Level.WARNING, "Falha ao fechar remotamente a série " + seriesKey, e);
         }
@@ -652,7 +672,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             retry.remaining();
             String target = owner;
             SeriesStatusResponse response = callWithTransportRetry(NodeId.of(target), command,
-                    new SeriesCommandRequest(seriesKey, generation), SeriesStatusResponse.class, retry.deadlineMs);
+                    new SeriesCommandRequest(seriesKey, generation), SeriesStatusResponse.class, retry.deadline);
             if (response.status() == SeriesStatus.OK) {
                 return;
             }
@@ -685,7 +705,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     /** Per-invocation state, also used by nested OPENs. Never shared between concurrent callers. */
     private final class OperationRetry {
         private final String operation;
-        private final long deadlineMs;
+        /** Prazo da operação, compartilhado com a espera das escritas e os OPENs aninhados. */
+        private final OperationDeadline deadline;
         private int attempts;
         private SeriesStatus lastStatus;
         /** Nós que responderam {@code WRONG_OWNER} com dono informado nesta operação, na ordem. */
@@ -695,19 +716,37 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         /** {@code WRONG_OWNER} com dono informado recebidos nesta operação. */
         private int redirects;
 
-        private OperationRetry(String operation) {
-            this(operation, clock.millis() + retryPolicy.timeout().toMillis());
+        /**
+         * Prazo {@code retryTimeout} a partir de agora; com {@code extendable} ({@code open}, {@code flush},
+         * {@code checkpoint}), estendido até {@code maintenanceTimeout} se a operação observar o dono em manutenção.
+         */
+        private OperationRetry(String operation, boolean extendable) {
+            this(operation, extendable ? maintenance.extendable(clock, retryPolicy.timeout())
+                    : OperationDeadline.fixed(clock, clock.millis() + retryPolicy.timeout().toMillis()));
         }
 
         /** Com prazo explícito ({@code deadlineMs} no {@link #clock} do handle), por exemplo o de um release. */
         private OperationRetry(String operation, long deadlineMs) {
-            this.operation = operation;
-            this.deadlineMs = deadlineMs;
+            this(operation, OperationDeadline.fixed(clock, deadlineMs));
         }
 
+        private OperationRetry(String operation, OperationDeadline deadline) {
+            this.operation = operation;
+            this.deadline = deadline;
+        }
+
+        /** Tempo restante, conferindo a manutenção do dono atual do handle. */
         private Duration remaining() {
-            long remainingMs = deadlineMs - clock.millis();
+            return remaining(owner);
+        }
+
+        /** Tempo restante, conferindo a manutenção de {@code node} ({@code null} não confere). */
+        private Duration remaining(String node) {
+            long remainingMs = deadline.remainingMs(node);
             if (remainingMs <= 0) {
+                if (deadline.extended()) {
+                    throw deadline.maintenanceTimeout(null);
+                }
                 ErrorCode code = lastStatus == SeriesStatus.MIGRATING ? ErrorCode.MIGRATING
                         : lastStatus == SeriesStatus.WRONG_OWNER ? ErrorCode.WRONG_OWNER
                         : lastStatus == SeriesStatus.NOT_LEADER ? ErrorCode.NO_LEADER : ErrorCode.TIMEOUT;
@@ -722,7 +761,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             attempts++;
             LOGGER.log(Level.FINE, () -> "Retry " + operation + " series=" + seriesKey + " command=" + command
                     + " target=" + target + " status=" + status + " ownerHint=" + ownerHint
-                    + " attempt=" + attempts + " remainingMs=" + Math.max(0L, deadlineMs - clock.millis()));
+                    + " attempt=" + attempts + " remainingMs=" + Math.max(0L, deadline.remainingMs(null)));
             Duration remaining = remaining();
             Duration backoff = retryPolicy.backoffFor(attempts);
             sleepQuietly(backoff.compareTo(remaining) > 0 ? remaining : backoff);
@@ -730,14 +769,21 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         }
     }
 
-    /** Retries transport failures without letting an RPC or backoff exceed the caller's deadline. */
+    /**
+     * Retries transport failures without letting an RPC or backoff exceed the caller's deadline. Com o prazo estendido
+     * por manutenção, só ele limita a retentativa (sem o corte por {@code retryPolicy.exhausted}), e o estouro é o
+     * {@code TIMEOUT} de manutenção.
+     */
     private <R> R callWithTransportRetry(NodeId target, String command, Object body, Class<R> responseType,
-            long deadlineMs) {
+            OperationDeadline deadline) {
         long startedAt = clock.millis();
         int attempt = 0;
         for (;;) {
-            long remainingMs = deadlineMs - clock.millis();
+            long remainingMs = deadline.remainingMs(target.value());
             if (remainingMs <= 0) {
+                if (deadline.extended()) {
+                    throw deadline.maintenanceTimeout(null);
+                }
                 throw new NgrrdClusterException(ErrorCode.TIMEOUT, "prazo esgotado em " + command + " de " + seriesKey);
             }
             Duration attemptTimeout = Duration.ofMillis(Math.max(1L, Math.min(requestTimeout.toMillis(), remainingMs)));
@@ -745,9 +791,15 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 return rpc.call(target, command, body, responseType, attemptTimeout);
             } catch (NgrrdClusterException e) {
                 attempt++;
+                if (!TransportRetry.isTransportFailure(e)) {
+                    throw e;
+                }
+                long deadlineMs = deadline.deadlineMs(target.value());
                 long now = clock.millis();
-                if (!TransportRetry.isTransportFailure(e) || retryPolicy.exhausted(startedAt, now)
-                        || now >= deadlineMs) {
+                if (now >= deadlineMs) {
+                    throw deadline.extended() ? deadline.maintenanceTimeout(e) : e;
+                }
+                if (!deadline.extended() && retryPolicy.exhausted(startedAt, now)) {
                     throw e;
                 }
                 long backoffCeilingMs = deadlineMs - now;

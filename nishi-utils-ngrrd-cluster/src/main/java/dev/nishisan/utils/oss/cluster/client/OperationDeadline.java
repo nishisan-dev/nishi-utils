@@ -1,0 +1,112 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+
+package dev.nishisan.utils.oss.cluster.client;
+
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * Prazo único de uma operação síncrona do handle, compartilhado pela espera das escritas ({@code awaitBarriers} de
+ * {@link WriteDispatcher#flushGenerationSync}) e pelos RPCs dela ({@code OperationRetry} de
+ * {@link RemoteSeriesHandle}).
+ *
+ * <p>Um prazo <em>fixo</em> nunca muda. Um prazo <em>estensível</em> ({@link ClientMaintenance#extendable}) confere,
+ * a cada consulta, se o nó em questão está em manutenção; na primeira vez que estiver, o prazo passa a ser
+ * {@code início + max(retryTimeout, maintenanceTimeout)} e fica assim até o fim da operação (pegajoso): um
+ * {@code checkpoint} que esperou a manutenção não estoura {@code TIMEOUT} logo depois do {@code maintenance --off}.
+ * O estouro de um prazo estendido é {@code TIMEOUT} com a mensagem de manutenção (D12).</p>
+ *
+ * <p>Não é thread-safe: pertence à thread que executa a operação.</p>
+ */
+final class OperationDeadline {
+
+    private final Clock clock;
+    private final long startedAtMs;
+    private final long baseDeadlineMs;
+    /** {@code null} num prazo fixo. */
+    private final ClientMaintenance maintenance;
+    /** Nó em manutenção que estendeu o prazo; {@code null} enquanto não estendido. */
+    private String maintenanceNode;
+    private MaintenanceInfo maintenanceInfo;
+    private long extendedDeadlineMs;
+
+    OperationDeadline(Clock clock, long startedAtMs, long baseDeadlineMs, ClientMaintenance maintenance) {
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.startedAtMs = startedAtMs;
+        this.baseDeadlineMs = baseDeadlineMs;
+        this.maintenance = maintenance;
+    }
+
+    /** Prazo fixo em {@code deadlineMs} (no relógio {@code clock}), nunca estendido. */
+    static OperationDeadline fixed(Clock clock, long deadlineMs) {
+        return new OperationDeadline(clock, clock.millis(), deadlineMs, null);
+    }
+
+    /**
+     * Instante-limite da operação, no relógio dela, depois de conferir se {@code nodeId} está em manutenção
+     * ({@code null} não confere nada).
+     */
+    long deadlineMs(String nodeId) {
+        if (maintenance != null && maintenanceNode == null && nodeId != null) {
+            Optional<MaintenanceInfo> info = maintenance.view().maintenance(nodeId);
+            if (info.isPresent()) {
+                maintenanceNode = nodeId;
+                maintenanceInfo = info.get();
+                extendedDeadlineMs = startedAtMs + Math.max(baseDeadlineMs - startedAtMs,
+                        maintenance.maintenanceTimeout().toMillis());
+                maintenance.recordExtended();
+            }
+        }
+        return maintenanceNode != null ? extendedDeadlineMs : baseDeadlineMs;
+    }
+
+    /** Milissegundos até {@link #deadlineMs(String)}; zero ou negativo = esgotado. */
+    long remainingMs(String nodeId) {
+        return deadlineMs(nodeId) - clock.millis();
+    }
+
+    /** {@code true} depois que a operação observou um nó em manutenção (pegajoso). */
+    boolean extended() {
+        return maintenanceNode != null;
+    }
+
+    /** Estouro de um prazo estendido (D12): {@code TIMEOUT} com o nó, o início da manutenção e o prazo. */
+    NgrrdClusterException maintenanceTimeout(Throwable cause) {
+        String message = "nó " + maintenanceNode + " em manutenção desde "
+                + Instant.ofEpochMilli(maintenanceInfo.sinceEpochMs()) + "; maintenanceTimeout="
+                + maintenance.maintenanceTimeout() + " esgotado";
+        return cause == null ? new NgrrdClusterException(ErrorCode.TIMEOUT, message)
+                : new NgrrdClusterException(ErrorCode.TIMEOUT, message, cause);
+    }
+
+    /** Estouro da espera das escritas: a mensagem de manutenção se estendido, senão o prazo original. */
+    NgrrdClusterException barrierTimeout() {
+        if (extended()) {
+            return maintenanceTimeout(null);
+        }
+        return new NgrrdClusterException(ErrorCode.TIMEOUT, "escritas anteriores ao flush não confirmadas dentro de "
+                + Duration.ofMillis(Math.max(0L, baseDeadlineMs - startedAtMs)));
+    }
+}

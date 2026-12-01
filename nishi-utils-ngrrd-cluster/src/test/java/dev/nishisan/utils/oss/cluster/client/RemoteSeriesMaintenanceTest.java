@@ -1,0 +1,336 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+
+package dev.nishisan.utils.oss.cluster.client;
+
+import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.oss.Ngrrd;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
+import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.ReadPresetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
+import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Prazos do {@link RemoteSeriesHandle} com o dono em manutenção (T9, §4.3.5), com relógio controlado: {@code flush},
+ * {@code checkpoint} e {@code open} estendem até {@code maintenanceTimeout} (pegajoso, prazo único na retentativa de
+ * transporte); leituras e o fechamento não estendem; o estouro é {@code TIMEOUT} com a mensagem de manutenção.
+ */
+class RemoteSeriesMaintenanceTest {
+
+    private static final long RETRY_TIMEOUT_MS = 100L;
+    private static final Duration MAINTENANCE_TIMEOUT = Duration.ofSeconds(1);
+    private static final MaintenanceInfo INFO = new MaintenanceInfo(7_000L, "storage-leader", "upgrade");
+    private static final String MAINTENANCE_MESSAGE = "nó a em manutenção desde " + Instant.ofEpochMilli(7_000L)
+            + "; maintenanceTimeout=PT1S esgotado";
+
+    private final TestClock clock = new TestClock();
+    private final Set<String> inMaintenance = ConcurrentHashMap.newKeySet();
+    private final ClientMaintenance maintenance = new ClientMaintenance(
+            nodeId -> inMaintenance.contains(nodeId) ? Optional.of(INFO) : Optional.empty(), MAINTENANCE_TIMEOUT);
+    private final List<String> commands = new ArrayList<>();
+    private final List<Duration> barrierWaits = new ArrayList<>();
+    private final List<Duration> closeBarrierWaits = new ArrayList<>();
+    private boolean initialOpen = true;
+    /** Resposta do dono "a" a cada RPC depois da abertura inicial. */
+    private Responder responder = command -> ok();
+    /** Tempo de relógio consumido pela espera das escritas (barreira). */
+    private long barrierMillis;
+    /** Executado ao fim da barreira (ex.: sair da manutenção). */
+    private Runnable afterBarrier = () -> { };
+
+    private interface Responder {
+        SeriesStatusResponse respond(String command);
+    }
+
+    @Test
+    void checkpointComODonoEmManutencaoEsperaAlemDoRetryTimeoutSemCortePorExhausted() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(50L);
+            if (clock.millis() < 500L) {
+                throw transportFailure();
+            }
+            return ok();
+        };
+
+        handle.checkpoint();
+
+        assertTrue(clock.millis() >= 500L, "a retentativa de transporte passou do retryTimeout: " + clock.millis());
+        assertTrue(commands.stream().allMatch(Commands.CHECKPOINT::equals));
+        assertEquals(1L, maintenance.extendedOperations(), "uma operação estendida, contada uma vez");
+    }
+
+    @Test
+    void flushComODonoEmManutencaoEstouraComTimeoutEMensagemDeManutencao() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(50L);
+            throw transportFailure();
+        };
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, handle::flush);
+
+        assertEquals(ErrorCode.TIMEOUT, failure.code());
+        assertEquals(MAINTENANCE_MESSAGE, failure.getMessage());
+        assertEquals(MAINTENANCE_TIMEOUT.toMillis(), clock.millis());
+    }
+
+    @Test
+    void checkpointQueConcluiDepoisDoOffComTempoMaiorQueRetryTimeoutNaoEstoura() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        // A espera das escritas consome 400 ms (> retryTimeout) com o dono em manutenção; o operador tira a
+        // manutenção antes do CHECKPOINT remoto.
+        barrierMillis = 400L;
+        afterBarrier = () -> inMaintenance.clear();
+
+        handle.checkpoint();
+
+        assertEquals(List.of(Duration.ofMillis(MAINTENANCE_TIMEOUT.toMillis())), barrierWaits,
+                "a barreira já recebe o prazo estendido");
+        assertEquals(List.of(Commands.CHECKPOINT), commands);
+    }
+
+    @Test
+    void semManutencaoOPrazoContinuaORetryTimeout() {
+        RemoteSeriesHandle handle = handle();
+        responder = command -> {
+            clock.advance(50L);
+            throw transportFailure();
+        };
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, handle::checkpoint);
+
+        // Sem manutenção, como antes: a falha de transporte que alcança o prazo é relançada como veio.
+        assertEquals(ErrorCode.REMOTE_ERROR, failure.code());
+        assertFalse(failure.getMessage().contains("manutenção"), failure.getMessage());
+        assertTrue(clock.millis() <= RETRY_TIMEOUT_MS + 50L, "sem extensão: " + clock.millis());
+        assertEquals(0L, maintenance.extendedOperations());
+    }
+
+    @Test
+    void leituraNaoEEstendidaComODonoEmManutencao() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(50L);
+            throw transportFailure();
+        };
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, () -> handle.read("daily"));
+
+        assertFalse(failure.getMessage().contains("manutenção"), failure.getMessage());
+        assertTrue(clock.millis() <= RETRY_TIMEOUT_MS + 50L, "leitura sem extensão: " + clock.millis());
+        assertEquals(0L, maintenance.extendedOperations());
+    }
+
+    @Test
+    void aberturaComODonoEmManutencaoEstende() {
+        inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(50L);
+            if (clock.millis() < 400L) {
+                throw transportFailure();
+            }
+            return ok();
+        };
+        initialOpen = false;
+
+        RemoteSeriesHandle handle = newHandle();
+        handle.open();
+
+        assertTrue(handle.isOpen());
+        assertTrue(clock.millis() >= 400L, "a abertura esperou além do retryTimeout: " + clock.millis());
+        assertEquals(1L, maintenance.extendedOperations());
+    }
+
+    @Test
+    void fechamentoComODonoEmManutencaoRespeitaOOrcamento() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(20L);
+            throw transportFailure();
+        };
+
+        handle.close(Duration.ofMillis(60));
+
+        assertEquals(List.of(Duration.ofMillis(60)), closeBarrierWaits, "o dreno do fechamento usa só o orçamento");
+        assertTrue(clock.millis() <= 60L, "o CLOSE remoto não passa do orçamento: " + clock.millis());
+        assertFalse(handle.isOpen());
+        assertEquals(0L, maintenance.extendedOperations());
+    }
+
+    private RemoteSeriesHandle handle() {
+        RemoteSeriesHandle handle = newHandle();
+        handle.open();
+        initialOpen = false;
+        return handle;
+    }
+
+    private RemoteSeriesHandle newHandle() {
+        var lookup = new PlacementLookup() {
+            public SeriesPlacement resolve(String key, String hash) {
+                return new SeriesPlacement("a", null, PlacementState.ACTIVE, null, 0, 0, null, false, null,
+                        "fixture-generation", null);
+            }
+
+            public SeriesPlacement resolve(String key, String hash, GeometryDescriptor geometry, Duration maxWait) {
+                return resolve(key, hash);
+            }
+
+            public SeriesPlacement resolveExisting(String key, Duration maxWait) {
+                return resolve(key, null);
+            }
+
+            public SeriesPlacement resolveExistingAtLeader(String key, Duration maxWait) {
+                return resolve(key, null);
+            }
+
+            public Optional<SeriesPlacement> placementCached(String key) {
+                return Optional.of(resolve(key, null));
+            }
+
+            public void invalidate(String key) {
+            }
+
+            public void noteOwner(String key, String newOwner) {
+            }
+        };
+        var rpc = new ClusterRpc() {
+            public <R> R call(NodeId target, String command, Object body, Class<R> type) {
+                throw new AssertionError("RPC must have an explicit budget");
+            }
+
+            public <R> R call(NodeId target, String command, Object body, Class<R> type, Duration timeout) {
+                if (initialOpen) {
+                    return type.cast(new SeriesStatusResponse(SeriesStatus.OK, "a", null, Boolean.TRUE));
+                }
+                commands.add(command);
+                SeriesStatusResponse response = responder.respond(command);
+                if (type == ReadPresetResponse.class) {
+                    return type.cast(new ReadPresetResponse(response.status(), response.ownerNodeId(), Map.of(),
+                            response.message()));
+                }
+                return type.cast(response);
+            }
+
+            public NodeId localId() {
+                return NodeId.of("client");
+            }
+
+            public Optional<NodeId> leaderId() {
+                return Optional.of(NodeId.of("leader"));
+            }
+        };
+        var buffer = new WriteBuffer() {
+            public void enqueue(String owner, SeriesWrite write) {
+            }
+
+            public void flushNodeSync(String owner) {
+                throw new AssertionError("unbounded flush");
+            }
+
+            public void flushNodeSync(String owner, Duration maxWait) {
+                throw new AssertionError("a série tem barreira própria");
+            }
+
+            @Override
+            public void flushGenerationSync(String key, String generation, String owner, Duration wait) {
+                barrierWaits.add(wait);
+                clock.advance(barrierMillis);
+                afterBarrier.run();
+            }
+
+            @Override
+            public void flushSeriesSync(String seriesKey, String ownerNodeId, Duration maxWait) {
+                closeBarrierWaits.add(maxWait);
+            }
+        };
+        return new RemoteSeriesHandle("series", "yaml", "hash", Map.of(), Ngrrd.OpenOptions.defaults(), lookup, rpc,
+                buffer, new RetryPolicy(Duration.ofMillis(RETRY_TIMEOUT_MS), Duration.ofMillis(1),
+                Duration.ofMillis(2)), Duration.ofSeconds(5), Duration.ofSeconds(5), clock, (key, handle) -> { },
+                CapabilityFixtures.advertisingAll(), () -> false, null, null, maintenance);
+    }
+
+    private static SeriesStatusResponse ok() {
+        return new SeriesStatusResponse(SeriesStatus.OK, "a", null);
+    }
+
+    /** Falha de transporte como a do {@code TransportClusterRpc}: {@code REMOTE_ERROR} com {@link IOException}. */
+    private static NgrrdClusterException transportFailure() {
+        return new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "No connection available for a (simulado)",
+                new IOException("connection refused"));
+    }
+
+    private static final class TestClock extends Clock {
+        private long now;
+
+        void advance(long millis) {
+            now += millis;
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return Instant.ofEpochMilli(now);
+        }
+
+        @Override
+        public long millis() {
+            return now;
+        }
+    }
+}

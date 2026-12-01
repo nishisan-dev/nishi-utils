@@ -50,6 +50,16 @@ public interface WriteBuffer {
         flushSeriesSync(key, owner, wait);
     }
 
+    /**
+     * Como {@link #flushGenerationSync(String, String, String, Duration)}, com o prazo da operação do handle
+     * ({@code flush}/{@code checkpoint}): a espera confere, a cada volta, se o dono das escritas está em manutenção e
+     * estende o prazo como o próprio {@link OperationDeadline}. Implementações sem essa conferência esperam o que
+     * resta do prazo agora.
+     */
+    default void flushGenerationSync(String key, String generation, String owner, OperationDeadline deadline) {
+        flushGenerationSync(key, generation, owner, Duration.ofMillis(Math.max(0L, deadline.remainingMs(owner))));
+    }
+
     /** Força o flush do buffer de {@code ownerNodeId} e espera sua conclusão, com o prazo padrão do dispatcher. */
     void flushNodeSync(String ownerNodeId);
 
