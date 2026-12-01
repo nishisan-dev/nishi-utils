@@ -99,6 +99,15 @@ import java.util.logging.Logger;
  * nesse caso só esse prazo limita a retentativa de transporte, e o estouro é {@code TIMEOUT} com a mensagem de
  * manutenção. Isso vale também para a reabertura pedida pelo dispatcher ({@link #reopen()}). Leituras e o
  * fechamento ({@link #close(Duration)}) nunca são estendidos.</p>
+ *
+ * <p><strong>Cerca por escritor (8.16).</strong> Com epoch ({@link #writerEpoch()} {@code > 0}), todo {@code OPEN}
+ * leva o epoch, e o {@code OK} precisa do eco {@code writerEpochAccepted}. Na abertura pelo chamador e na subida de
+ * epoch ({@link #raiseWriterEpoch}), o dono precisa anunciar {@code write.fencing} e confirmar a cerca, senão
+ * {@code UNSUPPORTED_BY_NODE}; antes do {@code OPEN} com epoch maior, as amostras já admitidas sob o anterior são
+ * drenadas dentro do prazo do {@code open} (D31). Na reabertura automática, o dono novo também precisa anunciar a
+ * capacidade, e a falta de eco marca a série como não cercada (ou a torna terminal com
+ * {@code client.requireFencing}, D40). {@code FENCED} na abertura do chamador ou na subida só lança; na reabertura,
+ * torna a rota e o handle gravável terminais com {@code FENCED}.</p>
  */
 public final class RemoteSeriesHandle implements NgrrdHandle {
 
@@ -142,6 +151,21 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     private final ClientMaintenance maintenance;
 
     private volatile String owner;
+    /**
+     * Epoch do escritor com que o handle abre a série ({@code 0} = sem epoch). Definido antes da primeira abertura e
+     * só sobe, numa {@link #raiseWriterEpoch} aceita pelo dono.
+     */
+    private volatile long writerEpoch;
+
+    /** Como a abertura foi pedida: decide a conferência de capacidade e o tratamento da falta de eco. */
+    private enum OpenMode {
+        /** Primeira abertura, pelo {@code open} do chamador: estrita (D9). */
+        INITIAL,
+        /** Subida de epoch de um handle aberto, pelo {@code open} do chamador: estrita (D9). */
+        RAISE,
+        /** Reabertura automática ({@code NOT_OPEN}): a falta de eco segue {@code client.requireFencing} (D40). */
+        REOPEN
+    }
     /**
      * Estado do handle, num único valor imutável: toda transição é um {@code compareAndSet} de um
      * {@link State} inteiro para outro, de modo que nenhuma thread observa uma combinação intermediária
@@ -250,14 +274,20 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
      */
     void open() {
         try {
-            open(new OperationRetry(Commands.OPEN, true));
+            open(new OperationRetry(Commands.OPEN, true), writerEpoch, OpenMode.INITIAL);
         } catch (RuntimeException e) {
             discard();
             throw e;
         }
     }
 
+    /** Reabertura automática com o epoch atual do handle ({@code NOT_OPEN} numa operação ou no dispatcher). */
     private void open(OperationRetry retry) {
+        open(retry, writerEpoch, OpenMode.REOPEN);
+    }
+
+    private void open(OperationRetry retry, long epoch, OpenMode mode) {
+        boolean drained = false;
         for (;;) {
             boolean writable = state.get().writable();
             SeriesPlacement placement = resolvePlacement(writable, retry.remaining());
@@ -268,8 +298,20 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 // Dono de versão anterior ignoraria createIfMissing=false e criaria a série.
                 capabilities.require(candidateOwner, StorageCapabilities.OPEN_CREATE_IF_MISSING, retry.remaining());
             }
+            if (epoch > 0 && (mode != OpenMode.REOPEN || (owner != null && !candidateOwner.equals(owner)))) {
+                requireFencing(candidateOwner, epoch, mode, retry);
+            }
+            if (epoch > 0 && writable && mode != OpenMode.REOPEN && !drained) {
+                // D31: as amostras admitidas sob o epoch anterior saem antes do OPEN com o epoch novo.
+                drained = true;
+                dispatcher.drainBeforeEpochRaise(seriesKey, placement.generationId(), epoch, retry.deadline.barrier());
+                if (mode == OpenMode.RAISE && state.get().closed()) {
+                    // Cercado durante a drenagem: o handle ficou terminal; o cache abre um novo.
+                    return;
+                }
+            }
             OpenRequest request = new OpenRequest(seriesKey, yaml, tags, options.durability(),
-                    options.onGeometryChange(), placement, writable ? null : Boolean.FALSE);
+                    options.onGeometryChange(), placement, writable ? null : Boolean.FALSE, epoch > 0 ? epoch : null);
             retry.remaining(candidateOwner);
             SeriesStatusResponse response = callWithTransportRetry(NodeId.of(candidateOwner), Commands.OPEN, request,
                     SeriesStatusResponse.class, retry.deadline);
@@ -283,16 +325,36 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                     markTerminal(unsupported);
                     throw unsupported;
                 }
+                boolean fenced = epoch <= 0 || Boolean.TRUE.equals(response.writerEpochAccepted());
+                if (!fenced && mode != OpenMode.REOPEN) {
+                    // D9: a abertura pedida pelo chamador nunca segue sem a cerca confirmada.
+                    throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, candidateOwner + " abriu "
+                            + seriesKey + " sem confirmar a cerca por escritor (writerEpoch=" + epoch
+                            + "; storage de versão anterior?)");
+                }
                 generation = placement.generationId();
                 owner = candidateOwner;
+                writerEpoch = Math.max(writerEpoch, epoch);
                 // Só o handle gravável é holder da rota de escrita: o close do somente leitura nunca a liberaria.
-                dispatcher.beginGeneration(seriesKey, generation, owner, writable ? this : null);
+                // Com o eco, um epoch maior passa a valer na rota e limpa a cerca terminal (§3.3.4 item 4).
+                dispatcher.beginGeneration(seriesKey, generation, owner, writable ? this : null, fenced ? epoch : 0L);
                 if (writable && state.get().closed()) {
                     // Fechado durante uma reabertura: o fechamento pode já ter liberado a rota; não deixa
                     // holder órfão (endGeneration é idempotente).
                     dispatcher.endGeneration(seriesKey, generation, this);
                 }
+                if (!fenced && dispatcher.noteUnfenced(seriesKey, generation, candidateOwner, epoch, "OPEN")) {
+                    // D40 com requireFencing: a rota já ficou terminal no dispatcher; o handle também.
+                    NgrrdClusterException unfenced = new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
+                            candidateOwner + " reabriu " + seriesKey + " sem confirmar a cerca por escritor"
+                                    + " (writerEpoch=" + epoch + "); client.requireFencing exige a cerca");
+                    markTerminal(unfenced);
+                    throw unfenced;
+                }
                 return;
+            }
+            if (response.status() == SeriesStatus.FENCED) {
+                throw fenced(response, epoch, mode);
             }
             switch (response.status()) {
                 case WRONG_OWNER, MIGRATING, NOT_LEADER -> {
@@ -314,6 +376,76 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                         response.message() != null ? response.message() : ("OPEN respondeu " + response.status()));
             }
         }
+    }
+
+    /**
+     * Exige {@code write.fencing} de {@code candidateOwner} antes de um {@code OPEN} com epoch (D9). Na reabertura
+     * automática (dono novo), a recusa confirmada torna a rota e o handle terminais com {@code UNSUPPORTED_BY_NODE}.
+     */
+    private void requireFencing(String candidateOwner, long epoch, OpenMode mode, OperationRetry retry) {
+        try {
+            capabilities.require(candidateOwner, StorageCapabilities.WRITE_FENCING, retry.remaining());
+        } catch (NgrrdClusterException e) {
+            if (e.code() != ErrorCode.UNSUPPORTED_BY_NODE) {
+                throw e;
+            }
+            NgrrdClusterException refusal = new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
+                    candidateOwner + " não honra a cerca por escritor de " + seriesKey + " (writerEpoch=" + epoch
+                            + "): " + e.getMessage(), e);
+            if (mode == OpenMode.REOPEN) {
+                failFencing(refusal);
+            }
+            throw refusal;
+        }
+    }
+
+    /**
+     * {@code FENCED} na resposta de um {@code OPEN}: lança com o epoch atual do dono. Na reabertura automática, o epoch
+     * do handle está cercado: a rota de escrita e o handle ficam terminais com {@code FENCED}.
+     */
+    private NgrrdClusterException fenced(SeriesStatusResponse response, long epoch, OpenMode mode) {
+        String message = "OPEN de " + seriesKey + " cercado: writerEpoch=" + epoch + " menor que o atual do dono ("
+                + response.writerEpoch() + ")" + (response.message() != null ? ": " + response.message() : "");
+        NgrrdClusterException failure = new NgrrdClusterException(ErrorCode.FENCED, message);
+        if (mode == OpenMode.REOPEN) {
+            failFencing(failure);
+        }
+        return failure;
+    }
+
+    /** Leva a rota de escrita (handle gravável) e o handle ao estado terminal pela cerca. */
+    private void failFencing(NgrrdClusterException failure) {
+        if (state.get().writable() && generation != null) {
+            dispatcher.fenceRoute(seriesKey, generation, failure.code(), failure.getMessage());
+        }
+        markTerminal(failure);
+    }
+
+    /**
+     * Sobe o epoch do escritor deste handle para {@code epoch} (matriz do cache, §3.3.4 item 2): drena as amostras do
+     * epoch anterior e reabre a série no dono com o epoch novo, que passa a valer nas admissões seguintes. Estrita como
+     * a abertura: {@code UNSUPPORTED_BY_NODE} sem a capacidade ou sem eco, {@code FENCED} se o dono já viu um epoch
+     * maior (o handle segue com o epoch anterior). Um epoch menor ou igual, ou um handle já fechado, não faz nada: o
+     * cache decide de novo. Chamado sob o lock de abertura da chave no cache de handles.
+     */
+    void raiseWriterEpoch(long epoch) {
+        if (epoch <= writerEpoch || state.get().closed()) {
+            return;
+        }
+        open(new OperationRetry(Commands.OPEN, true), epoch, OpenMode.RAISE);
+    }
+
+    /** Epoch do escritor deste handle ({@code 0} = sem epoch). */
+    long writerEpoch() {
+        return writerEpoch;
+    }
+
+    /** Define o epoch do escritor antes da primeira abertura ({@link #open()}). */
+    void initialWriterEpoch(long epoch) {
+        if (epoch < 0) {
+            throw new IllegalArgumentException("writerEpoch deve ser >= 0: " + epoch);
+        }
+        this.writerEpoch = epoch;
     }
 
     /**
@@ -426,7 +558,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     }
 
     /**
-     * Causas que fecham um handle gravável: série removida ou em quarentena, ou a rota da sua geração saiu do
+     * Causas que fecham um handle gravável: série removida ou em quarentena, cercada ({@code FENCED}) ou com o dono
+     * sem a cerca por escritor ({@code UNSUPPORTED_BY_NODE} da rota terminal), ou a rota da sua geração saiu do
      * dispatcher ({@link RouteClosedException}) com o cliente ainda aberto — sem isso o handle ficaria no mapa do
      * cliente falhando com {@code CLOSED} para sempre; fechado, o próximo {@code open} cria a rota nova.
      */
@@ -434,8 +567,10 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         if (cause instanceof RouteClosedException) {
             return !clientClosed.getAsBoolean();
         }
+        // FENCED e UNSUPPORTED_BY_NODE só chegam a um handle gravável pela cerca por escritor (rota terminal).
         return cause instanceof NgrrdClusterException n
-                && (n.code() == ErrorCode.SERIES_DELETED || n.code() == ErrorCode.QUARANTINED);
+                && (n.code() == ErrorCode.SERIES_DELETED || n.code() == ErrorCode.QUARANTINED
+                        || n.code() == ErrorCode.FENCED || n.code() == ErrorCode.UNSUPPORTED_BY_NODE);
     }
 
     void failGeneration(String expected, NgrrdClusterException failure) {

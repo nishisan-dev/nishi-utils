@@ -17,6 +17,7 @@
 
 package dev.nishisan.utils.oss.cluster.client;
 
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
 
@@ -41,6 +42,40 @@ public interface WriteBuffer {
      */
     default void beginGeneration(String key, String generation, String owner, Object holder) {
         beginGeneration(key, generation, owner);
+    }
+
+    /**
+     * Como {@link #beginGeneration(String, String, String, Object)}, depois de um {@code OPEN} aceito com o epoch do
+     * escritor {@code writerEpoch} ({@code 0} = sem epoch; 8.16.0, cerca por escritor). Um epoch maior que o da rota
+     * passa a valer nas admissões seguintes e limpa a rota terminal pela cerca; nunca abaixa o epoch da rota.
+     */
+    default void beginGeneration(String key, String generation, String owner, Object holder, long writerEpoch) {
+        beginGeneration(key, generation, owner, holder);
+    }
+
+    /**
+     * Antes de um {@code OPEN} com epoch {@code newEpoch} maior que o da rota (D31): espera, dentro de
+     * {@code deadline} e sem lançar por falha nem por prazo, o desfecho das amostras da geração já admitidas sob o
+     * epoch anterior. Devolve quantas concluíram na espera.
+     */
+    default long drainBeforeEpochRaise(String key, String generation, long newEpoch, BarrierDeadline deadline) {
+        return 0L;
+    }
+
+    /**
+     * Torna terminal pela cerca ({@code FENCED} ou {@code UNSUPPORTED_BY_NODE}) a rota da geração
+     * {@code generation} de {@code key}: admissões novas lançam {@code code}, e as amostras pendentes do epoch dela
+     * falham sem envio.
+     */
+    default void fenceRoute(String key, String generation, ErrorCode code, String message) { }
+
+    /**
+     * O dono {@code owner} respondeu {@code OK} sem confirmar a cerca da série com epoch {@code writerEpoch} (D40):
+     * registra a série como não cercada e avisa. Devolve {@code true} se a política exige a cerca
+     * ({@code client.requireFencing}); nesse caso a rota já ficou terminal com {@code UNSUPPORTED_BY_NODE}.
+     */
+    default boolean noteUnfenced(String key, String generation, String owner, long writerEpoch, String via) {
+        return false;
     }
 
     /** O holder deixou de usar a rota; rota sem holder e ociosa sai do mapa. */

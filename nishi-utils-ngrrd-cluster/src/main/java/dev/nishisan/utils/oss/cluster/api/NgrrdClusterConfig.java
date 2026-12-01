@@ -91,6 +91,13 @@ import java.util.function.Function;
  *                                  {@code TIMEOUT}. Sem manutenção não tem efeito; leituras e o fechamento nunca são
  *                                  estendidos. Também é o prazo que o teto {@code auto} do spill deve cobrir. Padrão
  *                                  {@link #DEFAULT_MAINTENANCE_TIMEOUT}
+ * @param requireFencing            cerca por escritor exigida também nos caminhos automáticos (8.16.0, D40): com
+ *                                  {@code true}, uma reabertura automática ou um {@code WRITE_BATCH} cujo dono não
+ *                                  confirma a cerca de uma série aberta com {@link WriterOptions} torna a série
+ *                                  terminal com {@link ErrorCode#UNSUPPORTED_BY_NODE}; com {@code false} (padrão), a
+ *                                  série segue não cercada, com {@code WARNING NGRRD_WRITER_UNFENCED} e a métrica
+ *                                  {@code unfencedSeries}. O {@code open} com {@code WriterOptions} é estrito nos dois
+ *                                  casos
  */
 public record NgrrdClusterConfig(
         String clientId,
@@ -115,7 +122,8 @@ public record NgrrdClusterConfig(
         int reopenParallelism,
         long spillMaxBytesPerNode,
         long spillMaxBytesTotal,
-        Duration maintenanceTimeout) {
+        Duration maintenanceTimeout,
+        boolean requireFencing) {
 
     /** Menor {@code catalogLookupBatchSize} aceito. */
     public static final int MIN_CATALOG_LOOKUP_BATCH_SIZE = 1;
@@ -141,8 +149,8 @@ public record NgrrdClusterConfig(
     /**
      * Compatibilidade com a assinatura anterior à 8.16.0: o limite do buffer é só em amostras
      * ({@link BufferLimit.Samples}), {@code reopenParallelism} fica no padrão
-     * ({@value #DEFAULT_REOPEN_PARALLELISM}), os tetos do spill ficam em {@code auto} e {@code maintenanceTimeout}
-     * fica no padrão ({@link #DEFAULT_MAINTENANCE_TIMEOUT}).
+     * ({@value #DEFAULT_REOPEN_PARALLELISM}), os tetos do spill ficam em {@code auto}, {@code maintenanceTimeout}
+     * fica no padrão ({@link #DEFAULT_MAINTENANCE_TIMEOUT}) e {@code requireFencing} fica {@code false}.
      */
     public NgrrdClusterConfig(String clientId, String host, int port, String seed, List<String> peers,
             Path dataDir, int batchMaxSamples, Duration batchMaxDelay, long maxBufferedSamplesPerNode,
@@ -154,7 +162,7 @@ public record NgrrdClusterConfig(
                 legacySamples(maxBufferedSamplesPerNode), bufferFullPolicy, requestTimeout, retryTimeout,
                 retryBackoffMin, retryBackoffMax, leaderWaitTimeout, closeTimeout, catalogLookupBatchSize,
                 metricsListener, writeFailureReporting, DEFAULT_REOPEN_PARALLELISM, SPILL_MAX_BYTES_AUTO,
-                SPILL_MAX_BYTES_AUTO, DEFAULT_MAINTENANCE_TIMEOUT);
+                SPILL_MAX_BYTES_AUTO, DEFAULT_MAINTENANCE_TIMEOUT, false);
     }
 
     private static BufferLimit legacySamples(long maxBufferedSamplesPerNode) {
@@ -395,6 +403,9 @@ public record NgrrdClusterConfig(
             applyDuration(client.closeTimeout, "client.closeTimeout", builder::closeTimeout);
             applyDuration(client.leaderWaitTimeout, "client.leaderWaitTimeout", builder::leaderWaitTimeout);
             applyDuration(client.maintenanceTimeout, "client.maintenanceTimeout", builder::maintenanceTimeout);
+            if (client.requireFencing != null) {
+                builder.requireFencing(client.requireFencing);
+            }
             if (client.catalogLookupBatchSize != null) {
                 builder.catalogLookupBatchSize(client.catalogLookupBatchSize);
             }
@@ -484,6 +495,7 @@ public record NgrrdClusterConfig(
         public String closeTimeout;
         public String leaderWaitTimeout;
         public String maintenanceTimeout;
+        public Boolean requireFencing;
         public Integer catalogLookupBatchSize;
         public String writeFailureReporting;
         public SpillSection spill;
@@ -525,6 +537,7 @@ public record NgrrdClusterConfig(
         private long spillMaxBytesPerNode = SPILL_MAX_BYTES_AUTO;
         private long spillMaxBytesTotal = SPILL_MAX_BYTES_AUTO;
         private Duration maintenanceTimeout = DEFAULT_MAINTENANCE_TIMEOUT;
+        private boolean requireFencing;
 
         private Builder() {
         }
@@ -676,12 +689,21 @@ public record NgrrdClusterConfig(
             return this;
         }
 
+        /**
+         * Exige a confirmação da cerca por escritor também na reabertura automática e no envio (D40); padrão
+         * {@code false}. Ver o componente {@code requireFencing}.
+         */
+        public Builder requireFencing(boolean requireFencing) {
+            this.requireFencing = requireFencing;
+            return this;
+        }
+
         public NgrrdClusterConfig build() {
             return new NgrrdClusterConfig(clientId, host, port, seed, peers, dataDir, batchMaxSamples,
                     batchMaxDelay, maxBufferedPerNode, bufferFullPolicy, requestTimeout, retryTimeout,
                     retryBackoffMin, retryBackoffMax, leaderWaitTimeout, closeTimeout, catalogLookupBatchSize,
                     metricsListener, writeFailureReporting, reopenParallelism, spillMaxBytesPerNode,
-                    spillMaxBytesTotal, maintenanceTimeout);
+                    spillMaxBytesTotal, maintenanceTimeout, requireFencing);
         }
     }
 }

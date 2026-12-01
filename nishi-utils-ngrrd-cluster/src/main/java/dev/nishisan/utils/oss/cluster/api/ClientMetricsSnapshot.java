@@ -59,6 +59,14 @@ import java.util.Objects;
  * @param maintenanceExtendedOperations operações ({@code checkpoint}, {@code flush}, {@code open}) cujo prazo foi
  *                        estendido até {@code maintenanceTimeout} por o dono estar em manutenção, desde a conexão
  *                        ({@code maintenance.extendedOperations}); {@code 0} na assinatura anterior à 8.16.0
+ * @param fenced          amostras que terminaram com {@code FENCED} (cerca por escritor), recusadas pelo dono ou
+ *                        falhadas no cliente sem envio, desde a conexão ({@code fenced}); {@code 0} na assinatura
+ *                        anterior à 8.16.0
+ * @param fencingDrainedOnReopen amostras do epoch anterior enviadas pela drenagem de um {@code open} que subiu o
+ *                        epoch de um handle aberto, desde a conexão ({@code fencing.drainedOnReopen})
+ * @param unfencedSeries  séries com {@link WriterOptions} cujo dono não confirmou a cerca na última reabertura ou no
+ *                        último lote (gauge {@code writerEpoch.unfencedSeries}, ver
+ *                        {@link NgrrdClusterConfig#requireFencing()})
  */
 public record ClientMetricsSnapshot(
         long samplesEnqueued,
@@ -78,7 +86,10 @@ public record ClientMetricsSnapshot(
         int internedDefinitions,
         Map<String, NodeBufferMetrics> bufferByNode,
         int maintenanceHeldNodes,
-        long maintenanceExtendedOperations) {
+        long maintenanceExtendedOperations,
+        long fenced,
+        long fencingDrainedOnReopen,
+        int unfencedSeries) {
 
     public ClientMetricsSnapshot {
         retriesByStatus = Map.copyOf(Objects.requireNonNullElse(retriesByStatus, Map.of()));
@@ -96,7 +107,7 @@ public record ClientMetricsSnapshot(
             int internedDefinitions) {
         this(samplesEnqueued, samplesSent, samplesFailed, batchesSent, retriesByStatus, bufferedSamples, openHandles,
                 rpcLatency, placeCount, ownerLookups, redirectCycles, rpcLatencyByCommand, routes, routesRemoved,
-                internedDefinitions, Map.of(), 0, 0L);
+                internedDefinitions, Map.of(), 0, 0L, 0L, 0L, 0);
     }
 
     /** Compatibilidade com a assinatura anterior à 8.15.0: sem latência por comando. */
@@ -104,7 +115,7 @@ public record ClientMetricsSnapshot(
             Map<SeriesStatus, Long> retriesByStatus, Map<String, Long> bufferedSamples, int openHandles,
             LatencySnapshot rpcLatency, long placeCount, long ownerLookups, long redirectCycles) {
         this(samplesEnqueued, samplesSent, samplesFailed, batchesSent, retriesByStatus, bufferedSamples, openHandles,
-                rpcLatency, placeCount, ownerLookups, redirectCycles, Map.of(), 0, 0L, 0, Map.of(), 0, 0L);
+                rpcLatency, placeCount, ownerLookups, redirectCycles, Map.of(), 0, 0L, 0, Map.of(), 0, 0L, 0L, 0L, 0);
     }
 
     /** Compatibilidade com a assinatura anterior à 8.7.0: {@code ownerLookups} e {@code redirectCycles} zerados. */
@@ -112,6 +123,6 @@ public record ClientMetricsSnapshot(
             Map<SeriesStatus, Long> retriesByStatus, Map<String, Long> bufferedSamples, int openHandles,
             LatencySnapshot rpcLatency, long placeCount) {
         this(samplesEnqueued, samplesSent, samplesFailed, batchesSent, retriesByStatus, bufferedSamples, openHandles,
-                rpcLatency, placeCount, 0L, 0L, Map.of(), 0, 0L, 0, Map.of(), 0, 0L);
+                rpcLatency, placeCount, 0L, 0L, Map.of(), 0, 0L, 0, Map.of(), 0, 0L, 0L, 0L, 0);
     }
 }

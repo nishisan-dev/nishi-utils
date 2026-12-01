@@ -81,5 +81,13 @@ public enum ErrorCode {
      * chamador do {@code open}. Séries já posicionadas continuam operando normalmente — só a criação de
      * séries novas fica suspensa enquanto algum participante não responde.</p>
      */
-    PLACEMENT_UNAVAILABLE
+    PLACEMENT_UNAVAILABLE,
+
+    /**
+     * Cerca por escritor (8.16.0): o {@code writerEpoch} do {@code open} ou das amostras é menor que o maior já visto
+     * pelo dono da série na geração corrente ({@link WriterOptions}). Terminal para as amostras daquele epoch e para o
+     * handle; a mensagem traz o epoch atual do dono. Só um novo {@code open} com epoch {@code >=} o do dono limpa a
+     * série.
+     */
+    FENCED
 }

@@ -44,6 +44,7 @@ import dev.nishisan.utils.oss.cluster.api.ReleaseResult;
 import dev.nishisan.utils.oss.cluster.api.SeriesInfo;
 import dev.nishisan.utils.oss.cluster.api.SeriesVerification;
 import dev.nishisan.utils.oss.cluster.api.WriteMark;
+import dev.nishisan.utils.oss.cluster.api.WriterOptions;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.client.DefinitionInterner.InternedDefinition;
@@ -156,6 +157,15 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         this.interner = interner;
         this.maintenance = maintenance;
         dispatcher.maintenanceView(maintenance.view());
+        // 8.16 (D9/D40): conferência de write.fencing no redirecionamento e a política requireFencing.
+        dispatcher.fencingPolicy(config.requireFencing(), nodeId -> {
+            try {
+                capabilities.require(nodeId, StorageCapabilities.WRITE_FENCING, config.requestTimeout());
+                return null;
+            } catch (NgrrdClusterException e) {
+                return e;
+            }
+        });
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
         dispatcher.maintenanceSweep(() -> maintenance.sweep(Clock.systemUTC().millis(),
                 (key, holder) -> handles.get(key) == holder));
@@ -350,6 +360,11 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
 
     @Override
     public NgrrdHandle open(String yaml, Map<String, String> tags, Ngrrd.OpenOptions options) {
+        return open(yaml, tags, options, null);
+    }
+
+    @Override
+    public NgrrdHandle open(String yaml, Map<String, String> tags, Ngrrd.OpenOptions options, WriterOptions writer) {
         ensureOpen();
         Objects.requireNonNull(yaml, "yaml");
         Objects.requireNonNull(tags, "tags");
@@ -364,8 +379,9 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                         ErrorCode.SERIES_DELETED, "series generation removed: " + seriesKey));
             }
         }
-        return handles.open(seriesKey, effective.createIfMissing(),
-                () -> openNewHandle(seriesKey, definition, tags, effective));
+        long writerEpoch = writer == null ? 0L : writer.writerEpoch();
+        return handles.open(seriesKey, effective.createIfMissing(), writerEpoch,
+                () -> openNewHandle(seriesKey, definition, tags, effective, writerEpoch));
     }
 
     @Override
@@ -501,7 +517,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     }
 
     private RemoteSeriesHandle openNewHandle(String seriesKey, InternedDefinition definition,
-            Map<String, String> tags, Ngrrd.OpenOptions options) {
+            Map<String, String> tags, Ngrrd.OpenOptions options, long writerEpoch) {
         RetryPolicy opRetry = new RetryPolicy(config.retryTimeout(), config.retryBackoffMin(),
                 config.retryBackoffMax());
         // Issue #167 (item 3): o metadata.name vai ao líder no PLACE para as regras de placement.
@@ -509,6 +525,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 options, resolver, rpc, dispatcher, opRetry, config.requestTimeout(), config.closeTimeout(),
                 Clock.systemUTC(), handles::remove, capabilities, () -> closed, definition.geometry(),
                 definition.definitionName(), maintenance);
+        handle.initialWriterEpoch(writerEpoch);
         handle.open();
         return handle;
     }
@@ -537,7 +554,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 dispatcher.bufferedSamples(), handles.size(), metricsRpc.latencySnapshot(), metricsRpc.placeCount(),
                 dispatcher.ownerLookups(), dispatcher.redirectCycles(), metricsRpc.latencySnapshotByCommand(),
                 dispatcher.routes(), dispatcher.routesRemoved(), interner.size(), dispatcher.bufferMetrics(),
-                dispatcher.maintenanceHeldNodes(), maintenance.extendedOperations());
+                dispatcher.maintenanceHeldNodes(), maintenance.extendedOperations(), dispatcher.fenced(),
+                dispatcher.fencingDrainedOnReopen(), dispatcher.unfencedSeries());
     }
 
     @Override

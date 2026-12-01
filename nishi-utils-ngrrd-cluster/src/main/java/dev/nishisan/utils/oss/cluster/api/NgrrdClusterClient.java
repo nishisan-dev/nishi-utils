@@ -100,6 +100,26 @@ public interface NgrrdClusterClient extends Closeable {
      */
     NgrrdHandle open(String yaml, Map<String, String> tags, Ngrrd.OpenOptions options);
 
+    /**
+     * Variante de {@link #open(String, Map, Ngrrd.OpenOptions)} com o epoch do escritor (cerca por escritor, 8.16.0;
+     * ver {@link WriterOptions}). Com {@code writer == null}, é a variante sem epoch.
+     *
+     * @param writer opções do escritor; {@code null} = sem epoch
+     * @throws NgrrdClusterException {@link ErrorCode#FENCED} se o epoch for menor que o do dono (ou que o do handle já
+     *         aberto neste cliente), com o epoch atual na mensagem; {@link ErrorCode#UNSUPPORTED_BY_NODE} se o dono não
+     *         anunciar {@code write.fencing} ou não confirmar a cerca
+     * @throws UnsupportedOperationException numa implementação sem cerca por escritor (default desta interface), se
+     *         {@code writer != null}
+     * @since 8.16.0
+     */
+    default NgrrdHandle open(String yaml, Map<String, String> tags, Ngrrd.OpenOptions options,
+            WriterOptions writer) {
+        if (writer == null) {
+            return open(yaml, tags, options);
+        }
+        throw new UnsupportedOperationException("write.fencing");
+    }
+
     /** Variante de {@link #open(String, Map)} que lê a definição YAML de um arquivo. */
     NgrrdHandle open(Path yamlFile, Map<String, String> tags);
 

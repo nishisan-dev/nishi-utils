@@ -18,6 +18,8 @@
 package dev.nishisan.utils.oss.cluster.client;
 
 import dev.nishisan.utils.oss.NgrrdHandle;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 
 import java.util.List;
@@ -54,6 +56,12 @@ import java.util.function.Supplier;
  * vários handles; a correção da publicação não depende dele — depende da publicação condicional. Já o release
  * depende dele para que nenhum {@code open} da mesma chave intercale com a admissão encerrada.</p>
  *
+ * <p><strong>Epoch do escritor (8.16, §3.3.4 item 2).</strong> Com {@code writerEpoch > 0}, o principal que serviria
+ * ao chamador só é reaproveitado se o epoch dele for igual; maior no pedido, o principal sobe o epoch
+ * ({@link RemoteSeriesHandle#raiseWriterEpoch}, sob o lock da chave) e então é reaproveitado; menor no pedido,
+ * {@link ErrorCode#FENCED} na hora, sem RPC. Sem epoch no pedido, o principal é reaproveitado e mantém o epoch dele.
+ * Um principal sem epoch diante de um pedido com epoch é o caso "maior".</p>
+ *
  * <p>O lock da chave só sai de {@code openLocks} quando o último usuário (dono ou em espera) o devolve: a contagem
  * muda dentro de {@code compute}, então quem chega depois sempre recebe o mesmo lock de quem ainda espera por ele. Sem
  * isso, o dono soltava o lock e o tirava do mapa; quem já esperava entrava com o lock antigo, e quem chegava em seguida
@@ -85,9 +93,18 @@ final class SeriesHandleCache {
      *                        ao chamador
      */
     NgrrdHandle open(String seriesKey, boolean createIfMissing, Supplier<RemoteSeriesHandle> opener) {
+        return open(seriesKey, createIfMissing, 0L, opener);
+    }
+
+    /**
+     * Como {@link #open(String, boolean, Supplier)}, com o epoch do escritor pedido ({@code 0} = sem epoch) e a matriz
+     * da classe: igual reaproveita, maior sobe o epoch do principal antes de reaproveitá-lo, menor lança
+     * {@code FENCED} sem RPC.
+     */
+    NgrrdHandle open(String seriesKey, boolean createIfMissing, long writerEpoch, Supplier<RemoteSeriesHandle> opener) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         Objects.requireNonNull(opener, "opener");
-        NgrrdHandle reusable = reusable(handles.get(seriesKey), createIfMissing);
+        NgrrdHandle reusable = reusable(handles.get(seriesKey), createIfMissing, writerEpoch);
         if (reusable != null) {
             return reusable;
         }
@@ -95,12 +112,23 @@ final class SeriesHandleCache {
             RemoteSeriesHandle opened = null;
             for (;;) {
                 RemoteSeriesHandle current = handles.get(seriesKey);
-                NgrrdHandle existing = reusable(current, createIfMissing);
+                NgrrdHandle existing = reusable(current, createIfMissing, writerEpoch);
                 if (existing != null) {
                     if (opened != null) {
                         opened.discard();
                     }
                     return existing;
+                }
+                if (serves(current, createIfMissing)) {
+                    // Epoch maior que o do principal: sobe o dele (drena, reabre) e decide de novo; se ele ficou
+                    // terminal no meio, a próxima volta abre um novo. Um handle já aberto por esta chamada (o principal
+                    // apareceu depois) é descartado: nunca substitui um principal que serve.
+                    if (opened != null) {
+                        opened.discard();
+                        opened = null;
+                    }
+                    current.raiseWriterEpoch(writerEpoch);
+                    continue;
                 }
                 if (opened == null) {
                     opened = opener.get();
@@ -149,14 +177,26 @@ final class SeriesHandleCache {
      * uma vista somente leitura sobre ele, ou {@code null} se for preciso abrir um novo (sem principal,
      * principal fechado, ou somente leitura diante de um pedido de criação).
      */
-    private static NgrrdHandle reusable(RemoteSeriesHandle current, boolean createIfMissing) {
-        if (current == null || !current.isOpen()) {
+    private static NgrrdHandle reusable(RemoteSeriesHandle current, boolean createIfMissing, long writerEpoch) {
+        if (!serves(current, createIfMissing)) {
             return null;
         }
-        if (current.isWritable()) {
-            return createIfMissing ? current : new ReadOnlyHandleView(current);
+        if (writerEpoch > 0) {
+            long held = current.writerEpoch();
+            if (writerEpoch < held) {
+                throw new NgrrdClusterException(ErrorCode.FENCED, "open de " + current.seriesKey()
+                        + " com writerEpoch=" + writerEpoch + " menor que o do handle aberto (" + held + ")");
+            }
+            if (writerEpoch > held) {
+                return null;
+            }
         }
-        return createIfMissing ? null : current;
+        return current.isWritable() && !createIfMissing ? new ReadOnlyHandleView(current) : current;
+    }
+
+    /** O principal aberto serve ao modo pedido: gravável sempre; somente leitura só para quem não pede criação. */
+    private static boolean serves(RemoteSeriesHandle current, boolean createIfMissing) {
+        return current != null && current.isOpen() && (current.isWritable() || !createIfMissing);
     }
 
     /** Publica {@code opened} no lugar de {@code current} só se o principal ainda for {@code current}. */
