@@ -55,8 +55,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -82,6 +84,8 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
         AutoCloseable {
 
     private static final Logger LOGGER = Logger.getLogger(WriterEpochRequestHandler.class.getName());
+    /** Intervalo mínimo entre duas gravações do espelho de votantes. */
+    static final Duration MIRROR_MIN_INTERVAL = Duration.ofSeconds(1);
 
     /** Ganchos de teste dos pedidos aos pares; nenhum faz nada por padrão. Não é API estável. */
     interface PeerHooks {
@@ -156,6 +160,28 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             PlacementRequestHandler.LeaderView leaderView, BooleanSupplier nodesCaughtUp, Clock clock,
             Duration requestTimeout) {
         SecureRandom random = new SecureRandom();
+        // Grava ou limpa a marca de votante sob o lock do nó; sem divergência na réplica local, não toma o lock.
+        BiConsumer<String, Boolean> mark = (node, voter) -> {
+            if (catalog.nodeStatusLocal(node).map(status -> status.writerEpochVoter() == voter).orElse(true)) {
+                return;
+            }
+            try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(node))) {
+                catalog.nodeStatusLocal(node)
+                        .filter(status -> status.writerEpochVoter() != voter)
+                        .ifPresent(status -> catalog.putNodeStatus(
+                                status.withWriterEpochVoterSince(voter ? clock.millis() : null)));
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.FINE, "Espelho do votante de época não gravado para " + node, e);
+            }
+        };
+        ThreadFactory mirrorThreads = Thread.ofVirtual().name("ngrrd-writer-epoch-mirror")
+                .factory();
+        // O put do espelho pode esperar vários requestTimeout sem líder: fora do lock do alocador e da alocação.
+        WriterEpochMirrorWriter mirrorWriter = new WriterEpochMirrorWriter(voters -> {
+            for (StorageNodeStatus status : catalog.nodesLocal()) {
+                mark.accept(status.nodeId(), voters.containsKey(status.nodeId()));
+            }
+        }, command -> mirrorThreads.newThread(command).start(), MIRROR_MIN_INTERVAL);
         return new WriterEpochLeader.Environment() {
             @Override
             public String self() {
@@ -195,36 +221,16 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                         .anyMatch(status -> status.writerEpochCeiling() != null && status.writerEpochCeiling() > 0);
             }
 
+            /** Assíncrono, com fusão de pedidos e intervalo mínimo: nunca bloqueia a alocação. */
             @Override
             public void mirror(Map<String, Long> voters) {
-                for (String node : catalogNodes()) {
-                    mark(node, voters.containsKey(node));
-                }
+                mirrorWriter.request(voters);
             }
 
+            /** Síncrono (comando de reset): descarta a gravação pendente e limpa as marcas. */
             @Override
             public void clearMirror(Collection<String> nodes) {
-                for (String node : nodes) {
-                    mark(node, false);
-                }
-            }
-
-            /**
-             * Melhor esforço: grava ou limpa a marca de votante sob o lock do nó. Sem divergência na réplica local,
-             * não toma o lock nem grava (o líder reafirma o espelho a cada alocação).
-             */
-            private void mark(String node, boolean voter) {
-                if (catalog.nodeStatusLocal(node).map(status -> status.writerEpochVoter() == voter).orElse(true)) {
-                    return;
-                }
-                try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(node))) {
-                    catalog.nodeStatusLocal(node)
-                            .filter(status -> status.writerEpochVoter() != voter)
-                            .ifPresent(status -> catalog.putNodeStatus(
-                                    status.withWriterEpochVoterSince(voter ? clock.millis() : null)));
-                } catch (RuntimeException e) {
-                    LOGGER.log(Level.FINE, "Espelho do votante de época não gravado para " + node, e);
-                }
+                mirrorWriter.clear(() -> nodes.forEach(node -> mark.accept(node, false)));
             }
 
             @Override
