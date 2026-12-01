@@ -334,12 +334,14 @@ public class ReplicationManager
     // Epoch-millis before which the fetch loop must not issue a new fetch for a topic: set when a fetch
     // is in flight (cleared on batch arrival), and reused as the caught-up long-poll gap.
     private final Map<String, Long> relayFetchPendingUntilByTopic = new ConcurrentHashMap<>();
-    // The fromSequence of the fetch this follower has in flight per topic (8.16.0): a batch only RELEASES
-    // the fetch gate when it answers this fetch. A late answer to a fetch already given up as lost
-    // (relayStreamFetchTimeout elapsed and a new one went out) is still ingested — idempotent — but used
-    // to clear the gate too, so every late answer pulled one more fetch while the re-sent one was still
-    // pending: with a stalled leader the fetches waiting there grew with the stall and kept growing after.
-    private final Map<String, Long> relayFetchInFlightFromByTopic = new ConcurrentHashMap<>();
+    // The fetch this follower has in flight per topic (8.16.0): a batch only RELEASES the fetch gate when it
+    // answers this fetch, and only ONCE. A late answer to a fetch already given up as lost (relayStreamFetchTimeout
+    // elapsed and a new one went out) is still ingested — idempotent — but used to clear the gate too, so every
+    // late answer pulled one more fetch while the re-sent one was still pending. The entry is not removed when
+    // the fetch is answered: it stays marked as answered until the next fetch replaces it, so a burst of late
+    // answers carrying the same fromSequence, arriving between the answer and the next send, finds it answered
+    // instead of "nothing in flight" (which would be taken as unsolicited and release the gate again).
+    private final Map<String, RelayFetchInFlight> relayFetchInFlightFromByTopic = new ConcurrentHashMap<>();
     // Serializes ALL relay ingestion and cursor re-anchoring per topic (issue tems#9, D7). The transport
     // dispatches each message on its own virtual thread, so two overlapping RELAY_STREAM_BATCHes (a
     // timeout re-fetch, or an in-flight pre-sync batch racing the snapshot cutover) used to run
@@ -2009,9 +2011,9 @@ public class ReplicationManager
         long from = nextFetchSequence(topic);
         // One fetch in flight per topic: until its answer arrives (or relayStreamFetchTimeout gives it up as
         // lost) the gate above holds. Both are set BEFORE the send so a fast answer cannot be overwritten.
-        Long previous = relayFetchInFlightFromByTopic.put(topic, from);
-        if (previous != null) {
-            LOGGER.fine(() -> "RELAY_STREAM_FETCH topic=" + topic + " from=" + previous
+        RelayFetchInFlight previous = relayFetchInFlightFromByTopic.put(topic, new RelayFetchInFlight(from, false));
+        if (previous != null && !previous.answered()) {
+            LOGGER.fine(() -> "RELAY_STREAM_FETCH topic=" + topic + " from=" + previous.from()
                     + " unanswered within relayStreamFetchTimeout; re-sending from=" + from);
         }
         relayFetchPendingUntilByTopic.put(topic, now + config.relayStreamFetchTimeout().toMillis());
@@ -2021,24 +2023,39 @@ public class ReplicationManager
     }
 
     /**
-     * Whether a batch answers the fetch this follower has in flight for the topic (and, if so, retires it).
-     * {@code true} as well when nothing is in flight (an unsolicited batch keeps the pre-8.16.0 behavior).
-     * {@code false} only for a late answer to a fetch already given up as lost and re-sent: it is still
-     * ingested, but must not release the gate of the pending one (see {@link #relayFetchInFlightFromByTopic}).
+     * Whether a batch answers the fetch this follower has in flight for the topic (and, if so, marks it
+     * answered, atomically: of any number of concurrent batches for the same fetch, exactly one gets
+     * {@code true}). {@code true} as well when nothing is in flight (an unsolicited batch keeps the
+     * pre-8.16.0 behavior). {@code false} for a late answer to a fetch already given up as lost and re-sent
+     * (different {@code from}) and for a repeated answer to a fetch already answered: both are still
+     * ingested, but must not release the gate (see {@link #relayFetchInFlightFromByTopic}).
      * The leader echoes {@code max(1, from)}, so both sides are compared normalized.
      */
     private boolean answersFetchInFlight(String topic, long batchFrom) {
-        Long inFlight = relayFetchInFlightFromByTopic.get(topic);
-        if (inFlight == null) {
-            return true;
+        while (true) {
+            RelayFetchInFlight inFlight = relayFetchInFlightFromByTopic.get(topic);
+            if (inFlight == null) {
+                return true;
+            }
+            if (Math.max(1L, inFlight.from()) != Math.max(1L, batchFrom)) {
+                LOGGER.fine(() -> "Late RELAY_STREAM_BATCH topic=" + topic + " from=" + batchFrom
+                        + " (fetch in flight from=" + inFlight.from() + "): ingested without releasing the fetch gate");
+                return false;
+            }
+            if (inFlight.answered()) {
+                LOGGER.fine(() -> "Repeated RELAY_STREAM_BATCH topic=" + topic + " from=" + batchFrom
+                        + ": fetch already answered, ingested without releasing the fetch gate");
+                return false;
+            }
+            if (relayFetchInFlightFromByTopic.replace(topic, inFlight, new RelayFetchInFlight(inFlight.from(), true))) {
+                return true;
+            }
+            // Lost the race (another batch answered it, a new fetch went out or the map was cleared): re-evaluate.
         }
-        if (Math.max(1L, inFlight) == Math.max(1L, batchFrom)) {
-            relayFetchInFlightFromByTopic.remove(topic, inFlight);
-            return true;
-        }
-        LOGGER.fine(() -> "Late RELAY_STREAM_BATCH topic=" + topic + " from=" + batchFrom
-                + " (fetch in flight from=" + inFlight + "): ingested without releasing the fetch gate");
-        return false;
+    }
+
+    /** The fetch a follower has in flight for a topic: where it starts and whether a batch already answered it. */
+    private record RelayFetchInFlight(long from, boolean answered) {
     }
 
     /** The next sequence to pull = one past the highest sequence already persisted to the relay. */

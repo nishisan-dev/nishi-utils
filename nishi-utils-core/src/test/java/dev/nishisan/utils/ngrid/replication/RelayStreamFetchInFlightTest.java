@@ -38,6 +38,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -161,6 +162,50 @@ class RelayStreamFetchInFlightTest {
         awaitCondition(() -> manager.getLastAppliedSequence() >= 9, 10_000, "o seguidor deve aplicar 1..9");
     }
 
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    @DisplayName("Rajada de respostas atrasadas com o mesmo from, depois da resposta do fetch, libera um único fetch")
+    void rajadaDeRespostasAtrasadasLiberaNoMaximoUmFetch() throws Exception {
+        int burst = 16;
+        long cursor = 0;
+        int expectedFetches = awaitFetchesCount(1);
+        for (int round = 0; round < 6; round++) {
+            long from = cursor + 1;
+            assertEquals(from, fetchFrom(expectedFetches - 1), "o fetch em voo parte do cursor");
+            // A resposta legítima e as atrasadas (mesmo from, mesmo conteúdo) chegam juntas, cada uma na
+            // sua thread: só uma delas responde o fetch em voo, as outras já são "atrasadas" assim que
+            // a primeira é reconhecida, mesmo antes de o laço enviar o próximo fetch.
+            RelayStreamBatchPayload payload = batch(from, (int) from, (int) from + 4, from + 4);
+            CountDownLatch start = new CountDownLatch(1);
+            List<Thread> threads = new ArrayList<>();
+            for (int i = 0; i < burst; i++) {
+                threads.add(Thread.ofVirtual().unstarted(() -> {
+                    try {
+                        start.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    deliver(payload);
+                }));
+            }
+            threads.forEach(Thread::start);
+            start.countDown();
+            for (Thread t : threads) {
+                t.join();
+            }
+            cursor += 5;
+            expectedFetches++;
+            awaitFetchesCount(expectedFetches);
+            // Folga de várias vezes o intervalo de poll, abaixo do prazo do fetch pendente: um fetch
+            // extra liberado pela rajada sairia aqui.
+            Thread.sleep(400);
+            assertEquals(expectedFetches, fetches(),
+                    "a rajada de respostas atrasadas não pode liberar mais que um fetch (rodada " + round + ")");
+            assertEquals(cursor, manager.getRelayStreamCursor(TOPIC));
+        }
+    }
+
     private void adoptLeader() throws InterruptedException {
         awaitCondition(() -> {
             coordinator.onMessage(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER, null,
@@ -176,6 +221,11 @@ class RelayStreamFetchInFlightTest {
     private long fetchFrom(int index) {
         return transport.sentOfType(MessageType.RELAY_STREAM_FETCH).get(index)
                 .payload(RelayStreamFetchPayload.class).fromSequence();
+    }
+
+    private int awaitFetchesCount(int count) throws InterruptedException {
+        awaitFetches(count);
+        return count;
     }
 
     /** Espera o n-ésimo fetch e devolve o instante (ms) em que foi visto. */
