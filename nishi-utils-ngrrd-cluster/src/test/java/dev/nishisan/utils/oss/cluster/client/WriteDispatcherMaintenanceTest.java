@@ -298,6 +298,36 @@ class WriteDispatcherMaintenanceTest {
         assertEquals(0L, dispatcher.samplesFailed());
     }
 
+    @Test
+    void retryPorNotOpenComODonoEmManutencaoVaiParaFine() {
+        newDispatcher();
+        inMaintenance.add(A);
+        rpc.respondDefault((command, body) -> {
+            Map<String, SeriesStatus> status = new LinkedHashMap<>();
+            ((WriteBatchRequest) body).writes().forEach(w -> status.put(w.seriesKey(), SeriesStatus.NOT_OPEN));
+            return new WriteBatchResponse(status, Map.of(), Map.of());
+        });
+        enqueue(1);
+
+        Await.untilTrue("retry por NOT_OPEN registrado", Duration.ofSeconds(10),
+                () -> log.count(Level.FINE, "Série s1 em retry (NOT_OPEN)") >= 1);
+        assertEquals(0L, log.count(Level.WARNING, "em retry"), "sem WARN de retry com o dono em manutenção");
+    }
+
+    @Test
+    void retryPorNotOpenForaDeManutencaoContinuaEmWarning() {
+        newDispatcher();
+        rpc.respondDefault((command, body) -> {
+            Map<String, SeriesStatus> status = new LinkedHashMap<>();
+            ((WriteBatchRequest) body).writes().forEach(w -> status.put(w.seriesKey(), SeriesStatus.NOT_OPEN));
+            return new WriteBatchResponse(status, Map.of(), Map.of());
+        });
+        enqueue(1);
+
+        Await.untilTrue("WARN de retry por NOT_OPEN", Duration.ofSeconds(10),
+                () -> log.count(Level.WARNING, "Série s1 em retry (NOT_OPEN)") >= 1);
+    }
+
     /** Captura nível e mensagem dos registros de um logger, com o logger em {@code FINE} durante o teste. */
     static final class LevelLog extends Handler {
         private final Logger logger;

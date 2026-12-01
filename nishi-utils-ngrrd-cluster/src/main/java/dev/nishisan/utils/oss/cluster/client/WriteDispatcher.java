@@ -2061,6 +2061,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (buf.maintenanceHeld.compareAndSet(true, false)) {
             LOGGER.info("NGRRD_CLIENT_NODE_MAINTENANCE_END nó=" + owner);
         }
+        if (response.statusBySeries().values().stream().anyMatch(status -> status != SeriesStatus.OK)) {
+            // Antes dos logs de retry, fora dos locks: com o dono em manutenção eles vão para FINE.
+            buf.maintenance = maintenanceView.maintenance(owner).isPresent();
+        }
 
         Map<String, List<SeriesWrite>> bySeries = batch.stream()
                 .collect(Collectors.groupingBy(SeriesWrite::seriesKey, LinkedHashMap::new, Collectors.toList()));
@@ -2129,12 +2133,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             case NOT_OPEN -> {
                 recordRetry(SeriesStatus.NOT_OPEN);
-                logRetryRateLimited(seriesKey, SeriesStatus.NOT_OPEN, "reabrindo via reopener");
+                logRetryRateLimited(seriesKey, SeriesStatus.NOT_OPEN, "reabrindo via reopener", buf.maintenance);
                 reopenAsync(owner, buf, currentRoute, writes);
             }
             case MIGRATING -> {
                 recordRetry(SeriesStatus.MIGRATING);
-                logRetryRateLimited(seriesKey, SeriesStatus.MIGRATING, "aguardando fim da migração");
+                logRetryRateLimited(seriesKey, SeriesStatus.MIGRATING, "aguardando fim da migração",
+                        buf.maintenance);
                 requeueFrontAt(owner, writes);
                 deferSeries(buf, seriesKey, -1);
             }
@@ -2947,13 +2952,24 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * Debugger: o loop de WRONG_OWNER sem dono não deixava rastro algum).
      */
     private void logRetryRateLimited(String seriesKey, SeriesStatus status, String detail) {
+        logRetryRateLimited(seriesKey, status, detail, false);
+    }
+
+    /**
+     * WARN de retry por série, no máximo um a cada {@value #RETRY_LOG_INTERVAL_MS} ms. Com o dono em manutenção
+     * ({@code ownerInMaintenance}, a última leitura da view para o nó) vai para {@code FINE}: a parada é esperada, e N
+     * séries somariam N linhas a cada intervalo.
+     */
+    private void logRetryRateLimited(String seriesKey, SeriesStatus status, String detail,
+            boolean ownerInMaintenance) {
         long now = clock.millis();
         Long last = lastRetryLogMs.get(seriesKey);
         if (last != null && now - last < RETRY_LOG_INTERVAL_MS) {
             return;
         }
         lastRetryLogMs.put(seriesKey, now);
-        LOGGER.warning("Série " + seriesKey + " em retry (" + status + "): " + detail);
+        LOGGER.log(ownerInMaintenance ? Level.FINE : Level.WARNING,
+                "Série " + seriesKey + " em retry (" + status + "): " + detail);
     }
 
     private static boolean hasQueued(NodeBuffer buf) {
