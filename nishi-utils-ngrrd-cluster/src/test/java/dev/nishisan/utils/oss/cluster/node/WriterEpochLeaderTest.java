@@ -804,4 +804,18 @@ class WriterEpochLeaderTest {
         assertNotNull(view.allocate(1));
         assertTrue(cluster.reg("Y").committed());
     }
+
+    /**
+     * Espelho autorreparável: uma marca de votante apagada por um status gravado fora do lock do nó (reporter no
+     * caminho da 8.15) volta na alocação seguinte, sem esperar uma troca de configuração.
+     */
+    @Test
+    void marcaDeVotantePerdidaNoEspelhoVoltaNaAlocacaoSeguinte() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "C");
+        WriterEpochTestCluster.LeaderView view = formed(cluster);
+        assertTrue(cluster.mirrored("B"));
+        cluster.mirror("B", false);
+        assertNotNull(view.allocate(1));
+        assertTrue(cluster.mirrored("B"), "a alocação reafirma o espelho");
+    }
 }

@@ -433,10 +433,13 @@ final class WriterEpochLeader {
         return changes;
     }
 
+    /**
+     * Espelho da configuração em {@code ngrrd.nodes}, com melhor esforço. Reafirmado a cada decisão e a cada
+     * alocação, não só na troca de configuração: um status gravado fora do lock do nó (o reporter no caminho da 8.15,
+     * enquanto a réplica dele ainda não vê o {@code node.statusReport} do líder) pode apagar a marca, e ela precisa
+     * voltar sozinha. O ambiente só grava onde a marca diverge, então reafirmar é barato.
+     */
     private void mirror(WriterEpochConfig config) {
-        if (config.equals(lastMirrored)) {
-            return;
-        }
         lastMirrored = config;
         env.mirror(config.voters());
     }
@@ -887,6 +890,7 @@ final class WriterEpochLeader {
             noteMembers(replies, cfg);
             List<String> accepted = nodesWith(replies, Outcome.ACCEPTED);
             if (accepted.size() >= cfg.majority()) {
+                mirror(cfg);
                 hooks.afterPromiseQuorum(start, end, Set.copyOf(accepted));
                 return start;
             }

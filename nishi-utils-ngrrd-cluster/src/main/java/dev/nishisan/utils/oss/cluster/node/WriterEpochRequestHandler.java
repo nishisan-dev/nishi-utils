@@ -209,8 +209,14 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                 }
             }
 
-            /** Melhor esforço: grava ou limpa a marca de votante sob o lock do nó. */
+            /**
+             * Melhor esforço: grava ou limpa a marca de votante sob o lock do nó. Sem divergência na réplica local,
+             * não toma o lock nem grava (o líder reafirma o espelho a cada alocação).
+             */
             private void mark(String node, boolean voter) {
+                if (catalog.nodeStatusLocal(node).map(status -> status.writerEpochVoter() == voter).orElse(true)) {
+                    return;
+                }
                 try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(node))) {
                     catalog.nodeStatusLocal(node)
                             .filter(status -> status.writerEpochVoter() != voter)

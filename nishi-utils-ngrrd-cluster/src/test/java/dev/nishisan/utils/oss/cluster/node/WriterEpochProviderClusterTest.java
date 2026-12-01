@@ -333,7 +333,8 @@ class WriterEpochProviderClusterTest {
         // Um membro que não recebeu o SYNC do decide a tempo (o decide vale com a maioria) fica atrasado com a mesma
         // encarnação; a alocação só o reinstala quando ele faz falta à maioria, e o writer-epoch-admit dele faz o SYNC
         // na hora (ação "sync"). Para os demais o admit é no-op ("jaMembro").
-        awaitTrue("líder vê " + expected + " anunciando " + StorageCapabilities.WRITER_EPOCH_PROVIDER, () -> {
+        awaitTrue(() -> "líder vê " + expected + " anunciando " + StorageCapabilities.WRITER_EPOCH_PROVIDER + "; "
+                + providerDiagnostics(expected), () -> {
             Set<String> missing = new HashSet<>(expected);
             missing.removeAll(providers());
             for (String node : missing) {
@@ -510,8 +511,24 @@ class WriterEpochProviderClusterTest {
 
     /** Espera o líder ver {@code ids} anunciando {@code writer.epoch.provider} e marcados como votantes no espelho. */
     private void awaitProviders(Set<String> ids) {
-        awaitTrue("líder vê " + ids + " anunciando " + StorageCapabilities.WRITER_EPOCH_PROVIDER,
-                () -> providers().containsAll(ids));
+        awaitTrue(() -> "líder vê " + ids + " anunciando " + StorageCapabilities.WRITER_EPOCH_PROVIDER + "; "
+                + providerDiagnostics(ids), () -> providers().containsAll(ids));
+    }
+
+    /** Para a mensagem de falha: capacidade e marca de votante no catálogo do líder e o registrador de cada nó. */
+    private String providerDiagnostics(Set<String> ids) {
+        Optional<NgrrdStorageNode> leader = harness.nodes().stream().filter(NgrrdStorageNode::isLeader).findFirst();
+        StringBuilder out = new StringBuilder("líder=" + leader.map(NgrrdStorageNode::nodeId).orElse("-"));
+        for (String id : new java.util.TreeSet<>(ids)) {
+            Optional<StorageNodeStatus> status = leader.flatMap(node -> node.catalog().nodeStatusLocal(id));
+            Optional<NgrrdStorageNode> node = harness.nodes().stream().filter(n -> n.nodeId().equals(id)).findFirst();
+            out.append(" | ").append(id).append(": provider=")
+                    .append(status.map(s -> s.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER)).orElse(null))
+                    .append(" votante=").append(status.map(StorageNodeStatus::writerEpochVoter).orElse(null))
+                    .append(" reg=").append(node.map(n -> n.writerEpochHandler().state().register().toString())
+                            .orElse("-"));
+        }
+        return out.toString();
     }
 
     /** Nós que o líder vê anunciando {@code writer.epoch.provider} e marcados como votantes no espelho. */
@@ -698,6 +715,11 @@ class WriterEpochProviderClusterTest {
     }
 
     private static void awaitTrue(String description, BooleanSupplier condition) {
+        awaitTrue(() -> description, condition);
+    }
+
+    /** Como {@link #awaitTrue(String, BooleanSupplier)}, com a descrição montada só na falha (diagnóstico). */
+    private static void awaitTrue(Supplier<String> description, BooleanSupplier condition) {
         long deadline = System.currentTimeMillis() + AWAIT.toMillis();
         while (System.currentTimeMillis() < deadline) {
             if (condition.getAsBoolean()) {
@@ -707,10 +729,10 @@ class WriterEpochProviderClusterTest {
                 Thread.sleep(200);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                fail("interrompido aguardando: " + description);
+                fail("interrompido aguardando: " + description.get());
             }
         }
-        fail("Condição não satisfeita a tempo (" + AWAIT + "): " + description);
+        fail("Condição não satisfeita a tempo (" + AWAIT + "): " + description.get());
     }
 
     @FunctionalInterface
