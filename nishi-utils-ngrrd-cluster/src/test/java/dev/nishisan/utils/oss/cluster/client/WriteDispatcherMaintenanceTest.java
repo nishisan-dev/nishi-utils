@@ -206,7 +206,10 @@ class WriteDispatcherMaintenanceTest {
         assertTrue(elapsedMs >= 700, "o prazo foi estendido além do retryTimeout: " + elapsedMs + " ms");
         assertEquals(1L, maintenance.extendedOperations());
         assertEquals(0L, dispatcher.samplesFailed(), "o estouro não descarta a escrita");
-        assertEquals(5L, dispatcher.bufferedSamples().get(A), "a escrita continua retida");
+        // Um flush agendado pela espera pode estar com o lote em voo (fora da fila, ainda sem requeue)
+        // no instante do TIMEOUT; a escrita volta à fila quando o RPC ao nó caído falha.
+        Await.untilTrue("a escrita continua retida", Duration.ofSeconds(5),
+                () -> Long.valueOf(5L).equals(dispatcher.bufferedSamples().get(A)));
     }
 
     @Test
