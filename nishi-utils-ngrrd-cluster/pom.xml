@@ -134,6 +134,12 @@
                     -->
                     <excludes>
                         <exclude>**/*ClusterTest.java</exclude>
+                        <!--
+                            Model check exaustivo e simulação do registrador de época (8.16.0): minutos de CPU,
+                            só no profile `writer-epoch-model` abaixo.
+                        -->
+                        <exclude>**/WriterEpochModelCheckTest.java</exclude>
+                        <exclude>**/WriterEpochSimulationTest.java</exclude>
                     </excludes>
                 </configuration>
             </plugin>
@@ -154,6 +160,31 @@
                             <includes>
                                 <include>**/*ClusterTest.java</include>
                             </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!--
+            Model check exaustivo limitado e simulação do registrador de época do escritor (8.16.0, desenho T14):
+            mvn -pl nishi-utils-ngrrd-cluster test -Pwriter-epoch-model -Djacoco.skip=true
+            Sementes da simulação: -DwriterEpoch.sim.seeds=N (padrão 2000) e -DwriterEpoch.sim.seed0=K.
+        -->
+        <profile>
+            <id>writer-epoch-model</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <excludes combine.self="override"/>
+                            <includes>
+                                <include>**/WriterEpochModelCheckTest.java</include>
+                                <include>**/WriterEpochSimulationTest.java</include>
+                            </includes>
+                            <argLine>-Xmx8g -XX:+UseParallelGC</argLine>
+                            <redirectTestOutputToFile>false</redirectTestOutputToFile>
                         </configuration>
                     </plugin>
                 </plugins>
