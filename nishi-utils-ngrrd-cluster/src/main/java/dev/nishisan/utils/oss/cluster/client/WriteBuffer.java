@@ -17,6 +17,7 @@
 
 package dev.nishisan.utils.oss.cluster.client;
 
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
 
 import java.time.Duration;
@@ -52,12 +53,27 @@ public interface WriteBuffer {
 
     /**
      * Como {@link #flushGenerationSync(String, String, String, Duration)}, com o prazo da operação do handle
-     * ({@code flush}/{@code checkpoint}): a espera confere, a cada volta, se o dono das escritas está em manutenção e
-     * estende o prazo como o próprio {@link OperationDeadline}. Implementações sem essa conferência esperam o que
+     * ({@code flush}/{@code checkpoint}): a espera consulta {@code deadline} a cada volta, com o dono atual das
+     * escritas, e o prazo pode crescer no meio (manutenção do dono). Implementações sem essa consulta esperam o que
      * resta do prazo agora.
      */
-    default void flushGenerationSync(String key, String generation, String owner, OperationDeadline deadline) {
-        flushGenerationSync(key, generation, owner, Duration.ofMillis(Math.max(0L, deadline.remainingMs(owner))));
+    default void flushGenerationSync(String key, String generation, String owner, BarrierDeadline deadline) {
+        flushGenerationSync(key, generation, owner, Duration.ofNanos(Math.max(0L, deadline.remainingNanos(owner))));
+    }
+
+    /**
+     * Prazo da espera por escritas admitidas, consultado a cada volta da espera.
+     */
+    interface BarrierDeadline {
+
+        /**
+         * Nanossegundos restantes, em base monotônica, dado o dono atual das escritas (que pode estender o prazo);
+         * zero ou negativo = esgotado.
+         */
+        long remainingNanos(String owner);
+
+        /** Exceção lançada quando o prazo se esgota. */
+        NgrrdClusterException expired();
     }
 
     /** Força o flush do buffer de {@code ownerNodeId} e espera sua conclusão, com o prazo padrão do dispatcher. */

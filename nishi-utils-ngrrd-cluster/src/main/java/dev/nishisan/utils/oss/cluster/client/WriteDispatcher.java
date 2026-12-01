@@ -523,18 +523,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * continua limitado pelo próprio orçamento.
      */
     @Override public void flushGenerationSync(String key, String generation, String owner,
-            OperationDeadline deadline) {
-        awaitGeneration(key, generation, new BarrierDeadline() {
-            @Override
-            public long remainingNanos(String routeOwner) {
-                return TimeUnit.MILLISECONDS.toNanos(deadline.remainingMs(routeOwner));
-            }
-
-            @Override
-            public NgrrdClusterException expired() {
-                return deadline.barrierTimeout();
-            }
-        });
+            BarrierDeadline deadline) {
+        awaitGeneration(key, generation, deadline);
     }
 
     private void awaitGeneration(String key, String generation, BarrierDeadline deadline) {
@@ -1266,13 +1256,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     private void awaitBarriers(Map<SeriesRoute, Long> barriers, Duration maxWait, boolean perSeries) {
         awaitBarriers(barriers, perSeries, budget(maxWait));
-    }
-
-    /** Prazo de uma espera por escritas: quanto falta, dado o dono atual da rota, e a exceção do estouro. */
-    private interface BarrierDeadline {
-        long remainingNanos(String routeOwner);
-
-        NgrrdClusterException expired();
     }
 
     /** Orçamento fixo {@code maxWait} contado a partir de agora, no relógio monotônico. */

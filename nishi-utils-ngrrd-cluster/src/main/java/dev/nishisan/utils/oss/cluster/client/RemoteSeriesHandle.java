@@ -483,7 +483,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     public void flush() {
         ensureWritable();
         OperationRetry retry = new OperationRetry(Commands.FLUSH, true);
-        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline); }
+        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline.barrier()); }
         catch (NgrrdClusterException e) { markTerminal(e); throw e; }
         executeSeriesCommand(Commands.FLUSH, retry);
     }
@@ -492,7 +492,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     public void checkpoint() {
         ensureWritable();
         OperationRetry retry = new OperationRetry(Commands.CHECKPOINT, true);
-        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline); }
+        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline.barrier()); }
         catch (NgrrdClusterException e) { markTerminal(e); throw e; }
         executeSeriesCommand(Commands.CHECKPOINT, retry);
     }

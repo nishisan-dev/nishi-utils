@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Prazo único de uma operação síncrona do handle, compartilhado pela espera das escritas ({@code awaitBarriers} de
@@ -119,6 +120,40 @@ final class OperationDeadline {
             maintenance.releaseReopenSlot(reopenSlotNode);
             reopenSlotNode = null;
         }
+    }
+
+    /**
+     * Vista da espera das escritas ({@link WriteBuffer#flushGenerationSync(String, String, String,
+     * WriteBuffer.BarrierDeadline)}) medida em base monotônica: na primeira consulta ela ancora o restante do prazo
+     * (no relógio da operação) em {@link System#nanoTime()}, e a partir daí conta pelo relógio monotônico. Uma extensão
+     * por manutenção durante a espera soma ao restante a diferença entre o prazo novo e o da âncora.
+     */
+    WriteBuffer.BarrierDeadline barrier() {
+        return new WriteBuffer.BarrierDeadline() {
+            private boolean anchored;
+            private long anchorNanos;
+            private long anchorDeadlineMs;
+            private long anchorRemainingMs;
+
+            @Override
+            public long remainingNanos(String routeOwner) {
+                long deadline = deadlineMs(routeOwner);
+                if (!anchored) {
+                    anchored = true;
+                    anchorNanos = System.nanoTime();
+                    anchorDeadlineMs = deadline;
+                    anchorRemainingMs = deadline - clock.millis();
+                    return TimeUnit.MILLISECONDS.toNanos(anchorRemainingMs);
+                }
+                long budgetMs = anchorRemainingMs + (deadline - anchorDeadlineMs);
+                return TimeUnit.MILLISECONDS.toNanos(budgetMs) - (System.nanoTime() - anchorNanos);
+            }
+
+            @Override
+            public NgrrdClusterException expired() {
+                return barrierTimeout();
+            }
+        };
     }
 
     /**

@@ -197,7 +197,7 @@ class WriteDispatcherMaintenanceTest {
 
         long startedAt = System.nanoTime();
         NgrrdClusterException timeout = assertThrows(NgrrdClusterException.class,
-                () -> dispatcher.flushGenerationSync("s1", "g1", A, deadline));
+                () -> dispatcher.flushGenerationSync("s1", "g1", A, deadline.barrier()));
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
 
         assertEquals(ErrorCode.TIMEOUT, timeout.code());
@@ -230,7 +230,7 @@ class WriteDispatcherMaintenanceTest {
             }
         });
 
-        dispatcher.flushGenerationSync("s1", "g1", A, deadline);
+        dispatcher.flushGenerationSync("s1", "g1", A, deadline.barrier());
         operator.join();
 
         assertTrue(deadline.extended(), "a conferência a cada volta viu a manutenção");
@@ -255,6 +255,27 @@ class WriteDispatcherMaintenanceTest {
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
         assertTrue(elapsedMs < 5_000, "flushSeriesSync + close respeitam o orçamento: " + elapsedMs + " ms");
         dispatcher = null;
+    }
+
+    @Test
+    void esperaDoFlushMedeEmBaseMonotonicaComORelogioDeParedeParado() {
+        newDispatcher();
+        nodeDown = true;
+        enqueue(5);
+        MutableClock frozen = new MutableClock();
+        OperationDeadline deadline = new ClientMaintenance(view, Duration.ofSeconds(30))
+                .extendable(frozen, Duration.ofMillis(300));
+
+        long startedAt = System.nanoTime();
+        NgrrdClusterException timeout = assertThrows(NgrrdClusterException.class,
+                () -> dispatcher.flushGenerationSync("s1", "g1", A, deadline.barrier()));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+
+        // O relógio da operação não andou: só a base monotônica encerra a espera no prazo.
+        assertEquals(ErrorCode.TIMEOUT, timeout.code());
+        assertTrue(timeout.getMessage().startsWith("escritas anteriores ao flush não confirmadas dentro de PT0.3S"),
+                timeout.getMessage());
+        assertTrue(elapsedMs >= 250 && elapsedMs < 5_000, "espera de ~300 ms: " + elapsedMs + " ms");
     }
 
     @Test
