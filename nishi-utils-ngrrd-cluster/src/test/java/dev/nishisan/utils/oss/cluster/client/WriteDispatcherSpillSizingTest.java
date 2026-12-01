@@ -83,6 +83,11 @@ class WriteDispatcherSpillSizingTest {
     }
 
     private void newDispatcher(long maxBytesPerNode, int batchMaxSamples) {
+        newDispatcher(new WriteDispatcher.SpillSettings(tempDir.resolve("spill"), maxBytesPerNode, SpillSizing.AUTO,
+                Duration.ofMinutes(15), disk), batchMaxSamples);
+    }
+
+    private void newDispatcher(WriteDispatcher.SpillSettings settings, int batchMaxSamples) {
         RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         rpc.respondDefault((command, body) -> {
             if (nodeDown) {
@@ -92,8 +97,6 @@ class WriteDispatcherSpillSizingTest {
             ((WriteBatchRequest) body).writes().forEach(w -> status.put(w.seriesKey(), SeriesStatus.OK));
             return new WriteBatchResponse(status, Map.of(), Map.of());
         });
-        WriteDispatcher.SpillSettings settings = new WriteDispatcher.SpillSettings(tempDir.resolve("spill"),
-                maxBytesPerNode, SpillSizing.AUTO, Duration.ofMinutes(15), disk);
         dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, batchMaxSamples,
                 Duration.ofSeconds(30), new BufferLimit.Samples(1_000_000), NgrrdClusterConfig.BufferFullPolicy.SPILL,
                 Duration.ofSeconds(5), key -> true, (key, owner) -> { }, clock, null, null,
@@ -198,6 +201,42 @@ class WriteDispatcherSpillSizingTest {
         clock.advance(60_000L);
         dispatcher.refreshSpillSizing();
         assertEquals(GIB / 4, metrics().spillEffectiveMaxBytes());
+    }
+
+    /** Configuração do cliente com spill em {@code tempDir} e o {@code maintenanceTimeout} informado. */
+    private NgrrdClusterConfig spillConfig(long maxBytesPerNode, Duration maintenanceTimeout) {
+        return NgrrdClusterConfig.builder().clientId("c1").host("127.0.0.1").seed("127.0.0.1:9000").dataDir(tempDir)
+                .bufferFullPolicy(NgrrdClusterConfig.BufferFullPolicy.SPILL).spillMaxBytesPerNode(maxBytesPerNode)
+                .maintenanceTimeout(maintenanceTimeout).build();
+    }
+
+    @Test
+    void tetoAutoUsaOMaintenanceTimeoutConfigurado() {
+        disk.usable = 1_000 * GIB;
+        WriteDispatcher.SpillSettings settings = WriteDispatcher.SpillSettings.of(
+                spillConfig(NgrrdClusterConfig.SPILL_MAX_BYTES_AUTO, Duration.ofMinutes(30)), disk);
+        assertEquals(Duration.ofMinutes(30), settings.coverageTarget());
+        newDispatcher(settings, 1_000_000);
+        offer(20_000);
+        clock.advance(60_000L);
+        dispatcher.refreshSpillSizing();
+
+        // 20 mil/s × 1.800 s × 120 B × 1,25 = 5,4 GB: o dobro do que os 15 min do padrão pediriam.
+        assertEquals(5_400_000_000L, metrics().spillEffectiveMaxBytes());
+        assertEquals(0L, log.count("NGRRD_CLIENT_SPILL_UNDERSIZED"));
+    }
+
+    @Test
+    void warnDeCoberturaUsaOMaintenanceTimeoutConfigurado() {
+        disk.usable = 1_000 * GIB;
+        // 3 GiB a 20 mil/s × 120 B cobrem ~1.342 s: bastariam para os 15 min do padrão, não para 30 min.
+        newDispatcher(WriteDispatcher.SpillSettings.of(spillConfig(3 * GIB, Duration.ofMinutes(30)), disk), 1_000_000);
+        offer(20_000);
+        clock.advance(60_000L);
+        dispatcher.refreshSpillSizing();
+
+        assertEquals(3 * GIB, metrics().spillEffectiveMaxBytes());
+        assertEquals(1L, log.count("coberturaSeg=1342 maintenanceTimeoutSeg=1800 motivo=teto"));
     }
 
     /** Disco simulado: espaço utilizável configurável; o tamanho do diretório é o real. */

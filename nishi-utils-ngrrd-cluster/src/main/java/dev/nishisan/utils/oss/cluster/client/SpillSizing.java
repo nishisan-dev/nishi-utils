@@ -64,11 +64,6 @@ final class SpillSizing {
     static final long REFRESH_INTERVAL_MS = 60_000L;
     /** Intervalo mínimo entre dois WARN de cobertura do mesmo nó. */
     static final long UNDERSIZED_WARN_INTERVAL_MS = 10L * 60_000L;
-    /**
-     * Prazo que o spill deve cobrir enquanto {@code maintenanceTimeout} não existe na configuração do cliente:
-     * o padrão definitivo dele (15 min, QC2). A manutenção no cliente (T9) passa o valor configurado.
-     */
-    static final Duration DEFAULT_COVERAGE_TARGET = Duration.ofMinutes(15);
 
     private SpillSizing() {
     }

@@ -283,11 +283,19 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
         }
 
-        /** Spill em {@code <dataDir>/spill}, com os tetos da configuração e o prazo padrão de cobertura. */
+        /**
+         * Spill em {@code <dataDir>/spill}, com os tetos da configuração e o {@code maintenanceTimeout} configurado
+         * como prazo de cobertura (D24).
+         */
         static SpillSettings of(NgrrdClusterConfig cfg) {
+            return of(cfg, SpillSizing.REAL_DISK);
+        }
+
+        /** Como {@link #of(NgrrdClusterConfig)}, com a sonda de disco informada (testes). */
+        static SpillSettings of(NgrrdClusterConfig cfg, SpillSizing.Disk disk) {
             Objects.requireNonNull(cfg.dataDir(), "SPILL exige dataDir");
             return new SpillSettings(cfg.dataDir().resolve("spill"), cfg.spillMaxBytesPerNode(),
-                    cfg.spillMaxBytesTotal(), SpillSizing.DEFAULT_COVERAGE_TARGET, SpillSizing.REAL_DISK);
+                    cfg.spillMaxBytesTotal(), cfg.maintenanceTimeout(), disk);
         }
     }
 
