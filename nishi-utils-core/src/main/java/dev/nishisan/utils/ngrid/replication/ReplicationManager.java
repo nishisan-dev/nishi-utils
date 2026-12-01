@@ -2361,7 +2361,13 @@ public class ReplicationManager
             }
             return;
         }
-        refusalBackoffMsByTopic.remove(topic);
+        // 8.16.0 (F7): a needSnapshot from a leader whose frontier for the topic is 0, while this node holds the
+        // topic, can only be answered with a label-0 snapshot, which is never installed over a held topic
+        // (I-R8a). Requesting it would only loop (an 8.15 leader answers every fetch this way): hold instead.
+        boolean emptyLeaderHold = batch.needSnapshot() && batch.leaderHighWatermark() == 0L && localHasTopic(topic);
+        if (!emptyLeaderHold) {
+            refusalBackoffMsByTopic.remove(topic);
+        }
         // 8.10.1: a leader still draining its relay after promotion (leaderSyncing) advertises -1 ("unknown").
         // Keep the last known value for lag observability instead of replacing it with -1 during the drain
         // window.
@@ -2378,6 +2384,10 @@ public class ReplicationManager
                     .addAndGet(bytes);
         }
 
+        if (emptyLeaderHold) {
+            holdAgainstEmptyLeader(topic, message.source(), answersFetch);
+            return;
+        }
         if (batch.needSnapshot() && followerAheadSignaledByLeader(topic, message.source(), batch)) {
             return;
         }
@@ -2481,6 +2491,23 @@ public class ReplicationManager
                 checkFollowerAheadOfLeader(topic, message.source(), batch.leaderHighWatermark());
             }
         }
+    }
+
+    /**
+     * Holds the topic against a leader that has none of it (8.16.0, F7): a {@code needSnapshot} with {@code
+     * leaderHighWatermark == 0} while this node holds the topic. No {@code SYNC_REQUEST} goes out and no
+     * bootstrap is armed; the next fetch waits the refusal backoff (poll interval doubling up to 1 s), and
+     * {@code NGRID_LEADER_MISSING_TOPIC ... action=hold} is logged at most once per interval.
+     */
+    private void holdAgainstEmptyLeader(String topic, NodeId leader, boolean answersFetch) {
+        long now = System.currentTimeMillis();
+        long backoff = refusalBackoffMsByTopic.merge(topic, Math.max(1L, config.relayStreamPollInterval().toMillis()),
+                (cur, initial) -> Math.min(1_000L, cur * 2L));
+        if (answersFetch) {
+            relayFetchPendingUntilByTopic.put(topic, now + backoff);
+        }
+        followerAheadDetector.reset(topic);
+        logLeaderMissingTopic(topic, leader, localTopicPosition(topic), "hold", "needSnapshot", 0, false);
     }
 
     /**
