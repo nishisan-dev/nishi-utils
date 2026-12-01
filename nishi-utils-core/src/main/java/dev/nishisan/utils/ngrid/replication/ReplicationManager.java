@@ -174,8 +174,29 @@ public class ReplicationManager
     private final Map<NodeId, Long> lastRefusalNotedMs = new ConcurrentHashMap<>();
     /** C6: last snapshot request per topic, to keep a failing install from re-requesting every fetch. */
     private final Map<String, Long> lastSnapshotRequestMs = new ConcurrentHashMap<>();
-    /** C6: minimum spacing between two snapshot requests for the same topic. */
-    private static final long SNAPSHOT_REQUEST_COOLDOWN_MS = 5_000L;
+    /**
+     * C6: minimum spacing between two snapshot requests for the same topic. Also spaces the re-requests of a
+     * bootstrap held against a label-0 snapshot (8.16.0, {@link #labelZeroStreakByTopic}). Package-visible for
+     * tests.
+     */
+    static volatile long SNAPSHOT_REQUEST_COOLDOWN_MS = 5_000L;
+    /**
+     * 8.16.0: consecutive label-0 snapshot answers from the same leader after which a bootstrap armed over a
+     * trusted local state ({@link BootstrapReason#trusted()}) is disarmed and the local state kept. The label
+     * is bounded below the oldest pending operation, so a leader that HAS the topic can label 0 for an
+     * instant; answers spaced by {@link #SNAPSHOT_REQUEST_COOLDOWN_MS} exclude that window.
+     */
+    static final int LABEL_ZERO_DISARM_CONFIRMATIONS = 3;
+    /** 8.16.0: minimum spacing of two {@code NGRID_LEADER_MISSING_TOPIC} lines per topic and leader. */
+    private static final long LEADER_MISSING_TOPIC_LOG_INTERVAL_MS = 10_000L;
+    /** 8.16.0: why each topic of {@link #relayPendingBootstrap} was armed (guarded by {@link #bootstrapArmLock}). */
+    private final Map<String, BootstrapReason> bootstrapReasonByTopic = new ConcurrentHashMap<>();
+    /** 8.16.0: serializes arming a bootstrap with recording its reason. */
+    private final ReentrantLock bootstrapArmLock = new ReentrantLock();
+    /** 8.16.0: label-0 snapshot answers refused over a topic this node holds, per topic. */
+    private final Map<String, LabelZeroStreak> labelZeroStreakByTopic = new ConcurrentHashMap<>();
+    /** 8.16.0: last {@code NGRID_LEADER_MISSING_TOPIC} line per "topic::leader" (rate limit). */
+    private final Map<String, Long> lastLeaderMissingTopicLogMs = new ConcurrentHashMap<>();
     /** C5: consecutive failures of the SAME relay head sequence before it is dead-lettered. */
     static volatile int RELAY_DEAD_LETTER_THRESHOLD = 200; // package-visible for tests
     /** C5: per-topic (sequence, consecutive failures) of the relay head. */
@@ -854,7 +875,7 @@ public class ReplicationManager
         if (!missingState && !uncleanRelay) {
             return;
         }
-        if (relayPendingBootstrap.add(topic)) {
+        if (armBootstrap(topic, missingState ? BootstrapReason.MISSING_STATE : BootstrapReason.UNCLEAN)) {
             // Missing handler state or an unclean relay requires bootstrap before applying,
             // regardless of the saved frontier. The snapshot is requested by the
             // apply loop once a leader is known and this node is a follower.
@@ -1570,7 +1591,14 @@ public class ReplicationManager
                         if (leaderSyncTopics.remove(topic) && leaderSyncTopics.isEmpty()) leaderSyncing.set(false);
                         return;
                     }
+                    if (payload.chunkIndex() == 0 && payload.sequence() == 0L && localHasTopic(topic)) {
+                        // 8.16.0 (I-R8a): a label-0 snapshot never replaces a topic this node holds, whatever
+                        // armed the bootstrap and whatever the leader's version. Checked before resetState.
+                        refuseLabelZeroSnapshot(topic, source, install);
+                        return;
+                    }
                     if (payload.chunkIndex() == 0) {
+                        labelZeroStreakByTopic.remove(topic);
                         SnapshotInstall previous = physicalSnapshotInstalls.get(topic);
                         if (previous != null && previous != install) restoreSnapshotInstallation(topic, previous);
                         snapshotLifecycleLock.lock();
@@ -1583,7 +1611,7 @@ public class ReplicationManager
                         }
                         LOGGER.info(() -> "Starting sync for " + topic + " at sequence " + payload.sequence());
                         failedSnapshotInstalls.add(topic);
-                        relayPendingBootstrap.add(topic);
+                        armBootstrap(topic, BootstrapReason.INSTALL_STARTED);
                         handler.resetState();
                     }
                     handler.installSnapshot(payload.data());
@@ -1633,7 +1661,7 @@ public class ReplicationManager
                     install.failed = true;
                     if (coordinator.isLeader()) leaderSyncing.set(true);
                     failedSnapshotInstalls.add(topic);
-                    relayPendingBootstrap.add(topic);
+                    armBootstrap(topic, BootstrapReason.INSTALL_STARTED);
                     snapshotLifecycleLock.lock();
                     try {
                         if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);
@@ -1664,6 +1692,165 @@ public class ReplicationManager
             && handbackAttempt == install.handbackAttempt
             && install.source.equals(handbackPeer)
             && System.currentTimeMillis() - handbackStartedMs <= config.handoverSnapshotTimeout().toMillis());
+    }
+
+    /**
+     * Why a topic's bootstrap is armed (8.16.0). A label-0 snapshot never replaces a topic this node holds
+     * ({@link #localHasTopic}); what happens to the armed bootstrap then depends on whether the local state
+     * can still be trusted.
+     */
+    enum BootstrapReason {
+        /** Unclean restart with relay data on disk: the applied frontier may be behind the handler state. */
+        UNCLEAN(false),
+        /** The handler did not restore its state on start. */
+        MISSING_STATE(false),
+        /** Dual-leader yield (D10c): the local state is the one of a healthy node. */
+        YIELD(true),
+        /** Affinity handback install (D11): the local state is the one of a healthy node. */
+        HANDBACK(true),
+        /** Follower ahead of its leader (8.10.1): the local state is the one of a healthy node. */
+        FOLLOWER_AHEAD(true),
+        /** A snapshot install reset the local state (or failed midway): the local state is not trusted. */
+        INSTALL_STARTED(false);
+
+        private final boolean trusted;
+
+        BootstrapReason(boolean trusted) {
+            this.trusted = trusted;
+        }
+
+        /** Whether the local state is the one of a healthy node, so keeping it beats installing an empty one. */
+        boolean trusted() {
+            return trusted;
+        }
+    }
+
+    /** Label-0 snapshot answers refused for a topic: from which leader, how many in a row, and the last one. */
+    private record LabelZeroStreak(NodeId leader, int count, long lastAtMs) {
+    }
+
+    /**
+     * Arms the topic's bootstrap and records why (8.16.0). A topic armed anew takes the given reason; one
+     * already armed keeps the least trusted of the two, so an install that started over a trusted bootstrap
+     * is no longer trusted.
+     *
+     * @return {@code true} when the topic was not armed before (same as {@code relayPendingBootstrap.add})
+     */
+    private boolean armBootstrap(String topic, BootstrapReason reason) {
+        bootstrapArmLock.lock();
+        try {
+            boolean armed = relayPendingBootstrap.add(topic);
+            if (armed) {
+                bootstrapReasonByTopic.put(topic, reason);
+            } else {
+                bootstrapReasonByTopic.merge(topic, reason, (current, next) -> current.trusted() ? next : current);
+            }
+            return armed;
+        } finally {
+            bootstrapArmLock.unlock();
+        }
+    }
+
+    /** The reason of an armed bootstrap; {@code null} when the topic is not armed. Unknown counts as untrusted. */
+    private BootstrapReason armedBootstrapReason(String topic) {
+        bootstrapArmLock.lock();
+        try {
+            if (!relayPendingBootstrap.contains(topic)) {
+                return null;
+            }
+            return bootstrapReasonByTopic.getOrDefault(topic, BootstrapReason.INSTALL_STARTED);
+        } finally {
+            bootstrapArmLock.unlock();
+        }
+    }
+
+    /**
+     * Whether this node holds the topic (8.16.0): its applied frontier or its relay cursor is above 0. The
+     * cursor counts as well, so a follower that already received the stream but applied nothing yet is not
+     * taken for an empty one.
+     */
+    private boolean localHasTopic(String topic) {
+        return localTopicPosition(topic) > 0L;
+    }
+
+    /** The highest of the applied frontier and the relay cursor of the topic. */
+    private long localTopicPosition(String topic) {
+        return Math.max(currentNextExpected(topic) - 1L, getRelayStreamCursor(topic));
+    }
+
+    /**
+     * Refuses a label-0 snapshot over a topic this node holds (8.16.0, I-R8a): abandons the sync chain without
+     * touching the local state (no {@code resetState}). A bootstrap armed over a trusted state is disarmed after
+     * {@link #LABEL_ZERO_DISARM_CONFIRMATIONS} consecutive refusals from the same leader ({@code action=keep-local}):
+     * the node keeps its state, advertises its frontier again and becomes eligible. An untrusted one stays
+     * armed ({@code action=hold}) and is asked again after {@link #SNAPSHOT_REQUEST_COOLDOWN_MS}, waiting for a
+     * leader that holds the topic. The refusal is recorded before the chain is abandoned, so the apply loop
+     * cannot re-ask in between without seeing it.
+     */
+    private void refuseLabelZeroSnapshot(String topic, NodeId leader, SnapshotInstall install) {
+        long now = System.currentTimeMillis();
+        long local = localTopicPosition(topic);
+        BootstrapReason reason = armedBootstrapReason(topic);
+        LabelZeroStreak streak = null;
+        if (reason == null) {
+            labelZeroStreakByTopic.remove(topic);
+        } else {
+            streak = labelZeroStreakByTopic.compute(topic, (key, previous) ->
+                    previous != null && previous.leader().equals(leader)
+                            ? new LabelZeroStreak(leader, previous.count() + 1, now)
+                            : new LabelZeroStreak(leader, 1, now));
+        }
+        snapshotLifecycleLock.lock();
+        try {
+            if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);
+        } finally {
+            snapshotLifecycleLock.unlock();
+        }
+        if (streak == null) {
+            // Plain sync (not a bootstrap): nothing to disarm, the local state is simply kept.
+            logLeaderMissingTopic(topic, leader, local, "keep-local", "sync", 0, false);
+            return;
+        }
+        if (reason.trusted() && streak.count() >= LABEL_ZERO_DISARM_CONFIRMATIONS) {
+            disarmBootstrapKeepingLocalState(topic);
+            logLeaderMissingTopic(topic, leader, local, "keep-local", reason.name(), streak.count(), true);
+            return;
+        }
+        logLeaderMissingTopic(topic, leader, local, "hold", reason.name(), streak.count(), false);
+    }
+
+    /** Disarms a trusted bootstrap after the label-0 confirmations: the local state stays, fetch resumes. */
+    private void disarmBootstrapKeepingLocalState(String topic) {
+        bootstrapArmLock.lock();
+        try {
+            relayPendingBootstrap.remove(topic);
+            bootstrapReasonByTopic.remove(topic);
+        } finally {
+            bootstrapArmLock.unlock();
+        }
+        labelZeroStreakByTopic.remove(topic);
+        if (relayPendingBootstrap.isEmpty()) {
+            dualLeaderYielding = false; // same as a completed bootstrap (completeBootstrapPromotion)
+        }
+        followerAheadDetector.reset(topic);
+        relayFetchPendingUntilByTopic.put(topic, 0L);
+        signalFetch(topic);
+        signalRelay(topic);
+        coordinator.reevaluateLeadership();
+    }
+
+    /** {@code NGRID_LEADER_MISSING_TOPIC} in SEVERE, at most once per interval per topic and leader unless forced. */
+    private void logLeaderMissingTopic(String topic, NodeId leader, long local, String action, String reason,
+                                       int count, boolean force) {
+        long now = System.currentTimeMillis();
+        String key = topic + "::" + leader;
+        Long last = lastLeaderMissingTopicLogMs.get(key);
+        if (!force && last != null && now - last < LEADER_MISSING_TOPIC_LOG_INTERVAL_MS) {
+            return;
+        }
+        lastLeaderMissingTopicLogMs.put(key, now);
+        LOGGER.severe(() -> "NGRID_LEADER_MISSING_TOPIC topic=" + topic + " leader=" + leader + " local=" + local
+                + " action=" + action + " reason=" + reason + " labelZeroAnswers=" + count);
     }
 
     /** Invalidates first; rollback work is always dispatched off transport/heartbeat threads. */
@@ -1760,6 +1947,7 @@ public class ReplicationManager
         sequenceByTopic.computeIfAbsent(topic, k -> new java.util.concurrent.atomic.AtomicLong())
                 .set(watermark);
         boolean completedBootstrap = relayPendingBootstrap.remove(topic);
+        labelZeroStreakByTopic.remove(topic);
         restoredTopics.remove(topic);
         if (handbackInstall && handbackRole.get() == HandbackRole.CANDIDATE_INSTALLING) {
             handbackInstalledTopics.add(topic); // 8.11.2: counts toward the GRANT's required set
@@ -2317,7 +2505,7 @@ public class ReplicationManager
         followerAheadDetector.reset(topic);
         relayFetchPendingUntilByTopic.put(topic,
                 System.currentTimeMillis() + config.relayStreamFetchTimeout().toMillis());
-        if (relayPendingBootstrap.add(topic)) {
+        if (armBootstrap(topic, BootstrapReason.FOLLOWER_AHEAD)) {
             LOGGER.severe(() -> "NGRID_FOLLOWER_AHEAD_OF_LEADER topic=" + topic + " cursor=" + cursor
                     + " leaderHwm=" + leaderHwm + " leader=" + leader + " action=bootstrap detectedBy=leader");
             coordinator.reevaluateLeadership();
@@ -2366,7 +2554,7 @@ public class ReplicationManager
         }
         LOGGER.severe(() -> "NGRID_FOLLOWER_AHEAD_OF_LEADER topic=" + topic + " cursor=" + cursor
                 + " leaderHwm=" + leaderHwm + " leader=" + leader + " action=bootstrap");
-        if (relayPendingBootstrap.add(topic)) {
+        if (armBootstrap(topic, BootstrapReason.FOLLOWER_AHEAD)) {
             // The node stays ineligible and non-advertising until the snapshot installs (same rule as D8).
             coordinator.reevaluateLeadership();
         }
@@ -2425,6 +2613,10 @@ public class ReplicationManager
                 // leadership eligibility and the advertised watermark while the sync could still die
                 // silently (e.g. the targeted node stepped down and drops SYNC_REQUEST) — letting a
                 // dead-lineage frontier win the reclaim gate at the end of the boot window.
+                LabelZeroStreak streak = labelZeroStreakByTopic.get(topic);
+                if (streak != null && System.currentTimeMillis() - streak.lastAtMs() < SNAPSHOT_REQUEST_COOLDOWN_MS) {
+                    return false; // 8.16.0: the last answer was a refused label 0; re-ask only after the cooldown
+                }
                 if (syncingTopics.add(topic) && !requestSync(topic)) {
                     syncingTopics.remove(topic); // no request in flight: do not park the topic behind the guard
                 }
@@ -3507,6 +3699,7 @@ public class ReplicationManager
         // and recover any residual forward-gap via the promoted-leader skip path.
         syncingTopics.clear();
         relayPendingBootstrap.clear();
+        labelZeroStreakByTopic.clear();
         // A promotion supersedes any in-flight dual-leader yield (issue tems#9, D10c): the rival
         // died mid-yield and this node is the only lineage left — nothing to resync from.
         dualLeaderYielding = false;
@@ -3876,7 +4069,7 @@ public class ReplicationManager
         }
         dualLeaderYielding = true;
         for (String topic : handlers.keySet()) {
-            relayPendingBootstrap.add(topic);
+            armBootstrap(topic, BootstrapReason.YIELD);
         }
         LOGGER.warning(() -> "Dual-leader yield: topics " + handlers.keySet() + " marked for"
                 + " bootstrap resync; the locally produced dual-window tail will be discarded"
@@ -4161,7 +4354,7 @@ public class ReplicationManager
     /** CANDIDATE side: arms the full-snapshot bootstrap of one topic for the handback install. */
     private void armHandbackBootstrap(String topic) {
         abandonSyncChain(topic);
-        relayPendingBootstrap.add(topic);
+        armBootstrap(topic, BootstrapReason.HANDBACK);
         signalRelay(topic);
     }
 
