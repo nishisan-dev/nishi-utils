@@ -20,6 +20,8 @@ package dev.nishisan.utils.oss.cluster.client;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -35,6 +37,8 @@ final class ClientMaintenance {
     private final NodeMaintenanceView view;
     private final Duration maintenanceTimeout;
     private final LongAdder extendedOperations = new LongAdder();
+    /** Nós em manutenção com uma reabertura estendida em curso (no máximo uma por nó). */
+    private final Set<String> reopenSlots = ConcurrentHashMap.newKeySet();
 
     /**
      * @param view               fonte da manutenção dos nós
@@ -62,7 +66,27 @@ final class ClientMaintenance {
      */
     OperationDeadline extendable(Clock clock, Duration baseTimeout) {
         long startedAtMs = clock.millis();
-        return new OperationDeadline(clock, startedAtMs, startedAtMs + baseTimeout.toMillis(), this);
+        return new OperationDeadline(clock, startedAtMs, startedAtMs + baseTimeout.toMillis(), this, false);
+    }
+
+    /**
+     * Como {@link #extendable}, para a reabertura pedida pelo dispatcher: a extensão exige a vaga de reabertura do nó
+     * em manutenção, de modo que no máximo uma thread do pool de reabertura espera cada dono em manutenção e os donos
+     * saudáveis não ficam atrás dele. Quem recebe o prazo devolve a vaga com
+     * {@link OperationDeadline#releaseReopenSlot()}.
+     */
+    OperationDeadline extendableReopen(Clock clock, Duration baseTimeout) {
+        long startedAtMs = clock.millis();
+        return new OperationDeadline(clock, startedAtMs, startedAtMs + baseTimeout.toMillis(), this, true);
+    }
+
+    /** Tenta ocupar a vaga de reabertura de {@code nodeId}; {@code false} se outra reabertura já a ocupa. */
+    boolean tryAcquireReopenSlot(String nodeId) {
+        return reopenSlots.add(nodeId);
+    }
+
+    void releaseReopenSlot(String nodeId) {
+        reopenSlots.remove(nodeId);
     }
 
     /** Operações cujo prazo foi estendido por manutenção, desde a conexão ({@code maintenance.extendedOperations}). */

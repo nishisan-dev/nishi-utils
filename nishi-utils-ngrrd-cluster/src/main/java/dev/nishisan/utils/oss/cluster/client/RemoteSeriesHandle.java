@@ -342,17 +342,22 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         if (!state.get().writable()) {
             return false;
         }
-        OperationRetry retry = new OperationRetry(Commands.OPEN, true);
+        // Estende com o dono em manutenção, mas só uma reabertura por dono em manutenção espera no pool do
+        // dispatcher; as outras são adiadas (ReopenDeferredException) com as escritas retidas.
+        OperationRetry retry = new OperationRetry(Commands.OPEN,
+                maintenance.extendableReopen(clock, retryPolicy.timeout()));
         try {
             open(retry);
             return true;
         } catch (RuntimeException e) {
             // Com o dono em manutenção a falha é esperada (o dispatcher mantém as escritas e tenta de novo): FINE,
             // como a falha de transporte do envio. Fora dela, WARNING com a causa.
-            Level level = retry.deadline.extended() || maintenance.view().maintenance(owner).isPresent()
-                    ? Level.FINE : Level.WARNING;
+            Level level = e instanceof OperationDeadline.ReopenDeferredException || retry.deadline.extended()
+                    || maintenance.view().maintenance(owner).isPresent() ? Level.FINE : Level.WARNING;
             LOGGER.log(level, "Falha ao reabrir a série " + seriesKey, e);
             return false;
+        } finally {
+            retry.deadline.releaseReopenSlot();
         }
     }
 
@@ -736,6 +741,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             this(operation, OperationDeadline.fixed(clock, deadlineMs));
         }
 
+        /** Com um prazo já montado, por exemplo o de reabertura ({@link ClientMaintenance#extendableReopen}). */
         private OperationRetry(String operation, OperationDeadline deadline) {
             this.operation = operation;
             this.deadline = deadline;

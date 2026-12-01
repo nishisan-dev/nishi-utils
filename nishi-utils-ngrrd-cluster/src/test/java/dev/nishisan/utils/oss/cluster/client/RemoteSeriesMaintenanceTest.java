@@ -215,6 +215,24 @@ class RemoteSeriesMaintenanceTest {
     }
 
     @Test
+    void reaberturaSemAVagaDoDonoEmManutencaoEAdiadaSemRpcEDevolveAVaga() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        assertTrue(maintenance.tryAcquireReopenSlot("a"), "outra reabertura já espera o nó a");
+
+        assertFalse(handle.reopen(), "sem a vaga, a reabertura é adiada");
+        assertTrue(commands.isEmpty(), "adiada antes de qualquer RPC");
+        assertEquals(0L, maintenance.extendedOperations());
+        assertFalse(maintenance.tryAcquireReopenSlot("a"), "a vaga continua com quem a tinha");
+
+        maintenance.releaseReopenSlot("a");
+        responder = command -> ok();
+        assertTrue(handle.reopen());
+        assertEquals(1L, maintenance.extendedOperations());
+        assertTrue(maintenance.tryAcquireReopenSlot("a"), "a reabertura devolveu a vaga ao terminar");
+    }
+
+    @Test
     void reaberturaForaDeManutencaoContinuaComWarning() {
         RemoteSeriesHandle handle = handle();
         responder = command -> {

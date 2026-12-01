@@ -38,6 +38,12 @@ import java.util.Optional;
  * {@code checkpoint} que esperou a manutenção não estoura {@code TIMEOUT} logo depois do {@code maintenance --off}.
  * O estouro de um prazo estendido é {@code TIMEOUT} com a mensagem de manutenção (D12).</p>
  *
+ * <p>Um prazo de <em>reabertura</em> ({@link ClientMaintenance#extendableReopen}) só se estende se conseguir a vaga
+ * de reabertura do nó em manutenção ({@link ClientMaintenance#tryAcquireReopenSlot}): no máximo uma thread do pool de
+ * reabertura do dispatcher espera cada dono em manutenção. Sem a vaga, a consulta lança
+ * {@link ReopenDeferredException} antes de qualquer RPC, e o dispatcher adia a série com as escritas retidas. A vaga
+ * é devolvida por {@link #releaseReopenSlot()} no fim da reabertura.</p>
+ *
  * <p>Não é thread-safe: pertence à thread que executa a operação.</p>
  */
 final class OperationDeadline {
@@ -47,31 +53,46 @@ final class OperationDeadline {
     private final long baseDeadlineMs;
     /** {@code null} num prazo fixo. */
     private final ClientMaintenance maintenance;
+    /** Prazo de reabertura: só estende com a vaga do nó em manutenção. */
+    private final boolean reopenSlotGated;
+    /** Nó cuja vaga de reabertura este prazo segura; {@code null} sem vaga. */
+    private String reopenSlotNode;
     /** Nó em manutenção que estendeu o prazo; {@code null} enquanto não estendido. */
     private String maintenanceNode;
     private MaintenanceInfo maintenanceInfo;
     private long extendedDeadlineMs;
 
-    OperationDeadline(Clock clock, long startedAtMs, long baseDeadlineMs, ClientMaintenance maintenance) {
+    OperationDeadline(Clock clock, long startedAtMs, long baseDeadlineMs, ClientMaintenance maintenance,
+            boolean reopenSlotGated) {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.startedAtMs = startedAtMs;
         this.baseDeadlineMs = baseDeadlineMs;
         this.maintenance = maintenance;
+        this.reopenSlotGated = reopenSlotGated;
     }
 
     /** Prazo fixo em {@code deadlineMs} (no relógio {@code clock}), nunca estendido. */
     static OperationDeadline fixed(Clock clock, long deadlineMs) {
-        return new OperationDeadline(clock, clock.millis(), deadlineMs, null);
+        return new OperationDeadline(clock, clock.millis(), deadlineMs, null, false);
     }
 
     /**
      * Instante-limite da operação, no relógio dela, depois de conferir se {@code nodeId} está em manutenção
      * ({@code null} não confere nada).
+     *
+     * @throws ReopenDeferredException num prazo de reabertura, se {@code nodeId} está em manutenção e outra
+     *                                 reabertura já espera por ele
      */
     long deadlineMs(String nodeId) {
         if (maintenance != null && maintenanceNode == null && nodeId != null) {
             Optional<MaintenanceInfo> info = maintenance.view().maintenance(nodeId);
             if (info.isPresent()) {
+                if (reopenSlotGated) {
+                    if (!maintenance.tryAcquireReopenSlot(nodeId)) {
+                        throw new ReopenDeferredException(nodeId);
+                    }
+                    reopenSlotNode = nodeId;
+                }
                 maintenanceNode = nodeId;
                 maintenanceInfo = info.get();
                 extendedDeadlineMs = startedAtMs + Math.max(baseDeadlineMs - startedAtMs,
@@ -90,6 +111,27 @@ final class OperationDeadline {
     /** {@code true} depois que a operação observou um nó em manutenção (pegajoso). */
     boolean extended() {
         return maintenanceNode != null;
+    }
+
+    /** Devolve a vaga de reabertura, se este prazo segura uma. Idempotente. */
+    void releaseReopenSlot() {
+        if (reopenSlotNode != null) {
+            maintenance.releaseReopenSlot(reopenSlotNode);
+            reopenSlotNode = null;
+        }
+    }
+
+    /**
+     * Reabertura adiada: o nó está em manutenção e outra reabertura já espera por ele. Não é falha da série; o
+     * dispatcher mantém as escritas e tenta de novo depois.
+     */
+    static final class ReopenDeferredException extends NgrrdClusterException {
+        private static final long serialVersionUID = 1L;
+
+        ReopenDeferredException(String nodeId) {
+            super(ErrorCode.TIMEOUT, "reabertura adiada: outra reabertura já espera o nó " + nodeId
+                    + " em manutenção");
+        }
     }
 
     /** Estouro de um prazo estendido (D12): {@code TIMEOUT} com o nó, o início da manutenção e o prazo. */
