@@ -41,7 +41,10 @@ enum WriterEpochMutation {
     INIT_NO_VERIFY,
     /** Etapa 2 do {@code init} sem conferir a cerca própria em {@code S ∖ E} (decisão 20). */
     INIT_NO_OWN_FENCE_CHECK,
-    /** {@code admit} sem as pré-condições de cerca e de reencarnação ({@code mut_admit_noprecheck}). */
+    /**
+     * {@code admit} sem as pré-condições de cerca e de reencarnação, nem a releitura do nó antes do {@code ACCEPT}
+     * ({@code mut_admit_noprecheck}).
+     */
     ADMIT_NO_PRECHECK,
     /** {@code decide} sem a regra de uma mudança de membro por slot ({@code mut_multichange}). */
     MULTI_CHANGE,

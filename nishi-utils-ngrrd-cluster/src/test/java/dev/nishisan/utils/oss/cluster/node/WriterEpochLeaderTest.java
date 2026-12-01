@@ -721,4 +721,87 @@ class WriterEpochLeaderTest {
         view.leader().forget("X");
         assertNotNull(view.allocate(1));
     }
+
+    /** {@code PREPARE{1}} de um init abortado (linhagem estranha) entregue agora a {@code node}. */
+    private static void lateForeignPrepare(WriterEpochTestCluster cluster, String node) {
+        assertEquals(Outcome.PROMISED, cluster.node(node).prepare(new WriterEpochPrepareRequest(
+                new WriterEpochLineage(1_000_000L, 77L), 1, 1_000_000L, cluster.inc(node))).outcome());
+    }
+
+    /**
+     * M-4 (B), resíduo de ponta a ponta: C_s = {A} e um {@code PREPARE{1}} de init abortado chega a Y entre a
+     * releitura e o SYNC do admit. A configuração {A,Y} fica escolhida com Y cercado; a recusa dá a saída exata
+     * (reset dos dois e init), que é aplicada aqui e leva a {A,Y} funcional, com acquire, forget e admit.
+     */
+    @Test
+    void m4CercaAtrasadaAntesDoSyncDaSaidaExataEASaidaRecuperaOsDois() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "Y");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        view.leader().init(Set.of("A"), Set.of());
+        cluster.before(to("L", Commands.WRITER_EPOCH_SYNC, "Y"), () -> lateForeignPrepare(cluster, "Y"));
+
+        NgrrdClusterException failure = fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().admit("Y", false));
+        assertMessage(failure, "Y foi cercado por outro init antes do SYNC", "não há saída por admit nem por forget",
+                "rode writer-epoch-reset --expect A,Y e writer-epoch-init --expect A,Y");
+        // O estado do resíduo: {A,Y} escolhida, Y cercado, nenhuma alocação possível.
+        assertEquals(Set.of("A", "Y"), cluster.reg("A").voters().keySet());
+        assertEquals(0, cluster.reg("Y").mv());
+        assertEquals(new WriterEpochLineage(1_000_000L, 77L), cluster.reg("Y").fenceLineage());
+        assertEquals(null, view.allocate(1));
+        assertMessage(fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().admit("Y", false)), "nó cercado");
+
+        // A saída exata da mensagem.
+        view.leader().reset(Set.of("A", "Y"), "m4");
+        view.leader().init(Set.of("A", "Y"), Set.of());
+        assertNotNull(view.allocate(1));
+        view.leader().forget("Y");
+        assertEquals(Set.of("A"), cluster.reg("A").voters().keySet());
+        assertEquals("admitido", view.leader().admit("Y", false).action());
+        assertNotNull(view.allocate(1));
+        assertEquals(Set.of("A", "Y"), cluster.reg("Y").voters().keySet());
+    }
+
+    /**
+     * M-4 (C): a cerca estranha chega entre a pré-checagem e o ACCEPT; a releitura (só um READ) recusa antes do
+     * ACCEPT, sem mudar a configuração, e a saída indicada (reset de Y e admit) funciona.
+     */
+    @Test
+    void m4CercaAtrasadaAntesDoAcceptERecusadaPelaReleituraSemMudarAConfiguracao() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "Y");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        view.leader().init(Set.of("A"), Set.of());
+        cluster.before(to("L", Commands.WRITER_EPOCH_PREPARE, "A"), () -> lateForeignPrepare(cluster, "Y"));
+
+        NgrrdClusterException failure = fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().admit("Y", false));
+        assertMessage(failure, "durante o admit, antes do ACCEPT", "nada foi aceito",
+                "rode writer-epoch-reset --expect Y e repita writer-epoch-admit Y");
+        assertEquals(1, cluster.reg("A").mv(), "a configuração não mudou");
+        assertTrue(cluster.reg("A").committed());
+        assertNotNull(view.allocate(1));
+
+        view.leader().reset(Set.of("Y"), "m4c");
+        assertEquals("admitido", view.leader().admit("Y", false).action());
+        assertNotNull(view.allocate(1));
+    }
+
+    /**
+     * M-4 (B) com mais de um membro: a configuração {A,B,Y} vale sem Y, a recusa manda reset de Y e admit, e essa
+     * saída funciona (reencarnação com os outros membros utilizáveis).
+     */
+    @Test
+    void m4CercaAtrasadaComDoisMembrosMandaResetDoNoEAdmit() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "Y");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        view.leader().init(Set.of("A", "B"), Set.of());
+        cluster.before(to("L", Commands.WRITER_EPOCH_SYNC, "Y"), () -> lateForeignPrepare(cluster, "Y"));
+
+        assertMessage(fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().admit("Y", false)),
+                "instalada na maioria", "rode writer-epoch-reset --expect Y e writer-epoch-admit Y");
+        assertNotNull(view.allocate(1), "{A,B,Y} aloca sem Y");
+
+        view.leader().reset(Set.of("Y"), "m4b");
+        assertEquals("admitido", view.leader().admit("Y", false).action());
+        assertNotNull(view.allocate(1));
+        assertTrue(cluster.reg("Y").committed());
+    }
 }

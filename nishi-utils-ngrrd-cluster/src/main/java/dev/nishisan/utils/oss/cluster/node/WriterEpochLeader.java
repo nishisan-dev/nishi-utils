@@ -660,6 +660,24 @@ final class WriterEpochLeader {
      */
     WriterEpochConfig decide(WriterEpochLineage lin, long slot, Map<String, Long> prior, Map<String, Long> proposal,
             int depth) {
+        return decide(lin, slot, prior, proposal, depth, null);
+    }
+
+    /**
+     * Como {@link #decide(WriterEpochLineage, long, Map, Map, int)}, observando o nó {@code admitted} do
+     * {@code writer-epoch-admit} (só observação; nenhuma regra de nó nem de ballot muda):
+     * <ul>
+     *   <li>entre o quórum de {@code PREPARE} e o {@code ACCEPT}, relê {@code admitted} e recusa antes do
+     *       {@code ACCEPT} (nada aceito, {@code C_s} intacta) se ele foi cercado por outro {@code init} ou trocou de
+     *       encarnação depois da pré-checagem;</li>
+     *   <li>depois do {@code SYNC}, se {@code admitted} respondeu {@code FENCED} (cercado entre a releitura e o
+     *       {@code SYNC}), recusa com a saída exata: com {@code C_s} de um membro, a configuração escolhida
+     *       {@code {A, admitted}} só tem maioria com ele, e a saída é {@code reset} dos dois mais {@code init}; com
+     *       mais membros, a configuração vale sem ele, e a saída é {@code reset} dele mais {@code admit}.</li>
+     * </ul>
+     */
+    WriterEpochConfig decide(WriterEpochLineage lin, long slot, Map<String, Long> prior, Map<String, Long> proposal,
+            int depth, String admitted) {
         if (depth > MAX_CHASE) {
             throw new NgrrdClusterException(ErrorCode.TIMEOUT, "recuperação de slots do registrador de época além de "
                     + MAX_CHASE + " níveis; tente de novo");
@@ -693,6 +711,9 @@ final class WriterEpochLeader {
                             && reply.register().lineage().equals(lin) && !reply.register().committed())
                     .map(WriterEpochReply::register).max(Comparator.comparingLong(WriterEpochRegister::ballot))
                     .map(WriterEpochRegister::voters).orElse(proposal);
+            if (admitted != null && value.equals(proposal) && !mutated(WriterEpochMutation.ADMIT_NO_PRECHECK)) {
+                observeAdmitted(lin, slot, admitted, proposal.get(admitted));
+            }
             WriterEpochConfig cfg = new WriterEpochConfig(lin, slot, b, value, prior);
             Map<String, WriterEpochReply> accepted = wave(Commands.WRITER_EPOCH_ACCEPT, prior.keySet(),
                     node -> new WriterEpochAcceptRequest(slot, b, cfg),
@@ -714,6 +735,21 @@ final class WriterEpochLeader {
             maxSeen = Math.max(maxSeen, b);
             decides++;
             long ok = count(synced, Outcome.OK);
+            WriterEpochReply admittedSync = admitted != null ? synced.get(admitted) : null;
+            boolean admittedFenced = admittedSync != null && admittedSync.outcome() == Outcome.FENCED;
+            if (admittedFenced && cfg.voters().size() - 1 < cfg.majority()) {
+                // Resíduo da M-4: C_s de um membro; {A, admitted} só tem maioria com o nó cercado.
+                invalidate();
+                String all = String.join(",", cfg.voters().keySet());
+                LOGGER.warning("NGRRD_WRITER_EPOCH_ADMIT_FENCED node=" + admitted + " linhagem=" + lin + " mv=" + slot
+                        + " votantes=" + cfg.voters().keySet() + " cerca=" + admittedSync.register().fenceLineage()
+                        + " acao=\"writer-epoch-reset --expect " + all + "; writer-epoch-init --expect " + all + "\"");
+                throw refused("configuração " + cfg.voters().keySet() + " escolhida no slot " + slot + ", mas "
+                        + admitted + " foi cercado por outro init antes do SYNC (cerca "
+                        + admittedSync.register().fenceLineage() + "); ela só tem maioria com " + admitted
+                        + ", e não há saída por admit nem por forget: rode writer-epoch-reset --expect " + all
+                        + " e writer-epoch-init --expect " + all);
+            }
             if (ok < cfg.majority()) {
                 invalidate();
                 throw new NgrrdClusterException(ErrorCode.TIMEOUT, "configuração do slot " + slot + " escolhida, mas"
@@ -726,10 +762,41 @@ final class WriterEpochLeader {
             noteMembers(synced, cfg);
             LOGGER.info("NGRRD_WRITER_EPOCH_CONFIG linhagem=" + lin + " mv=" + slot + " ballot=" + b + " votantes="
                     + cfg.voters().keySet());
+            if (admittedFenced) {
+                LOGGER.warning("NGRRD_WRITER_EPOCH_ADMIT_FENCED node=" + admitted + " linhagem=" + lin + " mv=" + slot
+                        + " votantes=" + cfg.voters().keySet() + " acao=\"writer-epoch-reset --expect " + admitted
+                        + "; writer-epoch-admit " + admitted + "\"");
+                throw refused("configuração " + cfg.voters().keySet() + " escolhida no slot " + slot + " e instalada"
+                        + " na maioria, mas " + admitted + " foi cercado por outro init antes do SYNC; rode"
+                        + " writer-epoch-reset --expect " + admitted + " e writer-epoch-admit " + admitted);
+            }
             return cfg;
         }
         throw new NgrrdClusterException(ErrorCode.TIMEOUT, "decisão do slot " + slot + " recusada em " + MAX_ROUNDS
                 + " rodadas seguidas (disputa com outro líder); maxSeen=" + maxSeen + "; tente de novo");
+    }
+
+    /**
+     * Releitura de {@code node} no {@code decide} do admit, entre o quórum de {@code PREPARE} e o {@code ACCEPT}: só
+     * observa (um {@code READ}, que não muda o nó) e recusa antes do {@code ACCEPT} se {@code node} foi cercado por
+     * outro {@code init} ou trocou de encarnação depois da pré-checagem. Sem resposta, segue (a observação não decide).
+     */
+    private void observeAdmitted(WriterEpochLineage lin, long slot, String node, Long incarnation) {
+        WriterEpochReply reply = wave(Commands.WRITER_EPOCH_READ, List.of(node),
+                n -> new WriterEpochReadRequest(lin, slot - 1), ALL).get(node);
+        WriterEpochRegister g = reply != null ? reply.register() : null;
+        if (g == null) {
+            return;
+        }
+        if (g.mv() == 0 && !g.fenceLineage().none() && !g.fenceLineage().equals(lin)) {
+            throw refused(node + " foi cercado por outro init (" + g.fenceLineage() + ") durante o admit, antes do"
+                    + " ACCEPT; nada foi aceito e a configuração não mudou: rode writer-epoch-reset --expect " + node
+                    + " e repita writer-epoch-admit " + node);
+        }
+        if (incarnation != null && g.incarnation() != incarnation) {
+            throw refused(node + " trocou de encarnação durante o admit, antes do ACCEPT; nada foi aceito:"
+                    + " repita writer-epoch-admit " + node);
+        }
     }
 
     /** {@code NEWER} numa onda do {@code decide}: valor já escolhido (adota) ou slot posterior pendente (recupera). */
@@ -1210,7 +1277,7 @@ final class WriterEpochLeader {
             }
             Map<String, Long> proposal = new TreeMap<>(current.voters());
             proposal.put(node, g.incarnation());
-            WriterEpochConfig decided = decide(lin, current.mv() + 1, current.voters(), proposal, 0);
+            WriterEpochConfig decided = decide(lin, current.mv() + 1, current.voters(), proposal, 0, node);
             if (decided.voters().equals(proposal)) {
                 pendingAdmit.remove(node);
                 LOGGER.info("NGRRD_WRITER_EPOCH_ADMITTED node=" + node + " linhagem=" + lin + " mv=" + decided.mv()
