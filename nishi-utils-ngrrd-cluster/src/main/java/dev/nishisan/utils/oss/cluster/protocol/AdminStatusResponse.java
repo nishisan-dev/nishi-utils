@@ -39,6 +39,8 @@ import java.util.Objects;
  *                            issue #167 item 3); {@code null} sem regras ou num líder anterior a este campo. A
  *                            CLI compara com o {@code placementRulesHash} de cada nó para marcar divergência
  * @param placementRulesCount quantidade de regras carregadas pelo líder; {@code 0} sem regras
+ * @param writerEpochPendingAdmit membros da configuração de votantes do registrador de época vistos com encarnação
+ *                            nova, à espera de {@code writer-epoch-admit} (8.16.0); vazio num líder anterior
  */
 public record AdminStatusResponse(
         SeriesStatus status,
@@ -46,7 +48,7 @@ public record AdminStatusResponse(
         List<NodeStatusView> nodes,
         int migrationsInFlight,
         Map<String, Long> seriesCountByNode, long geometriesPending,
-        String placementRulesHash, int placementRulesCount) {
+        String placementRulesHash, int placementRulesCount, List<String> writerEpochPendingAdmit) {
 
     public AdminStatusResponse(SeriesStatus status, String leaderNodeId, List<NodeStatusView> nodes,
             int migrationsInFlight, Map<String, Long> seriesCountByNode) {
@@ -59,9 +61,18 @@ public record AdminStatusResponse(
         this(status, leaderNodeId, nodes, migrationsInFlight, seriesCountByNode, geometriesPending, null, 0);
     }
 
+    /** Forma anterior à 8.16.0, sem os pendentes de admissão do registrador de época. */
+    public AdminStatusResponse(SeriesStatus status, String leaderNodeId, List<NodeStatusView> nodes,
+            int migrationsInFlight, Map<String, Long> seriesCountByNode, long geometriesPending,
+            String placementRulesHash, int placementRulesCount) {
+        this(status, leaderNodeId, nodes, migrationsInFlight, seriesCountByNode, geometriesPending, placementRulesHash,
+                placementRulesCount, List.of());
+    }
+
     public AdminStatusResponse {
         Objects.requireNonNull(status, "status é obrigatório");
         nodes = List.copyOf(Objects.requireNonNullElse(nodes, List.of()));
         seriesCountByNode = Map.copyOf(Objects.requireNonNullElse(seriesCountByNode, Map.of()));
+        writerEpochPendingAdmit = List.copyOf(Objects.requireNonNullElse(writerEpochPendingAdmit, List.of()));
     }
 }

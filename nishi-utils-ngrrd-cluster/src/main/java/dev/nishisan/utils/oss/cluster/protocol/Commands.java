@@ -136,6 +136,16 @@ public final class Commands {
     public static final String WRITER_EPOCH_ACQUIRE = "ngrrd.writerEpoch.acquire";
 
     /**
+     * Coordenador (líder): {@code writer-epoch-init --expect E [--absent ..]} — forma o slot 1 de uma linhagem nova
+     * do registrador de época (8.16.0, §4.4).
+     */
+    public static final String ADMIN_WRITER_EPOCH_INIT = "ngrrd.admin.writerEpoch.init";
+    /** Coordenador (líder): {@code writer-epoch-admit <nó> [--force]} — admite ou reencarna um votante (8.16.0, §4.3). */
+    public static final String ADMIN_WRITER_EPOCH_ADMIT = "ngrrd.admin.writerEpoch.admit";
+    /** Coordenador (líder): {@code writer-epoch-reset --expect E} — apaga registradores, teto preservado (8.16.0, §4.5). */
+    public static final String ADMIN_WRITER_EPOCH_RESET = "ngrrd.admin.writerEpoch.reset";
+
+    /**
      * Comandos atendidos exclusivamente pelo líder do cluster.
      *
      * <p>{@link #ADMIN_METRICS} fica de fora deliberadamente: métricas são
@@ -144,7 +154,8 @@ public final class Commands {
      */
     public static final Set<String> LEADER_COMMANDS = Set.of(
             PLACE, GEOMETRY_UPDATE, CATALOG_LOOKUP, ADMIN_DRAIN, ADMIN_ACTIVATE, ADMIN_MAINTENANCE, NODE_STATUS_REPORT,
-            ADMIN_STATUS, ADMIN_REBALANCE, WRITER_EPOCH_ACQUIRE);
+            ADMIN_STATUS, ADMIN_REBALANCE, WRITER_EPOCH_ACQUIRE, ADMIN_WRITER_EPOCH_INIT, ADMIN_WRITER_EPOCH_ADMIT,
+            ADMIN_WRITER_EPOCH_RESET);
 
     /** Comandos atendidos pelo dono da série. */
     public static final Set<String> OWNER_COMMANDS = Set.of(

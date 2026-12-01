@@ -20,6 +20,8 @@ package dev.nishisan.utils.oss.cluster.node;
 import dev.nishisan.utils.ngrid.cluster.transport.Transport;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.cluster.admin.AdminService;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
@@ -30,26 +32,35 @@ import dev.nishisan.utils.oss.cluster.protocol.AdminNodeRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminRebalanceResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochAdmitRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochInitRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResetRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResponse;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.NodeStatusReport;
 import dev.nishisan.utils.oss.cluster.protocol.NodeStatusView;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochConfig;
 import dev.nishisan.utils.oss.cluster.rebalance.MigrationCoordinator;
 import dev.nishisan.utils.oss.cluster.rebalance.Rebalancer;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 import dev.nishisan.utils.oss.cluster.rpc.RequestHandlerSupport;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
 
 /**
@@ -85,6 +96,13 @@ import java.util.stream.Collectors;
  * ({@code NGridNode.decommissionPeer}) e remove o nó do catálogo. Com {@code forwarded=true}, qualquer nó
  * apenas esquece o peer no seu {@code Transport}. Sem um {@code peerDecommissioner} configurado, responde
  * {@code ERROR}.</p>
+ *
+ * <p>Registrador de época do escritor (8.16.0, §3.3.6): com o {@link WriterEpochAllocator} ligado, o {@code forget}
+ * roda sob o lock do alocador e, se o alvo é membro da configuração de votantes {@code C_s}, decide
+ * {@code C_s ∖ {alvo}} antes de qualquer efeito; se a decisão falha, responde {@code ERROR} com "teto de época não
+ * propagado" e nada é removido. Os comandos {@code ngrrd.admin.writerEpoch.init}/{@code .admit}/{@code .reset} (só o
+ * líder, depois do catch-up de {@code ngrrd.nodes}) formam, admitem e apagam registradores, e o status do admin traz
+ * os membros reencarnados à espera de {@code writer-epoch-admit}.</p>
  */
 public final class AdminRequestHandler extends RequestHandlerSupport {
 
@@ -110,6 +128,10 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
      * status velho e apagaria um {@code state}/manutenção já gravado. Padrão: sempre pronto (testes).
      */
     private volatile BooleanSupplier nodesCaughtUp = () -> true;
+    /** Alocador de época do escritor deste nó (8.16.0); {@code null} = sem registrador (testes). */
+    private volatile WriterEpochAllocator writerEpochAllocator;
+    /** Espera máxima pelo lock do alocador (uma rodada em curso). */
+    private volatile Duration writerEpochLockWait = Duration.ofSeconds(10);
 
     public AdminRequestHandler(Transport transport, NodeId self, PlacementRequestHandler.LeaderView leaderView,
             CatalogService catalog, Supplier<NodeMetricsSnapshot> localMetricsSupplier, ClusterRpc rpc,
@@ -142,7 +164,8 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             PlacementRules placementRules, Predicate<String> peerDecommissioner) {
         super(transport, Set.of(Commands.ADMIN_STATUS, Commands.ADMIN_METRICS, Commands.ADMIN_REBALANCE,
                 Commands.ADMIN_DRAIN, Commands.ADMIN_ACTIVATE, Commands.ADMIN_FORGET, Commands.ADMIN_MAINTENANCE,
-                Commands.NODE_STATUS_REPORT));
+                Commands.NODE_STATUS_REPORT, Commands.ADMIN_WRITER_EPOCH_INIT, Commands.ADMIN_WRITER_EPOCH_ADMIT,
+                Commands.ADMIN_WRITER_EPOCH_RESET));
         this.placementRules = Objects.requireNonNullElse(placementRules, PlacementRules.NONE);
         this.peerDecommissioner = peerDecommissioner;
         this.self = Objects.requireNonNull(self, "self");
@@ -153,6 +176,17 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         this.rebalancer = Objects.requireNonNull(rebalancer, "rebalancer");
         this.adminService = Objects.requireNonNull(adminService, "adminService");
         this.migrationCoordinator = Objects.requireNonNull(migrationCoordinator, "migrationCoordinator");
+    }
+
+    /**
+     * Liga o alocador de época do escritor: o {@code forget} passa a decidir a configuração de votantes sem o alvo
+     * antes de tirá-lo do catálogo, e os comandos {@code writer-epoch-*} passam a ser atendidos.
+     *
+     * @param lockWait espera máxima pelo lock do alocador antes de recusar o comando
+     */
+    public void writerEpochAllocator(WriterEpochAllocator allocator, Duration lockWait) {
+        this.writerEpochAllocator = allocator;
+        this.writerEpochLockWait = Objects.requireNonNull(lockWait, "lockWait");
     }
 
     /** Configura a fonte do catch-up de {@code ngrrd.nodes} do líder (ver {@link #nodesCaughtUp}). */
@@ -171,6 +205,9 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             case Commands.ADMIN_FORGET -> handleForget((AdminNodeRequest) body);
             case Commands.ADMIN_MAINTENANCE -> handleMaintenance((AdminMaintenanceRequest) body, source);
             case Commands.NODE_STATUS_REPORT -> handleStatusReport((NodeStatusReport) body);
+            case Commands.ADMIN_WRITER_EPOCH_INIT -> handleWriterEpochInit((AdminWriterEpochInitRequest) body);
+            case Commands.ADMIN_WRITER_EPOCH_ADMIT -> handleWriterEpochAdmit((AdminWriterEpochAdmitRequest) body);
+            case Commands.ADMIN_WRITER_EPOCH_RESET -> handleWriterEpochReset((AdminWriterEpochResetRequest) body);
             default -> throw new IllegalArgumentException("Comando não suportado por AdminRequestHandler: " + command);
         };
     }
@@ -299,6 +336,22 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
                     "nó ainda tem " + owned + " série(s) e " + inbound + " migração(ões) de entrada no catálogo;"
                             + " drene-o (ngrrd.admin.drain) e aguarde DRAINED antes de esquecê-lo");
         }
+        WriterEpochAllocator allocator = writerEpochAllocator;
+        if (allocator == null) {
+            return forgetAndRemove(target);
+        }
+        // §4.6: alvo membro de C_s sai por decide(s+1, C_s, C_s \ {alvo}) sob o lock do alocador, antes de qualquer
+        // efeito; fora de C_s, ou sem registrador inicializado, só o catálogo.
+        try {
+            return allocator.forget(target, () -> forgetAndRemove(target), writerEpochLockWait);
+        } catch (NgrrdClusterException e) {
+            return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
+                    "teto de época não propagado: " + e.getMessage());
+        }
+    }
+
+    /** Propaga o esquecimento aos storages alcançáveis, esquece o peer localmente e tira o nó do catálogo. */
+    private AdminForgetResponse forgetAndRemove(String target) {
         List<String> forgottenOn = new ArrayList<>();
         List<String> failedOn = new ArrayList<>();
         Set<String> reachable = leaderView.reachableNodeIds();
@@ -332,6 +385,88 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
                 failedOn.isEmpty() ? null : "repita o comando quando voltarem: " + String.join(", ", failedOn));
     }
 
+    /** Recusa comum dos comandos {@code writer-epoch-*}: fora do líder, sem catch-up ou sem registrador. */
+    private AdminWriterEpochResponse writerEpochPrecheck() {
+        if (!leaderView.isLeader()) {
+            return AdminWriterEpochResponse.notLeader(leaderView.leaderId().orElse(null));
+        }
+        if (!nodesCaughtUp.getAsBoolean()) {
+            noteCatchUpRefusal();
+            return AdminWriterEpochResponse.error(self.value(), ErrorCode.TIMEOUT,
+                    "líder ainda sincronizando ngrrd.nodes; tente novamente em instantes");
+        }
+        if (writerEpochAllocator == null) {
+            return AdminWriterEpochResponse.error(self.value(), ErrorCode.UNSUPPORTED_BY_NODE,
+                    "registrador de época não suportado por " + self.value());
+        }
+        return null;
+    }
+
+    private AdminWriterEpochResponse writerEpochFailure(RuntimeException e) {
+        if (e instanceof NgrrdClusterException cluster) {
+            return AdminWriterEpochResponse.error(self.value(), cluster.code(), cluster.getMessage());
+        }
+        if (e instanceof IllegalArgumentException) {
+            return AdminWriterEpochResponse.error(self.value(), ErrorCode.UNSUPPORTED_BY_NODE, e.getMessage());
+        }
+        LOGGER.log(Level.WARNING, "Falha num comando do registrador de época", e);
+        return AdminWriterEpochResponse.error(self.value(), ErrorCode.REMOTE_ERROR, String.valueOf(e.getMessage()));
+    }
+
+    private AdminWriterEpochResponse configResponse(WriterEpochConfig config, List<String> nodes, String action,
+            String message) {
+        return new AdminWriterEpochResponse(SeriesStatus.OK, self.value(), null, message, config.lineage(),
+                config.mv(), config.voters(), nodes, action);
+    }
+
+    private AdminWriterEpochResponse handleWriterEpochInit(AdminWriterEpochInitRequest request) {
+        AdminWriterEpochResponse refused = writerEpochPrecheck();
+        if (refused != null) {
+            return refused;
+        }
+        try {
+            WriterEpochLeader.InitResult result = writerEpochAllocator.init(new TreeSet<>(request.expect()),
+                    new TreeSet<>(request.absent()), writerEpochLockWait);
+            return configResponse(result.config(), List.copyOf(new TreeSet<>(result.absent())), "formado",
+                    result.floorOnly() ? "nenhum teto anterior preservado: só o piso de tempo protege contra épocas"
+                            + " emitidas antes" : null);
+        } catch (RuntimeException e) {
+            return writerEpochFailure(e);
+        }
+    }
+
+    private AdminWriterEpochResponse handleWriterEpochAdmit(AdminWriterEpochAdmitRequest request) {
+        AdminWriterEpochResponse refused = writerEpochPrecheck();
+        if (refused != null) {
+            return refused;
+        }
+        if (request == null || request.nodeId() == null || request.nodeId().isBlank()) {
+            return AdminWriterEpochResponse.error(self.value(), ErrorCode.UNSUPPORTED_BY_NODE, "nodeId é obrigatório");
+        }
+        try {
+            WriterEpochLeader.AdmitResult result = writerEpochAllocator.admit(request.nodeId(), request.force(),
+                    writerEpochLockWait);
+            return configResponse(result.config(), List.of(result.node()), result.action(), null);
+        } catch (RuntimeException e) {
+            return writerEpochFailure(e);
+        }
+    }
+
+    private AdminWriterEpochResponse handleWriterEpochReset(AdminWriterEpochResetRequest request) {
+        AdminWriterEpochResponse refused = writerEpochPrecheck();
+        if (refused != null) {
+            return refused;
+        }
+        try {
+            WriterEpochLeader.ResetResult result = writerEpochAllocator.reset(new TreeSet<>(request.expect()),
+                    UUID.randomUUID().toString(), writerEpochLockWait);
+            return new AdminWriterEpochResponse(SeriesStatus.OK, self.value(), null, null, null, 0L, Map.of(),
+                    result.reset(), "reset");
+        } catch (RuntimeException e) {
+            return writerEpochFailure(e);
+        }
+    }
+
     private AdminRebalanceResponse handleRebalance() {
         if (!leaderView.isLeader()) {
             return new AdminRebalanceResponse(SeriesStatus.NOT_LEADER, leaderView.leaderId().orElse(null), 0, 0);
@@ -356,7 +491,8 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         return new AdminStatusResponse(SeriesStatus.OK, self.value(), views,
                 migrationCoordinator.activeMigrationCount(), seriesCountByNode,
                 catalog.placementsLocal().values().stream().filter(p -> !p.geometryConfirmed()).count(),
-                placementRules.fingerprint(), placementRules.size());
+                placementRules.fingerprint(), placementRules.size(),
+                writerEpochAllocator != null ? writerEpochAllocator.pendingAdmit() : List.of());
     }
 
     private NodeMetricsSnapshot handleMetrics(AdminNodeRequest request) {

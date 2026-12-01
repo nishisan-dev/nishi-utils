@@ -24,6 +24,7 @@ import dev.nishisan.utils.oss.api.SeriesNotFoundException;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminStatusResponse;
 
 import java.io.Closeable;
@@ -417,18 +418,56 @@ public interface NgrrdClusterClient extends Closeable {
      * @return época nova, {@code > 0}
      * @throws NullPointerException     se {@code scope} for nulo
      * @throws IllegalArgumentException se {@code scope} for vazio, só espaços ou maior que 256 bytes em UTF-8
-     * @throws NgrrdClusterException    {@code UNSUPPORTED_BY_NODE} quando a falta é estável: líder de versão
-     *                                  anterior, sem {@code writer.epoch.acquire}; votantes com
-     *                                  {@code writer.epoch.provider} abaixo da maioria de todos os storage nodes
-     *                                  registrados; ou nó com teto de época corrompido sem pares para o bootstrap
-     *                                  (o motivo vem na mensagem). {@code NO_LEADER} ou {@code TIMEOUT} depois de
-     *                                  {@code retryTimeout}, com retentativa interna, inclusive enquanto os nós
-     *                                  ainda fazem o bootstrap do teto
+     * @throws NgrrdClusterException    {@code UNSUPPORTED_BY_NODE} quando a falta é estável, com o comando de
+     *                                  saída na mensagem: líder de versão anterior, sem {@code writer.epoch.acquire};
+     *                                  registrador não inicializado ({@code writer-epoch-init}); membros da
+     *                                  configuração de votantes sem como formar maioria (reencarnados, de outra
+     *                                  linhagem, de versão anterior ou fora do ar). {@code NO_LEADER} ou
+     *                                  {@code TIMEOUT} depois de {@code retryTimeout}, com retentativa interna
      * @throws UnsupportedOperationException numa implementação que não fornece épocas (default desta interface)
      * @since 8.16.0
      */
     default long acquireWriterEpoch(String scope) {
         throw new UnsupportedOperationException("writer.epoch.provider");
+    }
+
+    /**
+     * {@code writer-epoch-init --expect E [--absent X,Y]} (8.16.0): forma a configuração de votantes do registrador de
+     * época do escritor com os nós {@code expect}. Só na primeira formação (depois do upgrade da 8.15) ou depois de um
+     * {@code writer-epoch-reset}: o líder lê todos os storage nodes do catálogo e da malha e recusa se algum já tem
+     * registrador formado, se algum está inalcançável fora de {@code absent} ou é de versão anterior.
+     *
+     * @param expect nós da configuração inicial; não vazio
+     * @param absent nós do catálogo parados para sempre (cada um tem de estar inalcançável)
+     * @return a configuração formada
+     * @throws NgrrdClusterException com a recusa do líder e o comando de saída
+     * @since 8.16.0
+     */
+    default AdminWriterEpochResponse writerEpochInit(java.util.Set<String> expect, java.util.Set<String> absent) {
+        throw new UnsupportedOperationException("writerEpochInit");
+    }
+
+    /**
+     * {@code writer-epoch-admit <nó> [--force]} (8.16.0): adiciona {@code nodeId} à configuração de votantes, ou troca
+     * a encarnação dele (nó com arquivo perdido, recriado ou resetado).
+     *
+     * @param force dispensa só a pré-checagem de alcançabilidade dos membros, nunca a maioria da decisão
+     * @throws NgrrdClusterException com a recusa do líder e o comando de saída
+     * @since 8.16.0
+     */
+    default AdminWriterEpochResponse writerEpochAdmit(String nodeId, boolean force) {
+        throw new UnsupportedOperationException("writerEpochAdmit");
+    }
+
+    /**
+     * {@code writer-epoch-reset --expect E} (8.16.0): apaga o registrador de época dos nós {@code expect} (encarnação
+     * nova, sem configuração; o teto é preservado) para um novo {@code writer-epoch-init}.
+     *
+     * @throws NgrrdClusterException com os nós que faltaram e o comando para repetir
+     * @since 8.16.0
+     */
+    default AdminWriterEpochResponse writerEpochReset(java.util.Set<String> expect) {
+        throw new UnsupportedOperationException("writerEpochReset");
     }
 
     /**

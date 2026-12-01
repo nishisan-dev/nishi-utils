@@ -55,6 +55,10 @@ import dev.nishisan.utils.oss.cluster.protocol.AdminNodeRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminRebalanceResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochAdmitRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochInitRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResetRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResponse;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochAcquireRequest;
@@ -79,6 +83,8 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -622,10 +628,9 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
 
     /**
      * {@code ngrrd.writerEpoch.acquire} ao líder dentro de {@code retry.timeout()}: confere
-     * {@code writer.epoch.acquire} (fixa da versão) em cada líder alvo, inclusive o de uma dica {@code NOT_LEADER},
-     * e por isso não desiste de um líder 8.16 que ainda faz o bootstrap do próprio teto. Retenta
-     * {@code NOT_LEADER}, falha de transporte e as recusas transitórias do líder ({@code TIMEOUT}: rodada sem
-     * maioria, votantes em bootstrap ou {@code ngrrd.nodes} ainda sincronizando). {@code UNSUPPORTED_BY_NODE}, que
+     * {@code writer.epoch.acquire} (fixa da versão) em cada líder alvo, inclusive o de uma dica {@code NOT_LEADER}.
+     * Retenta {@code NOT_LEADER}, falha de transporte e as recusas transitórias do líder ({@code TIMEOUT}: onda sem
+     * maioria ou {@code ngrrd.nodes} ainda sincronizando). {@code UNSUPPORTED_BY_NODE}, que
      * o líder só manda para ausência estável, propaga na hora com o motivo dele.
      */
     static long acquireWriterEpoch(ClusterRpc rpc, NodeCapabilities capabilities, RetryPolicy retry, Clock clock,
@@ -712,6 +717,65 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         if (bytes > MAX_WRITER_EPOCH_SCOPE_BYTES) {
             throw new IllegalArgumentException("scope com " + bytes + " bytes em UTF-8; o máximo é "
                     + MAX_WRITER_EPOCH_SCOPE_BYTES);
+        }
+    }
+
+    @Override
+    public AdminWriterEpochResponse writerEpochInit(Set<String> expect, Set<String> absent) {
+        Objects.requireNonNull(expect, "expect");
+        return writerEpochAdmin(Commands.ADMIN_WRITER_EPOCH_INIT, new AdminWriterEpochInitRequest(
+                List.copyOf(new TreeSet<>(expect)), absent == null ? List.of()
+                        : List.copyOf(new TreeSet<>(absent))), "writer-epoch-init");
+    }
+
+    @Override
+    public AdminWriterEpochResponse writerEpochAdmit(String nodeId, boolean force) {
+        Objects.requireNonNull(nodeId, "nodeId");
+        return writerEpochAdmin(Commands.ADMIN_WRITER_EPOCH_ADMIT, new AdminWriterEpochAdmitRequest(nodeId, force),
+                "writer-epoch-admit");
+    }
+
+    @Override
+    public AdminWriterEpochResponse writerEpochReset(Set<String> expect) {
+        Objects.requireNonNull(expect, "expect");
+        return writerEpochAdmin(Commands.ADMIN_WRITER_EPOCH_RESET, new AdminWriterEpochResetRequest(
+                List.copyOf(new TreeSet<>(expect))), "writer-epoch-reset");
+    }
+
+    /**
+     * Comando de admin do registrador de época ao líder: exige {@code writer.epoch.acquire} do líder (um líder 8.15
+     * não responde a comando desconhecido), segue {@code NOT_LEADER} e converte {@code ERROR} na exceção com a
+     * recusa do líder.
+     */
+    private AdminWriterEpochResponse writerEpochAdmin(String command, Object request, String label) {
+        ensureOpen();
+        int attempt = 0;
+        NodeId leaderHint = null;
+        for (;;) {
+            attempt++;
+            NodeId leader = leaderHint != null ? leaderHint : awaitLeaderIdOrThrow();
+            leaderHint = null;
+            capabilities.require(leader.value(), StorageCapabilities.WRITER_EPOCH_ACQUIRE, config.leaderWaitTimeout());
+            AdminWriterEpochResponse response = rpc.call(leader, command, request, AdminWriterEpochResponse.class);
+            if (response == null) {
+                throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "resposta vazia do líder para " + label);
+            }
+            if (response.status() == SeriesStatus.OK) {
+                return response;
+            }
+            if (response.status() != SeriesStatus.NOT_LEADER) {
+                throw new NgrrdClusterException(response.errorCode() != null ? response.errorCode()
+                        : ErrorCode.REMOTE_ERROR, label + ": " + response.message());
+            }
+            if (attempt >= MAX_NOT_LEADER_ATTEMPTS) {
+                throw new NgrrdClusterException(ErrorCode.NO_LEADER,
+                        "NOT_LEADER persistente ao executar " + label + " após " + attempt + " tentativas");
+            }
+            if (response.leaderNodeId() != null) {
+                leaderHint = NodeId.of(response.leaderNodeId());
+            } else {
+                sleepQuietly(LEADER_POLL_INTERVAL_MS);
+            }
         }
     }
 

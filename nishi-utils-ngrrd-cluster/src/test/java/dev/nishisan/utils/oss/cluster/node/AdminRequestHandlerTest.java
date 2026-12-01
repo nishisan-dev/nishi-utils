@@ -46,6 +46,10 @@ import dev.nishisan.utils.oss.cluster.protocol.AdminNodeRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminRebalanceResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochAdmitRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochInitRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResetRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResponse;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateControlRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateResponse;
@@ -757,6 +761,144 @@ class AdminRequestHandlerTest {
     }
 
     /** {@link PlacementRequestHandler.LeaderView} fake, sem {@code ClusterCoordinator}/{@code Transport} reais. */
+    // ---- 8.16.0: registrador de época do escritor (T14) ----
+
+    /** Registrador em memória com os nós {@code ids}, líder hospedado em {@code SELF}. */
+    private static WriterEpochTestCluster.LeaderView epochLeader(WriterEpochTestCluster cluster) {
+        return cluster.leader("L", SELF.value(), cluster.ids());
+    }
+
+    private AdminRequestHandler epochHandler(WriterEpochAllocator allocator, List<String> decommissioned) {
+        AdminRequestHandler epoch = forgetHandler(decommissioned);
+        epoch.writerEpochAllocator(allocator, Duration.ofSeconds(5));
+        return epoch;
+    }
+
+    @Test
+    void forgetDeMembroDoRegistradorDecideSemEleAntesDeTirarODoCatalogo() {
+        leaderView.leader = true;
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster(SELF.value(), "storage-a", "storage-old");
+        WriterEpochTestCluster.LeaderView view = epochLeader(cluster);
+        view.leader().init(cluster.ids(), Set.of());
+        cluster.kill("storage-old");
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+
+        AdminForgetResponse response = (AdminForgetResponse) epochHandler(new WriterEpochAllocator(view.leader()),
+                decommissioned).handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
+
+        assertEquals(SeriesStatus.OK, response.status(), response.message());
+        assertEquals(Set.of(SELF.value(), "storage-a"), cluster.reg("storage-a").voters().keySet());
+        assertEquals(2, cluster.reg("storage-a").mv());
+        assertTrue(catalog.nodeStatusLocal("storage-old").isEmpty());
+    }
+
+    @Test
+    void forgetDeMembroForaDoCatalogoEAceitoPeloId() {
+        // Forget perdido ou rollback: o votante já saiu do catálogo, mas continua em C_s.
+        leaderView.leader = true;
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster(SELF.value(), "storage-a", "storage-old");
+        WriterEpochTestCluster.LeaderView view = epochLeader(cluster);
+        view.leader().init(cluster.ids(), Set.of());
+        cluster.kill("storage-old");
+        assertTrue(catalog.nodeStatusLocal("storage-old").isEmpty());
+
+        AdminForgetResponse response = (AdminForgetResponse) epochHandler(new WriterEpochAllocator(view.leader()),
+                new CopyOnWriteArrayList<>()).handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
+
+        assertEquals(SeriesStatus.OK, response.status(), response.message());
+        assertEquals(Set.of(SELF.value(), "storage-a"), cluster.reg("storage-a").voters().keySet());
+    }
+
+    @Test
+    void forgetComDecideSemMaioriaRespondeErroENaoRemoveNada() {
+        leaderView.leader = true;
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster(SELF.value(), "storage-a", "storage-old");
+        WriterEpochTestCluster.LeaderView view = epochLeader(cluster);
+        view.leader().init(cluster.ids(), Set.of());
+        cluster.kill("storage-old");
+        cluster.kill("storage-a");
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+
+        AdminForgetResponse response = (AdminForgetResponse) epochHandler(new WriterEpochAllocator(view.leader()),
+                decommissioned).handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(response.message().startsWith("teto de época não propagado: "), response.message());
+        assertTrue(decommissioned.isEmpty());
+        assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "nada é removido");
+        assertEquals(1, cluster.reg(SELF.value()).mv());
+    }
+
+    @Test
+    void forgetForaDaConfiguracaoOuSemRegistradorSoMexeNoCatalogo() {
+        leaderView.leader = true;
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster(SELF.value(), "storage-a");
+        WriterEpochTestCluster.LeaderView view = epochLeader(cluster);
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        AdminRequestHandler epoch = epochHandler(new WriterEpochAllocator(view.leader()), new CopyOnWriteArrayList<>());
+        assertEquals(SeriesStatus.OK, ((AdminForgetResponse) epoch.handle(Commands.ADMIN_FORGET,
+                forget("storage-old", false), CLIENT)).status(), "sem registrador inicializado");
+        view.leader().init(cluster.ids(), Set.of());
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        assertEquals(SeriesStatus.OK, ((AdminForgetResponse) epoch.handle(Commands.ADMIN_FORGET,
+                forget("storage-old", false), CLIENT)).status(), "fora de C_s");
+        assertEquals(1, cluster.reg("storage-a").mv(), "nenhum decide");
+    }
+
+    @Test
+    void comandosWriterEpochRespondemOkNotLeaderEErroComAMensagemDoLider() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster(SELF.value(), "storage-a", "storage-b");
+        WriterEpochTestCluster.LeaderView view = epochLeader(cluster);
+        AdminRequestHandler epoch = epochHandler(new WriterEpochAllocator(view.leader()), new CopyOnWriteArrayList<>());
+        leaderView.leader = false;
+        leaderView.leaderId = Optional.of("storage-a");
+        AdminWriterEpochResponse notLeader = (AdminWriterEpochResponse) epoch.handle(Commands.ADMIN_WRITER_EPOCH_INIT,
+                new AdminWriterEpochInitRequest(List.of(SELF.value()), List.of()), CLIENT);
+        assertEquals(SeriesStatus.NOT_LEADER, notLeader.status());
+        assertEquals("storage-a", notLeader.leaderNodeId());
+
+        leaderView.leader = true;
+        AdminWriterEpochResponse formed = (AdminWriterEpochResponse) epoch.handle(Commands.ADMIN_WRITER_EPOCH_INIT,
+                new AdminWriterEpochInitRequest(List.of(SELF.value(), "storage-a", "storage-b"), List.of()), CLIENT);
+        assertEquals(SeriesStatus.OK, formed.status(), formed.message());
+        assertEquals("formado", formed.action());
+        assertEquals(1, formed.mv());
+        assertEquals(Set.of(SELF.value(), "storage-a", "storage-b"), formed.voters().keySet());
+
+        AdminWriterEpochResponse again = (AdminWriterEpochResponse) epoch.handle(Commands.ADMIN_WRITER_EPOCH_INIT,
+                new AdminWriterEpochInitRequest(List.of(SELF.value()), List.of()), CLIENT);
+        assertEquals(SeriesStatus.ERROR, again.status());
+        assertEquals(dev.nishisan.utils.oss.cluster.api.ErrorCode.UNSUPPORTED_BY_NODE, again.errorCode());
+        assertTrue(again.message().contains("rode writer-epoch-reset --expect"), again.message());
+
+        AdminWriterEpochResponse member = (AdminWriterEpochResponse) epoch.handle(Commands.ADMIN_WRITER_EPOCH_ADMIT,
+                new AdminWriterEpochAdmitRequest("storage-a", false), CLIENT);
+        assertEquals("jaMembro", member.action());
+
+        AdminWriterEpochResponse reset = (AdminWriterEpochResponse) epoch.handle(Commands.ADMIN_WRITER_EPOCH_RESET,
+                new AdminWriterEpochResetRequest(List.of(SELF.value(), "storage-a", "storage-b")), CLIENT);
+        assertEquals(SeriesStatus.OK, reset.status(), reset.message());
+        assertEquals("reset", reset.action());
+        assertEquals(Set.of(SELF.value(), "storage-a", "storage-b"), Set.copyOf(reset.nodes()));
+    }
+
+    @Test
+    void statusDoAdminLevaOsPendentesDeAdmit() {
+        leaderView.leader = true;
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster(SELF.value(), "storage-a", "storage-b");
+        WriterEpochTestCluster.LeaderView view = epochLeader(cluster);
+        WriterEpochAllocator allocator = new WriterEpochAllocator(view.leader());
+        AdminRequestHandler epoch = epochHandler(allocator, new CopyOnWriteArrayList<>());
+        epoch.handle(Commands.ADMIN_WRITER_EPOCH_INIT, new AdminWriterEpochInitRequest(
+                List.of(SELF.value(), "storage-a", "storage-b"), List.of()), CLIENT);
+        cluster.loseFile("storage-b");
+        allocator.acquire("t", Duration.ofSeconds(5));
+        AdminStatusResponse status = (AdminStatusResponse) epoch.handle(Commands.ADMIN_STATUS, null, CLIENT);
+        assertEquals(List.of("storage-b"), status.writerEpochPendingAdmit());
+    }
+
     private static final class LeaderViewFake implements PlacementRequestHandler.LeaderView {
         private boolean leader;
         private Optional<String> leaderId = Optional.empty();

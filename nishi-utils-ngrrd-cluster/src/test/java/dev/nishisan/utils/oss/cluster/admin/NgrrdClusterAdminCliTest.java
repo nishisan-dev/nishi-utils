@@ -39,6 +39,8 @@ import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResponse;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochLineage;
 import dev.nishisan.utils.oss.cluster.protocol.NodeStatusView;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import org.junit.jupiter.api.Test;
@@ -426,6 +428,72 @@ class NgrrdClusterAdminCliTest {
     }
 
     @Test
+    void writerEpochInitPassaExpectEAbsentEImprimeAConfiguracao() {
+        ClientFake client = new ClientFake();
+        Capture capture = run(new String[] {"--seed", "127.0.0.1:9000", "writer-epoch-init", "--expect",
+                "storage-2,storage-1", "--absent", "storage-9"}, cfg -> client);
+        assertEquals(0, capture.exitCode, capture.err);
+        assertEquals(Set.of("storage-1", "storage-2"), client.epochExpect);
+        assertEquals(Set.of("storage-9"), client.epochAbsent);
+        assertTrue(capture.out.contains("writer-epoch-init OK: formado"), capture.out);
+        assertTrue(capture.out.contains("MV: 1"), capture.out);
+        assertTrue(capture.out.contains("VOTANTES: storage-1,storage-2"), capture.out);
+        assertTrue(capture.out.contains("AUSENTES: storage-9"), capture.out);
+    }
+
+    @Test
+    void writerEpochInitExigeExpectEAbsentSoNoInit() {
+        Capture missing = run(new String[] {"--seed", "127.0.0.1:9000", "writer-epoch-init"}, cfg -> new ClientFake());
+        assertEquals(1, missing.exitCode);
+        assertTrue(missing.err.contains("exige --expect"), missing.err);
+        Capture absent = run(new String[] {"--seed", "127.0.0.1:9000", "writer-epoch-reset", "--expect", "a",
+                "--absent", "b"}, cfg -> new ClientFake());
+        assertEquals(1, absent.exitCode);
+        assertTrue(absent.err.contains("--absent exige writer-epoch-init"), absent.err);
+    }
+
+    @Test
+    void writerEpochAdmitComForceEResetImprimemOResultado() {
+        ClientFake client = new ClientFake();
+        Capture admit = run(new String[] {"--seed", "127.0.0.1:9000", "writer-epoch-admit", "storage-3", "--force"},
+                cfg -> client);
+        assertEquals(0, admit.exitCode, admit.err);
+        assertEquals("storage-3", client.epochAdmitted);
+        assertTrue(client.epochForce);
+        assertTrue(admit.out.contains("writer-epoch-admit OK: admitido"), admit.out);
+        Capture reset = run(new String[] {"--seed", "127.0.0.1:9000", "writer-epoch-reset", "--expect",
+                "storage-1,storage-2"}, cfg -> client);
+        assertEquals(0, reset.exitCode, reset.err);
+        assertTrue(reset.out.contains("APAGADOS: storage-1,storage-2"), reset.out);
+        Capture force = run(new String[] {"--seed", "127.0.0.1:9000", "forget-node", "x", "--force"},
+                cfg -> client);
+        assertEquals(1, force.exitCode);
+        assertTrue(force.err.contains("--force exige writer-epoch-admit"), force.err);
+    }
+
+    @Test
+    void writerEpochRecusadoPeloLiderRetornaUmComOComandoDeSaida() {
+        ClientFake client = new ClientFake();
+        client.epochFailure = new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
+                "writer-epoch-init: nó inalcançável: [storage-3]; suba-o ou liste em --absent");
+        Capture capture = run(new String[] {"--seed", "127.0.0.1:9000", "writer-epoch-init", "--expect", "storage-1"},
+                cfg -> client);
+        assertEquals(1, capture.exitCode);
+        assertTrue(capture.err.contains("UNSUPPORTED_BY_NODE"), capture.err);
+        assertTrue(capture.err.contains("liste em --absent"), capture.err);
+    }
+
+    @Test
+    void statusMostraPendentesDeAdmitDoRegistrador() {
+        ClientFake client = new ClientFake();
+        client.statusResponse = new AdminStatusResponse(SeriesStatus.OK, "storage-1", List.of(), 0, Map.of(), 0L,
+                null, 0, List.of("storage-2"));
+        Capture capture = run(new String[] {"--seed", "127.0.0.1:9000", "status"}, cfg -> client);
+        assertEquals(0, capture.exitCode, capture.err);
+        assertTrue(capture.out.contains("EPOCA PENDENTE DE ADMIT: storage-2"), capture.out);
+    }
+
+    @Test
     void forgetNodeImprimeOndeFoiEsquecidoERetornaZero() {
         ClientFake client = new ClientFake();
         client.forgetResponse = new AdminForgetResponse(SeriesStatus.OK, "storage-1", "storage-old",
@@ -528,6 +596,11 @@ class NgrrdClusterAdminCliTest {
         boolean maintenanceEnable;
         String maintenanceReason;
         AdminForgetResponse forgetResponse;
+        Set<String> epochExpect;
+        Set<String> epochAbsent;
+        String epochAdmitted;
+        boolean epochForce;
+        RuntimeException epochFailure;
         RuntimeException forgetFailure;
         String forgetRequestedNodeId;
         RuntimeException drainFailure;
@@ -629,6 +702,40 @@ class NgrrdClusterAdminCliTest {
         public StorageNodeStatus activateNode(String nodeId) {
             activateRequestedNodeId = nodeId;
             return activateResponse;
+        }
+
+        @Override
+        public AdminWriterEpochResponse writerEpochInit(Set<String> expect, Set<String> absent) {
+            epochExpect = expect;
+            epochAbsent = absent;
+            if (epochFailure != null) {
+                throw epochFailure;
+            }
+            return new AdminWriterEpochResponse(SeriesStatus.OK, "storage-1", null, null,
+                    new WriterEpochLineage(1_700_000_000_000_001L, 0xABCL), 1, Map.of("storage-1", 5L, "storage-2", 6L),
+                    List.copyOf(absent), "formado");
+        }
+
+        @Override
+        public AdminWriterEpochResponse writerEpochAdmit(String nodeId, boolean force) {
+            epochAdmitted = nodeId;
+            epochForce = force;
+            if (epochFailure != null) {
+                throw epochFailure;
+            }
+            return new AdminWriterEpochResponse(SeriesStatus.OK, "storage-1", null, null,
+                    new WriterEpochLineage(1_700_000_000_000_001L, 0xABCL), 2,
+                    Map.of("storage-1", 5L, "storage-2", 6L, nodeId, 7L), List.of(nodeId), "admitido");
+        }
+
+        @Override
+        public AdminWriterEpochResponse writerEpochReset(Set<String> expect) {
+            epochExpect = expect;
+            if (epochFailure != null) {
+                throw epochFailure;
+            }
+            return new AdminWriterEpochResponse(SeriesStatus.OK, "storage-1", null, null, null, 0L, Map.of(),
+                    List.copyOf(expect), "reset");
         }
 
         @Override
