@@ -87,6 +87,8 @@ class MaintenanceReopenPoolTest {
     /** NOT_OPEN devolvidos às séries dos donos em manutenção. */
     private final AtomicInteger notOpenToMaintenance = new AtomicInteger();
     private volatile boolean initialOpen = true;
+    /** O OPEN para um dono em manutenção segura até o prazo da tentativa (nó fora do ar sem resposta). */
+    private volatile boolean holdOpenUntilTimeout;
     private WriteDispatcher dispatcher;
 
     @AfterEach
@@ -207,6 +209,53 @@ class MaintenanceReopenPoolTest {
         }
     }
 
+    /**
+     * Regressão da sonda por dono: com {@code reopenParallelism = 1} e x0 em manutenção, fora do ar (o OPEN segura até o
+     * {@code requestTimeout} de 1 s) e com 8 séries, as reaberturas de Y concluem no prazo normal. Uma tentativa por
+     * série deixaria Y atrás de 8 × {@code requestTimeout}; a sonda por dono deixa no máximo uma.
+     */
+    @Test
+    void sondaPorDonoForaDoArComMuitasSeriesNaoAtrasaY() {
+        int xSeries = 8;
+        inMaintenance.add("x0");
+        holdOpenUntilTimeout = true;
+        maintenance = new ClientMaintenance(
+                nodeId -> inMaintenance.contains(nodeId) ? Optional.of(INFO) : Optional.empty(), Duration.ofSeconds(30),
+                1);
+        dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
+                new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
+                key -> {
+                    RemoteSeriesHandle handle = handles.get(key);
+                    return handle != null && handle.reopen();
+                }, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                NgrrdClusterConfig.WriteFailureReporting.BARRIER, 1);
+        dispatcher.maintenanceView(maintenance.view());
+        List<RemoteSeriesHandle> xHandles = new ArrayList<>();
+        for (int i = 0; i < xSeries; i++) {
+            xHandles.add(open("x0-" + i));
+        }
+        List<RemoteSeriesHandle> yHandles = new ArrayList<>();
+        for (int i = 0; i < Y_SERIES; i++) {
+            yHandles.add(open(Y + "-" + i));
+        }
+        initialOpen = false;
+
+        xHandles.forEach(handle -> handle.write("in", new Sample(1L, 1.0)));
+        Await.untilTrue("reaberturas de x0 pedidas", Duration.ofSeconds(10),
+                () -> notOpenToMaintenance.get() >= xSeries);
+        long startedAt = System.nanoTime();
+        yHandles.forEach(handle -> handle.write("in", new Sample(1L, 1.0)));
+
+        Await.untilTrue("as escritas de Y confirmadas", Duration.ofSeconds(15),
+                () -> dispatcher.samplesSent() >= Y_SERIES);
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+
+        // Prazo normal: no máximo uma sonda de x0 (≤ requestTimeout = 1 s) na frente de Y, com folga.
+        assertTrue(elapsedMs < 3_000, "Y esperou atrás das tentativas de x0: " + elapsedMs + " ms");
+        assertEquals(0L, dispatcher.samplesFailed(), "nenhuma escrita de x0 se perde");
+        assertEquals((long) xSeries, dispatcher.bufferedSamples().get("x0"), "as escritas de x0 continuam retidas");
+    }
+
     private RemoteSeriesHandle open(String key) {
         RemoteSeriesHandle handle = new RemoteSeriesHandle(key, "yaml", "hash", Map.of(),
                 Ngrrd.OpenOptions.defaults(), new FixedPlacement(), new FakeRpc(), dispatcher, RETRY,
@@ -230,7 +279,7 @@ class MaintenanceReopenPoolTest {
         @Override
         public <R> R call(NodeId target, String command, Object body, Class<R> type, Duration timeout) {
             if (command.equals(Commands.OPEN)) {
-                return type.cast(open(target.value(), ((OpenRequest) body).seriesKey()));
+                return type.cast(open(target.value(), ((OpenRequest) body).seriesKey(), timeout));
             }
             if (command.equals(Commands.WRITE_BATCH)) {
                 Map<String, SeriesStatus> status = new LinkedHashMap<>();
@@ -249,7 +298,7 @@ class MaintenanceReopenPoolTest {
             throw new AssertionError("comando inesperado: " + command);
         }
 
-        private SeriesStatusResponse open(String target, String key) {
+        private SeriesStatusResponse open(String target, String key, Duration timeout) {
             if (initialOpen) {
                 return new SeriesStatusResponse(SeriesStatus.OK, target, null);
             }
@@ -257,7 +306,12 @@ class MaintenanceReopenPoolTest {
             maxOpenInFlightPerSeries.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
             try {
                 if (inMaintenance.contains(target)) {
-                    // O nó caiu logo depois de responder NOT_OPEN: o OPEN só tem falha de transporte.
+                    // O nó caiu logo depois de responder NOT_OPEN: o OPEN só tem falha de transporte (na hora, ou
+                    // depois de esperar a resposta até o prazo).
+                    if (holdOpenUntilTimeout) {
+                        sleep(timeout.toMillis());
+                        throw new NgrrdClusterException(ErrorCode.TIMEOUT, "sem resposta de " + target);
+                    }
                     sleep(20L);
                     throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "No connection available for " + target,
                             new IOException("connection refused"));

@@ -39,10 +39,12 @@ import java.util.concurrent.TimeUnit;
  * O estouro de um prazo estendido é {@code TIMEOUT} com a mensagem de manutenção (D12).</p>
  *
  * <p>Um prazo de <em>reabertura</em> ({@link ClientMaintenance#extendableReopen}) só se estende se conseguir a vaga
- * de reabertura do nó em manutenção ({@link ClientMaintenance#tryAcquireReopenSlot}): no máximo uma thread do pool de
- * reabertura do dispatcher espera cada dono em manutenção. Sem a vaga, a consulta lança
- * {@link ReopenDeferredException} antes de qualquer RPC, e o dispatcher adia a série com as escritas retidas. A vaga
- * é devolvida por {@link #releaseReopenSlot()} no fim da reabertura.</p>
+ * de reabertura do nó em manutenção ({@link ClientMaintenance#tryAcquireReopenSlot}). Sem a vaga, a reabertura vira
+ * uma <em>tentativa única</em> ({@link #singleAttempt()}) se o portão do dono a liberar
+ * ({@link ClientMaintenance#tryAcquireAttempt}): um OPEN sem extensão e sem laço de retentativa, limitado a
+ * {@code requestTimeout}. Sem vaga e sem tentativa liberada, a consulta lança {@link ReopenDeferredException} antes de
+ * qualquer RPC, e o dispatcher adia a série com as escritas retidas. A vaga e a tentativa são devolvidas por
+ * {@link #releaseReopenSlot()} e {@link #finishAttempt} no fim da reabertura.</p>
  *
  * <p>Não é thread-safe: pertence à thread que executa a operação.</p>
  */
@@ -57,6 +59,14 @@ final class OperationDeadline {
     private final boolean reopenSlotGated;
     /** Nó cuja vaga de reabertura este prazo segura; {@code null} sem vaga. */
     private String reopenSlotNode;
+    /** Teto da tentativa única de reabertura sem vaga ({@code requestTimeout}). */
+    private final long singleAttemptBudgetMs;
+    /** Nó da tentativa única liberada pelo portão; {@code null} fora desse modo. */
+    private String attemptNode;
+    private MaintenanceInfo attemptInfo;
+    private ClientMaintenance.AttemptKind attemptKind;
+    /** Prazo da tentativa única: {@code min(prazo base, decisão + requestTimeout)}. */
+    private long attemptDeadlineMs;
     /** Nó em manutenção que estendeu o prazo; {@code null} enquanto não estendido. */
     private String maintenanceNode;
     private MaintenanceInfo maintenanceInfo;
@@ -64,11 +74,17 @@ final class OperationDeadline {
 
     OperationDeadline(Clock clock, long startedAtMs, long baseDeadlineMs, ClientMaintenance maintenance,
             boolean reopenSlotGated) {
+        this(clock, startedAtMs, baseDeadlineMs, maintenance, reopenSlotGated, 0L);
+    }
+
+    OperationDeadline(Clock clock, long startedAtMs, long baseDeadlineMs, ClientMaintenance maintenance,
+            boolean reopenSlotGated, long singleAttemptBudgetMs) {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.startedAtMs = startedAtMs;
         this.baseDeadlineMs = baseDeadlineMs;
         this.maintenance = maintenance;
         this.reopenSlotGated = reopenSlotGated;
+        this.singleAttemptBudgetMs = singleAttemptBudgetMs;
     }
 
     /** Prazo fixo em {@code deadlineMs} (no relógio {@code clock}), nunca estendido. */
@@ -80,16 +96,27 @@ final class OperationDeadline {
      * Instante-limite da operação, no relógio dela, depois de conferir se {@code nodeId} está em manutenção
      * ({@code null} não confere nada).
      *
-     * @throws ReopenDeferredException num prazo de reabertura, se {@code nodeId} está em manutenção e outra
-     *                                 reabertura já espera por ele
+     * @throws ReopenDeferredException num prazo de reabertura, se {@code nodeId} está em manutenção, não há vaga para
+     *                                 estender e o portão do dono não libera tentativa agora
      */
     long deadlineMs(String nodeId) {
+        if (attemptNode != null) {
+            return attemptDeadlineMs;
+        }
         if (maintenance != null && maintenanceNode == null && nodeId != null) {
             Optional<MaintenanceInfo> info = maintenance.view().maintenance(nodeId);
             if (info.isPresent()) {
                 if (reopenSlotGated) {
                     if (!maintenance.tryAcquireReopenSlot(nodeId)) {
-                        throw new ReopenDeferredException(nodeId, info.get());
+                        ClientMaintenance.AttemptKind kind = maintenance.tryAcquireAttempt(nodeId, clock.millis());
+                        if (kind == ClientMaintenance.AttemptKind.DENIED) {
+                            throw new ReopenDeferredException(nodeId, info.get());
+                        }
+                        attemptNode = nodeId;
+                        attemptInfo = info.get();
+                        attemptKind = kind;
+                        attemptDeadlineMs = Math.min(baseDeadlineMs, clock.millis() + singleAttemptBudgetMs);
+                        return attemptDeadlineMs;
                     }
                     reopenSlotNode = nodeId;
                 }
@@ -111,6 +138,35 @@ final class OperationDeadline {
     /** {@code true} depois que a operação observou um nó em manutenção (pegajoso). */
     boolean extended() {
         return maintenanceNode != null;
+    }
+
+    /**
+     * {@code true} se esta reabertura é a tentativa única sem vaga: um OPEN, sem extensão e sem laço de retentativa,
+     * até {@code requestTimeout}.
+     */
+    boolean singleAttempt() {
+        return attemptNode != null;
+    }
+
+    /** Nó da tentativa única ({@code null} fora desse modo). */
+    String attemptNode() {
+        return attemptNode;
+    }
+
+    /** Manutenção vista na decisão da tentativa única. */
+    MaintenanceInfo attemptMaintenance() {
+        return attemptInfo;
+    }
+
+    /**
+     * Devolve ao portão do dono a tentativa única com o desfecho dela ({@code ok}): sucesso libera as próximas
+     * reaberturas do dono; falha avança o backoff dele por {@code retryPolicy}. Idempotente.
+     */
+    void finishAttempt(boolean ok, RetryPolicy retryPolicy) {
+        if (attemptNode != null && attemptKind != null) {
+            maintenance.finishAttempt(attemptNode, attemptKind, ok, clock.millis(), retryPolicy);
+            attemptKind = null;
+        }
     }
 
     /** Devolve a vaga de reabertura, se este prazo segura uma. Idempotente. */

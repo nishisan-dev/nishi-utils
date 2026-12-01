@@ -46,7 +46,6 @@ import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -297,6 +296,11 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             }
             switch (response.status()) {
                 case WRONG_OWNER, MIGRATING, NOT_LEADER -> {
+                    if (retry.deadline.singleAttempt()) {
+                        // Tentativa única: sem laço; o dispatcher tenta de novo depois do backoff.
+                        throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "tentativa única de reabertura de "
+                                + seriesKey + " em " + candidateOwner + " respondeu " + response.status());
+                    }
                     retry.pause(Commands.OPEN, candidateOwner, response.status(), response.ownerNodeId());
                     if (response.status() == SeriesStatus.WRONG_OWNER) {
                         noteWrongOwner(candidateOwner, response.ownerNodeId(), retry);
@@ -344,26 +348,29 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             return false;
         }
         // Estende com o dono em manutenção, mas só uma reabertura por dono em manutenção espera no pool do
-        // dispatcher; as outras são adiadas (ReopenDeferredException) com as escritas retidas.
+        // dispatcher (e no total reopenParallelism - 1). Sem vaga, a reabertura é a tentativa única liberada pelo
+        // portão do dono (sonda, até requestTimeout) ou é adiada sem RPC, com as escritas retidas.
         OperationRetry retry = new OperationRetry(Commands.OPEN,
-                maintenance.extendableReopen(clock, retryPolicy.timeout()));
+                maintenance.extendableReopen(clock, retryPolicy.timeout(), requestTimeout));
         try {
             open(retry);
+            retry.deadline.finishAttempt(true, retryPolicy);
             maintenance.endDeferredEpisode(seriesKey);
             return true;
         } catch (OperationDeadline.ReopenDeferredException deferred) {
-            // Modo degradado (sem vaga para estender): passado o maintenanceTimeout desde o primeiro adiamento do
-            // episódio, o mesmo TIMEOUT D12 e a mesma métrica do caminho estendido, uma vez por episódio.
-            Optional<NgrrdClusterException> expired = maintenance.noteDeferred(seriesKey, deferred.nodeId(),
-                    deferred.maintenance(), clock.millis());
-            if (expired.isPresent()) {
-                LOGGER.log(maintenance.allowDegradedWarning() ? Level.WARNING : Level.FINE,
-                        "Falha ao reabrir a série " + seriesKey, expired.get());
-            } else {
-                LOGGER.log(Level.FINE, "Falha ao reabrir a série " + seriesKey, deferred);
-            }
+            // Modo degradado: registra o episódio; o estouro do maintenanceTimeout sai aqui ou na varredura do tick.
+            maintenance.noteDeferred(seriesKey, this, deferred.nodeId(), deferred.maintenance(), clock.millis());
+            LOGGER.log(Level.FINE, "Falha ao reabrir a série " + seriesKey, deferred);
             return false;
         } catch (RuntimeException e) {
+            if (retry.deadline.singleAttempt()) {
+                // A tentativa única falhou: o backoff do dono avança e a série entra (ou segue) no episódio.
+                retry.deadline.finishAttempt(false, retryPolicy);
+                maintenance.noteDeferred(seriesKey, this, retry.deadline.attemptNode(),
+                        retry.deadline.attemptMaintenance(), clock.millis());
+                LOGGER.log(Level.FINE, "Falha ao reabrir a série " + seriesKey, e);
+                return false;
+            }
             // Com o dono em manutenção a falha é esperada (o dispatcher mantém as escritas e tenta de novo): FINE,
             // como a falha de transporte do envio. O estouro do maintenanceTimeout (D12) volta a ser WARNING, para o
             // operador ver a manutenção que passou do prazo. Fora de manutenção, WARNING com a causa.
@@ -374,6 +381,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             return false;
         } finally {
             retry.deadline.releaseReopenSlot();
+            retry.deadline.finishAttempt(false, retryPolicy);
         }
     }
 
@@ -819,7 +827,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 return rpc.call(target, command, body, responseType, attemptTimeout);
             } catch (NgrrdClusterException e) {
                 attempt++;
-                if (!TransportRetry.isTransportFailure(e)) {
+                if (!TransportRetry.isTransportFailure(e) || deadline.singleAttempt()) {
                     throw e;
                 }
                 long deadlineMs = deadline.deadlineMs(target.value());

@@ -27,13 +27,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Set;
-import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Manutenção no cliente (8.16, T9): a {@link NodeMaintenanceView}, o {@code maintenanceTimeout} configurado e o
@@ -58,24 +59,53 @@ final class ClientMaintenance {
     private final Semaphore extendedReopens;
     /**
      * Modo degradado: episódios de reabertura adiada por manutenção, por série. Um episódio começa no primeiro
-     * adiamento e termina no primeiro sucesso da série ({@link #endDeferredEpisode}) ou quando a manutenção muda.
+     * adiamento (ou tentativa única que falhou) e termina no primeiro sucesso da série ({@link #endDeferredEpisode})
+     * ou quando a manutenção muda.
      */
     private final ConcurrentMap<String, DeferredEpisode> deferredEpisodes = new ConcurrentHashMap<>();
+    /** Portão por dono em manutenção da tentativa única de reabertura sem vaga (sonda). */
+    private final ConcurrentMap<String, OwnerGate> ownerGates = new ConcurrentHashMap<>();
     /** {@link System#nanoTime()} do último WARNING do modo degradado; {@code 0} = nenhum ainda. */
     private final AtomicLong lastDegradedWarnNanos = new AtomicLong();
 
     /** Intervalo mínimo entre dois WARNING de estouro do modo degradado (os demais vão para FINE). */
     static final long DEGRADED_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
 
+    /** O WARNING do estouro sai no logger do handle, o mesmo do estouro do caminho estendido. */
+    private static final Logger REOPEN_LOGGER = Logger.getLogger(RemoteSeriesHandle.class.getName());
+
     /**
      * Episódio de reabertura adiada de uma série.
      *
-     * @param nodeId          nó em manutenção
-     * @param maintenanceSince início da manutenção vista no primeiro adiamento (identifica a marca)
-     * @param startedAtMs     instante do primeiro adiamento, no relógio do handle
-     * @param expired         {@code true} depois de reportado o estouro do {@code maintenanceTimeout}
+     * @param holder           handle dono do episódio (identidade): o fechamento de um handle antigo não apaga o de um
+     *                         handle novo da mesma chave
+     * @param nodeId           nó em manutenção
+     * @param maintenance      manutenção vista no primeiro adiamento ({@code sinceEpochMs} identifica a marca)
+     * @param startedAtMs      instante do primeiro adiamento
+     * @param expired          {@code true} depois de reportado o estouro do {@code maintenanceTimeout}
      */
-    private record DeferredEpisode(String nodeId, long maintenanceSince, long startedAtMs, boolean expired) { }
+    private record DeferredEpisode(Object holder, String nodeId, MaintenanceInfo maintenance, long startedAtMs,
+            boolean expired) { }
+
+    /** Tipo da tentativa de reabertura liberada pelo portão do dono. */
+    enum AttemptKind {
+        /** Sonda: uma por dono em voo; o desfecho decide as próximas. */
+        PROBE,
+        /** Dono respondeu à última sonda: a série tenta sozinha (tentativa única, sem exclusividade). */
+        NORMAL,
+        /** Sonda em voo ou backoff do dono ainda não venceu: adia sem RPC. */
+        DENIED
+    }
+
+    /**
+     * Estado do portão de um dono em manutenção. Ausente = a próxima reabertura sem vaga é uma sonda.
+     *
+     * @param probing      sonda em voo
+     * @param healthy      a última tentativa deu certo: as séries tentam sem sonda
+     * @param attempts     falhas seguidas (expoente do backoff)
+     * @param nextAllowedMs próxima sonda permitida depois de uma falha
+     */
+    private record OwnerGate(boolean probing, boolean healthy, int attempts, long nextAllowedMs) { }
 
     /**
      * Com o {@code reopenParallelism} padrão ({@value NgrrdClusterConfig#DEFAULT_REOPEN_PARALLELISM}).
@@ -128,9 +158,51 @@ final class ClientMaintenance {
      * manutenção, e no total no máximo {@code reopenParallelism − 1}: os donos saudáveis sempre têm uma thread. Quem
      * recebe o prazo devolve a vaga com {@link OperationDeadline#releaseReopenSlot()}.
      */
-    OperationDeadline extendableReopen(Clock clock, Duration baseTimeout) {
+    OperationDeadline extendableReopen(Clock clock, Duration baseTimeout, Duration requestTimeout) {
         long startedAtMs = clock.millis();
-        return new OperationDeadline(clock, startedAtMs, startedAtMs + baseTimeout.toMillis(), this, true);
+        return new OperationDeadline(clock, startedAtMs, startedAtMs + baseTimeout.toMillis(), this, true,
+                requestTimeout.toMillis());
+    }
+
+    /**
+     * Portão por dono da reabertura sem vaga para estender. No máximo uma sonda por dono em voo e, depois de uma
+     * falha, no máximo uma a cada intervalo de backoff; enquanto isso as outras séries do dono são adiadas sem RPC
+     * ({@link AttemptKind#DENIED}). Depois de uma sonda que abriu, as séries do dono tentam pelo caminho normal
+     * ({@link AttemptKind#NORMAL}) até a próxima falha.
+     */
+    AttemptKind tryAcquireAttempt(String nodeId, long nowMs) {
+        AttemptKind[] granted = {AttemptKind.DENIED};
+        ownerGates.compute(nodeId, (node, gate) -> {
+            if (gate == null) {
+                granted[0] = AttemptKind.PROBE;
+                return new OwnerGate(true, false, 0, 0L);
+            }
+            if (gate.healthy()) {
+                granted[0] = AttemptKind.NORMAL;
+                return gate;
+            }
+            if (gate.probing() || nowMs < gate.nextAllowedMs()) {
+                return gate;
+            }
+            granted[0] = AttemptKind.PROBE;
+            return new OwnerGate(true, false, gate.attempts(), gate.nextAllowedMs());
+        });
+        return granted[0];
+    }
+
+    /**
+     * Desfecho de uma tentativa liberada por {@link #tryAcquireAttempt}: sucesso deixa o dono livre para as próximas
+     * séries; falha volta ao modo de sonda e avança o backoff do dono.
+     */
+    void finishAttempt(String nodeId, AttemptKind kind, boolean ok, long nowMs, RetryPolicy retryPolicy) {
+        ownerGates.compute(nodeId, (node, gate) -> {
+            int attempts = gate == null ? 0 : gate.attempts();
+            if (ok) {
+                return new OwnerGate(false, true, 0, 0L);
+            }
+            int next = attempts + 1;
+            return new OwnerGate(false, false, next, nowMs + retryPolicy.backoffFor(next).toMillis());
+        });
     }
 
     /**
@@ -156,32 +228,42 @@ final class ClientMaintenance {
     }
 
     /**
-     * Modo degradado: a reabertura de {@code seriesKey} foi adiada porque {@code nodeId} está em manutenção e não havia
-     * vaga para estendê-la ({@code reopenParallelism = 1} ou teto global ocupado). Registra o primeiro adiamento do
-     * episódio; quando passa o {@code maintenanceTimeout} desde ele, devolve uma vez por episódio o mesmo
-     * {@code TIMEOUT} da D12 do caminho estendido e conta a série em {@code maintenance.extendedOperations}, como o
-     * caminho estendido. Uma marca de manutenção nova (outro {@code sinceEpochMs} ou outro nó) começa outro episódio.
-     *
-     * @return o {@code TIMEOUT} D12 se o episódio esgotou agora; vazio nos demais adiamentos
+     * Modo degradado: a reabertura de {@code seriesKey} foi adiada (ou a tentativa única falhou) porque
+     * {@code nodeId} está em manutenção e não havia vaga para estendê-la (vaga do nó ocupada, {@code reopenParallelism
+     * = 1} ou teto global ocupado). Registra o primeiro adiamento do episódio; o estouro do {@code maintenanceTimeout}
+     * desde ele é emitido aqui, uma vez por episódio. Uma marca de manutenção nova
+     * (outro {@code sinceEpochMs} ou outro nó) ou outro handle começa outro episódio.
      */
-    Optional<NgrrdClusterException> noteDeferred(String seriesKey, String nodeId, MaintenanceInfo info, long nowMs) {
-        DeferredEpisode episode = deferredEpisodes.compute(seriesKey, (key, current) -> {
-            if (current == null || !current.nodeId().equals(nodeId)
-                    || current.maintenanceSince() != info.sinceEpochMs()) {
-                return new DeferredEpisode(nodeId, info.sinceEpochMs(), nowMs, false);
+    void noteDeferred(String seriesKey, Object holder, String nodeId, MaintenanceInfo info, long nowMs) {
+        deferredEpisodes.compute(seriesKey, (key, current) -> {
+            if (current == null || current.holder() != holder || !current.nodeId().equals(nodeId)
+                    || current.maintenance().sinceEpochMs() != info.sinceEpochMs()) {
+                return new DeferredEpisode(holder, nodeId, info, nowMs, false);
             }
             return current;
         });
-        if (episode.expired() || nowMs - episode.startedAtMs() < maintenanceTimeout.toMillis()) {
-            return Optional.empty();
+        expireIfDue(seriesKey, nowMs);
+    }
+
+    /**
+     * Estouro do episódio, uma vez: passado o {@code maintenanceTimeout} desde o primeiro adiamento, conta em
+     * {@code maintenance.extendedOperations} e loga o mesmo {@code TIMEOUT} D12 do caminho estendido, em WARNING (no
+     * máximo um a cada {@link #DEGRADED_WARN_INTERVAL_NANOS}; os demais em FINE).
+     */
+    private void expireIfDue(String seriesKey, long nowMs) {
+        DeferredEpisode episode = deferredEpisodes.get(seriesKey);
+        if (episode == null || episode.expired() || nowMs - episode.startedAtMs() < maintenanceTimeout.toMillis()) {
+            return;
         }
-        DeferredEpisode expired = new DeferredEpisode(episode.nodeId(), episode.maintenanceSince(),
+        DeferredEpisode expired = new DeferredEpisode(episode.holder(), episode.nodeId(), episode.maintenance(),
                 episode.startedAtMs(), true);
         if (!deferredEpisodes.replace(seriesKey, episode, expired)) {
-            return Optional.empty();
+            return;
         }
         recordExtended();
-        return Optional.of(timeoutException(nodeId, info, null));
+        NgrrdClusterException timeout = timeoutException(episode.nodeId(), episode.maintenance(), null);
+        REOPEN_LOGGER.log(allowDegradedWarning() ? Level.WARNING : Level.FINE,
+                "Falha ao reabrir a série " + seriesKey, timeout);
     }
 
     /** Fim do episódio de reabertura adiada da série (primeiro sucesso). Barato quando não há episódio. */
@@ -189,6 +271,11 @@ final class ClientMaintenance {
         if (!deferredEpisodes.isEmpty()) {
             deferredEpisodes.remove(seriesKey);
         }
+    }
+
+    /** Episódios de reabertura adiada em aberto agora (visível para testes). */
+    int deferredEpisodes() {
+        return deferredEpisodes.size();
     }
 
     /**

@@ -69,6 +69,11 @@ class RemoteSeriesMaintenanceTest {
     private final Set<String> inMaintenance = ConcurrentHashMap.newKeySet();
     private final NodeMaintenanceView view =
             nodeId -> inMaintenance.contains(nodeId) ? Optional.of(INFO) : Optional.empty();
+    /** Prazos do handle, trocados por testes antes de abri-lo. */
+    private long retryTimeoutMs = RETRY_TIMEOUT_MS;
+    private long requestTimeoutMs = 5_000L;
+    /** Prazo do último RPC recebido pelo fake. */
+    private Duration lastRpcTimeout = Duration.ZERO;
     /** Trocado pelos testes do modo degradado antes de abrir o handle. */
     private ClientMaintenance maintenance = new ClientMaintenance(view, MAINTENANCE_TIMEOUT);
     private final List<String> commands = new ArrayList<>();
@@ -237,14 +242,21 @@ class RemoteSeriesMaintenanceTest {
     }
 
     @Test
-    void reaberturaSemAVagaDoDonoEmManutencaoEAdiadaSemRpcEDevolveAVaga() {
+    void reaberturaSemAVagaFazUmaSondaDeUmRpcSemExtensaoEAsSeguintesEsperamOBackoff() {
         RemoteSeriesHandle handle = handle();
         inMaintenance.add("a");
         assertTrue(maintenance.tryAcquireReopenSlot("a"), "outra reabertura já espera o nó a");
+        responder = command -> {
+            clock.advance(10L);
+            throw transportFailure();
+        };
 
-        assertFalse(handle.reopen(), "sem a vaga, a reabertura é adiada");
-        assertTrue(commands.isEmpty(), "adiada antes de qualquer RPC");
+        assertFalse(handle.reopen(), "a sonda falhou");
+        assertEquals(List.of(Commands.OPEN), commands, "um único OPEN, sem laço de retentativa");
+        assertEquals(10L, clock.millis(), "sem extensão nem retentativa de transporte");
         assertEquals(0L, maintenance.extendedOperations());
+        assertFalse(handle.reopen(), "antes de vencer o backoff do dono, adia sem RPC");
+        assertEquals(1, commands.size());
         assertFalse(maintenance.tryAcquireReopenSlot("a"), "a vaga continua com quem a tinha");
 
         maintenance.releaseReopenSlot("a");
@@ -252,6 +264,26 @@ class RemoteSeriesMaintenanceTest {
         assertTrue(handle.reopen());
         assertEquals(1L, maintenance.extendedOperations());
         assertTrue(maintenance.tryAcquireReopenSlot("a"), "a reabertura devolveu a vaga ao terminar");
+    }
+
+    @Test
+    void tentativaUnicaSemVagaOcupaAThreadNoMaximoUmRequestTimeout() {
+        retryTimeoutMs = 10_000L;
+        requestTimeoutMs = 200L;
+        maintenance = new ClientMaintenance(view, MAINTENANCE_TIMEOUT, 1);
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        // Nó fora do ar que segura o RPC até o prazo da tentativa.
+        responder = command -> {
+            clock.advance(lastRpcTimeout.toMillis());
+            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "sem resposta de a (simulado)");
+        };
+
+        assertFalse(handle.reopen());
+
+        assertEquals(1, commands.size(), "uma tentativa só");
+        assertEquals(requestTimeoutMs, clock.millis(), "limitada a requestTimeout, não a retryTimeout");
+        assertEquals(0L, maintenance.extendedOperations());
     }
 
     @Test
@@ -270,17 +302,21 @@ class RemoteSeriesMaintenanceTest {
         maintenance = new ClientMaintenance(view, MAINTENANCE_TIMEOUT, 1);
         RemoteSeriesHandle handle = handle();
         inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(10L);
+            throw transportFailure();
+        };
         WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
                 RemoteSeriesHandle.class);
         try {
-            assertFalse(handle.reopen(), "com reopenParallelism = 1 a reabertura nunca é estendida");
-            assertTrue(commands.isEmpty(), "adiada antes do RPC");
-            clock.advance(MAINTENANCE_TIMEOUT.toMillis() - 1);
+            assertFalse(handle.reopen(), "com reopenParallelism = 1 a reabertura nunca é estendida: só a sonda");
+            assertEquals(1, commands.size());
+            clock.advance(MAINTENANCE_TIMEOUT.toMillis() - 20L);
             assertFalse(handle.reopen());
             assertEquals(0L, maintenance.extendedOperations());
             assertEquals(0L, log.count(Level.WARNING, ""));
 
-            clock.advance(1L);
+            clock.advance(20L);
             assertFalse(handle.reopen());
             List<Throwable> warnings = log.thrown(Level.WARNING, "Falha ao reabrir a série series");
             assertEquals(1, warnings.size(), "o estouro do modo degradado sai em WARNING");
@@ -299,12 +335,7 @@ class RemoteSeriesMaintenanceTest {
             inMaintenance.clear();
             responder = command -> ok();
             assertTrue(handle.reopen());
-            // Uma manutenção nova começa outro episódio, contado do zero.
-            inMaintenance.add("a");
-            assertFalse(handle.reopen());
-            clock.advance(MAINTENANCE_TIMEOUT.toMillis() - 1);
-            assertFalse(handle.reopen());
-            assertEquals(1L, maintenance.extendedOperations(), "o episódio novo ainda não esgotou");
+            assertEquals(0, maintenance.deferredEpisodes());
         } finally {
             log.close();
         }
@@ -316,6 +347,10 @@ class RemoteSeriesMaintenanceTest {
         RemoteSeriesHandle handle = handle();
         inMaintenance.add("a");
         assertTrue(maintenance.tryAcquireReopenSlot("b"), "outro dono ocupa a única vaga global");
+        responder = command -> {
+            clock.advance(10L);
+            throw transportFailure();
+        };
 
         assertFalse(handle.reopen());
         clock.advance(MAINTENANCE_TIMEOUT.toMillis());
@@ -328,7 +363,7 @@ class RemoteSeriesMaintenanceTest {
             assertEquals(1, warnings.size());
             assertEquals(MAINTENANCE_MESSAGE, warnings.get(0).getMessage());
             assertEquals(1L, maintenance.extendedOperations());
-            assertTrue(commands.isEmpty(), "nenhum OPEN enquanto a vaga global está ocupada");
+            assertEquals(2, commands.size(), "só as sondas, uma por intervalo de backoff");
         } finally {
             log.close();
         }
@@ -417,6 +452,7 @@ class RemoteSeriesMaintenanceTest {
                     return type.cast(new SeriesStatusResponse(SeriesStatus.OK, "a", null, Boolean.TRUE));
                 }
                 commands.add(command);
+                lastRpcTimeout = timeout;
                 SeriesStatusResponse response = responder.respond(command);
                 if (type == ReadPresetResponse.class) {
                     return type.cast(new ReadPresetResponse(response.status(), response.ownerNodeId(), Map.of(),
@@ -458,8 +494,9 @@ class RemoteSeriesMaintenanceTest {
             }
         };
         return new RemoteSeriesHandle("series", "yaml", "hash", Map.of(), Ngrrd.OpenOptions.defaults(), lookup, rpc,
-                buffer, new RetryPolicy(Duration.ofMillis(RETRY_TIMEOUT_MS), Duration.ofMillis(1),
-                Duration.ofMillis(2)), Duration.ofSeconds(5), Duration.ofSeconds(5), clock, (key, handle) -> { },
+                buffer, new RetryPolicy(Duration.ofMillis(retryTimeoutMs), Duration.ofMillis(1),
+                Duration.ofMillis(2)), Duration.ofMillis(requestTimeoutMs), Duration.ofSeconds(5), clock,
+                (key, handle) -> { },
                 CapabilityFixtures.advertisingAll(), () -> false, null, null, maintenance);
     }
 
