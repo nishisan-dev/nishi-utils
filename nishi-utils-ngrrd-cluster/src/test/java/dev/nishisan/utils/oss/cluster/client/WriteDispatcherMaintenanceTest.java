@@ -284,6 +284,15 @@ class WriteDispatcherMaintenanceTest {
             }
         }
 
+        /** Exceções anexadas aos registros de {@code level} cuja mensagem contém {@code marker}. */
+        List<Throwable> thrown(Level level, String marker) {
+            synchronized (records) {
+                return records.stream().filter(record -> record.getLevel().equals(level))
+                        .filter(record -> record.getMessage() != null && record.getMessage().contains(marker))
+                        .map(LogRecord::getThrown).filter(java.util.Objects::nonNull).toList();
+            }
+        }
+
         @Override
         public void publish(LogRecord record) {
             records.add(record);

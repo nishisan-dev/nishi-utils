@@ -94,11 +94,11 @@ import java.util.logging.Logger;
  * ({@code NgrrdClusterClient#mark()}).</p>
  *
  * <p><strong>Manutenção (8.16).</strong> Com o dono em manutenção ({@link NodeMaintenanceView}), o prazo de
- * {@link #flush}, {@link #checkpoint} e da abertura pelo cliente vira
+ * {@link #flush}, {@link #checkpoint} e da abertura vira
  * {@code início + max(retryTimeout, maintenanceTimeout)}, conferido a cada volta e pegajoso até o fim da operação;
  * nesse caso só esse prazo limita a retentativa de transporte, e o estouro é {@code TIMEOUT} com a mensagem de
- * manutenção. Leituras, o fechamento ({@link #close(Duration)}) e a reabertura pedida pelo dispatcher
- * ({@link #reopen()}) nunca são estendidos.</p>
+ * manutenção. Isso vale também para a reabertura pedida pelo dispatcher ({@link #reopen()}). Leituras e o
+ * fechamento ({@link #close(Duration)}) nunca são estendidos.</p>
  */
 public final class RemoteSeriesHandle implements NgrrdHandle {
 
@@ -342,14 +342,16 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         if (!state.get().writable()) {
             return false;
         }
+        OperationRetry retry = new OperationRetry(Commands.OPEN, true);
         try {
-            // Sem extensão por manutenção: a reabertura roda no pool de reabertura do dispatcher, que fica com as
-            // escritas pausadas e tenta de novo depois de uma falha; estender prenderia as threads do pool, que
-            // atendem todos os nós, por até maintenanceTimeout.
-            open(new OperationRetry(Commands.OPEN, false));
+            open(retry);
             return true;
         } catch (RuntimeException e) {
-            LOGGER.log(Level.WARNING, "Falha ao reabrir a série " + seriesKey, e);
+            // Com o dono em manutenção a falha é esperada (o dispatcher mantém as escritas e tenta de novo): FINE,
+            // como a falha de transporte do envio. Fora dela, WARNING com a causa.
+            Level level = retry.deadline.extended() || maintenance.view().maintenance(owner).isPresent()
+                    ? Level.FINE : Level.WARNING;
+            LOGGER.log(level, "Falha ao reabrir a série " + seriesKey, e);
             return false;
         }
     }

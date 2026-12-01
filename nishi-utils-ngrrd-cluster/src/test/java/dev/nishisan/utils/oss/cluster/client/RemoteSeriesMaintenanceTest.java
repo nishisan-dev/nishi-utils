@@ -45,6 +45,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -188,18 +189,49 @@ class RemoteSeriesMaintenanceTest {
     }
 
     @Test
-    void reaberturaPedidaPeloDispatcherNaoEEstendida() {
+    void reaberturaPedidaPeloDispatcherEstendeEEstouraComAMesmaMensagemEMetrica() {
         RemoteSeriesHandle handle = handle();
         inMaintenance.add("a");
         responder = command -> {
             clock.advance(50L);
             throw transportFailure();
         };
+        WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
+                RemoteSeriesHandle.class);
+        try {
+            assertFalse(handle.reopen(), "a reabertura desiste no maintenanceTimeout; o dispatcher tenta de novo");
 
-        assertFalse(handle.reopen(), "a reabertura desiste no retryTimeout; o dispatcher tenta de novo depois");
+            assertEquals(MAINTENANCE_TIMEOUT.toMillis(), clock.millis(), "a reabertura foi estendida");
+            assertEquals(1L, maintenance.extendedOperations());
+            List<Throwable> failures = log.thrown(Level.FINE, "Falha ao reabrir a série series");
+            assertEquals(1, failures.size(), "falha com o dono em manutenção vai para FINE");
+            NgrrdClusterException timeout = (NgrrdClusterException) failures.get(0);
+            assertEquals(ErrorCode.TIMEOUT, timeout.code());
+            assertEquals(MAINTENANCE_MESSAGE, timeout.getMessage());
+            assertEquals(0L, log.count(Level.WARNING, ""), "sem WARNING por série em manutenção");
+        } finally {
+            log.close();
+        }
+    }
 
-        assertTrue(clock.millis() <= RETRY_TIMEOUT_MS + 50L, "reabertura sem extensão: " + clock.millis());
-        assertEquals(0L, maintenance.extendedOperations());
+    @Test
+    void reaberturaForaDeManutencaoContinuaComWarning() {
+        RemoteSeriesHandle handle = handle();
+        responder = command -> {
+            clock.advance(50L);
+            throw transportFailure();
+        };
+        WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
+                RemoteSeriesHandle.class);
+        try {
+            assertFalse(handle.reopen());
+
+            assertTrue(clock.millis() <= RETRY_TIMEOUT_MS + 50L, "sem extensão: " + clock.millis());
+            assertEquals(1L, log.count(Level.WARNING, "Falha ao reabrir a série series"));
+            assertEquals(0L, maintenance.extendedOperations());
+        } finally {
+            log.close();
+        }
     }
 
     @Test
