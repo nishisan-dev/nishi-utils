@@ -17,10 +17,12 @@
 
 package dev.nishisan.utils.oss.cluster.api;
 
+import dev.nishisan.utils.oss.cluster.metrics.LatencySnapshot;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -78,5 +80,15 @@ class NgrrdClusterConfigMaintenanceTest {
 
         assertEquals(NgrrdClusterConfig.DEFAULT_MAINTENANCE_TIMEOUT, legacy.maintenanceTimeout());
         assertEquals(base().build(), legacy);
+    }
+
+    @Test
+    void clientMetricsSnapshotComAAssinaturaDaOitoQuinzeVemSemMetricasDeManutencao() {
+        // D32: a assinatura da 8.15 de ClientMetricsSnapshot continua e zera maintenance.heldNodes/extendedOperations.
+        ClientMetricsSnapshot snapshot = new ClientMetricsSnapshot(1L, 2L, 3L, 4L, Map.of(), Map.of(), 5,
+                LatencySnapshot.EMPTY, 6L, 7L, 8L, Map.of(), 9, 10L, 11);
+
+        assertEquals(0, snapshot.maintenanceHeldNodes());
+        assertEquals(0L, snapshot.maintenanceExtendedOperations());
     }
 }

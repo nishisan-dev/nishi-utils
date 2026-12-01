@@ -131,13 +131,16 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     private final DefinitionInterner interner;
     /** Implementação de {@link #release(Collection, ReleaseOptions)}, com o executor {@code ngrrd-release-}. */
     private final SeriesReleaser releaser;
+    /** Manutenção dos storage nodes vista pelo cliente: prazos estendidos e métricas {@code maintenance.*}. */
+    private final ClientMaintenance maintenance;
 
     private volatile boolean closed;
 
     private DefaultNgrrdClusterClient(NgrrdClusterConfig config, NGridNode node, Path dataDir,
             boolean temporaryDataDir, MetricsTrackingClusterRpc rpc, PlacementResolver resolver,
             SeriesExistence existence, SeriesVerifier verifier, WriteDispatcher dispatcher,
-            SeriesHandleCache handles, NodeCapabilities capabilities, DefinitionInterner interner) {
+            SeriesHandleCache handles, NodeCapabilities capabilities, DefinitionInterner interner,
+            ClientMaintenance maintenance) {
         this.config = config;
         this.node = node;
         this.dataDir = dataDir;
@@ -151,6 +154,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         this.handles = handles;
         this.capabilities = capabilities;
         this.interner = interner;
+        this.maintenance = maintenance;
+        dispatcher.maintenanceView(maintenance.view());
         this.releaser = new SeriesReleaser(handles, dispatcher, resolver, config.closeTimeout(), () -> closed);
         dispatcher.terminalListener((write, failure) -> {
             if (failure.code() == ErrorCode.SERIES_DELETED) resolver.noteDeleted(write.seriesKey(), write.generationId());
@@ -243,8 +248,13 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                     cfg.writeFailureReporting(), cfg.reopenParallelism(),
                     cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
                             ? WriteDispatcher.SpillSettings.of(cfg) : null);
+            // 8.16 (T9): manutenção lida da réplica local do catálogo, com cache de 1 s por nó.
+            ClientMaintenance maintenance = new ClientMaintenance(
+                    new CatalogNodeMaintenanceView(catalog::nodeStatusLocal, Clock.systemUTC()),
+                    cfg.maintenanceTimeout());
             DefaultNgrrdClusterClient client = new DefaultNgrrdClusterClient(cfg, node, dataDir, temporaryDataDir,
-                    rpc, resolver, existence, verifier, dispatcher, handles, capabilities, new DefinitionInterner());
+                    rpc, resolver, existence, verifier, dispatcher, handles, capabilities, new DefinitionInterner(),
+                    maintenance);
             clientRef.set(client);
             return client;
         } catch (RuntimeException e) {
@@ -495,7 +505,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         RemoteSeriesHandle handle = new RemoteSeriesHandle(seriesKey, definition.yaml(), definition.hashHex(), tags,
                 options, resolver, rpc, dispatcher, opRetry, config.requestTimeout(), config.closeTimeout(),
                 Clock.systemUTC(), handles::remove, capabilities, () -> closed, definition.geometry(),
-                definition.definitionName());
+                definition.definitionName(), maintenance);
         handle.open();
         return handle;
     }
@@ -523,7 +533,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 dispatcher.samplesFailed(), dispatcher.batchesSent(), dispatcher.retriesByStatus(),
                 dispatcher.bufferedSamples(), handles.size(), metricsRpc.latencySnapshot(), metricsRpc.placeCount(),
                 dispatcher.ownerLookups(), dispatcher.redirectCycles(), metricsRpc.latencySnapshotByCommand(),
-                dispatcher.routes(), dispatcher.routesRemoved(), interner.size(), dispatcher.bufferMetrics());
+                dispatcher.routes(), dispatcher.routesRemoved(), interner.size(), dispatcher.bufferMetrics(),
+                dispatcher.maintenanceHeldNodes(), maintenance.extendedOperations());
     }
 
     @Override
