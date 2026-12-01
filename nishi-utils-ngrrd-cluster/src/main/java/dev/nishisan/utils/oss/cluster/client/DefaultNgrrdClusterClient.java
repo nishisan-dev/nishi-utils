@@ -251,7 +251,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             // 8.16 (T9): manutenção lida da réplica local do catálogo, com cache de 1 s por nó.
             ClientMaintenance maintenance = new ClientMaintenance(
                     new CatalogNodeMaintenanceView(catalog::nodeStatusLocal, Clock.systemUTC()),
-                    cfg.maintenanceTimeout());
+                    cfg.maintenanceTimeout(), cfg.reopenParallelism());
             DefaultNgrrdClusterClient client = new DefaultNgrrdClusterClient(cfg, node, dataDir, temporaryDataDir,
                     rpc, resolver, existence, verifier, dispatcher, handles, capabilities, new DefinitionInterner(),
                     maintenance);

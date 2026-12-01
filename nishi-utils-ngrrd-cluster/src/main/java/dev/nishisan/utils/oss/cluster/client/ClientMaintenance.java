@@ -17,11 +17,14 @@
 
 package dev.nishisan.utils.oss.cluster.client;
 
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
+
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -39,12 +42,34 @@ final class ClientMaintenance {
     private final LongAdder extendedOperations = new LongAdder();
     /** Nós em manutenção com uma reabertura estendida em curso (no máximo uma por nó). */
     private final Set<String> reopenSlots = ConcurrentHashMap.newKeySet();
+    /**
+     * Teto global de reaberturas estendidas: {@code max(0, reopenParallelism − 1)}. Sempre sobra ao menos uma thread do
+     * pool de reabertura para os donos saudáveis, quantos donos estiverem em manutenção; com
+     * {@code reopenParallelism = 1}, nenhuma reabertura é estendida.
+     */
+    private final Semaphore extendedReopens;
 
     /**
+     * Com o {@code reopenParallelism} padrão ({@value NgrrdClusterConfig#DEFAULT_REOPEN_PARALLELISM}).
+     *
      * @param view               fonte da manutenção dos nós
      * @param maintenanceTimeout prazo de {@code checkpoint}/{@code flush}/{@code open} com o dono em manutenção
      */
     ClientMaintenance(NodeMaintenanceView view, Duration maintenanceTimeout) {
+        this(view, maintenanceTimeout, NgrrdClusterConfig.DEFAULT_REOPEN_PARALLELISM);
+    }
+
+    /**
+     * @param view               fonte da manutenção dos nós
+     * @param maintenanceTimeout prazo de {@code checkpoint}/{@code flush}/{@code open} com o dono em manutenção
+     * @param reopenParallelism  threads do pool de reabertura do dispatcher; o teto global de reaberturas estendidas
+     *                           é {@code max(0, reopenParallelism − 1)}
+     */
+    ClientMaintenance(NodeMaintenanceView view, Duration maintenanceTimeout, int reopenParallelism) {
+        if (reopenParallelism < 1) {
+            throw new IllegalArgumentException("reopenParallelism deve ser >= 1: " + reopenParallelism);
+        }
+        this.extendedReopens = new Semaphore(Math.max(0, reopenParallelism - 1));
         this.view = FailSafeMaintenanceView.of(Objects.requireNonNull(view, "view"));
         this.maintenanceTimeout = Objects.requireNonNull(maintenanceTimeout, "maintenanceTimeout");
         if (maintenanceTimeout.isNegative()) {
@@ -71,22 +96,35 @@ final class ClientMaintenance {
 
     /**
      * Como {@link #extendable}, para a reabertura pedida pelo dispatcher: a extensão exige a vaga de reabertura do nó
-     * em manutenção, de modo que no máximo uma thread do pool de reabertura espera cada dono em manutenção e os donos
-     * saudáveis não ficam atrás dele. Quem recebe o prazo devolve a vaga com
-     * {@link OperationDeadline#releaseReopenSlot()}.
+     * em manutenção ({@link #tryAcquireReopenSlot}), de modo que no máximo uma thread do pool espera cada dono em
+     * manutenção, e no total no máximo {@code reopenParallelism − 1}: os donos saudáveis sempre têm uma thread. Quem
+     * recebe o prazo devolve a vaga com {@link OperationDeadline#releaseReopenSlot()}.
      */
     OperationDeadline extendableReopen(Clock clock, Duration baseTimeout) {
         long startedAtMs = clock.millis();
         return new OperationDeadline(clock, startedAtMs, startedAtMs + baseTimeout.toMillis(), this, true);
     }
 
-    /** Tenta ocupar a vaga de reabertura de {@code nodeId}; {@code false} se outra reabertura já a ocupa. */
+    /**
+     * Tenta ocupar a vaga de reabertura de {@code nodeId} e uma do teto global; {@code false} se outra reabertura já
+     * ocupa a do nó ou se o teto global está cheio (nesse caso a vaga do nó não fica presa).
+     */
     boolean tryAcquireReopenSlot(String nodeId) {
-        return reopenSlots.add(nodeId);
+        if (!reopenSlots.add(nodeId)) {
+            return false;
+        }
+        if (!extendedReopens.tryAcquire()) {
+            reopenSlots.remove(nodeId);
+            return false;
+        }
+        return true;
     }
 
+    /** Devolve a vaga de {@code nodeId} e a do teto global; só quem a obteve chama. */
     void releaseReopenSlot(String nodeId) {
-        reopenSlots.remove(nodeId);
+        if (reopenSlots.remove(nodeId)) {
+            extendedReopens.release();
+        }
     }
 
     /** Operações cujo prazo foi estendido por manutenção, desde a conexão ({@code maintenance.extendedOperations}). */

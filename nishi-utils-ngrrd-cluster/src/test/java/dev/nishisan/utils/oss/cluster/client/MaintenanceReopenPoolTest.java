@@ -37,8 +37,9 @@ import dev.nishisan.utils.oss.cluster.protocol.WriteBatchRequest;
 import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.time.Clock;
@@ -57,17 +58,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Pool de reabertura com um dono em manutenção (T9): a reabertura estendida das séries do dono X, em manutenção e com
- * mais séries que {@code reopenParallelism}, não pode atrasar a reabertura das séries de um dono saudável Y. Nenhuma
- * escrita se perde e nenhuma série tem duas reaberturas ao mesmo tempo.
+ * Pool de reabertura com donos em manutenção (T9): a reabertura estendida das séries dos donos {@code x0..x(m-1)}, em
+ * manutenção e com mais séries que {@code reopenParallelism}, não pode atrasar a reabertura das séries de um dono
+ * saudável Y, nem com {@code reopenParallelism = 1} nem com tantos donos em manutenção quanto threads no pool (teto
+ * global de reaberturas estendidas). Nenhuma escrita se perde e nenhuma série tem duas reaberturas ao mesmo tempo.
  */
 @Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class MaintenanceReopenPoolTest {
 
-    private static final String X = "x";
     private static final String Y = "y";
-    private static final int REOPEN_PARALLELISM = 2;
-    private static final int X_SERIES = 4;
     private static final int Y_SERIES = 2;
     private static final MaintenanceInfo INFO = new MaintenanceInfo(7_000L, "storage-leader", "upgrade");
     private static final RetryPolicy RETRY =
@@ -75,14 +74,16 @@ class MaintenanceReopenPoolTest {
     /** Prazo normal de uma reabertura de Y: bem abaixo do retryTimeout e do maintenanceTimeout. */
     private static final Duration Y_REOPEN_BUDGET = Duration.ofSeconds(3);
 
-    private final ClientMaintenance maintenance = new ClientMaintenance(
-            nodeId -> X.equals(nodeId) ? Optional.of(INFO) : Optional.empty(), Duration.ofSeconds(30));
+    /** Donos em manutenção do cenário. */
+    private final Set<String> inMaintenance = ConcurrentHashMap.newKeySet();
+    private ClientMaintenance maintenance;
     private final Map<String, RemoteSeriesHandle> handles = new ConcurrentHashMap<>();
     /** Séries de Y que já receberam o NOT_OPEN da primeira escrita. */
     private final Set<String> notOpenSent = ConcurrentHashMap.newKeySet();
     private final Map<String, AtomicInteger> openInFlight = new ConcurrentHashMap<>();
     private final AtomicInteger maxOpenInFlightPerSeries = new AtomicInteger();
-    private final AtomicInteger reopensToX = new AtomicInteger();
+    /** NOT_OPEN devolvidos às séries dos donos em manutenção. */
+    private final AtomicInteger notOpenToMaintenance = new AtomicInteger();
     private volatile boolean initialOpen = true;
     private WriteDispatcher dispatcher;
 
@@ -93,19 +94,29 @@ class MaintenanceReopenPoolTest {
         }
     }
 
-    @Test
-    void donoEmManutencaoNaoAtrasaAReaberturaDasSeriesDeOutroDono() {
+    @ParameterizedTest(name = "reopenParallelism={0}, donos em manutenção={1}, séries por dono={2}")
+    @CsvSource({"2, 1, 4", "1, 1, 2", "2, 2, 2", "3, 3, 2"})
+    void donosEmManutencaoNaoAtrasamAReaberturaDasSeriesDeOutroDono(int reopenParallelism, int maintenanceOwners,
+            int seriesPerOwner) {
+        for (int i = 0; i < maintenanceOwners; i++) {
+            inMaintenance.add("x" + i);
+        }
+        maintenance = new ClientMaintenance(
+                nodeId -> inMaintenance.contains(nodeId) ? Optional.of(INFO) : Optional.empty(), Duration.ofSeconds(30),
+                reopenParallelism);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
                 key -> {
                     RemoteSeriesHandle handle = handles.get(key);
                     return handle != null && handle.reopen();
                 }, (key, owner) -> { }, Clock.systemUTC(), null, null,
-                NgrrdClusterConfig.WriteFailureReporting.BARRIER, REOPEN_PARALLELISM);
+                NgrrdClusterConfig.WriteFailureReporting.BARRIER, reopenParallelism);
         dispatcher.maintenanceView(maintenance.view());
         List<RemoteSeriesHandle> xHandles = new ArrayList<>();
-        for (int i = 0; i < X_SERIES; i++) {
-            xHandles.add(open(X + "-" + i));
+        for (String owner : inMaintenance) {
+            for (int i = 0; i < seriesPerOwner; i++) {
+                xHandles.add(open(owner + "-" + i));
+            }
         }
         List<RemoteSeriesHandle> yHandles = new ArrayList<>();
         for (int i = 0; i < Y_SERIES; i++) {
@@ -113,9 +124,10 @@ class MaintenanceReopenPoolTest {
         }
         initialOpen = false;
 
-        // As séries de X entram primeiro no pool: sem limite por dono, ocupariam as duas threads por até 30 s.
+        // As séries em manutenção entram primeiro no pool: sem os limites, ocupariam todas as threads por até 30 s.
         xHandles.forEach(handle -> handle.write("in", new Sample(1L, 1.0)));
-        Await.untilTrue("reaberturas de X em curso", Duration.ofSeconds(10), () -> reopensToX.get() >= 1);
+        Await.untilTrue("reaberturas dos donos em manutenção pedidas", Duration.ofSeconds(10),
+                () -> notOpenToMaintenance.get() >= xHandles.size());
         long startedAt = System.nanoTime();
         yHandles.forEach(handle -> handle.write("in", new Sample(1L, 1.0)));
 
@@ -126,9 +138,12 @@ class MaintenanceReopenPoolTest {
         assertTrue(elapsedMs < Y_REOPEN_BUDGET.toMillis(),
                 "a reabertura de Y esperou atrás de X em manutenção: " + elapsedMs + " ms");
         assertEquals(Y_SERIES, dispatcher.samplesSent(), "só as escritas de Y podem ter saído");
-        assertEquals(0L, dispatcher.samplesFailed(), "nenhuma escrita de X se perde");
-        assertEquals((long) X_SERIES, dispatcher.bufferedSamples().get(X), "as escritas de X continuam retidas");
-        assertEquals(1, maxOpenInFlightPerSeries.get(), "nenhuma série com duas reaberturas ao mesmo tempo");
+        assertEquals(0L, dispatcher.samplesFailed(), "nenhuma escrita dos donos em manutenção se perde");
+        for (String owner : inMaintenance) {
+            assertEquals((long) seriesPerOwner, dispatcher.bufferedSamples().get(owner),
+                    "as escritas de " + owner + " continuam retidas");
+        }
+        assertTrue(maxOpenInFlightPerSeries.get() <= 1, "nenhuma série com duas reaberturas ao mesmo tempo");
     }
 
     private RemoteSeriesHandle open(String key) {
@@ -142,7 +157,7 @@ class MaintenanceReopenPoolTest {
     }
 
     private static String ownerOf(String key) {
-        return key.startsWith(X + "-") ? X : Y;
+        return key.substring(0, key.indexOf('-'));
     }
 
     private final class FakeRpc implements ClusterRpc {
@@ -159,8 +174,13 @@ class MaintenanceReopenPoolTest {
             if (command.equals(Commands.WRITE_BATCH)) {
                 Map<String, SeriesStatus> status = new LinkedHashMap<>();
                 for (SeriesWrite write : ((WriteBatchRequest) body).writes()) {
-                    // X responde NOT_OPEN sempre; Y só na primeira escrita de cada série (restart do nó).
-                    boolean notOpen = X.equals(target.value()) || notOpenSent.add(write.seriesKey());
+                    // Os donos em manutenção respondem NOT_OPEN sempre; Y só na primeira escrita de cada série
+                    // (restart do nó).
+                    boolean toMaintenance = inMaintenance.contains(target.value());
+                    if (toMaintenance) {
+                        notOpenToMaintenance.incrementAndGet();
+                    }
+                    boolean notOpen = toMaintenance || notOpenSent.add(write.seriesKey());
                     status.put(write.seriesKey(), notOpen ? SeriesStatus.NOT_OPEN : SeriesStatus.OK);
                 }
                 return type.cast(new WriteBatchResponse(status, Map.of(), Map.of()));
@@ -175,11 +195,10 @@ class MaintenanceReopenPoolTest {
             AtomicInteger inFlight = openInFlight.computeIfAbsent(key, ignored -> new AtomicInteger());
             maxOpenInFlightPerSeries.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
             try {
-                if (X.equals(target)) {
-                    reopensToX.incrementAndGet();
-                    // O nó X caiu logo depois de responder NOT_OPEN: o OPEN só tem falha de transporte.
+                if (inMaintenance.contains(target)) {
+                    // O nó caiu logo depois de responder NOT_OPEN: o OPEN só tem falha de transporte.
                     sleep(20L);
-                    throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "No connection available for x",
+                    throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "No connection available for " + target,
                             new IOException("connection refused"));
                 }
                 return new SeriesStatusResponse(SeriesStatus.OK, target, null);
