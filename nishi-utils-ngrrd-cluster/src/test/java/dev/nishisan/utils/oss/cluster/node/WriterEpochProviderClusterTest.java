@@ -329,8 +329,19 @@ class WriterEpochProviderClusterTest {
         Set<String> expected = alive.stream().map(NgrrdStorageNode::nodeId).collect(Collectors.toSet());
         expected.add(fresh.nodeId());
         assertEquals(expected, admitted.voters().keySet());
-        awaitProviders(expected);
         burst(List.of(() -> acquireVia(fresh), () -> acquireVia(leader)), 4, 20, history, failures, null);
+        // Um membro que não recebeu o SYNC do decide a tempo (o decide vale com a maioria) fica atrasado com a mesma
+        // encarnação; a alocação só o reinstala quando ele faz falta à maioria, e o writer-epoch-admit dele faz o SYNC
+        // na hora (ação "sync"). Para os demais o admit é no-op ("jaMembro").
+        awaitTrue("líder vê " + expected + " anunciando " + StorageCapabilities.WRITER_EPOCH_PROVIDER, () -> {
+            Set<String> missing = new HashSet<>(expected);
+            missing.removeAll(providers());
+            for (String node : missing) {
+                String action = admitWhenAccepted(node).action();
+                assertTrue(Set.of("sync", "jaMembro").contains(action), node + ": " + action);
+            }
+            return missing.isEmpty();
+        });
         assertEquals(0, failures.get());
         history.assertLinearizable();
     }
@@ -499,18 +510,21 @@ class WriterEpochProviderClusterTest {
 
     /** Espera o líder ver {@code ids} anunciando {@code writer.epoch.provider} e marcados como votantes no espelho. */
     private void awaitProviders(Set<String> ids) {
-        awaitTrue("líder vê " + ids + " anunciando " + StorageCapabilities.WRITER_EPOCH_PROVIDER, () -> {
-            Optional<NgrrdStorageNode> leader = harness.nodes().stream().filter(NgrrdStorageNode::isLeader).findFirst();
-            if (leader.isEmpty()) {
-                return false;
-            }
-            Set<String> advertising = leader.get().catalog().nodesLocal().stream()
-                    .filter(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER)
-                            && status.writerEpochVoter())
-                    .map(StorageNodeStatus::nodeId)
-                    .collect(Collectors.toSet());
-            return advertising.containsAll(ids);
-        });
+        awaitTrue("líder vê " + ids + " anunciando " + StorageCapabilities.WRITER_EPOCH_PROVIDER,
+                () -> providers().containsAll(ids));
+    }
+
+    /** Nós que o líder vê anunciando {@code writer.epoch.provider} e marcados como votantes no espelho. */
+    private Set<String> providers() {
+        Optional<NgrrdStorageNode> leader = harness.nodes().stream().filter(NgrrdStorageNode::isLeader).findFirst();
+        if (leader.isEmpty()) {
+            return Set.of();
+        }
+        return leader.get().catalog().nodesLocal().stream()
+                .filter(status -> status.advertises(StorageCapabilities.WRITER_EPOCH_PROVIDER)
+                        && status.writerEpochVoter())
+                .map(StorageNodeStatus::nodeId)
+                .collect(Collectors.toSet());
     }
 
     /** Alocador avulso em {@code node} com o relógio parado, sobre os mesmos nós do líder real. */
