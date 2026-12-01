@@ -351,9 +351,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             return true;
         } catch (RuntimeException e) {
             // Com o dono em manutenção a falha é esperada (o dispatcher mantém as escritas e tenta de novo): FINE,
-            // como a falha de transporte do envio. Fora dela, WARNING com a causa.
-            Level level = e instanceof OperationDeadline.ReopenDeferredException || retry.deadline.extended()
-                    || maintenance.view().maintenance(owner).isPresent() ? Level.FINE : Level.WARNING;
+            // como a falha de transporte do envio. O estouro do maintenanceTimeout (D12) volta a ser WARNING, para o
+            // operador ver a manutenção que passou do prazo. Fora de manutenção, WARNING com a causa.
+            boolean maintenanceExhausted = retry.deadline.extended() && retry.deadline.remainingMs(null) <= 0;
+            boolean expected = e instanceof OperationDeadline.ReopenDeferredException || retry.deadline.extended()
+                    || maintenance.view().maintenance(owner).isPresent();
+            Level level = expected && !maintenanceExhausted ? Level.FINE : Level.WARNING;
             LOGGER.log(level, "Falha ao reabrir a série " + seriesKey, e);
             return false;
         } finally {

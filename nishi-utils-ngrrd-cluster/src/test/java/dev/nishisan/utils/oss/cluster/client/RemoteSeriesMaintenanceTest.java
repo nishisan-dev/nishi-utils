@@ -203,12 +203,32 @@ class RemoteSeriesMaintenanceTest {
 
             assertEquals(MAINTENANCE_TIMEOUT.toMillis(), clock.millis(), "a reabertura foi estendida");
             assertEquals(1L, maintenance.extendedOperations());
-            List<Throwable> failures = log.thrown(Level.FINE, "Falha ao reabrir a série series");
-            assertEquals(1, failures.size(), "falha com o dono em manutenção vai para FINE");
+            List<Throwable> failures = log.thrown(Level.WARNING, "Falha ao reabrir a série series");
+            assertEquals(1, failures.size(), "o estouro do maintenanceTimeout fica visível em WARNING");
             NgrrdClusterException timeout = (NgrrdClusterException) failures.get(0);
             assertEquals(ErrorCode.TIMEOUT, timeout.code());
             assertEquals(MAINTENANCE_MESSAGE, timeout.getMessage());
-            assertEquals(0L, log.count(Level.WARNING, ""), "sem WARNING por série em manutenção");
+            assertEquals(0L, log.count(Level.FINE, "Falha ao reabrir a série series"));
+        } finally {
+            log.close();
+        }
+    }
+
+    @Test
+    void falhaDeReaberturaComODonoEmManutencaoAntesDoPrazoVaiParaFine() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(50L);
+            return new SeriesStatusResponse(SeriesStatus.ERROR, "a", "falha do storage (simulada)");
+        };
+        WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
+                RemoteSeriesHandle.class);
+        try {
+            assertFalse(handle.reopen());
+
+            assertEquals(1L, log.count(Level.FINE, "Falha ao reabrir a série series"));
+            assertEquals(0L, log.count(Level.WARNING, ""), "falha antes do prazo não gera WARNING por série");
         } finally {
             log.close();
         }
