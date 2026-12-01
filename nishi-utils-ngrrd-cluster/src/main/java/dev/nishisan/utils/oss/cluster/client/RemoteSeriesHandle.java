@@ -46,6 +46,7 @@ import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -348,14 +349,26 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 maintenance.extendableReopen(clock, retryPolicy.timeout()));
         try {
             open(retry);
+            maintenance.endDeferredEpisode(seriesKey);
             return true;
+        } catch (OperationDeadline.ReopenDeferredException deferred) {
+            // Modo degradado (sem vaga para estender): passado o maintenanceTimeout desde o primeiro adiamento do
+            // episódio, o mesmo TIMEOUT D12 e a mesma métrica do caminho estendido, uma vez por episódio.
+            Optional<NgrrdClusterException> expired = maintenance.noteDeferred(seriesKey, deferred.nodeId(),
+                    deferred.maintenance(), clock.millis());
+            if (expired.isPresent()) {
+                LOGGER.log(maintenance.allowDegradedWarning() ? Level.WARNING : Level.FINE,
+                        "Falha ao reabrir a série " + seriesKey, expired.get());
+            } else {
+                LOGGER.log(Level.FINE, "Falha ao reabrir a série " + seriesKey, deferred);
+            }
+            return false;
         } catch (RuntimeException e) {
             // Com o dono em manutenção a falha é esperada (o dispatcher mantém as escritas e tenta de novo): FINE,
             // como a falha de transporte do envio. O estouro do maintenanceTimeout (D12) volta a ser WARNING, para o
             // operador ver a manutenção que passou do prazo. Fora de manutenção, WARNING com a causa.
             boolean maintenanceExhausted = retry.deadline.extended() && retry.deadline.remainingMs(null) <= 0;
-            boolean expected = e instanceof OperationDeadline.ReopenDeferredException || retry.deadline.extended()
-                    || maintenance.view().maintenance(owner).isPresent();
+            boolean expected = retry.deadline.extended() || maintenance.view().maintenance(owner).isPresent();
             Level level = expected && !maintenanceExhausted ? Level.FINE : Level.WARNING;
             LOGGER.log(level, "Falha ao reabrir a série " + seriesKey, e);
             return false;

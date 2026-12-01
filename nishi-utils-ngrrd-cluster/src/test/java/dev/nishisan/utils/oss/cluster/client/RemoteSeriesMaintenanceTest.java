@@ -67,8 +67,10 @@ class RemoteSeriesMaintenanceTest {
 
     private final TestClock clock = new TestClock();
     private final Set<String> inMaintenance = ConcurrentHashMap.newKeySet();
-    private final ClientMaintenance maintenance = new ClientMaintenance(
-            nodeId -> inMaintenance.contains(nodeId) ? Optional.of(INFO) : Optional.empty(), MAINTENANCE_TIMEOUT);
+    private final NodeMaintenanceView view =
+            nodeId -> inMaintenance.contains(nodeId) ? Optional.of(INFO) : Optional.empty();
+    /** Trocado pelos testes do modo degradado antes de abrir o handle. */
+    private ClientMaintenance maintenance = new ClientMaintenance(view, MAINTENANCE_TIMEOUT);
     private final List<String> commands = new ArrayList<>();
     private final List<Duration> barrierWaits = new ArrayList<>();
     private final List<Duration> closeBarrierWaits = new ArrayList<>();
@@ -261,6 +263,75 @@ class RemoteSeriesMaintenanceTest {
 
         assertEquals(RETRY_TIMEOUT_MS, deadline.remainingMs("a"));
         assertFalse(deadline.extended());
+    }
+
+    @Test
+    void modoDegradadoComReopenParallelismUmEmiteOD12EAMetricaUmaVezPorEpisodio() {
+        maintenance = new ClientMaintenance(view, MAINTENANCE_TIMEOUT, 1);
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
+                RemoteSeriesHandle.class);
+        try {
+            assertFalse(handle.reopen(), "com reopenParallelism = 1 a reabertura nunca é estendida");
+            assertTrue(commands.isEmpty(), "adiada antes do RPC");
+            clock.advance(MAINTENANCE_TIMEOUT.toMillis() - 1);
+            assertFalse(handle.reopen());
+            assertEquals(0L, maintenance.extendedOperations());
+            assertEquals(0L, log.count(Level.WARNING, ""));
+
+            clock.advance(1L);
+            assertFalse(handle.reopen());
+            List<Throwable> warnings = log.thrown(Level.WARNING, "Falha ao reabrir a série series");
+            assertEquals(1, warnings.size(), "o estouro do modo degradado sai em WARNING");
+            NgrrdClusterException timeout = (NgrrdClusterException) warnings.get(0);
+            assertEquals(ErrorCode.TIMEOUT, timeout.code());
+            assertEquals(MAINTENANCE_MESSAGE, timeout.getMessage(), "o mesmo D12 do caminho estendido");
+            assertEquals(1L, maintenance.extendedOperations(), "a mesma métrica do caminho estendido");
+
+            clock.advance(500L);
+            assertFalse(handle.reopen(), "depois do estouro a série segue retentando");
+            assertEquals(1, log.thrown(Level.WARNING, "Falha ao reabrir a série series").size(),
+                    "uma vez por série e episódio");
+            assertEquals(1L, maintenance.extendedOperations());
+
+            // --off e nó de volta: a reabertura conclui e encerra o episódio.
+            inMaintenance.clear();
+            responder = command -> ok();
+            assertTrue(handle.reopen());
+            // Uma manutenção nova começa outro episódio, contado do zero.
+            inMaintenance.add("a");
+            assertFalse(handle.reopen());
+            clock.advance(MAINTENANCE_TIMEOUT.toMillis() - 1);
+            assertFalse(handle.reopen());
+            assertEquals(1L, maintenance.extendedOperations(), "o episódio novo ainda não esgotou");
+        } finally {
+            log.close();
+        }
+    }
+
+    @Test
+    void modoDegradadoComOTetoGlobalOcupadoEmiteOMesmoD12() {
+        maintenance = new ClientMaintenance(view, MAINTENANCE_TIMEOUT, 2);
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        assertTrue(maintenance.tryAcquireReopenSlot("b"), "outro dono ocupa a única vaga global");
+
+        assertFalse(handle.reopen());
+        clock.advance(MAINTENANCE_TIMEOUT.toMillis());
+        WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
+                RemoteSeriesHandle.class);
+        try {
+            assertFalse(handle.reopen());
+
+            List<Throwable> warnings = log.thrown(Level.WARNING, "Falha ao reabrir a série series");
+            assertEquals(1, warnings.size());
+            assertEquals(MAINTENANCE_MESSAGE, warnings.get(0).getMessage());
+            assertEquals(1L, maintenance.extendedOperations());
+            assertTrue(commands.isEmpty(), "nenhum OPEN enquanto a vaga global está ocupada");
+        } finally {
+            log.close();
+        }
     }
 
     @Test

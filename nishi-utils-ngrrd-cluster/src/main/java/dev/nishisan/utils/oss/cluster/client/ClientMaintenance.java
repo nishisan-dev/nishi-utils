@@ -17,14 +17,22 @@
 
 package dev.nishisan.utils.oss.cluster.client;
 
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.Set;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -48,6 +56,26 @@ final class ClientMaintenance {
      * {@code reopenParallelism = 1}, nenhuma reabertura é estendida.
      */
     private final Semaphore extendedReopens;
+    /**
+     * Modo degradado: episódios de reabertura adiada por manutenção, por série. Um episódio começa no primeiro
+     * adiamento e termina no primeiro sucesso da série ({@link #endDeferredEpisode}) ou quando a manutenção muda.
+     */
+    private final ConcurrentMap<String, DeferredEpisode> deferredEpisodes = new ConcurrentHashMap<>();
+    /** {@link System#nanoTime()} do último WARNING do modo degradado; {@code 0} = nenhum ainda. */
+    private final AtomicLong lastDegradedWarnNanos = new AtomicLong();
+
+    /** Intervalo mínimo entre dois WARNING de estouro do modo degradado (os demais vão para FINE). */
+    static final long DEGRADED_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
+
+    /**
+     * Episódio de reabertura adiada de uma série.
+     *
+     * @param nodeId          nó em manutenção
+     * @param maintenanceSince início da manutenção vista no primeiro adiamento (identifica a marca)
+     * @param startedAtMs     instante do primeiro adiamento, no relógio do handle
+     * @param expired         {@code true} depois de reportado o estouro do {@code maintenanceTimeout}
+     */
+    private record DeferredEpisode(String nodeId, long maintenanceSince, long startedAtMs, boolean expired) { }
 
     /**
      * Com o {@code reopenParallelism} padrão ({@value NgrrdClusterConfig#DEFAULT_REOPEN_PARALLELISM}).
@@ -125,6 +153,61 @@ final class ClientMaintenance {
         if (reopenSlots.remove(nodeId)) {
             extendedReopens.release();
         }
+    }
+
+    /**
+     * Modo degradado: a reabertura de {@code seriesKey} foi adiada porque {@code nodeId} está em manutenção e não havia
+     * vaga para estendê-la ({@code reopenParallelism = 1} ou teto global ocupado). Registra o primeiro adiamento do
+     * episódio; quando passa o {@code maintenanceTimeout} desde ele, devolve uma vez por episódio o mesmo
+     * {@code TIMEOUT} da D12 do caminho estendido e conta a série em {@code maintenance.extendedOperations}, como o
+     * caminho estendido. Uma marca de manutenção nova (outro {@code sinceEpochMs} ou outro nó) começa outro episódio.
+     *
+     * @return o {@code TIMEOUT} D12 se o episódio esgotou agora; vazio nos demais adiamentos
+     */
+    Optional<NgrrdClusterException> noteDeferred(String seriesKey, String nodeId, MaintenanceInfo info, long nowMs) {
+        DeferredEpisode episode = deferredEpisodes.compute(seriesKey, (key, current) -> {
+            if (current == null || !current.nodeId().equals(nodeId)
+                    || current.maintenanceSince() != info.sinceEpochMs()) {
+                return new DeferredEpisode(nodeId, info.sinceEpochMs(), nowMs, false);
+            }
+            return current;
+        });
+        if (episode.expired() || nowMs - episode.startedAtMs() < maintenanceTimeout.toMillis()) {
+            return Optional.empty();
+        }
+        DeferredEpisode expired = new DeferredEpisode(episode.nodeId(), episode.maintenanceSince(),
+                episode.startedAtMs(), true);
+        if (!deferredEpisodes.replace(seriesKey, episode, expired)) {
+            return Optional.empty();
+        }
+        recordExtended();
+        return Optional.of(timeoutException(nodeId, info, null));
+    }
+
+    /** Fim do episódio de reabertura adiada da série (primeiro sucesso). Barato quando não há episódio. */
+    void endDeferredEpisode(String seriesKey) {
+        if (!deferredEpisodes.isEmpty()) {
+            deferredEpisodes.remove(seriesKey);
+        }
+    }
+
+    /**
+     * {@code true} se o WARNING do estouro do modo degradado pode sair agora: no máximo um a cada
+     * {@link #DEGRADED_WARN_INTERVAL_NANOS}; os demais vão para FINE (a métrica conta todos).
+     */
+    boolean allowDegradedWarning() {
+        long now = System.nanoTime();
+        long last = lastDegradedWarnNanos.get();
+        return (last == 0L || now - last >= DEGRADED_WARN_INTERVAL_NANOS)
+                && lastDegradedWarnNanos.compareAndSet(last, now == 0L ? 1L : now);
+    }
+
+    /** {@code TIMEOUT} da D12: nó, início da manutenção e o {@code maintenanceTimeout}. */
+    NgrrdClusterException timeoutException(String nodeId, MaintenanceInfo info, Throwable cause) {
+        String message = "nó " + nodeId + " em manutenção desde " + Instant.ofEpochMilli(info.sinceEpochMs())
+                + "; maintenanceTimeout=" + maintenanceTimeout + " esgotado";
+        return cause == null ? new NgrrdClusterException(ErrorCode.TIMEOUT, message)
+                : new NgrrdClusterException(ErrorCode.TIMEOUT, message, cause);
     }
 
     /** Operações cujo prazo foi estendido por manutenção, desde a conexão ({@code maintenance.extendedOperations}). */

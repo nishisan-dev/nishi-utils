@@ -23,7 +23,6 @@ import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 
 import java.time.Clock;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -90,7 +89,7 @@ final class OperationDeadline {
             if (info.isPresent()) {
                 if (reopenSlotGated) {
                     if (!maintenance.tryAcquireReopenSlot(nodeId)) {
-                        throw new ReopenDeferredException(nodeId);
+                        throw new ReopenDeferredException(nodeId, info.get());
                     }
                     reopenSlotNode = nodeId;
                 }
@@ -163,19 +162,30 @@ final class OperationDeadline {
     static final class ReopenDeferredException extends NgrrdClusterException {
         private static final long serialVersionUID = 1L;
 
-        ReopenDeferredException(String nodeId) {
-            super(ErrorCode.TIMEOUT, "reabertura adiada: outra reabertura já espera o nó " + nodeId
-                    + " em manutenção");
+        private final String nodeId;
+        private final transient MaintenanceInfo maintenance;
+
+        ReopenDeferredException(String nodeId, MaintenanceInfo maintenance) {
+            super(ErrorCode.TIMEOUT, "reabertura adiada: o nó " + nodeId + " está em manutenção e não há vaga para"
+                    + " estender a reabertura");
+            this.nodeId = nodeId;
+            this.maintenance = maintenance;
+        }
+
+        /** Nó em manutenção que adiou a reabertura. */
+        String nodeId() {
+            return nodeId;
+        }
+
+        /** Manutenção vista no adiamento. */
+        MaintenanceInfo maintenance() {
+            return maintenance;
         }
     }
 
     /** Estouro de um prazo estendido (D12): {@code TIMEOUT} com o nó, o início da manutenção e o prazo. */
     NgrrdClusterException maintenanceTimeout(Throwable cause) {
-        String message = "nó " + maintenanceNode + " em manutenção desde "
-                + Instant.ofEpochMilli(maintenanceInfo.sinceEpochMs()) + "; maintenanceTimeout="
-                + maintenance.maintenanceTimeout() + " esgotado";
-        return cause == null ? new NgrrdClusterException(ErrorCode.TIMEOUT, message)
-                : new NgrrdClusterException(ErrorCode.TIMEOUT, message, cause);
+        return maintenance.timeoutException(maintenanceNode, maintenanceInfo, cause);
     }
 
     /** Estouro da espera das escritas: a mensagem de manutenção se estendido, senão o prazo original. */

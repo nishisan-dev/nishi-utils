@@ -78,6 +78,7 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -228,6 +229,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * {@link NodeMaintenanceView#NONE} até {@link #maintenanceView(NodeMaintenanceView)}.
      */
     private volatile NodeMaintenanceView maintenanceView = NodeMaintenanceView.NONE;
+
+    /**
+     * Avisado com a chave da série a cada confirmação ({@code OK}) de um lote dela; encerra o episódio de reabertura
+     * adiada por manutenção ({@code ClientMaintenance.endDeferredEpisode}). Chamado sob o lock da rota: precisa ser
+     * barato e não bloquear.
+     */
+    private volatile Consumer<String> seriesSucceededListener = key -> { };
+
+    void seriesSucceededListener(Consumer<String> listener) {
+        this.seriesSucceededListener = listener != null ? listener : key -> { };
+    }
 
     /**
      * Configura a fonte da manutenção dos nós ({@code null} volta a {@link NodeMaintenanceView#NONE}). A view é
@@ -2110,6 +2122,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 try { buf.queue.succeeded(seriesKey); }
                 finally { buf.lock.unlock(); }
                 samplesSentCount.add(writes.size());
+                seriesSucceededListener.accept(seriesKey);
                 retire = completeWrites(currentRoute, writes.size(), null, SeriesStatus.OK);
             }
             case WRONG_OWNER -> {

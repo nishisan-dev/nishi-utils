@@ -37,6 +37,7 @@ import dev.nishisan.utils.oss.cluster.protocol.WriteBatchRequest;
 import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -53,6 +54,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -144,6 +146,63 @@ class MaintenanceReopenPoolTest {
                     "as escritas de " + owner + " continuam retidas");
         }
         assertTrue(maxOpenInFlightPerSeries.get() <= 1, "nenhuma série com duas reaberturas ao mesmo tempo");
+    }
+
+    @Test
+    void modoDegradadoComReopenParallelismUmEmiteOD12SemPerdaERetomaDepoisDoOff() {
+        int seriesPerOwner = 2;
+        inMaintenance.add("x0");
+        maintenance = new ClientMaintenance(
+                nodeId -> inMaintenance.contains(nodeId) ? Optional.of(INFO) : Optional.empty(), Duration.ofSeconds(1),
+                1);
+        dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
+                new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
+                key -> {
+                    RemoteSeriesHandle handle = handles.get(key);
+                    return handle != null && handle.reopen();
+                }, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                NgrrdClusterConfig.WriteFailureReporting.BARRIER, 1);
+        dispatcher.maintenanceView(maintenance.view());
+        dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
+        List<RemoteSeriesHandle> xHandles = new ArrayList<>();
+        for (int i = 0; i < seriesPerOwner; i++) {
+            xHandles.add(open("x0-" + i));
+        }
+        RemoteSeriesHandle yHandle = open(Y + "-0");
+        initialOpen = false;
+        WriteDispatcherMaintenanceTest.LevelLog log = WriteDispatcherMaintenanceTest.LevelLog.on(
+                RemoteSeriesHandle.class);
+        try {
+            xHandles.forEach(handle -> handle.write("in", new Sample(1L, 1.0)));
+            yHandle.write("in", new Sample(1L, 1.0));
+
+            // Passado o maintenanceTimeout desde o primeiro adiamento: o mesmo D12 e a mesma métrica, por série.
+            Await.untilTrue("estouro do modo degradado nas séries de x0", Duration.ofSeconds(15),
+                    () -> maintenance.extendedOperations() >= seriesPerOwner);
+            assertEquals((long) seriesPerOwner, maintenance.extendedOperations());
+            List<Throwable> expired = new ArrayList<>(log.thrown(Level.WARNING, "Falha ao reabrir a série x0-"));
+            expired.addAll(log.thrown(Level.FINE, "Falha ao reabrir a série x0-").stream()
+                    .filter(t -> t.getMessage().contains("esgotado")).toList());
+            assertEquals(seriesPerOwner, expired.size(), "um D12 por série e episódio");
+            assertTrue(log.count(Level.WARNING, "Falha ao reabrir a série x0-") >= 1, "ao menos um WARNING");
+            for (Throwable failure : expired) {
+                assertEquals(ErrorCode.TIMEOUT, ((NgrrdClusterException) failure).code());
+                assertTrue(failure.getMessage().matches("nó x0 em manutenção desde .*; maintenanceTimeout=PT1S esgotado"),
+                        failure.getMessage());
+            }
+            assertEquals(0L, dispatcher.samplesFailed(), "nenhuma escrita se perde no modo degradado");
+            assertEquals((long) seriesPerOwner, dispatcher.bufferedSamples().get("x0"), "as escritas seguem retidas");
+            Await.untilTrue("Y conclui no prazo normal", Duration.ofSeconds(3), () -> dispatcher.samplesSent() >= 1);
+
+            // --off e o nó de volta: as séries de x0 reabrem e as escritas retidas saem.
+            inMaintenance.clear();
+            Await.untilTrue("escritas de x0 confirmadas depois do --off", Duration.ofSeconds(15),
+                    () -> dispatcher.samplesSent() == seriesPerOwner + 1L);
+            assertEquals(0L, dispatcher.samplesFailed());
+            assertEquals((long) seriesPerOwner, maintenance.extendedOperations());
+        } finally {
+            log.close();
+        }
     }
 
     private RemoteSeriesHandle open(String key) {
