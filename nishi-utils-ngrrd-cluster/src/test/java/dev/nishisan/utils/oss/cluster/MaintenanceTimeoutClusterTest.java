@@ -111,9 +111,6 @@ class MaintenanceTimeoutClusterTest {
         awaitTrue("todos os storage nodes veem " + target + " em manutenção", () -> harness.nodes().stream()
                 .allMatch(node -> node.catalog().nodeStatusLocal(target)
                         .map(StorageNodeStatus::inMaintenance).orElse(false)));
-        // A réplica do cliente segue a mesma replicação; a leitura dela tem cache de 1 s.
-        Thread.sleep(1_500L);
-
         harness.stopStorageNode(targetIndex);
         NgrrdHandle handle = handles.get(seriesKey);
         long t1 = alignedBase(seriesKey) + BASE_STEP_MS;
@@ -121,6 +118,9 @@ class MaintenanceTimeoutClusterTest {
         for (int i = 0; i < written; i++) {
             handle.write("in_octets", new Sample(t1 + i * BASE_STEP_MS, 2_000d + i));
         }
+        // Espera ativa até a réplica do catálogo no cliente enxergar a manutenção: o dispatcher só retém o lote (e
+        // conta o nó em maintenance.heldNodes) quando a view do cliente vê o dono em manutenção.
+        awaitTrue("o cliente vê " + target + " em manutenção", () -> client.metrics().maintenanceHeldNodes() == 1);
 
         long startedAt = System.nanoTime();
         NgrrdClusterException timeout = assertThrows(NgrrdClusterException.class, handle::flush);
