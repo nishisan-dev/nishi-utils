@@ -664,4 +664,41 @@ class WriterEpochLeaderTest {
         assertTrue(red instanceof String && ((String) red).contains("nó cercado por outro init"),
                 "sem a conferência da cerca própria o init forma com X cercado: " + red);
     }
+
+    /**
+     * B-7: o comando de admin tem prazo total (lock e ondas), passado a cada onda, para terminar com a recusa da
+     * etapa antes de o cliente desistir; a alocação comum não tem prazo total.
+     */
+    @Test
+    void comandoDeAdminPassaOPrazoTotalATodasAsOndas() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "C");
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        WriterEpochLeader.Waves inner = view.waves();
+        List<Long> deadlines = new java.util.ArrayList<>();
+        WriterEpochLeader.Waves recording = new WriterEpochLeader.Waves() {
+            @Override
+            public Map<String, WriterEpochReply> send(Map<String, WriterEpochLeader.Call> calls,
+                    java.util.function.Predicate<Map<String, WriterEpochReply>> enough) {
+                return send(calls, enough, 0L);
+            }
+
+            @Override
+            public Map<String, WriterEpochReply> send(Map<String, WriterEpochLeader.Call> calls,
+                    java.util.function.Predicate<Map<String, WriterEpochReply>> enough, long deadlineNanos) {
+                deadlines.add(deadlineNanos);
+                return inner.send(calls, enough);
+            }
+        };
+        WriterEpochAllocator allocator = new WriterEpochAllocator(
+                new WriterEpochLeader(recording, view.environment("A"), Set.of()));
+        long started = System.nanoTime();
+        allocator.init(cluster.ids(), Set.of(), java.time.Duration.ofSeconds(5), java.time.Duration.ofMillis(800));
+        assertTrue(deadlines.size() >= 4, "as quatro ondas do init: " + deadlines);
+        for (long deadline : deadlines) {
+            assertTrue(deadline > 0 && deadline - started <= 850_000_000L, "prazo total em cada onda: " + deadlines);
+        }
+        deadlines.clear();
+        allocator.acquire("t", java.time.Duration.ofSeconds(5));
+        assertTrue(deadlines.stream().allMatch(deadline -> deadline == 0L), "alocação sem prazo total: " + deadlines);
+    }
 }

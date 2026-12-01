@@ -343,7 +343,7 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         // §4.6: alvo membro de C_s sai por decide(s+1, C_s, C_s \ {alvo}) sob o lock do alocador, antes de qualquer
         // efeito; fora de C_s, ou sem registrador inicializado, só o catálogo.
         try {
-            return allocator.forget(target, () -> forgetAndRemove(target), writerEpochLockWait);
+            return allocator.forget(target, () -> forgetAndRemove(target), writerEpochLockWait, writerEpochBudget());
         } catch (NgrrdClusterException e) {
             return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
                     "teto de época não propagado: " + e.getMessage());
@@ -383,6 +383,16 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         }
         return new AdminForgetResponse(SeriesStatus.OK, self.value(), target, forgottenOn, failedOn,
                 failedOn.isEmpty() ? null : "repita o comando quando voltarem: " + String.join(", ", failedOn));
+    }
+
+    /**
+     * Prazo total de um comando do registrador de época no líder (espera do lock e todas as ondas): 90% do
+     * {@code requestTimeout} do líder, para que a recusa da etapa em que parou chegue antes de o cliente desistir (o
+     * cliente espera no máximo o próprio {@code requestTimeout}, que por padrão é igual ao do líder). Sem esse prazo,
+     * um {@code init} com nó lento somaria a espera do lock e quatro ondas.
+     */
+    Duration writerEpochBudget() {
+        return writerEpochLockWait.multipliedBy(9).dividedBy(10);
     }
 
     /** Recusa comum dos comandos {@code writer-epoch-*}: fora do líder, sem catch-up ou sem registrador. */
@@ -426,7 +436,7 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         }
         try {
             WriterEpochLeader.InitResult result = writerEpochAllocator.init(new TreeSet<>(request.expect()),
-                    new TreeSet<>(request.absent()), writerEpochLockWait);
+                    new TreeSet<>(request.absent()), writerEpochLockWait, writerEpochBudget());
             return configResponse(result.config(), List.copyOf(new TreeSet<>(result.absent())), "formado",
                     result.floorOnly() ? "nenhum teto anterior preservado: só o piso de tempo protege contra épocas"
                             + " emitidas antes" : null);
@@ -445,7 +455,7 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         }
         try {
             WriterEpochLeader.AdmitResult result = writerEpochAllocator.admit(request.nodeId(), request.force(),
-                    writerEpochLockWait);
+                    writerEpochLockWait, writerEpochBudget());
             return configResponse(result.config(), List.of(result.node()), result.action(), null);
         } catch (RuntimeException e) {
             return writerEpochFailure(e);
@@ -459,7 +469,7 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         }
         try {
             WriterEpochLeader.ResetResult result = writerEpochAllocator.reset(new TreeSet<>(request.expect()),
-                    UUID.randomUUID().toString(), writerEpochLockWait);
+                    UUID.randomUUID().toString(), writerEpochLockWait, writerEpochBudget());
             return new AdminWriterEpochResponse(SeriesStatus.OK, self.value(), null, null, null, 0L, Map.of(),
                     result.reset(), "reset");
         } catch (RuntimeException e) {

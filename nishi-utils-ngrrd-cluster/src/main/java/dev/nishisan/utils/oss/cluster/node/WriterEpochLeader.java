@@ -96,6 +96,14 @@ final class WriterEpochLeader {
          */
         Map<String, WriterEpochReply> send(Map<String, Call> calls, Predicate<Map<String, WriterEpochReply>> enough);
 
+        /**
+         * Como {@link #send(Map, Predicate)}, terminando até {@code deadlineNanos} ({@link System#nanoTime()}) quando
+         * maior que zero: o prazo total de um comando de admin. A implementação padrão ignora o prazo.
+         */
+        default Map<String, WriterEpochReply> send(Map<String, Call> calls,
+                Predicate<Map<String, WriterEpochReply>> enough, long deadlineNanos) {
+            return send(calls, enough);
+        }
     }
 
     /** Dados externos do líder. */
@@ -205,6 +213,8 @@ final class WriterEpochLeader {
     private final Environment env;
     private final Set<WriterEpochMutation> mutations;
     private Hooks hooks = NO_HOOKS;
+    /** Prazo total da operação corrente ({@link System#nanoTime()}); 0 = sem prazo além do de cada onda. */
+    private long deadlineNanos;
 
     private long maxSeen;
     /** Configuração comprometida em cache; {@code null} = refazer o {@link #ensureConfig}. */
@@ -230,6 +240,11 @@ final class WriterEpochLeader {
 
     void hooks(Hooks hooks) {
         this.hooks = hooks != null ? hooks : NO_HOOKS;
+    }
+
+    /** Prazo total das ondas da operação corrente ({@link System#nanoTime()}); 0 desliga. */
+    void deadline(long nanos) {
+        this.deadlineNanos = nanos;
     }
 
     private boolean mutated(WriterEpochMutation mutation) {
@@ -368,7 +383,7 @@ final class WriterEpochLeader {
 
     private Map<String, WriterEpochReply> send(Map<String, Call> calls,
             Predicate<Map<String, WriterEpochReply>> enough) {
-        Map<String, WriterEpochReply> replies = calls.isEmpty() ? Map.of() : waves.send(calls, enough);
+        Map<String, WriterEpochReply> replies = calls.isEmpty() ? Map.of() : waves.send(calls, enough, deadlineNanos);
         Map<String, WriterEpochReply> sorted = new TreeMap<>();
         for (Map.Entry<String, WriterEpochReply> entry : replies.entrySet()) {
             if (calls.containsKey(entry.getKey()) && entry.getValue() != null) {

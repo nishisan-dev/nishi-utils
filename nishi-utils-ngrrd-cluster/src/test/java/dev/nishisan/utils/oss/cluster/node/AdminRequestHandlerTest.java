@@ -838,6 +838,14 @@ class AdminRequestHandlerTest {
         assertTrue(cluster.reg("storage-a").voters().containsKey("storage-old"));
     }
 
+    /** B-7: o prazo total do comando do registrador no líder fica abaixo do requestTimeout (espera do lock). */
+    @Test
+    void prazoTotalDoComandoDoRegistradorFicaAbaixoDoRequestTimeout() {
+        AdminRequestHandler epoch = epochHandler(new WriterEpochAllocator(epochLeader(
+                new WriterEpochTestCluster(SELF.value())).leader()), new CopyOnWriteArrayList<>());
+        assertEquals(Duration.ofMillis(4_500), epoch.writerEpochBudget());
+    }
+
     @Test
     void forgetComDecideSemMaioriaRespondeErroENaoRemoveNada() {
         leaderView.leader = true;

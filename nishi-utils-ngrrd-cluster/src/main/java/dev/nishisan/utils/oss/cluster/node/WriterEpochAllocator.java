@@ -190,17 +190,35 @@ public final class WriterEpochAllocator implements AutoCloseable {
 
     /** {@code writer-epoch-init --expect E [--absent ..]} sob o lock (ver {@link WriterEpochLeader#init}). */
     WriterEpochLeader.InitResult init(Set<String> expect, Set<String> absent, Duration lockWait) {
-        return underLock(lockWait, "writer-epoch-init", () -> leader.init(expect, absent));
+        return init(expect, absent, lockWait, null);
+    }
+
+    /**
+     * Como {@link #init(Set, Set, Duration)}, com prazo total {@code budget} (espera do lock e ondas): o comando
+     * termina, com a recusa da etapa em que parou, antes de o cliente desistir. {@code null} = sem prazo total.
+     */
+    WriterEpochLeader.InitResult init(Set<String> expect, Set<String> absent, Duration lockWait, Duration budget) {
+        return underLock(lockWait, budget, "writer-epoch-init", () -> leader.init(expect, absent));
     }
 
     /** {@code writer-epoch-admit <nó> [--force]} sob o lock (ver {@link WriterEpochLeader#admit}). */
     WriterEpochLeader.AdmitResult admit(String node, boolean force, Duration lockWait) {
-        return underLock(lockWait, "writer-epoch-admit de " + node, () -> leader.admit(node, force));
+        return admit(node, force, lockWait, null);
+    }
+
+    /** Como {@link #admit(String, boolean, Duration)}, com prazo total {@code budget}. */
+    WriterEpochLeader.AdmitResult admit(String node, boolean force, Duration lockWait, Duration budget) {
+        return underLock(lockWait, budget, "writer-epoch-admit de " + node, () -> leader.admit(node, force));
     }
 
     /** {@code writer-epoch-reset --expect E} sob o lock (ver {@link WriterEpochLeader#reset}). */
     WriterEpochLeader.ResetResult reset(Set<String> expect, String resetId, Duration lockWait) {
-        return underLock(lockWait, "writer-epoch-reset", () -> leader.reset(expect, resetId));
+        return reset(expect, resetId, lockWait, null);
+    }
+
+    /** Como {@link #reset(Set, String, Duration)}, com prazo total {@code budget}. */
+    WriterEpochLeader.ResetResult reset(Set<String> expect, String resetId, Duration lockWait, Duration budget) {
+        return underLock(lockWait, budget, "writer-epoch-reset", () -> leader.reset(expect, resetId));
     }
 
     /**
@@ -210,9 +228,18 @@ public final class WriterEpochAllocator implements AutoCloseable {
      * @throws NgrrdClusterException se a configuração não pôde ser decidida; {@code action} não roda
      */
     public <T> T forget(String target, Supplier<T> action, Duration lockWait) {
+        return forget(target, action, lockWait, null);
+    }
+
+    /**
+     * Como {@link #forget(String, Supplier, Duration)}, com prazo total {@code budget} para a parte do registrador
+     * (espera do lock e {@code decide}); {@code action} roda sem esse prazo.
+     */
+    public <T> T forget(String target, Supplier<T> action, Duration lockWait, Duration budget) {
         Objects.requireNonNull(action, "action");
-        return underLock(lockWait, "forget-node de " + target, () -> {
+        return underLock(lockWait, budget, "forget-node de " + target, () -> {
             leader.forget(target);
+            leader.deadline(0L);
             return action.get();
         });
     }
@@ -228,10 +255,19 @@ public final class WriterEpochAllocator implements AutoCloseable {
     }
 
     private <T> T underLock(Duration lockWait, String what, Supplier<T> action) {
+        return underLock(lockWait, null, what, action);
+    }
+
+    private <T> T underLock(Duration lockWait, Duration budget, String what, Supplier<T> action) {
         ensureOpen();
+        long started = System.nanoTime();
+        long wait = Math.max(0L, lockWait.toNanos());
+        if (budget != null) {
+            wait = Math.min(wait, Math.max(0L, budget.toNanos()));
+        }
         boolean locked;
         try {
-            locked = lock.tryLock(Math.max(0L, lockWait.toNanos()), TimeUnit.NANOSECONDS);
+            locked = lock.tryLock(wait, TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new NgrrdClusterException(ErrorCode.CLOSED, "interrompido aguardando o alocador de época", e);
@@ -243,8 +279,12 @@ public final class WriterEpochAllocator implements AutoCloseable {
         try {
             ensureOpen();
             applyLeadership();
+            if (budget != null) {
+                leader.deadline(started + Math.max(1L, budget.toNanos()));
+            }
             return action.get();
         } finally {
+            leader.deadline(0L);
             publish();
             lock.unlock();
         }

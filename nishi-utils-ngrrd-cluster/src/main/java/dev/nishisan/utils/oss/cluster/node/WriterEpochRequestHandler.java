@@ -382,9 +382,16 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
         @Override
         public Map<String, WriterEpochReply> send(Map<String, WriterEpochLeader.Call> calls,
                 Predicate<Map<String, WriterEpochReply>> enough) {
+            return send(calls, enough, 0L);
+        }
+
+        @Override
+        public Map<String, WriterEpochReply> send(Map<String, WriterEpochLeader.Call> calls,
+                Predicate<Map<String, WriterEpochReply>> enough, long deadlineNanos) {
             Map<String, WriterEpochReply> replies = new LinkedHashMap<>();
             LinkedBlockingQueue<Reply> queue = new LinkedBlockingQueue<>();
-            long deadline = System.nanoTime() + requestTimeout.toNanos();
+            long waveDeadline = System.nanoTime() + requestTimeout.toNanos();
+            long deadline = deadlineNanos > 0L && deadlineNanos - waveDeadline < 0L ? deadlineNanos : waveDeadline;
             int submitted = 0;
             for (Map.Entry<String, WriterEpochLeader.Call> entry : calls.entrySet()) {
                 String target = entry.getKey();
