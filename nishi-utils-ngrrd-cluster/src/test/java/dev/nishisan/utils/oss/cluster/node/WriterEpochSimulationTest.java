@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.node;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -51,6 +52,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * regras de produção. Fora da suíte padrão: {@code -Pwriter-epoch-model}, com {@code -DwriterEpoch.sim.seeds=N}
  * sementes por configuração (padrão 2000) a partir de {@code -DwriterEpoch.sim.seed0}.
  */
+@EnabledIfSystemProperty(named = "writerEpoch.model", matches = "true",
+        disabledReason = "minutos de CPU e -Xmx8g: só no perfil writer-epoch-model")
 class WriterEpochSimulationTest {
 
     private static final int SEEDS = Integer.getInteger("writerEpoch.sim.seeds", 2000);

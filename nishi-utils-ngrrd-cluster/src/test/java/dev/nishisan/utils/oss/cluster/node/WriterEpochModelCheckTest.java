@@ -21,6 +21,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -72,6 +73,8 @@ import static org.junit.jupiter.api.Assertions.fail;
  *       resíduo de vivacidade conhecido, registrado como detectado.</li>
  * </ul>
  */
+@EnabledIfSystemProperty(named = "writerEpoch.model", matches = "true",
+        disabledReason = "minutos de CPU e -Xmx8g: só no perfil writer-epoch-model")
 class WriterEpochModelCheckTest {
 
     /** Faixas registradas de {@code estados} e {@code transições} por cenário (mín. e máx., ±10% do medido). */

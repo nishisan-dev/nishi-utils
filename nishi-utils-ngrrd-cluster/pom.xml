@@ -184,6 +184,10 @@
                                 <include>**/WriterEpochSimulationTest.java</include>
                             </includes>
                             <argLine>-Xmx8g -XX:+UseParallelGC</argLine>
+                            <!-- Guarda: as duas classes só rodam com esta propriedade (filtro -Dtest fora do perfil). -->
+                            <systemPropertyVariables>
+                                <writerEpoch.model>true</writerEpoch.model>
+                            </systemPropertyVariables>
                             <redirectTestOutputToFile>false</redirectTestOutputToFile>
                         </configuration>
                     </plugin>
