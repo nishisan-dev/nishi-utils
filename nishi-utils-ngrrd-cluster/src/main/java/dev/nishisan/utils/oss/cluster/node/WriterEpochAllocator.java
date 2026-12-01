@@ -280,7 +280,10 @@ public final class WriterEpochAllocator implements AutoCloseable {
             ensureOpen();
             applyLeadership();
             if (budget != null) {
-                leader.deadline(started + Math.max(1L, budget.toNanos()));
+                // B-b: 75% do prazo para as ondas antes do SYNC e os backoffs; o resto fica reservado ao SYNC, que
+                // sai depois de um quórum de ACCEPT mesmo com a primeira parte vencida.
+                long total = Math.max(1L, budget.toNanos());
+                leader.deadline(started + total - total / 4, started + total);
             }
             return action.get();
         } finally {

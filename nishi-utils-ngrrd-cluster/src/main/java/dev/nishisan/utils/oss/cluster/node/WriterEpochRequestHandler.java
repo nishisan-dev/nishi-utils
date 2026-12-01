@@ -258,6 +258,22 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             }
 
             @Override
+            public void backoff(long deadlineNanos) {
+                long bound = Math.max(1L, requestTimeout.toMillis() / 4);
+                if (deadlineNanos > 0L) {
+                    bound = Math.min(bound, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+                }
+                if (bound <= 0L) {
+                    return;
+                }
+                try {
+                    Thread.sleep(ThreadLocalRandom.current().nextLong(bound));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            @Override
             public void backoff() {
                 long bound = Math.max(1L, requestTimeout.toMillis() / 4);
                 try {

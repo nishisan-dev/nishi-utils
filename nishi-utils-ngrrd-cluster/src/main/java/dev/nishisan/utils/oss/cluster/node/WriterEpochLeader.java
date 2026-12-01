@@ -149,6 +149,17 @@ final class WriterEpochLeader {
 
         /** <i>Backoff</i> aleatório depois de rodada recusada ({@code 0..requestTimeout/4}). */
         void backoff();
+
+        /**
+         * Como {@link #backoff()}, sem passar de {@code deadlineNanos} ({@link System#nanoTime()}) quando maior que
+         * zero: o prazo total de um comando de admin. A implementação padrão só pula o backoff com o prazo esgotado.
+         */
+        default void backoff(long deadlineNanos) {
+            if (deadlineNanos > 0L && System.nanoTime() - deadlineNanos >= 0L) {
+                return;
+            }
+            backoff();
+        }
     }
 
     /** Ganchos de teste e de verificação; nenhum faz nada por padrão. */
@@ -213,8 +224,16 @@ final class WriterEpochLeader {
     private final Environment env;
     private final Set<WriterEpochMutation> mutations;
     private Hooks hooks = NO_HOOKS;
-    /** Prazo total da operação corrente ({@link System#nanoTime()}); 0 = sem prazo além do de cada onda. */
+    /**
+     * Prazo das ondas da operação corrente, salvo o {@code SYNC}, e dos backoffs ({@link System#nanoTime()}); 0 = sem
+     * prazo além do de cada onda.
+     */
     private long deadlineNanos;
+    /**
+     * Prazo do {@code SYNC}: o fim do prazo total, com a fatia reservada a ele; depois de um quórum de
+     * {@code ACCEPT}, o {@code SYNC} sempre sai, mesmo com {@link #deadlineNanos} vencido.
+     */
+    private long syncDeadlineNanos;
 
     private long maxSeen;
     /** Configuração comprometida em cache; {@code null} = refazer o {@link #ensureConfig}. */
@@ -244,7 +263,20 @@ final class WriterEpochLeader {
 
     /** Prazo total das ondas da operação corrente ({@link System#nanoTime()}); 0 desliga. */
     void deadline(long nanos) {
-        this.deadlineNanos = nanos;
+        deadline(nanos, nanos);
+    }
+
+    /**
+     * Prazos da operação corrente ({@link System#nanoTime()}; 0 desliga): {@code beforeSync} para as ondas antes do
+     * {@code SYNC} e para os backoffs, {@code total} para o {@code SYNC}.
+     */
+    void deadline(long beforeSync, long total) {
+        this.deadlineNanos = beforeSync;
+        this.syncDeadlineNanos = total;
+    }
+
+    private void backoff() {
+        env.backoff(deadlineNanos);
     }
 
     private boolean mutated(WriterEpochMutation mutation) {
@@ -383,7 +415,9 @@ final class WriterEpochLeader {
 
     private Map<String, WriterEpochReply> send(Map<String, Call> calls,
             Predicate<Map<String, WriterEpochReply>> enough) {
-        Map<String, WriterEpochReply> replies = calls.isEmpty() ? Map.of() : waves.send(calls, enough, deadlineNanos);
+        boolean sync = calls.values().stream().anyMatch(call -> Commands.WRITER_EPOCH_SYNC.equals(call.command()));
+        Map<String, WriterEpochReply> replies = calls.isEmpty() ? Map.of()
+                : waves.send(calls, enough, sync ? syncDeadlineNanos : deadlineNanos);
         Map<String, WriterEpochReply> sorted = new TreeMap<>();
         for (Map.Entry<String, WriterEpochReply> entry : replies.entrySet()) {
             if (calls.containsKey(entry.getKey()) && entry.getValue() != null) {
@@ -468,9 +502,12 @@ final class WriterEpochLeader {
      * as faltas estáveis já impedem a maioria, com a ação de cada uma; senão {@code TIMEOUT}.
      */
     private NgrrdClusterException classify(String what, Collection<String> targets, int need,
-            Map<String, WriterEpochReply> replies, Map<String, Long> listed) {
+            Map<String, WriterEpochReply> replies, Map<String, Long> listed, WriterEpochLineage lin) {
         List<String> stable = new ArrayList<>();
         List<String> transientMisses = new ArrayList<>();
+        // Membros listados que só voltam com reset: cercados por outro init ou reencarnados (com o motivo).
+        List<String> stuck = new ArrayList<>();
+        List<String> stuckReasons = new ArrayList<>();
         for (String node : new TreeSet<>(targets)) {
             WriterEpochReply reply = replies.get(node);
             int missed = misses.getOrDefault(node, 0);
@@ -490,11 +527,24 @@ final class WriterEpochLeader {
                     case FAILED -> stable.add(node + ": falha de gravação do writer-epoch.state (reinicie o nó)");
                     case FOREIGN -> stable.add(node + ": registrador de outra linhagem (rode writer-epoch-reset"
                             + " --expect " + node + " e writer-epoch-admit " + node + ")");
-                    case FENCED -> stable.add(node + ": cercado por outro init (rode writer-epoch-reset --expect "
-                            + node + ")");
+                    case FENCED -> {
+                        stable.add(node + ": cercado por outro init (rode writer-epoch-reset --expect " + node
+                                + " e writer-epoch-admit " + node + ")");
+                        if (expected != null) {
+                            stuck.add(node);
+                            stuckReasons.add(node + ": cercado por outro init");
+                        }
+                    }
                     case NOT_MEMBER, STALE -> {
                         if (register != null && expected != null && register.incarnation() != expected) {
                             stable.add(node + ": encarnação nova (" + reincarnationExit(node, listed) + ")");
+                            stuck.add(node);
+                            stuckReasons.add(node + ": encarnação nova");
+                        } else if (register != null && expected != null && fencedByOther(register, lin)) {
+                            stable.add(node + ": cercado por outro init (rode writer-epoch-reset --expect " + node
+                                    + " e writer-epoch-admit " + node + ")");
+                            stuck.add(node);
+                            stuckReasons.add(node + ": cercado por outro init");
                         } else {
                             transientMisses.add(node + "(" + reply.outcome() + ")");
                         }
@@ -505,6 +555,12 @@ final class WriterEpochLeader {
                     default -> transientMisses.add(node + "(" + reply.outcome() + ")");
                 }
             }
+        }
+        if (targets.size() - stable.size() < need && listed != null && !stuck.isEmpty()
+                && listed.size() - stuck.size() < majority(listed.size())) {
+            // Os outros membros não formam maioria sem os que só voltam com reset: admit e forget precisam deles.
+            return new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, what + " sem maioria possível: "
+                    + structuralExit(listed, stuck) + " (" + String.join("; ", stuckReasons) + ")");
         }
         if (targets.size() - stable.size() < need) {
             return new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, what + " sem maioria possível (maioria "
@@ -517,15 +573,34 @@ final class WriterEpochLeader {
     }
 
     /**
-     * Saída para um membro reencarnado: {@code writer-epoch-admit} dele, salvo quando ele é o único votante — a
-     * reencarnação precisa dos outros membros utilizáveis (Corolário 6.2) e com um só não é decidível.
+     * Saída para um membro reencarnado: {@code writer-epoch-admit} dele, salvo quando os outros membros não formam
+     * maioria sem ele (único votante, ou configuração de dois) — a reencarnação e o forget precisam de uma maioria de
+     * {@code C_s} sem ele, e a saída é {@code reset} de todos mais {@code init}.
      */
     private static String reincarnationExit(String node, Map<String, Long> listed) {
-        if (listed != null && listed.size() == 1 && listed.containsKey(node)) {
-            return "único votante reencarnado: a reencarnação não é decidível; rode writer-epoch-reset --expect "
-                    + node + " e writer-epoch-init --expect <nós>";
+        if (listed != null && listed.containsKey(node) && listed.size() - 1 < majority(listed.size())) {
+            return structuralExit(listed, List.of(node));
         }
         return "rode writer-epoch-admit " + node;
+    }
+
+    /**
+     * Saída quando a configuração {@code listed} só tem maioria com {@code stuck}, membros que só voltam com reset
+     * (cercados por outro init ou reencarnados): {@code writer-epoch-admit} e {@code forget-node} decidem com uma
+     * maioria de {@code C_s} sem eles, então a única saída é {@code reset} de todos mais {@code init}.
+     */
+    static String structuralExit(Map<String, Long> listed, Collection<String> stuck) {
+        String all = String.join(",", new TreeSet<>(listed.keySet()));
+        String who = listed.size() == 1 ? "único votante " + stuck + " precisa de reset"
+                : "a configuração " + new TreeSet<>(listed.keySet()) + " só tem maioria com " + new TreeSet<>(stuck)
+                        + ", que só volta(m) com reset";
+        return who + ", e não há saída por admit nem por forget: rode writer-epoch-reset --expect " + all
+                + " e writer-epoch-init --expect " + all;
+    }
+
+    /** Nó em {@code mv = 0} cercado por um init de outra linhagem que não {@code lin}. */
+    private static boolean fencedByOther(WriterEpochRegister g, WriterEpochLineage lin) {
+        return g.mv() == 0 && !g.fenceLineage().none() && (lin == null || !g.fenceLineage().equals(lin));
     }
 
     // ------------------------------------------------------------------------------------------------ §4.1
@@ -704,10 +779,10 @@ final class WriterEpochLeader {
             if (count(promised, Outcome.PROMISED) < q) {
                 if (count(promised, Outcome.REJECTED) > 0) {
                     rejectedRounds++;
-                    env.backoff();
+                    backoff();
                     continue;
                 }
-                throw classify("PREPARE do slot " + slot, prior.keySet(), q, promised, prior);
+                throw classify("PREPARE do slot " + slot, prior.keySet(), q, promised, prior, lin);
             }
             Map<String, Long> value = promised.values().stream()
                     .filter(reply -> reply.outcome() == Outcome.PROMISED && reply.register().mv() == slot
@@ -728,10 +803,10 @@ final class WriterEpochLeader {
             if (count(accepted, Outcome.ACCEPTED) < q) {
                 if (count(accepted, Outcome.REJECTED) > 0) {
                     rejectedRounds++;
-                    env.backoff();
+                    backoff();
                     continue;
                 }
-                throw classify("ACCEPT do slot " + slot, prior.keySet(), q, accepted, prior);
+                throw classify("ACCEPT do slot " + slot, prior.keySet(), q, accepted, prior, lin);
             }
             Map<String, WriterEpochReply> synced = wave(Commands.WRITER_EPOCH_SYNC, cfg.voters().keySet(),
                     node -> new WriterEpochSyncRequest(cfg, b), ALL);
@@ -749,9 +824,8 @@ final class WriterEpochLeader {
                         + " acao=\"writer-epoch-reset --expect " + all + "; writer-epoch-init --expect " + all + "\"");
                 throw refused("configuração " + cfg.voters().keySet() + " escolhida no slot " + slot + ", mas "
                         + admitted + " foi cercado por outro init antes do SYNC (cerca "
-                        + admittedSync.register().fenceLineage() + "); ela só tem maioria com " + admitted
-                        + ", e não há saída por admit nem por forget: rode writer-epoch-reset --expect " + all
-                        + " e writer-epoch-init --expect " + all);
+                        + admittedSync.register().fenceLineage() + "): "
+                        + structuralExit(cfg.voters(), List.of(admitted)));
             }
             if (ok < cfg.majority()) {
                 invalidate();
@@ -908,8 +982,15 @@ final class WriterEpochLeader {
                 boolean behind = g.mv() < cfg.mv() || (g.mv() == cfg.mv() && !g.committed());
                 if (sameIncarnation && lineageOk && behind) {
                     long floor = Math.max(cfg.ballot(), maxSeen);
-                    wave(Commands.WRITER_EPOCH_SYNC, List.of(node), n -> new WriterEpochSyncRequest(cfg, floor), ALL);
-                    synced = true;
+                    WriterEpochReply syncReply = wave(Commands.WRITER_EPOCH_SYNC, List.of(node),
+                            n -> new WriterEpochSyncRequest(cfg, floor), ALL).get(node);
+                    // Só um SYNC aceito muda o quadro da próxima rodada; FENCED (cercado por outro init) ou sem
+                    // resposta não contam, e a onda cai na classificação com a saída certa.
+                    if (syncReply != null && syncReply.outcome() == Outcome.OK) {
+                        synced = true;
+                    } else if (syncReply != null) {
+                        replies.put(node, syncReply);
+                    }
                 }
             }
             boolean foreignHigher = replies.values().stream().anyMatch(reply -> reply.outcome() == Outcome.FOREIGN
@@ -924,11 +1005,11 @@ final class WriterEpochLeader {
             }
             if (!rejected && !synced) {
                 throw classify("PROMISE de época no slot " + cfg.mv(), cfg.voters().keySet(), cfg.majority(),
-                        replies, cfg.voters());
+                        replies, cfg.voters(), cfg.lineage());
             }
             if (rejected) {
                 rejectedRounds++;
-                env.backoff();
+                backoff();
             }
         }
         throw new NgrrdClusterException(ErrorCode.TIMEOUT, "PROMISE de época recusado em " + MAX_ROUNDS
@@ -1216,12 +1297,18 @@ final class WriterEpochLeader {
                 invalidate();
                 continue;
             }
+            Long listed = current.voters().get(node);
+            boolean withoutNodeNoMajority = listed != null
+                    && current.voters().size() - 1 < majority(current.voters().size());
             if (!mutated(WriterEpochMutation.ADMIT_NO_PRECHECK) && g.mv() == 0 && !g.fenceLineage().none()
                     && !g.fenceLineage().equals(lin)) {
+                if (withoutNodeNoMajority) {
+                    throw refused("nó cercado por outro init (" + g.fenceLineage() + "): "
+                            + structuralExit(current.voters(), List.of(node)));
+                }
                 throw refused("nó cercado por outro init (" + g.fenceLineage() + "); rode writer-epoch-reset --expect "
                         + node + " e repita o admit");
             }
-            Long listed = current.voters().get(node);
             if (listed != null && listed == g.incarnation()) {
                 boolean behind = g.mv() < current.mv() || (g.mv() == current.mv() && !g.committed());
                 if (behind && (g.lineage().none() || g.lineage().equals(lin))) {
@@ -1239,11 +1326,14 @@ final class WriterEpochLeader {
                                         + " e repita o admit" : synced.outcome() == Outcome.FAILED
                                         ? "reinicie o nó e repita o admit" : "repita writer-epoch-admit " + node));
                     }
+                    mirror(current);
                     return new AdmitResult(node, current, "sync");
                 }
+                // O admit de quem já é membro também reafirma o espelho (marca apagada por um status fora do lock).
+                mirror(current);
                 return new AdmitResult(node, current, "jaMembro");
             }
-            if (listed != null && current.voters().size() == 1) {
+            if (listed != null && withoutNodeNoMajority) {
                 throw refused("reencarnação de " + node + ": " + reincarnationExit(node, current.voters()));
             }
             if (listed != null && !mutated(WriterEpochMutation.ADMIT_NO_PRECHECK)) {

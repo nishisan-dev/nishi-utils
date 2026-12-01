@@ -698,6 +698,11 @@ class WriterEpochLeaderTest {
         for (long deadline : deadlines) {
             assertTrue(deadline > 0 && deadline - started <= 850_000_000L, "prazo total em cada onda: " + deadlines);
         }
+        // B-b: as ondas antes do SYNC usam 75% do prazo; o SYNC (a última onda do init) tem a fatia reservada.
+        long sync = deadlines.get(deadlines.size() - 1);
+        for (long deadline : deadlines.subList(0, deadlines.size() - 1)) {
+            assertTrue(deadline < sync && deadline - started <= 650_000_000L, "antes do SYNC: " + deadlines);
+        }
         deadlines.clear();
         allocator.acquire("t", java.time.Duration.ofSeconds(5));
         assertTrue(deadlines.stream().allMatch(deadline -> deadline == 0L), "alocação sem prazo total: " + deadlines);
@@ -817,5 +822,108 @@ class WriterEpochLeaderTest {
         cluster.mirror("B", false);
         assertNotNull(view.allocate(1));
         assertTrue(cluster.mirrored("B"), "a alocação reafirma o espelho");
+    }
+
+    /** M-c: o admit de quem já é membro ("jaMembro") também reafirma a marca de votante apagada. */
+    @Test
+    void admitDeQuemJaEMembroReafirmaAMarcaDeVotante() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "C");
+        WriterEpochTestCluster.LeaderView view = formed(cluster);
+        cluster.mirror("B", false);
+        assertEquals("jaMembro", view.leader().admit("B", false).action());
+        assertTrue(cluster.mirrored("B"), "o admit jaMembro reafirma o espelho");
+    }
+
+    private static final String M4_EXACT_EXIT = "rode writer-epoch-reset --expect A,Y e writer-epoch-init --expect A,Y";
+
+    /** Estado do resíduo da M-4: C_s = {A}, admit de Y com a cerca estranha chegando antes do SYNC. */
+    private static WriterEpochTestCluster.LeaderView m4Residue(WriterEpochTestCluster cluster) {
+        WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
+        view.leader().init(Set.of("A"), Set.of());
+        cluster.before(to("L", Commands.WRITER_EPOCH_SYNC, "Y"), () -> lateForeignPrepare(cluster, "Y"));
+        assertMessage(fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().admit("Y", false)), M4_EXACT_EXIT);
+        return view;
+    }
+
+    /** Segue a saída exata e confere {A,Y} funcional: acquire, forget e admit. */
+    private static void followExactExit(WriterEpochTestCluster cluster, WriterEpochTestCluster.LeaderView view) {
+        view.leader().reset(Set.of("A", "Y"), "m4");
+        view.leader().init(Set.of("A", "Y"), Set.of());
+        assertNotNull(view.allocate(1));
+        view.leader().forget("Y");
+        assertEquals("admitido", view.leader().admit("Y", false).action());
+        assertNotNull(view.allocate(1));
+        assertEquals(Set.of("A", "Y"), cluster.reg("Y").voters().keySet());
+    }
+
+    /**
+     * M-a: depois do resíduo, toda resposta dá a saída exata, e não só a primeira (o acquire não fica em TIMEOUT
+     * falso: o FENCED do SYNC no lugar não conta como reinstalado). Seguir a saída a partir de qualquer uma delas
+     * recupera {A,Y}.
+     */
+    @Test
+    void m4DepoisDoResiduoTodaRespostaDaASaidaExataESeguiLaDeQualquerUmaRecupera() {
+        for (String entry : List.of("acquire", "admit", "segunda chamada", "forget")) {
+            WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "Y");
+            WriterEpochTestCluster.LeaderView view = m4Residue(cluster);
+            NgrrdClusterException failure = switch (entry) {
+                case "acquire" -> fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().allocate(1));
+                case "admit" -> fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().admit("Y", false));
+                case "forget" -> fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().forget("Y"));
+                default -> {
+                    fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().allocate(1));
+                    yield fails(ErrorCode.UNSUPPORTED_BY_NODE, () -> view.leader().allocate(1));
+                }
+            };
+            assertMessage(failure, M4_EXACT_EXIT, "não há saída por admit nem por forget");
+            assertFalse(failure.getMessage().contains("writer-epoch-admit Y"), entry + ": " + failure.getMessage());
+            followExactExit(cluster, view);
+        }
+    }
+
+    /**
+     * M-a, o laço antigo (vermelho no código anterior): seguir "reset de Y e admit Y" deixava Y reencarnado numa
+     * configuração de dois, e a recusa seguinte mandava de novo "writer-epoch-admit Y". Agora a resposta depois
+     * desse passo também dá a saída exata, que recupera.
+     */
+    @Test
+    void m4SaidaAntigaDeResetDeYEAdmitNaoEntraEmLaco() {
+        WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "Y");
+        WriterEpochTestCluster.LeaderView view = m4Residue(cluster);
+        view.leader().reset(Set.of("Y"), "antiga");
+        for (Executable call : List.<Executable>of(() -> view.leader().admit("Y", false),
+                () -> view.leader().allocate(1))) {
+            NgrrdClusterException failure = fails(ErrorCode.UNSUPPORTED_BY_NODE, call);
+            assertMessage(failure, M4_EXACT_EXIT);
+            assertFalse(failure.getMessage().contains("rode writer-epoch-admit Y"), failure.getMessage());
+        }
+        followExactExit(cluster, view);
+    }
+
+    /** B-b: o backoff de uma rodada recusada respeita o prazo total do comando (não dorme depois dele). */
+    @Test
+    void backoffRespeitaOPrazoTotalDoComando() {
+        List<Long> seen = new java.util.ArrayList<>();
+        WriterEpochLeader.Environment env = new WriterEpochLeader.Environment() {
+            @Override public String self() { return "A"; }
+            @Override public Set<String> catalogNodes() { return Set.of(); }
+            @Override public Set<String> meshStorageNodes() { return Set.of(); }
+            @Override public boolean reachable(String node) { return false; }
+            @Override public boolean supportsRegister(String node) { return false; }
+            @Override public boolean mirrorVoter(String node) { return false; }
+            @Override public boolean mirrorHistory() { return false; }
+            @Override public void mirror(Map<String, Long> voters) { }
+            @Override public void clearMirror(java.util.Collection<String> nodes) { }
+            @Override public boolean caughtUp() { return true; }
+            @Override public long nowMillis() { return 0L; }
+            @Override public long jitter() { return 0L; }
+            @Override public long nonce() { return 1L; }
+            @Override public void backoff() { seen.add(-1L); }
+        };
+        env.backoff(System.nanoTime() - 1L);
+        assertEquals(List.of(), seen, "com o prazo vencido não há backoff");
+        env.backoff(0L);
+        env.backoff(System.nanoTime() + 1_000_000_000L);
+        assertEquals(List.of(-1L, -1L), seen);
     }
 }
