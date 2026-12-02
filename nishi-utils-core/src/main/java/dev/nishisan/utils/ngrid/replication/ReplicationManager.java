@@ -207,8 +207,9 @@ public class ReplicationManager
      * 8.16.0: topics this node holds for which the adopted leader showed proof of having none of the topic: a
      * stream batch with {@code leaderHighWatermark == 0} ({@link EmptyLeaderHoldOrigin#STREAM}) or a GRANT that
      * froze the topic at 0 ({@link EmptyLeaderHoldOrigin#GRANT}). While the mark stands for that
-     * leader, nothing of the topic is ingested from it. Memory only; cleared on a leader change (entries of
-     * other leaders), on promotion and when the topic installs a snapshot. Not cleared on an epoch re-stamp of
+     * leader, nothing of the topic is ingested from it. Memory only; cleared when a different non-null leader is
+     * adopted (entries of other leaders; a leaderless instant keeps them), on promotion and when the topic installs
+     * a snapshot. Not cleared on an epoch re-stamp of
      * the same leader: the lineage is the same.
      */
     private final Map<String, EmptyLeaderHold> emptyLeaderHoldByTopic = new ConcurrentHashMap<>();
@@ -3839,8 +3840,12 @@ public class ReplicationManager
     @Override
     public void onLeaderChanged(NodeId newLeader) {
         long promotionGeneration = leadershipGeneration.incrementAndGet();
-        // 8.16.0 (A2): an empty-leader mark is only valid for the leader that produced it.
-        emptyLeaderHoldByTopic.values().removeIf(hold -> !hold.leader().equals(newLeader));
+        // 8.16.0 (A2, B1): an empty-leader mark is only valid for the leader that produced it, and it leaves only when
+        // a different, non-null leader is adopted. A leaderless instant (quorum lost, step-down: newLeader == null)
+        // keeps it, or the same empty leader, re-adopted right after, would be ingested from or installed from.
+        if (newLeader != null) {
+            emptyLeaderHoldByTopic.values().removeIf(hold -> !hold.leader().equals(newLeader));
+        }
         NodeId localId = transport.local().nodeId();
         NodeId previousLeader = lastLeader.getAndSet(newLeader);
         if (!localId.equals(newLeader)) {
