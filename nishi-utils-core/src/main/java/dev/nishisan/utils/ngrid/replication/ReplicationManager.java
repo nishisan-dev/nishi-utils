@@ -1751,6 +1751,14 @@ public class ReplicationManager
         return hold != null && hold.leader().equals(leader) ? hold : null;
     }
 
+    /**
+     * Whether a dual-leader yield is still waiting for its bootstrap resync (8.16.0). Invariant: true only while a
+     * bootstrap armed by the yield is pending. Package-visible for tests.
+     */
+    boolean isDualLeaderYieldPending() {
+        return dualLeaderYielding;
+    }
+
     /** Whether the topic carries an empty-leader mark (8.16.0). Package-visible for tests. */
     boolean hasEmptyLeaderHold(String topic) {
         return emptyLeaderHoldByTopic.containsKey(topic);

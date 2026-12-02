@@ -150,6 +150,13 @@ class IncidentReplayC1Test {
                     "nenhuma instalação de T com rótulo menor que a fronteira inicial");
             assertTrue(log.contains(Level.SEVERE, "NGRID_LEADER_MISSING_TOPIC topic=" + T + " leader=" + D
                     + " local=8 action=keep-local reason=YIELD labelZeroAnswers=3"));
+            // U instalou de D e T foi mantido: não resta bootstrap do yield, e a marca do yield sai junto. (Aqui C
+            // ainda reassume logo depois e a promoção também zera a marca; o desarme isolado é provado em
+            // LabelZeroInstallGuardTest.tresRotulosZeroDoYieldEncerramOYieldPendente.)
+            awaitCondition(() -> !status(w.manager, U).relayPendingBootstrap(), 30_000, "U instala de D");
+            // O cutover tira U dos pendentes antes de concluir a promoção do bootstrap, que zera a marca: espera.
+            awaitCondition(() -> !w.manager.isDualLeaderYieldPending(), 10_000,
+                    "sem bootstrap pendente, o yield está resolvido");
             int syncs = syncRequests(w.transport, T);
             Thread.sleep(2_000);
             assertEquals(syncs, syncRequests(w.transport, T), "decidido T, nenhum SYNC_REQUEST novo");

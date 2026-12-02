@@ -136,6 +136,43 @@ class LabelZeroInstallGuardTest {
 
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void tresRotulosZeroDoYieldEncerramOYieldPendente() throws Exception {
+        NodeId rival = NodeId.of("zzz-rival");
+        writeSequenceState(tempDir, Map.of(TOPIC, 10L));
+        try (LogCapture log = LogCapture.attach();
+             Node n = new Node(new NodeInfo(LOCAL, "127.0.0.1", 1, Set.of(), 50), List.of(),
+                     ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofMillis(800),
+                             Duration.ofSeconds(60), 1, null).withPairMode(true),
+                     false, Map.of(TOPIC, new ListHandler()))) {
+            awaitCondition(n.coordinator::isLeader, 10_000, "o nó deve assumir sozinho");
+            n.transport.connect(new NodeInfo(rival, "127.0.0.1", 2, Set.of(), 100));
+            ScheduledFuture<?> hb = scheduler.scheduleAtFixedRate(() -> n.transport.deliver(
+                    ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", rival, null,
+                            HeartbeatPayload.now(5L, 0L, true))), 0, 50, TimeUnit.MILLISECONDS);
+            try {
+                awaitCondition(() -> !n.coordinator.isLeader() && status(n.manager, TOPIC).relayPendingBootstrap(),
+                        10_000, "o local deve ceder ao rival e armar o tópico");
+                assertTrue(n.manager.isDualLeaderYieldPending(), "o yield fica pendente enquanto o tópico está armado");
+                for (int i = 1; i <= 3; i++) {
+                    serveSyncRequest(n.transport, rival, TOPIC, i, 0L, List.of());
+                }
+                // O marcador keep-local sai depois que o desarme terminou (inclusive a limpeza da marca do yield).
+                awaitCondition(() -> log.contains(Level.SEVERE, "action=keep-local reason=YIELD labelZeroAnswers=3"),
+                        10_000, "três rótulos 0 desarmam o tópico do yield");
+                assertFalse(status(n.manager, TOPIC).relayPendingBootstrap());
+                // O rival (maior afinidade) segue liderando: nenhuma promoção local zera a marca no lugar do desarme.
+                assertFalse(n.manager.isDualLeaderYieldPending(),
+                        "desarmado o último tópico, o yield não fica pendente");
+                assertFalse(n.coordinator.isLeader());
+                assertLocalKept(n, log, TOPIC, 10L);
+            } finally {
+                hb.cancel(true);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void rotuloZeroComBootstrapArmadoPorHandbackNaoInstala() throws Exception {
         NodeId interim = NodeId.of("bbb-interim");
         long interimEpoch = 26L;
