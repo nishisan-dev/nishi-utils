@@ -365,6 +365,50 @@ class CustodyMigrationTest {
     }
 
     /**
+     * D4 (mutante M13): o ABORT chega só à origem, depois de o destino aceitar o PREPARE e antes de a origem retomar o
+     * stripe. A retomada confere o token: o START responde ERROR, nada é transferido e a cópia online é desfeita.
+     */
+    @Test
+    void abortSoNaOrigemEntreOPrepareEARetomadaNaoTransfere() throws Exception {
+        h.seed("k", "a", image(5_000, 21));
+        var a = h.side("a");
+        AtomicBoolean once = new AtomicBoolean();
+        a.executor.custodyHooks(new MigrationExecutor.CustodyHooks() {
+            @Override public void afterPrepare(String seriesKey, String migrationId) {
+                if (!once.compareAndSet(false, true)) return;
+                h.catalog.put(seriesKey, SeriesPlacement.aborted(h.catalog.placementStrong(seriesKey).orElseThrow(), 3L));
+                a.executor.handleLocal(Commands.MIGRATE_ABORT,
+                        new dev.nishisan.utils.oss.cluster.protocol.MigrateControlRequest(seriesKey, migrationId));
+            }
+        });
+        MigrateResponse started = h.start("k", "a", "b", "x");
+        assertEquals(MigrateStatus.ERROR, started.status(), "a retomada vê o token trocado pelo ABORT");
+        assertFalse(a.registry.isMigrating("k"), "a cópia online foi desfeita");
+        Thread.sleep(200L);
+        assertEquals(0L, h.rpc.count(Commands.MIGRATE_CHUNK), "nada transferido");
+        assertEquals(MigrateStatus.ERROR, h.status("a", "k", "x").status(), "o estado é o do ABORT");
+    }
+
+    /**
+     * I5 (mutante M6): com o staging ainda presente e X cercado (o cercamento é a primeira barreira; a limpeza do
+     * staging, a segunda), o COMMIT X é recusado antes do catálogo e nada é instalado.
+     */
+    @Test
+    void commitComStagingPresenteEXCercadoERecusado() throws Exception {
+        SeriesPlacement placement = h.seed("k", "a", image(5_000, 22));
+        h.rpc.interceptor = (target, command, body) -> {
+            if (Commands.MIGRATE_COMMIT.equals(command)) {
+                // O cercamento chega ao store sem passar pela limpeza do staging (defesa em profundidade).
+                assertEquals(dev.nishisan.utils.oss.cluster.node.CustodyFenceStore.FenceResult.FENCED,
+                        h.side("b").journal.fences().fence("k", placement.generationId(), MigrationTag.of("x"), 1L));
+            }
+        };
+        assertEquals(MigrateStatus.ERROR, h.migrate("k", "a", "b", "x"));
+        assertFalse(h.side("b").hasObject("k"), "nada instalado");
+        assertNull(h.side("b").entry("k"), "nenhuma reivindicação de X");
+    }
+
+    /**
      * A2: o destino recusa com um status negativo (não COPY_READY, não OK, não COMMITTED), sem exceção. PREPARE, CHUNK,
      * PATCH e COMMIT são enviados uma vez só: nenhum laço repete o envio por causa do status.
      */

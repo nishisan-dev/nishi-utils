@@ -473,6 +473,16 @@ class CustodyResolverTest {
         assertEquals(MigrateStatus.UNKNOWN, h.status("b", "k", "other").status());
     }
 
+    @Test
+    void destinoComReivindicacaoDeXMasSemObjetoNaoRespondeCommittedPeloE1() throws Exception {
+        cededCommitHeld("k", "x");
+        assertEquals(MigrateStatus.COMMITTED, deliverLostCommit().status());
+        h.restart("b");
+        h.side("b").volume.storage().delete(objectKey("k"));
+        assertEquals(MigrationTag.of("x"), h.side("b").entry("k").custody().inTag(), "a reivindicação continua");
+        assertEquals(MigrateStatus.UNKNOWN, h.status("b", "k", "x").status(), "E1 exige o objeto (mutante M14)");
+    }
+
     /** Queda simulada: um {@link Error} não é capturado pelos {@code catch (RuntimeException)} do caminho. */
     static final class SimulatedCrash extends Error {
         SimulatedCrash() {
