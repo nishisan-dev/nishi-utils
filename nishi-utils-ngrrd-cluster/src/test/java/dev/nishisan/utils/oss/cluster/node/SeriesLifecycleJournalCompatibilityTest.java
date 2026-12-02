@@ -23,6 +23,9 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SeriesLifecycleJournalCompatibilityTest {
     private final ObjectMapper mapper = new ObjectMapper();
+    // Leitor da 8.15 (D-8.15-3): ignora campo desconhecido, como o carimbo de escritor "w" e a custódia da 8.16 (N1).
+    private final ObjectMapper reader815 = new ObjectMapper()
+            .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     @TempDir Path base;
 
     // Exact field shape read by 8.10.2; no normalization in this reader.
@@ -64,6 +67,11 @@ class SeriesLifecycleJournalCompatibilityTest {
         }
     }
 
+    /**
+     * Portão opcional com o leitor real da 8.10.2. Desde a 8.16.0 (N1 do desenho da marca "cedida"), todo registro leva
+     * o carimbo de escritor {@code w}, e o leitor da 8.10.2 rejeita campo desconhecido: o rollback suportado é só para a
+     * 8.15 (D-8.15-3), e este portão, se ligado, falha por construção.
+     */
     @Test
     @EnabledIf("legacyReaderConfigured")
     void actual8102ReaderAcceptsNewActiveEntriesAndAdvancesReceipts() throws Exception {
@@ -133,7 +141,7 @@ class SeriesLifecycleJournalCompatibilityTest {
                 assertEquals(length, bytes.length);
                 CRC32 crc = new CRC32(); crc.update(bytes);
                 assertEquals(expectedCrc, (int) crc.getValue());
-                var update = mapper.readValue(bytes, LegacyUpdate.class);
+                var update = reader815.readValue(bytes, LegacyUpdate.class);
                 entries.put(update.key(), update.entry());
             }
         }

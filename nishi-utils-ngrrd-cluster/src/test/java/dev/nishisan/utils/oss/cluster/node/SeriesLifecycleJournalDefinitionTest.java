@@ -48,6 +48,8 @@ class SeriesLifecycleJournalDefinitionTest {
     record LegacyEntry(String generationId, long receivedThrough,
                        SeriesLifecycleJournal.Phase phase, SeriesPlacement placement) { }
     record LegacyUpdate(String key, LegacyEntry entry) { }
+    // Registro de uma entrada sem os campos novos na 8.16: o formato da 8.15 com o carimbo de escritor (N1).
+    record StampedLegacyUpdate(String key, LegacyEntry entry, long w) { }
 
     private static SeriesLifecycleJournal.Entry active(String generation, long receipt) {
         return new SeriesLifecycleJournal.Entry(generation, receipt, ACTIVE, null);
@@ -64,14 +66,21 @@ class SeriesLifecycleJournalDefinitionTest {
                 Arrays.stream(SeriesLifecycleJournal.Phase.values()).map(Enum::name).toList());
     }
 
+    /**
+     * N1 (desenho da marca "cedida", 8.16.0): todo registro leva o carimbo {@code w} da época de custódia, e a igualdade
+     * byte a byte com a 8.15 deixa de valer. A entrada sem vínculo, sem epoch e sem custódia é o registro da 8.15 mais
+     * {@code w}, lido pela 8.15 com os campos ignorados.
+     */
     @Test
-    void entradaSemCamposNovosEGravadaByteAByteIgualAoFormatoAnterior() throws Exception {
+    void entradaSemCamposNovosEOFormatoAnteriorComOCarimboDeEscritor() throws Exception {
         var placement = SeriesPlacement.active("storage-1", 1_790_000_000_000L)
                 .withDeletion(new SeriesDeletion("op", HOUR, List.of("storage-1"), true), 42);
         Map<String, LegacyEntry> legacy = new LinkedHashMap<>();
         legacy.put("active", new LegacyEntry("generation", HOUR, ACTIVE, null));
         legacy.put("prepared", new LegacyEntry(placement.generationId(), HOUR, PREPARED, placement));
+        long epoch;
         try (var journal = new SeriesLifecycleJournal(base)) {
+            epoch = journal.custodyEpoch();
             legacy.forEach((key, entry) -> journal.put(key, new SeriesLifecycleJournal.Entry(
                     entry.generationId(), entry.receivedThrough(), entry.phase(), entry.placement())));
         }
@@ -79,7 +88,8 @@ class SeriesLifecycleJournalDefinitionTest {
         try (var out = new DataOutputStream(expected)) {
             ObjectMapper legacyMapper = new ObjectMapper();
             for (var entry : legacy.entrySet()) {
-                byte[] payload = legacyMapper.writeValueAsBytes(new LegacyUpdate(entry.getKey(), entry.getValue()));
+                byte[] payload = legacyMapper.writeValueAsBytes(
+                        new StampedLegacyUpdate(entry.getKey(), entry.getValue(), epoch));
                 CRC32 crc = new CRC32(); crc.update(payload);
                 out.writeInt(payload.length); out.writeInt((int) crc.getValue()); out.write(payload);
             }
@@ -88,6 +98,8 @@ class SeriesLifecycleJournalDefinitionTest {
         String json = new String(Files.readAllBytes(base.resolve(WAL)), StandardCharsets.UTF_8);
         assertFalse(json.contains("\"definition\":"));
         assertFalse(json.contains("\"writerEpoch\":"));
+        assertFalse(json.contains("\"custody\":"));
+        assertFalse(json.contains("\"custodySeq\":"));
     }
 
     @Test
@@ -188,7 +200,9 @@ class SeriesLifecycleJournalDefinitionTest {
             assertEquals(8L, journal.get("s").writerEpoch());
             assertEquals(0, journal.definitionReferences(V1.definitionHash()));
             journal.putWithDefinition("s", bound("g", HOUR, V2, 12));
-            assertEquals(bound("g", HOUR, V2, 12), journal.get("s"));
+            // putWithDefinition é o commit-in sem custódia: custódia vazia e custodySeq + 1 a cada um (8.16.0).
+            assertEquals(bound("g", HOUR, V2, 12).withCustody(SeriesLifecycleJournal.Custody.empty(), 2L),
+                    journal.get("s"));
         }
     }
 
@@ -459,24 +473,30 @@ class SeriesLifecycleJournalDefinitionTest {
         long withBinding = recordBytes(key, bound(generation, receipt, V1, 0));
         long withDurability = recordBytes(key, bound(generation, receipt, V2, 0));
         long full = recordBytes(key, bound(generation, receipt, V1, epoch));
-        assertEquals(legacy, slim, "an entry without the new fields must keep the previous size");
+        assertEquals(legacy, slim, "an entry without the new fields keeps the previous size, apart from the stamp");
         System.out.printf(Locale.ROOT,
                 "JOURNAL_SIZING legacyBytes=%d slimBytes=%d boundBytes=%d boundWithDurabilityBytes=%d boundWithEpochBytes=%d%n",
                 legacy, slim, withBinding, withDurability, full);
         // Tamanho do registro 8.16 (o stdout vai para o arquivo do surefire, então os números ficam fixados aqui):
         // 215 bytes para esta chave sem os campos novos; o vínculo soma 99 (hash de 64 caracteres e nomes),
-        // uma durabilidade não nula mais 24, e um epoch de 16 dígitos mais 31.
+        // uma durabilidade não nula mais 24, e um epoch de 16 dígitos mais 31. Os tamanhos excluem o carimbo de
+        // escritor (N1), que soma 5 bytes mais os dígitos da época a todo registro.
         assertEquals(215L, slim);
         assertEquals(99L, withBinding - slim);
         assertEquals(24L, withDurability - withBinding);
         assertEquals(130L, full - slim);
     }
 
+    /** Tamanho do registro sem o carimbo de escritor ({@code ,"w":<época>}), que depende da época sorteada. */
     private long recordBytes(String key, SeriesLifecycleJournal.Entry entry) throws Exception {
         Path dir = Files.createTempDirectory(base, "sizing");
+        long stamp;
         try (var journal = new SeriesLifecycleJournal(dir)) {
             journal.put(key, entry);
+            stamp = ",\"w\":".length() + Long.toString(journal.custodyEpoch()).length();
         }
-        return Files.size(dir.resolve(WAL));
+        String json = new String(Files.readAllBytes(dir.resolve(WAL)), StandardCharsets.UTF_8);
+        assertTrue(json.contains("\"w\":"), "todo registro leva o carimbo (N1)");
+        return Files.size(dir.resolve(WAL)) - stamp;
     }
 }
