@@ -338,6 +338,53 @@ class EmptyLeaderHoldTest {
         }
     }
 
+    /**
+     * Mata o mutante N4b (sem o reteste da marca sob o lock de ingestão): um lote com quadros é classificado antes
+     * de a marca existir e só toma o lock depois que outro lote a põe. Intercalação fixa pelo gancho de teste.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void loteClassificadoAntesDaMarcaNaoIngereDepoisDela() throws Exception {
+        try (Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+            ReplicationManager.BEFORE_RELAY_INGEST_LOCK_FOR_TEST = () -> {
+                if (fired.compareAndSet(false, true)) {
+                    f.deliver(LEADER, 9L, List.of(), 0L, true); // põe a marca entre a classificação e o lock
+                }
+            };
+            try {
+                f.deliver(LEADER, 9L, frames(TOPIC, LEADER_EPOCH, LEADER, 9, 12, "d-"), 12L, false);
+            } finally {
+                ReplicationManager.BEFORE_RELAY_INGEST_LOCK_FOR_TEST = null;
+            }
+            assertTrue(fired.get(), "o gancho rodou");
+            assertTrue(f.manager.hasEmptyLeaderHold(TOPIC), "a marca foi posta no meio");
+            Thread.sleep(500);
+            assertEquals(8L, f.manager.getRelayStreamCursor(TOPIC), "o lote atrasado não ingere depois da marca");
+            assertEquals(payloads(1, 8, "t-"), f.handler.entries);
+        }
+    }
+
+    /** Mata o mutante N6 (o cutover não limpa a marca): instalado o snapshot do líder, o stream dele volta a entrar. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void instalacaoDoSnapshotTiraAMarca() throws Exception {
+        try (Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            f.deliver(LEADER, 9L, List.of(), 0L, true);
+            awaitCondition(() -> f.manager.hasEmptyLeaderHold(TOPIC), 10_000, "a marca");
+            // Um bootstrap armado por outro caminho instala o snapshot do líder (rótulo 4).
+            f.manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.FOLLOWER_AHEAD);
+            TopicHoldTestSupport.serveSyncRequest(f.transport, LEADER, TOPIC, 1, 4L, payloads(1, 4, "d-"));
+            awaitCondition(() -> !status(f.manager, TOPIC).relayPendingBootstrap(), 10_000, "o snapshot instala");
+            assertFalse(f.manager.hasEmptyLeaderHold(TOPIC), "o cutover tira a marca do tópico instalado");
+            f.deliver(LEADER, 5L, frames(TOPIC, LEADER_EPOCH, LEADER, 5, 6, "d-"), 6L, false);
+            awaitCondition(() -> frontier(f.manager, TOPIC) == 6L, 10_000, "o stream do líder volta a entrar");
+            assertEquals(payloads(1, 6, "d-"), f.handler.entries);
+        }
+    }
+
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void marcaSobreviveAoReStampDoMesmoLider() throws Exception {

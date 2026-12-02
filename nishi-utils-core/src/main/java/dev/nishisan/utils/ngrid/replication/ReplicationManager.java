@@ -197,6 +197,12 @@ public class ReplicationManager
     private final Map<String, LabelZeroStreak> labelZeroStreakByTopic = new ConcurrentHashMap<>();
     /** 8.16.0: last {@code NGRID_LEADER_MISSING_TOPIC} line per "topic::leader" (rate limit). */
     private final Map<String, Long> lastLeaderMissingTopicLogMs = new ConcurrentHashMap<>();
+    /**
+     * Test hook (8.16.0): runs in {@code handleRelayStreamBatch} right before the ingest lock is taken, to interleave
+     * a batch deterministically between the classification of another one and its ingestion. {@code null} in
+     * production. Package-visible for tests.
+     */
+    static volatile Runnable BEFORE_RELAY_INGEST_LOCK_FOR_TEST;
     /** 8.16.0: hold reason of an idle batch with {@code leaderHighWatermark == 0} (logged once, in WARNING). */
     private static final String REASON_IDLE_LEADER = "idleLeader";
     /** 8.16.0: minimum spacing of two {@code NGRID_HANDBACK_BLOCKED} lines per leader. */
@@ -2556,6 +2562,10 @@ public class ReplicationManager
         // overlapping batches (timeout re-fetch / pre-sync batch racing the cutover) interleaving here
         // used to double-approve a frame, advance the cursor twice and punch a durable hole in the relay.
         java.util.concurrent.locks.ReentrantLock ingest = relayIngestLock(topic);
+        Runnable beforeIngestLock = BEFORE_RELAY_INGEST_LOCK_FOR_TEST;
+        if (beforeIngestLock != null) {
+            beforeIngestLock.run();
+        }
         ingest.lock();
         int persisted = 0;
         try {
@@ -2724,6 +2734,13 @@ public class ReplicationManager
         if (leaderHwm < 0L || cursor <= leaderHwm || coordinator.isLeader()
                 || !coordinator.peerAdvertisesTopicFrontiers(leader)) {
             return false;
+        }
+        EmptyLeaderHold mark = emptyLeaderHoldFor(topic, leader);
+        if (mark != null) {
+            // 8.16.0 (B3): the mark may have been put after this batch was classified. Never arm a bootstrap (and so
+            // install the snapshot) from a leader marked as empty for the topic: held as a divergence instead.
+            onEmptyLeaderHoldDiverged(topic, leader, mark, leaderHwm, true);
+            return true;
         }
         followerAheadDetector.reset(topic);
         relayFetchPendingUntilByTopic.put(topic,
