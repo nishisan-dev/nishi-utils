@@ -149,7 +149,9 @@ class StaleSourceRestartClusterTest {
         assertFalse(restarted.registry().isOpen(seriesKey), "a origem não reabre a cópia órfã");
         Map<String, Long> lifecycle = restarted.metricsSnapshot().lifecycleMetrics();
         assertEquals(0L, lifecycle.get("reopen.fromJournal"), "lifecycle=" + lifecycle);
-        assertTrue(lifecycle.get("reopen.ownerRefused") >= 1L, "lifecycle=" + lifecycle);
+        // 8.16.0 (marca "cedida"): a origem cortou a migração com custódia e ficou marcada. A recusa vem da marca,
+        // antes da barreira de dono, com a dica do destino; a barreira continua coberta para séries sem custódia.
+        assertTrue(lifecycle.get("custody.refusals") >= 1L, "lifecycle=" + lifecycle);
 
         // O cliente normal segue pelo destino.
         long t1 = t0 + 300_000L;
