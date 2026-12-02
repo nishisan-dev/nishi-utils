@@ -145,6 +145,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
 
     private final ConcurrentMap<String, MigrationState> states = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, StagingBuffer> staging = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.LongAdder commitRestores = new java.util.concurrent.atomic.LongAdder();
 
     public MigrationExecutor(Transport transport, SeriesHandleRegistry registry, BlobVolume volume, ClusterRpc rpc,
             CatalogView catalog, NodeId self, long migrationChunkBytes, long maxSeriesBytes, Clock clock) {
@@ -803,7 +804,10 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         }
         // Strong validation is required even after tombstone expiry or a process restart.
         // Under the series lock, no newer local commit can pass this check and install first.
-        if (!isCurrentTarget(request.seriesKey(), request.migrationId())) {
+        // Q1: o placement forte é lido uma vez, aqui, antes de qualquer troca do objeto; a geração gravada vem dele.
+        SeriesPlacement placement = catalog.placementStrong(request.seriesKey()).filter(p -> isCurrentTarget(p,
+                request.migrationId())).orElse(null);
+        if (placement == null) {
             staging.remove(request.migrationId());
             volume.storage().releaseReservation(request.migrationId());
             return MigrateResponse.of(MigrateStatus.ERROR, "migração não autorizada pelo catálogo");
@@ -843,12 +847,18 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         // Descarta qualquer handle antigo desta série ANTES de sobrescrever a imagem por baixo — nunca
         // deixar um NgrrdHandle em memória sobreviver à substituição do arquivo (ver Javadoc de
         // SeriesHandleRegistry#discard).
+        byte[] previousImage = null;
+        boolean swapped = false;
         try {
             registry.discard(request.seriesKey());
             registry.noteMigratedIn(request.seriesKey());
+            // Q1: a imagem anterior (depois do discard, já com o último checkpoint) é guardada para ser restaurada se o
+            // journal falhar depois da troca.
+            previousImage = volume.storage().get(request.storageKey()).orElse(null);
             volume.storage().atomicReplaceReserved(request.storageKey(), bytes, request.migrationId());
+            swapped = true;
+            registry.recordObjectWrite(request.seriesKey());
             if (registry.lifecycle() != null) {
-                var placement = catalog.placementStrong(request.seriesKey()).orElseThrow();
                 long upper = request.receivedThrough() != null ? request.receivedThrough()
                         : SeriesLifecycleJournal.upperBound(clock.millis(), 3_600_000L);
                 long epoch = request.writerEpoch() != null && request.writerEpoch() > 0L ? request.writerEpoch() : 0L;
@@ -861,6 +871,9 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                         request.definitionYaml(), request.durability());
             }
         } catch (RuntimeException e) {
+            if (swapped) {
+                restoreAfterFailedCommit(request, previousImage, e);
+            }
             return failTarget(request.seriesKey(), request.migrationId(), describe(e));
         }
         staging.remove(request.migrationId());
@@ -869,6 +882,31 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                 Role.TARGET, MigratePhase.COMMITTED, 0, 0, bytes.length, actualSha256Hex, request.storageKey(), null,
                 clock.millis()));
         return new MigrateResponse(MigrateStatus.COMMITTED, null, bytes.length);
+    }
+
+    /**
+     * Q1: o journal do commit-in falhou depois da troca do objeto. A imagem anterior volta (ou o objeto sai, se não
+     * havia), sob o mesmo stripe.
+     */
+    private void restoreAfterFailedCommit(MigrateCommitRequest request, byte[] previousImage, RuntimeException cause) {
+        try {
+            if (previousImage != null) {
+                volume.storage().atomicReplace(request.storageKey(), previousImage);
+            } else {
+                volume.storage().delete(request.storageKey());
+            }
+            registry.recordObjectWrite(request.seriesKey());
+            commitRestores.increment();
+            LOGGER.log(Level.WARNING, "NGRRD_MIGRATE_COMMIT_RESTORED série=" + request.seriesKey() + " migrationId="
+                    + request.migrationId() + " imagemAnterior=" + (previousImage != null)
+                    + " causa='" + describe(cause) + "'");
+        } catch (RuntimeException restoreFailure) {
+            registry.recordObjectWrite(request.seriesKey());
+            cause.addSuppressed(restoreFailure);
+            LOGGER.log(Level.SEVERE, "NGRRD_MIGRATE_COMMIT_RESTORE_FAILED série=" + request.seriesKey()
+                    + " migrationId=" + request.migrationId() + " ação='objeto fica com a imagem recebida'",
+                    restoreFailure);
+        }
     }
 
     // ---------------------------------------------------------------- observabilidade
@@ -1057,8 +1095,12 @@ public final class MigrationExecutor extends RequestHandlerSupport {
     }
 
     private boolean isCurrentTarget(String seriesKey, String migrationId) {
-        return catalog.placementStrong(seriesKey).filter(p -> p.state() == PlacementState.MIGRATING
-                && migrationId.equals(p.migrationId()) && self.value().equals(p.targetNodeId())).isPresent();
+        return catalog.placementStrong(seriesKey).filter(p -> isCurrentTarget(p, migrationId)).isPresent();
+    }
+
+    private boolean isCurrentTarget(SeriesPlacement placement, String migrationId) {
+        return placement.state() == PlacementState.MIGRATING && migrationId.equals(placement.migrationId())
+                && self.value().equals(placement.targetNodeId());
     }
 
     private boolean transferActive(String migrationId) {

@@ -307,6 +307,25 @@ public final class SeriesHandleRegistry implements Closeable {
             .mapToObj(i -> dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks.newStripe()).toArray();
     /** Lock identity shared by OPEN, metadata inspection and migration; use {@code CoordinationLocks.acquire}. */
     public Object operationLock(String key) { return operationLocks[Math.floorMod(key.hashCode(), operationLocks.length)]; }
+
+    /**
+     * {@code writeCount} da custódia (8.16.0, D2/I7): contador em memória, por faixa de chaves, incrementado sob o stripe
+     * por todo caminho desta versão que grava, substitui ou apaga o objeto de uma série fora do writer (commit-in,
+     * restauração, FINISH, coleta de órfã, exclusão). Uma colisão de faixa só faz a E3 do resolvedor desistir e tentar
+     * de novo.
+     */
+    private final java.util.concurrent.atomic.AtomicLongArray objectWrites =
+            new java.util.concurrent.atomic.AtomicLongArray(4096);
+
+    /** Valor corrente do {@code writeCount} da chave (leia sob o stripe para comparar entre E1 e E3). */
+    public long objectWriteCount(String key) {
+        return objectWrites.get(Math.floorMod(key.hashCode(), objectWrites.length()));
+    }
+
+    /** Registra que o objeto da chave foi gravado, substituído ou apagado fora do writer. Chame sob o stripe. */
+    public void recordObjectWrite(String key) {
+        objectWrites.incrementAndGet(Math.floorMod(key.hashCode(), objectWrites.length()));
+    }
     private final Clock clock;
 
     private final ConcurrentMap<String, HandleEntry> entries = new ConcurrentHashMap<>();
