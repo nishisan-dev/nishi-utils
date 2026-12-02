@@ -465,10 +465,6 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 redirectConfirmationFailuresCount.sum(), redirectCacheHitsCount.sum());
     }
 
-    /**
-     * Sob o stripe da série. Devolve a resposta, ou um {@link PendingOpen} quando o OK depende de um commit síncrono
-     * do vínculo (troca de hash na mesma geração, §2.3.2), esperado por {@link #handle} depois de soltar o stripe.
-     */
     /** Detecção de chave com barra na borda (Q2, 8.16.0). */
     private volatile SeriesKeyAudit seriesKeyAudit = new SeriesKeyAudit(Clock.systemUTC());
 
@@ -477,6 +473,10 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         this.seriesKeyAudit = Objects.requireNonNull(audit, "audit");
     }
 
+    /**
+     * Sob o stripe da série. Devolve a resposta, ou um {@link PendingOpen} quando o OK depende de um commit síncrono
+     * do vínculo (troca de hash na mesma geração, §2.3.2), esperado por {@link #handle} depois de soltar o stripe.
+     */
     private Object handleOpen(OpenRequest request) {
         seriesKeyAudit.check(request.seriesKey(), "OPEN");
         try (var guard = CoordinationLocks.acquire(registry.operationLock(request.seriesKey()))) {

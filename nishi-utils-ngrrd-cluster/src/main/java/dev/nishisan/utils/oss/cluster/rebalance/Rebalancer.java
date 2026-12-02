@@ -414,13 +414,6 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
         }
     }
 
-    /**
-     * Monta o plano do ciclo sobre a visão local do líder — usado pelo ciclo agendado, pelo disparo por
-     * membership e por {@link #triggerNow()}. Destinos com a réplica do catálogo atrasada
-     * ({@link CatalogLagGate}, limite {@link RebalanceSettings#maxDestinationCatalogLag()}) ficam de fora e
-     * são logados em {@code NGRRD_REBALANCE_DEST_EXCLUDED} (INFO quando o conjunto muda, FINE quando se
-     * repete).
-     */
     /** Séries de nós {@code DRAINING} bloqueadas pela custódia no último ciclo ({@code drain.blockedByCustody}). */
     private volatile long drainBlockedByCustody;
 
@@ -457,6 +450,13 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
         }
     }
 
+    /**
+     * Monta o plano do ciclo sobre a visão local do líder — usado pelo ciclo agendado, pelo disparo por
+     * membership e por {@link #triggerNow()}. Destinos com a réplica do catálogo atrasada
+     * ({@link CatalogLagGate}, limite {@link RebalanceSettings#maxDestinationCatalogLag()}) ficam de fora e
+     * são logados em {@code NGRRD_REBALANCE_DEST_EXCLUDED} (INFO quando o conjunto muda, FINE quando se
+     * repete).
+     */
     private CyclePlan buildPlan() {
         Collection<StorageNodeStatus> nodes = catalog.nodesLocal();
         detectLostMaintenance(nodes);
