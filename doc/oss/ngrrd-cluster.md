@@ -1294,11 +1294,32 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
 - `NGRRD_CHECKPOINT_FORCE_POOL ... dropped=N` (`WARNING`): forces em voo não terminaram no shutdown
   do pool (seção 6.7).
 
+**Hold de tópico do NGrid (8.16.0).** O core segura um tópico replicado (por exemplo `map:ngrrd.catalog`) quando o
+líder adotado mostra não ter nada dele e o nó tem: o nó não descarta nem ingere nada do tópico e registra
+`NGRID_LEADER_MISSING_TOPIC ... action=hold`. Se o líder depois produz no tópico, as duas linhagens divergiram
+(`action=hold-diverged`) e só o operador decide. Num storage node, o mesmo que o motor de alertas do core vê chega
+ao operador do ngrrd por três caminhos:
+
+- três gauges em `lifecycleMetrics` (e no `NgrrdClusterMetricsListener` e no `metrics <nodeId>` da CLI):
+  `ngrid.topicsHeldAgainstLeader` (segurados, o líder ainda não produziu), `ngrid.topicsHoldDiverged`
+  (divergentes: alerta crítico) e `ngrid.handbackBlocked` (0/1: o nó preferido não pede o handback porque a líder
+  não tem um tópico que ele tem);
+- os mesmos valores no fim da linha `NGRRD_NODE_STATUS`: `ngridHeld=`, `ngridHoldDiverged=` e
+  `ngridHandbackBlocked=`;
+- o comando `ngrid-accept-leader-lineage` da CLI (seção 11), que mostra o tópico no nó e resolve o hold aceitando a
+  linhagem do líder. Cada execução confirmada registra no nó `NGRRD_NGRID_LINEAGE nodeId= topic= expectedLeader=
+  expectedLocal= result= requestedBy=` (`WARNING`); o aceite em si é auditado pelo core
+  (`NGRID_TOPIC_LINEAGE_ACCEPTED` e, na instalação, `NGRID_TOPIC_LINEAGE_INSTALLED`, em `SEVERE`).
+
+Os campos não entram no `StorageNodeStatus` replicado em `ngrrd.nodes` (cujo formato fica igual ao da 8.15): o
+hold é um estado local e transitório de cada nó, lido no próprio nó.
+
 ## 11. CLI de administração
 
 ```
 java -cp ... dev.nishisan.utils.oss.cluster.admin.NgrrdClusterAdminCli \
-  --seed host:port [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|forget-node <nodeId>|rebalance>
+  --seed host:port [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|forget-node <nodeId>|rebalance
+  |ngrid-accept-leader-lineage <nodeId> --topic <t> --expect-leader <l> --expect-local <p> [--requested-by <quem>] [--confirm]>
 ```
 
 Entra na malha como cliente transparente (mesmo papel `client`+`leader-ineligible` de
@@ -1326,6 +1347,30 @@ seguido de uma linha `destino excluído: <nó> (<motivo>)` por nó excluído do 
 catálogo atrasada (issue #177; motivo é `lag desconhecido`, `sincronizando`, `bootstrap pendente`
 ou `lag=<N>><limite>`); sem contagens conhecidas (implementação de cliente sem acesso a elas),
 imprime só a confirmação do disparo, como antes.
+
+**Resolver um tópico segurado contra o líder (`ngrid-accept-leader-lineage`, 8.16.0).** Quando um nó mostra
+`ngridHoldDiverged=1` (ou `NGRID_LEADER_MISSING_TOPIC ... action=hold-diverged`), o operador decide qual linhagem
+vale. Este comando aplica a decisão "vale a do líder": o nó descarta o estado local do tópico e instala o snapshot
+do líder. O sentido oposto (vale a cópia do nó, o líder é que está sem o tópico) não tem comando: é tirar o líder.
+
+```
+ngrid-accept-leader-lineage storage-2 --topic map:ngrrd.catalog --expect-leader storage-0 --expect-local 12
+```
+
+- Vai ao líder, que encaminha ao nó alvo. O líder exige que o nó anuncie a capacidade `ngrid.lineage` (um nó 8.15
+  é recusado sem receber nada), e o cliente exige o mesmo do líder.
+- **Sem `--confirm` é só a prévia**: mostra o que seria descartado (o tópico, a posição local, o líder adotado pelo
+  nó, o hwm do líder no tópico e o estado do hold) e confere as três pré-condições contra o que o nó vê. Código `0`
+  quando elas conferem; `1` com o motivo em `stderr` (`LEADER_MISMATCH`, `LOCAL_POSITION_MISMATCH` etc.) quando não.
+  Copie `--expect-local` da `POSICAO LOCAL` da prévia ou do `local=` do `NGRID_LEADER_MISSING_TOPIC`.
+- **Com `--confirm`** o nó confere de novo as pré-condições e executa só se todas batem; não há como forçar. O
+  solicitante (`--requested-by`, padrão o usuário do sistema) vai para a auditoria, junto do id do cliente.
+  Resultados: `ACEITO` (código `0`; até a instalação o nó anuncia `-1` e não é elegível a líder) ou `RECUSADO
+  (<motivo>)` (código `1`, nada feito): `NOT_A_FOLLOWER` (o nó é o líder), `LEADER_MISMATCH`, `NOT_HELD` (o tópico
+  não está segurado contra esse líder), `LOCAL_POSITION_MISMATCH` (visão velha: rode a prévia de novo),
+  `UNKNOWN_TOPIC`, `ALREADY_PENDING` (já há um aceite esperando a instalação) e `HANDBACK_IN_PROGRESS`.
+- O aceite vale uma vez e é revogado se o nó adotar outro líder antes da instalação (o estado local fica); repita
+  contra o líder novo, se ainda for o caso. Vale por nó: quem quer descartar o tópico em dois nós roda nos dois.
 
 **Semente que ainda não reconhece o líder (8.16.0).** Um cliente (o CLI inclusive) que entra pela semente de
 um storage recém-subido pode adotar como líder esse storage, que recusa as leituras fortes do catálogo enquanto
