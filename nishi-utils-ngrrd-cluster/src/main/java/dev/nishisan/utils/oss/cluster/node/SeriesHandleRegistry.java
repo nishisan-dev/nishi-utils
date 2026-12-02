@@ -906,6 +906,10 @@ public final class SeriesHandleRegistry implements Closeable {
      * entrada; o {@code load} em disco é o mesmo de {@link #loadDefinition}.
      */
     private Resolved resolveForReopen(String seriesKey) {
+        // §5.3: uma série com marca "cedida" nunca reabre sozinha.
+        if (custodyBlocks(seriesKey)) {
+            return null;
+        }
         String hash = hashBySeriesKey.get(seriesKey);
         boolean fromJournal = false;
         DefinitionBinding persisted = null;
@@ -1143,9 +1147,17 @@ public final class SeriesHandleRegistry implements Closeable {
      * {@code confirmedAfterRestart}. Quem chama faz a barreira de dono no líder antes de reabrir (D18).
      */
     public boolean needsOwnerBarrier(String seriesKey) {
+        // §5.2: com marca "cedida", a barreira não confirma posse; a custódia recusa (MIGRATING) antes dela.
+        if (custodyBlocks(seriesKey)) return false;
         return !hashBySeriesKey.containsKey(seriesKey) && !confirmedAfterRestart.contains(seriesKey)
                 && !forgotten.contains(seriesKey) && !isMigrationFrozen(seriesKey)
                 && persistedBinding(seriesKey) != null;
+    }
+
+    /** Indica se a custódia da série recusa serviço neste nó (marca "cedida", 8.16.0). */
+    private boolean custodyBlocks(String seriesKey) {
+        SeriesLifecycleService service = lifecycle;
+        return service != null && SeriesLifecycleService.custodyBlocks(service.journal().get(seriesKey));
     }
 
     /** Geração da entrada do journal da série, ou {@code null}. */
@@ -1332,6 +1344,16 @@ public final class SeriesHandleRegistry implements Closeable {
      */
     public DefinitionBinding commitMigratedEntry(String seriesKey, SeriesLifecycleJournal.Entry entry,
             String definitionYaml, Durability durability) {
+        return commitMigratedEntry(seriesKey, entry, definitionYaml, durability, null);
+    }
+
+    /**
+     * Como {@link #commitMigratedEntry(String, SeriesLifecycleJournal.Entry, String, Durability)}, gravando no mesmo
+     * registro a custódia do commit-in (8.16.0): com {@code custodyIn}, a reivindicação {@code inTag}; sem, a custódia
+     * vazia. Nos dois casos {@code custodySeq} sobe ({@link SeriesLifecycleJournal#commitIn}).
+     */
+    public DefinitionBinding commitMigratedEntry(String seriesKey, SeriesLifecycleJournal.Entry entry,
+            String definitionYaml, Durability durability, SeriesLifecycleJournal.CustodyIn custodyIn) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         Objects.requireNonNull(entry, "entry");
         SeriesLifecycleService service = lifecycle;
@@ -1341,7 +1363,7 @@ public final class SeriesHandleRegistry implements Closeable {
         SeriesLifecycleJournal journal = service.journal();
         unbindMemory(seriesKey);
         if (definitionYaml == null || !definitionsEnabled()) {
-            writeMigratedEntry(seriesKey, () -> journal.putWithDefinition(seriesKey, entry.withDefinition(null)));
+            writeMigratedEntry(seriesKey, () -> journal.commitIn(seriesKey, entry.withDefinition(null), custodyIn));
             return null;
         }
         String hash = DefinitionHash.hex(definitionYaml);
@@ -1352,7 +1374,7 @@ public final class SeriesHandleRegistry implements Closeable {
                         Ngrrd.OpenOptions.of(durability, OnGeometryChange.FAIL).withCreateIfMissing(false));
             } catch (RuntimeException e) {
                 LOGGER.log(Level.FINE, "YAML ilegível no MIGRATE_COMMIT da série " + seriesKey + " (hash " + hash + ")", e);
-                writeMigratedEntry(seriesKey, () -> journal.putWithDefinition(seriesKey, entry.withDefinition(null)));
+                writeMigratedEntry(seriesKey, () -> journal.commitIn(seriesKey, entry.withDefinition(null), custodyIn));
                 recordBindFailed(seriesKey, hash, BindFailure.MIGRATE_YAML, false);
                 return null;
             }
@@ -1374,7 +1396,7 @@ public final class SeriesHandleRegistry implements Closeable {
                         e);
             }
             DefinitionBinding written = binding;
-            writeMigratedEntry(seriesKey, () -> journal.putWithDefinition(seriesKey, entry.withDefinition(written)));
+            writeMigratedEntry(seriesKey, () -> journal.commitIn(seriesKey, entry.withDefinition(written), custodyIn));
             if (binding != null) {
                 definitionByHash.putIfAbsent(hash, record);
             }

@@ -174,6 +174,30 @@ public record SeriesPlacement(
                 migrating.definitionName(), migrating.generationId(), migrating.deletion());
     }
 
+    /**
+     * Reflip da custódia (8.16.0, §6.3): a série {@code ACTIVE} passa a {@code owner}, provado pela cadeia de tags,
+     * preservando geração, criação, geometria e nome da definição.
+     *
+     * @throws IllegalStateException se {@code active} não estiver {@code ACTIVE}
+     */
+    public static SeriesPlacement reassigned(SeriesPlacement active, String owner, long now) {
+        if (active.state() != PlacementState.ACTIVE) {
+            throw new IllegalStateException("reassigned() exige um placement ACTIVE; estado atual: " + active.state());
+        }
+        return new SeriesPlacement(owner, null, PlacementState.ACTIVE, null, active.createdAtEpochMs(), now,
+                active.geometryId(), active.geometryConfirmed(), active.definitionName(), active.generationId(),
+                active.deletion());
+    }
+
+    /**
+     * Cópia com {@code updatedAt = now} e nada mais mudado (8.16.0, liberação administrativa, D6): invalida o CAS de
+     * qualquer reflip calculado sobre o placement anterior.
+     */
+    public SeriesPlacement touched(long now) {
+        return new SeriesPlacement(ownerNodeId, targetNodeId, state, migrationId, createdAtEpochMs, now, geometryId,
+                geometryConfirmed, definitionName, generationId, deletion);
+    }
+
     /** Indica se {@code nodeId} é o dono atual desta série. */
     public boolean isOwnedBy(String nodeId) {
         return ownerNodeId.equals(nodeId);

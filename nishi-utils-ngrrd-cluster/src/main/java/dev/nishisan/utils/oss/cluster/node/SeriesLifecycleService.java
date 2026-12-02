@@ -39,6 +39,9 @@ public final class SeriesLifecycleService {
     private final java.util.concurrent.atomic.AtomicLong conflictedDeletes = new java.util.concurrent.atomic.AtomicLong();
     /** Cerca por escritor (8.16); {@code null} sem ela (testes e montagens sem o committer). */
     private volatile WriterFencing fencing;
+    /** Gatilho do resolvedor da custódia (8.16.0, marca "cedida"); no-op sem ele. */
+    private volatile java.util.function.Consumer<String> custodyResolver = key -> { };
+    private final LongAdder custodyRefusals = new LongAdder();
 
     public SeriesLifecycleService(SeriesLifecycleJournal journal, BlobVolume volume, CatalogView catalog,
             SeriesHandleRegistry registry, String self, String prefix, Clock clock, long interval) {
@@ -52,6 +55,53 @@ public final class SeriesLifecycleService {
     public void fencing(WriterFencing value) { this.fencing = value; }
     /** Cerca por escritor, ou {@code null} se não ligada. */
     public WriterFencing fencing() { return fencing; }
+    /** Liga o gatilho do resolvedor da custódia (8.16.0). */
+    public void custodyResolver(java.util.function.Consumer<String> resolver) {
+        this.custodyResolver = Objects.requireNonNull(resolver, "resolver");
+    }
+
+    /** Enfileira o resolvedor da custódia da série (deduplicado por quem o implementa). */
+    public void requestCustodyResolution(String key) {
+        custodyResolver.accept(key);
+    }
+
+    /**
+     * Indica se a custódia da entrada recusa serviço (I4): marca "cedida" válida na entrada {@code ACTIVE}. Numa fase de
+     * exclusão a fase já bloqueia, e uma geração nova descarta a marca.
+     */
+    public static boolean custodyBlocks(SeriesLifecycleJournal.Entry entry) {
+        return entry != null && entry.marked() && entry.phase() == ACTIVE;
+    }
+
+    /** Indica se a série tem marca "cedida" que recusa serviço neste nó. */
+    public boolean custodyBlocks(String key) {
+        return custodyBlocks(journal.get(key));
+    }
+
+    /**
+     * Recusa da custódia (§5.1): com a réplica local em {@code ACTIVE} noutro dono, {@code WRONG_OWNER} (a dica vem de
+     * {@link #custodyOwnerHint}); senão {@code MIGRATING}, e o resolvedor entra na fila. {@code null} sem marca.
+     */
+    public SeriesStatus custodyRefusal(String key) {
+        if (!custodyBlocks(journal.get(key))) return null;
+        custodyRefusals.increment();
+        String other = custodyOwnerHint(key);
+        if (other != null) return SeriesStatus.WRONG_OWNER;
+        requestCustodyResolution(key);
+        return SeriesStatus.MIGRATING;
+    }
+
+    /** Dono {@code ACTIVE} diferente deste nó na réplica local, ou {@code null}. */
+    public String custodyOwnerHint(String key) {
+        try {
+            return catalog.placementLocal(key)
+                    .filter(p -> p.state() == PlacementState.ACTIVE && !p.isOwnedBy(self))
+                    .map(SeriesPlacement::ownerNodeId).orElse(null);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
     public long seriesDeleted() { return deleted.sum(); }
     public Map<DeleteStatus, Long> refusalCounts() {
         Map<DeleteStatus, Long> result = new EnumMap<>(DeleteStatus.class);
@@ -64,6 +114,9 @@ public final class SeriesLifecycleService {
         metrics.putAll(deleteMetrics());
         metrics.put("receiptFsyncs", receiptForces.sum());
         metrics.put("lifecycleFsyncs", journal.fsyncCount());
+        metrics.put("custody.refusals", custodyRefusals.sum());
+        metrics.put("custody.invalidated", journal.custodyInvalidations());
+        metrics.put("custody.fences", journal.fences() == null ? 0L : (long) journal.fences().size());
         long count = 0, bytes = 0;
         for (var entry : journal.snapshot().entrySet()) {
             if (entry.getValue().phase() != QUARANTINED) continue;
@@ -158,6 +211,7 @@ public final class SeriesLifecycleService {
     public SeriesStatus gate(String key, String generation) {
         var entry = journal.get(key);
         if (entry == null) return null;
+        if (custodyBlocks(entry)) return custodyRefusal(key);
         if (entry.phase() == QUARANTINED) return SeriesStatus.QUARANTINED;
         if (entry.phase() == PREPARED || entry.phase() == COMMITTED) return SeriesStatus.MIGRATING;
         if (generation != null && (entry.phase() == DELETED || entry.phase() == FINISHED || !generation.equals(entry.generationId())))
@@ -180,6 +234,15 @@ public final class SeriesLifecycleService {
     public SeriesStatus beforeOpen(String key, String generation) {
         var current = catalog.placementStrong(key);
         var entry = journal.get(key);
+        // §5.1 (fecha a 4b): a marca é conferida antes de qualquer initialize ou criação. Outro dono forte leva a
+        // WRONG_OWNER (a dica vem do forte); ACTIVE(self) ou ausência, a MIGRATING com o resolvedor na fila.
+        if (custodyBlocks(entry)) {
+            custodyRefusals.increment();
+            if (current.isPresent() && current.get().state() == PlacementState.ACTIVE && !current.get().isOwnedBy(self))
+                return SeriesStatus.WRONG_OWNER;
+            requestCustodyResolution(key);
+            return SeriesStatus.MIGRATING;
+        }
         if (entry != null && entry.phase() == QUARANTINED) return SeriesStatus.QUARANTINED;
         if (current.isEmpty()) {
             if (volume.storage().exists(objectKey(key))) { quarantine(key, entry); return SeriesStatus.QUARANTINED; }
@@ -252,6 +315,11 @@ public final class SeriesLifecycleService {
             verifyReservation(request, false);
             if (registry.isMigrating(key) || registry.isCopying(key)) return DeleteResult.of(DeleteStatus.REFUSED_MIGRATING, placement.ownerNodeId());
             var entry = journal.get(key);
+            // §5.5: o dono da reserva com marca "cedida" não exclui a série (I4); como participante, segue como antes.
+            if (placement.isOwnedBy(self) && custodyBlocks(entry)) {
+                requestCustodyResolution(key);
+                return DeleteResult.of(DeleteStatus.REFUSED_MIGRATING, placement.ownerNodeId());
+            }
             if (entry != null && entry.phase() == QUARANTINED)
                 return DeleteResult.error(ErrorCode.QUARANTINED, message(SeriesStatus.QUARANTINED, key));
             if (entry != null && entry.phase() == DELETED && entry.generationId().equals(placement.generationId()))
@@ -307,6 +375,7 @@ public final class SeriesLifecycleService {
             if (entry.phase() != DELETED && entry.phase() != FINISHED) {
                 registry.closeForDeletion(key);
                 volume.storage().delete(objectKey(key));
+                registry.recordObjectWrite(key);
                 if (volume.storage().exists(objectKey(key))) throw new IllegalStateException("series still exists after delete");
                 journal.put(key, new SeriesLifecycleJournal.Entry(entry.generationId(), entry.receivedThrough(), DELETED, request.placement()));
                 if (request.placement().isOwnedBy(self)) {
@@ -347,6 +416,12 @@ public final class SeriesLifecycleService {
         }
     }
 
+    /** Custódia válida com marca ou com reivindicação de holder: informação que ADOPT/PURGE apagariam (N6). */
+    private static boolean carriesCustody(SeriesLifecycleJournal.Entry entry) {
+        return entry != null && entry.custodyValid()
+                && (entry.custody().cededTag() != 0L || entry.custody().inTag() != 0L);
+    }
+
     public ReconcileResponse reconcile(ReconcileRequest request, ClusterRpc rpc) {
         Map<String, String> results = new LinkedHashMap<>(); long bytes = 0;
         for (String object : volume.storage().list(SeriesObjectKeys.prefixWithSlash(prefix))) {
@@ -357,6 +432,9 @@ public final class SeriesLifecycleService {
                 if (!inspect(key).quarantined()) continue;
                 try (var channel = volume.storage().openSeries(object)) { bytes += channel.size(); }
                 if (request.action() == ReconcileRequest.Action.REPORT) { results.put(key, "QUARANTINED"); continue; }
+                // N6 (§5.10): ADOPT e PURGE não apagam em silêncio uma marca ou uma reivindicação de custódia; a saída é
+                // ngrrd-admin custody.
+                if (carriesCustody(journal.get(key))) { results.put(key, "REFUSED_CUSTODY"); continue; }
                 var current = catalog.placementStrong(key);
                 if (request.action() == ReconcileRequest.Action.ADOPT && current.isPresent()
                         && current.get().isOwnedBy(self) && current.get().state() == PlacementState.ACTIVE
@@ -381,6 +459,7 @@ public final class SeriesLifecycleService {
                 if (request.action() == ReconcileRequest.Action.PURGE) {
                     registry.closeForDeletion(key);
                     volume.storage().delete(object);
+                    registry.recordObjectWrite(key);
                     if (volume.storage().exists(object)) throw new IllegalStateException("orphan still exists");
                     var old = journal.get(key);
                     journal.put(key, new SeriesLifecycleJournal.Entry(old.generationId(), old.receivedThrough(), DELETED, null));

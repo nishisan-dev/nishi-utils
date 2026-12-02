@@ -472,6 +472,29 @@ class NgrrdClusterAdminCliTest {
     }
 
     @Test
+    void custodyReleaseRepassaNoSerieEForceEImprimeAEvidencia() {
+        ClientFake client = new ClientFake();
+        client.custodyStatus = "REFUSED_NEEDS_FORCE";
+        Capture refused = run(new String[] {"--seed", "127.0.0.1:9000", "custody", "storage-1", "--release", "s-1"},
+                cfg -> client);
+        assertEquals(1, refused.exitCode);
+        assertEquals("storage-1/s-1/false", client.custodyRequest);
+        assertTrue(refused.out.contains("REFUSED_NEEDS_FORCE série=s-1 nó=storage-1"), refused.out);
+        assertTrue(refused.out.contains("evidência"), refused.out);
+        client.custodyStatus = "RELEASED";
+        Capture released = run(new String[] {"--seed", "127.0.0.1:9000", "custody", "storage-1", "--release", "s-1",
+                "--force"}, cfg -> client);
+        assertEquals(0, released.exitCode, released.err);
+        assertEquals("storage-1/s-1/true", client.custodyRequest);
+        Capture missing = run(new String[] {"--seed", "127.0.0.1:9000", "custody", "storage-1"}, cfg -> client);
+        assertEquals(1, missing.exitCode);
+        assertTrue(missing.err.contains("custody <nodeId> --release <seriesKey>"), missing.err);
+        Capture misplaced = run(new String[] {"--seed", "127.0.0.1:9000", "status", "--release", "s-1"}, cfg -> client);
+        assertEquals(1, misplaced.exitCode);
+        assertTrue(misplaced.err.contains("--release exige o comando custody"), misplaced.err);
+    }
+
+    @Test
     void writerEpochRecusadoPeloLiderRetornaUmComOComandoDeSaida() {
         ClientFake client = new ClientFake();
         client.epochFailure = new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
@@ -634,6 +657,16 @@ class NgrrdClusterAdminCliTest {
         /** {@code null} = usa o default de {@link NgrrdClusterClient#triggerRebalance()}. */
         RebalanceTrigger rebalanceTrigger;
         final AtomicBoolean closed = new AtomicBoolean();
+        String custodyStatus = "RELEASED";
+        String custodyRequest;
+
+        @Override
+        public dev.nishisan.utils.oss.cluster.protocol.AdminCustodyReleaseResponse custodyRelease(String nodeId,
+                String seriesKey, boolean force) {
+            custodyRequest = nodeId + "/" + seriesKey + "/" + force;
+            return new dev.nishisan.utils.oss.cluster.protocol.AdminCustodyReleaseResponse(custodyStatus,
+                    "evidência de teste", null, null);
+        }
 
         @Override
         public NgrrdHandle open(String yaml, Map<String, String> tags) {

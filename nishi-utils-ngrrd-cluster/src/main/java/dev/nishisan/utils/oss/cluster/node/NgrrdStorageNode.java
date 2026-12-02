@@ -130,6 +130,13 @@ public final class NgrrdStorageNode implements Closeable {
     private final BindingCommitter bindingCommitter;
     /** Repositório local de definições; {@code null} com {@code ngrrd.definitions.persist=false}. */
     private final DefinitionStore definitionStore;
+    /** Resolvedor da marca "cedida" e limpeza das cópias com reivindicação (8.16.0). */
+    private CustodyWorker custodyWorker;
+    /** Reflip pela cadeia de tags e liberação administrativa, no líder (8.16.0). */
+    private dev.nishisan.utils.oss.cluster.rebalance.CustodyReconciler custodyReconciler;
+
+    /** Intervalo da coleta dos cercamentos de custódia (§2.5). */
+    private static final Duration CUSTODY_FENCE_GC_INTERVAL = Duration.ofHours(1);
 
     /** Intervalo da coleta de lixo do {@link DefinitionStore} (§2.3.8). */
     private static final Duration DEFINITION_GC_INTERVAL = Duration.ofHours(1);
@@ -310,6 +317,8 @@ public final class NgrrdStorageNode implements Closeable {
             BindingCommitter startupCommitter = null;
             DefinitionStore startupStore = null;
             WriterEpochRequestHandler startupWriterEpoch = null;
+            CustodyWorker startupCustodyWorker = null;
+            dev.nishisan.utils.oss.cluster.rebalance.CustodyReconciler startupCustodyReconciler = null;
             try {
                 CatalogService catalog = CatalogService.from(node);
                 TransportClusterRpc rpc = new TransportClusterRpc(node.transport(), node.coordinator(),
@@ -396,6 +405,17 @@ public final class NgrrdStorageNode implements Closeable {
                 MigrationExecutor migrationExecutor = new MigrationExecutor(node.transport(), registry, volume, rpc,
                         catalog, self, cfg.seriesObjectPrefix(), cfg.migrationChunkBytes(), cfg.maxSeriesBytes(),
                         cfg.migrationBytesPerSecond(), Clock.systemUTC(), cfg.quotaMaxSeries(), cfg.quotaMaxBytes());
+                // 8.16.0 (marca "cedida"): resolvedor e limpeza no nó; a releitura do destino antes do corte usa o
+                // prazo da inspeção (E7).
+                CustodyWorker custodyWorker = new CustodyWorker(registry, volume, catalog, rpc, cfg.nodeId(),
+                        cfg.seriesObjectPrefix(), Clock.systemUTC());
+                startupCustodyWorker = custodyWorker;
+                custodyWorker.rpcTimeout(cfg.requestTimeout());
+                lifecycle.custodyResolver(custodyWorker::resolve);
+                migrationExecutor.custodyWorker(custodyWorker);
+                migrationExecutor.custodyReadTimeout(cfg.placementInspectTimeout());
+                custodyWorker.startFenceCollector(CUSTODY_FENCE_GC_INTERVAL,
+                        cfg.migrationTimeout().multipliedBy(2).plus(cfg.requestTimeout()));
                 // Fence do catálogo (issue #178): o novo líder só retoma migrações MIGRATING quando a réplica
                 // local do catálogo drenou o relay e alcançou a maior fronteira anunciada pelos peers elegíveis.
                 String catalogTopicForFence = MapClusterService.topicFor(CatalogService.CATALOG_MAP);
@@ -426,6 +446,11 @@ public final class NgrrdStorageNode implements Closeable {
                 LocalReconciler localReconciler = new LocalReconciler(volume, catalog, rpc, registry, cfg.nodeId(),
                         cfg.seriesObjectPrefix(), cfg.orphanGrace(), cfg.reconcileInterval(),
                         node.coordinator()::isLeader, Clock.systemUTC());
+                localReconciler.custodyWorker(custodyWorker);
+                var custodyReconciler = new dev.nishisan.utils.oss.cluster.rebalance.CustodyReconciler(node.transport(),
+                        catalog, rpc, leaderView, Clock.systemUTC(), cfg.requestTimeout());
+                startupCustodyReconciler = custodyReconciler;
+                migrationCoordinator.custodyReconcile(custodyReconciler::enqueue);
 
                 NodeStatusReporter statusReporter = new NodeStatusReporter(catalog, volume, registry, cfg.nodeId(),
                         cfg.capacityBytes(), cfg.statusReportInterval(), Clock.systemUTC(),
@@ -446,6 +471,14 @@ public final class NgrrdStorageNode implements Closeable {
                 statusReporter.leaderReporting(rpc);
                 statusReporter.dynamicCapabilities(dynamicCapabilities(cfg.definitions(), writerEpochHandler::capabilities));
                 statusReporter.writerEpochMetrics(writerEpochHandler::metrics);
+                statusReporter.custodyMetrics(() -> {
+                    Map<String, Long> custody = new java.util.LinkedHashMap<>(custodyWorker.metrics());
+                    custody.putAll(migrationExecutor.custodyMetrics());
+                    custody.putAll(custodyReconciler.metrics());
+                    custody.putAll(migrationCoordinator.custodyMetrics());
+                    custody.put("drain.blockedByCustody", rebalancer.drainBlockedByCustody());
+                    return custody;
+                });
                 statusReporter.writerEpochCeiling(writerEpochHandler::reportedCeiling);
                 statusReporter.distribution(cfg.distributionMode(), cfg.weight());
                 statusReporter.volumeMetrics(blobMetrics);
@@ -479,6 +512,8 @@ public final class NgrrdStorageNode implements Closeable {
                 rpc.registerLocalHandler(migrationExecutor);
                 node.transport().addListener(writerEpochHandler);
                 rpc.registerLocalHandler(writerEpochHandler);
+                node.transport().addListener(custodyReconciler);
+                rpc.registerLocalHandler(custodyReconciler);
                 node.coordinator().addLeadershipListener(writerEpochHandler);
 
                 node.coordinator().addLeadershipListener(statusReporter);
@@ -500,11 +535,16 @@ public final class NgrrdStorageNode implements Closeable {
                 migrationCoordinator.onLeaderChanged(self);
                 rebalancer.onLeaderChanged(self);
 
-                return new NgrrdStorageNode(cfg, volumeRegistry, volume, node, catalog, rpc, registry,
+                NgrrdStorageNode started = new NgrrdStorageNode(cfg, volumeRegistry, volume, node, catalog, rpc, registry,
                         storageHandler, placementHandler, statusReporter, adminHandler, migrationExecutor,
                         migrationCoordinator, rebalancer, localReconciler, geometryService, deleteHandler,
                         localCheckpointer, forcePool, bindingCommitter, definitionStore, writerEpochHandler);
+                started.custodyWorker = custodyWorker;
+                started.custodyReconciler = custodyReconciler;
+                return started;
             } catch (IOException | RuntimeException e) {
+                if (startupCustodyReconciler != null) startupCustodyReconciler.close();
+                if (startupCustodyWorker != null) startupCustodyWorker.close();
                 if (startupWriterEpoch != null) startupWriterEpoch.close();
                 if (startupCheckpointer != null) startupCheckpointer.close();
                 if (startupDeleteHandler != null) startupDeleteHandler.close();
@@ -692,6 +732,16 @@ public final class NgrrdStorageNode implements Closeable {
         return rebalancer;
     }
 
+    /** Resolvedor e limpeza da custódia (8.16.0). */
+    public CustodyWorker custodyWorker() {
+        return custodyWorker;
+    }
+
+    /** Reflip e liberação administrativa da custódia, no líder (8.16.0). */
+    public dev.nishisan.utils.oss.cluster.rebalance.CustodyReconciler custodyReconciler() {
+        return custodyReconciler;
+    }
+
     public LocalReconciler localReconciler() {
         return localReconciler;
     }
@@ -776,6 +826,12 @@ public final class NgrrdStorageNode implements Closeable {
         }
         safely("rebalancer", rebalancer::close);
         safely("migration coordinator", migrationCoordinator::close);
+        safely("custody reconciler", () -> {
+            if (custodyReconciler != null) custodyReconciler.close();
+        });
+        safely("custody worker", () -> {
+            if (custodyWorker != null) custodyWorker.close();
+        });
         safely("migration executor", migrationExecutor::close);
         safely("writer epoch", writerEpochHandler::close);
         safely("handlers", () -> {
@@ -800,6 +856,10 @@ public final class NgrrdStorageNode implements Closeable {
             node.transport().removeListener(writerEpochHandler);
             node.coordinator().removeLeadershipListener(writerEpochHandler);
             rpc.unregisterLocalHandler(writerEpochHandler);
+            if (custodyReconciler != null) {
+                node.transport().removeListener(custodyReconciler);
+                rpc.unregisterLocalHandler(custodyReconciler);
+            }
         });
         // 8.16 (D-8.15-9): o committer drena os vínculos pendentes depois de nenhuma requisição nova entrar e antes
         // de o registry fechar o journal; o repositório fecha depois do registry, mesmo que ele lance a exceção

@@ -402,6 +402,79 @@ class RebalancerTest {
         assertEquals(NodeState.DRAINING, catalog.nodeStatusLocal("storage-a").orElseThrow().state());
     }
 
+    /**
+     * 8.16.0 (§5.4, F10): a chave bloqueada pela custódia (origem marcada, {@code ceded=true} no START) sai do plano, e o
+     * drain que ela prende avisa com {@code NGRRD_DRAIN_BLOCKED_CUSTODY} e o gauge {@code drain.blockedByCustody}.
+     */
+    @Test
+    void chaveBloqueadaPelaCustodiaSaiDoPlanoEODrainPresoAvisa() throws Exception {
+        catalog.putNodeStatus(withReplica("storage-a", 2, CatalogReplicaStatus.ofLeader())
+                .withState(NodeState.DRAINING, 1_000L));
+        catalog.putNodeStatus(withReplica("storage-b", 0, CatalogReplicaStatus.ofLeader()));
+        for (int i = 0; i < 2; i++) {
+            catalog.putPlacement("series-" + i, SeriesPlacement.active("storage-a", 1_000L)
+                    .withGeometry(geometryId, true, 1_000L));
+        }
+        List<String> starts = new CopyOnWriteArrayList<>();
+        List<String> reconciled = new CopyOnWriteArrayList<>();
+        ClusterRpc rpc = new ClusterRpc() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <R> R call(NodeId target, String command, Object body, Class<R> responseType) {
+                return (R) switch (command) {
+                    case Commands.MIGRATE_START -> {
+                        String key = ((MigrateStartRequest) body).seriesKey();
+                        starts.add(key);
+                        yield key.equals("series-0")
+                                ? new MigrateResponse(MigrateStatus.ERROR, "marcada", 0L, null, null, Boolean.TRUE, null)
+                                : MigrateResponse.of(MigrateStatus.ERROR, "outra falha");
+                    }
+                    case Commands.MIGRATE_ABORT -> MigrateResponse.of(MigrateStatus.OK, null);
+                    default -> throw new IllegalStateException("comando inesperado: " + command);
+                };
+            }
+
+            @Override public NodeId localId() { return NodeId.of("test-rebalancer"); }
+            @Override public Optional<NodeId> leaderId() { return Optional.empty(); }
+        };
+        MigrationCoordinator coordinator = new MigrationCoordinator(catalog, rpc, leaderView, 2,
+                Duration.ofMillis(20), Duration.ofSeconds(5), Clock.systemUTC());
+        coordinator.custodyReconcile(reconciled::add);
+        Rebalancer rebalancer = new Rebalancer(catalog, leaderView, coordinator,
+                new RebalanceSettings(1L, 0.0, 50), false, Duration.ofSeconds(60), Duration.ofSeconds(5),
+                Clock.systemUTC());
+        Logger logger = Logger.getLogger(Rebalancer.class.getName());
+        List<String> messages = new CopyOnWriteArrayList<>();
+        Handler capture = new Handler() {
+            @Override public void publish(LogRecord record) {
+                if (record.getMessage() != null && record.getMessage().startsWith("NGRRD_DRAIN_BLOCKED_CUSTODY")) {
+                    messages.add(record.getMessage());
+                }
+            }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        logger.addHandler(capture);
+        try {
+            assertEquals(MigrationCoordinator.MigrationOutcome.FAILED,
+                    coordinator.migrate("series-0", "storage-a", "storage-b").get(5, TimeUnit.SECONDS).outcome());
+            assertTrue(coordinator.isCustodyBlocked("series-0"));
+            assertEquals(List.of("series-0"), reconciled, "o coordenador pede a reconciliação da custódia");
+            starts.clear();
+            Rebalancer.TriggerResult result = rebalancer.triggerNow();
+            assertEquals(1, result.planned(), "só series-1 entra no plano");
+            awaitTrue("a migração de series-1 começou", () -> starts.contains("series-1"));
+            assertFalse(starts.contains("series-0"), "a chave bloqueada não é tentada de novo");
+            assertEquals(1L, rebalancer.drainBlockedByCustody());
+            assertEquals(1, messages.size(), messages.toString());
+            assertTrue(messages.get(0).contains("series=1") && messages.get(0).contains("storage-a"), messages.get(0));
+        } finally {
+            logger.removeHandler(capture);
+            rebalancer.close();
+            coordinator.close();
+        }
+    }
+
     private static StorageNodeStatus withReplica(String nodeId, long seriesCount, CatalogReplicaStatus replica) {
         return new StorageNodeStatus(nodeId, NodeState.ACTIVE, seriesCount, 0, 0, 1_000L, DistributionMode.COUNT, 1,
                 0, StorageCapabilities.ALL, replica);

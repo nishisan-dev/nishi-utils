@@ -225,6 +225,16 @@ public final class MigrationCoordinator implements LeadershipListener {
      * {@code RebalanceClusterTest}.</p>
      */
     private final Set<String> activeMigrationIds = ConcurrentHashMap.newKeySet();
+
+    /** Bloqueio por custódia (8.16.0, §5.4): a chave sai do Rebalancer e da promoção do drain até o instante guardado. */
+    static final Duration CUSTODY_BLOCK = Duration.ofMinutes(10);
+    /** Backoff por chave (E3): de 1 min a 1 h, dobrando a cada abort com marca ou PREPARE recusado por cercamentos. */
+    static final Duration BACKOFF_MIN = Duration.ofMinutes(1);
+    static final Duration BACKOFF_MAX = Duration.ofHours(1);
+    private final Map<String, Long> custodyBlockedUntil = new ConcurrentHashMap<>();
+    private final Map<String, Integer> backoffLevels = new ConcurrentHashMap<>();
+    private final LongAdder custodyBlocks = new LongAdder();
+    private volatile java.util.function.Consumer<String> custodyReconcile = key -> { };
     /** Ligado por {@link #close()}: nenhuma condução prossegue depois disto (ver {@link #driving()}). */
     private volatile boolean closed;
 
@@ -308,6 +318,53 @@ public final class MigrationCoordinator implements LeadershipListener {
         });
     }
 
+    /** Liga o pedido de reconciliação da custódia ao líder (o {@code CustodyReconciler} deste nó). */
+    public void custodyReconcile(java.util.function.Consumer<String> reconcile) {
+        this.custodyReconcile = Objects.requireNonNull(reconcile, "reconcile");
+    }
+
+    /** Indica se a chave está bloqueada pela custódia (marca na origem ou backoff, §5.4, E3). */
+    public boolean isCustodyBlocked(String seriesKey) {
+        Long until = custodyBlockedUntil.get(seriesKey);
+        if (until == null) return false;
+        if (until > clock.millis()) return true;
+        custodyBlockedUntil.remove(seriesKey, until);
+        return false;
+    }
+
+    /** Chaves bloqueadas pela custódia agora. */
+    public Set<String> custodyBlockedKeys() {
+        long now = clock.millis();
+        custodyBlockedUntil.entrySet().removeIf(entry -> entry.getValue() <= now);
+        return Set.copyOf(custodyBlockedUntil.keySet());
+    }
+
+    /**
+     * Põe a chave em {@code custodyBlocked} (E3): o prazo é o backoff exponencial da chave, de 1 min a 1 h, e no mínimo
+     * {@link #CUSTODY_BLOCK} quando a origem tem marca. Pede a reconciliação da custódia ao líder.
+     */
+    private void blockForCustody(String seriesKey, boolean ceded, String reason) {
+        int level = backoffLevels.merge(seriesKey, 1, Integer::sum);
+        long backoff = Math.min(BACKOFF_MAX.toMillis(), BACKOFF_MIN.toMillis() << Math.min(10, level - 1));
+        long block = ceded ? Math.max(backoff, CUSTODY_BLOCK.toMillis()) : backoff;
+        custodyBlockedUntil.put(seriesKey, clock.millis() + block);
+        custodyBlocks.increment();
+        LOGGER.warning("NGRRD_MIGRATION_BACKOFF série=" + seriesKey + " motivo=" + reason + " nível=" + level
+                + " bloqueioMs=" + block);
+        if (ceded) {
+            try {
+                custodyReconcile.accept(seriesKey);
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.FINE, "Falha ao pedir a reconciliação de custódia de " + seriesKey, e);
+            }
+        }
+    }
+
+    /** Métricas de custódia do coordenador ({@code custody.blockedKeys}, {@code custody.blocks}). */
+    public Map<String, Long> custodyMetrics() {
+        return Map.of("custody.blockedKeys", (long) custodyBlockedKeys().size(), "custody.blocks", custodyBlocks.sum());
+    }
+
     /** Move {@code seriesKey} de {@code src} para {@code dst}, respeitando o limite de concorrência. */
     public CompletableFuture<MigrationResult> migrate(String seriesKey, String src, String dst) {
         Objects.requireNonNull(seriesKey, "seriesKey");
@@ -336,6 +393,9 @@ public final class MigrationCoordinator implements LeadershipListener {
                         "placement de " + seriesKey + " não está ACTIVE em " + src, 0L, 0L);
             }
             SeriesPlacement activePlacement = current.get();
+            if (isCustodyBlocked(seriesKey)) {
+                return new MigrationResult(MigrationOutcome.SKIPPED, "série bloqueada pela custódia (backoff)", 0L, 0L);
+            }
             if (catalog.geometryTrackingEnabled() && !activePlacement.geometryConfirmed()) {
                 return new MigrationResult(MigrationOutcome.SKIPPED, "geometry is not confirmed", 0L, 0L);
             }
@@ -402,10 +462,18 @@ public final class MigrationCoordinator implements LeadershipListener {
                             "falha ao iniciar migração na origem: " + e.getMessage(), startedAt);
                 }
                 if (startResponse.status() != MigrateStatus.OK) {
-                    return abort(seriesKey, migratingPlacement, src, dst,
+                    MigrationResult aborted = abort(seriesKey, migratingPlacement, src, dst,
                             "origem recusou MIGRATE_START: " + startResponse.status()
                                     + (startResponse.message() != null ? " (" + startResponse.message() + ")" : ""),
                             startedAt);
+                    // §5.4/E3: origem com marca (ceded) ou destino com cercamentos demais: a chave sai do rebalance por um
+                    // tempo, com WARN, em vez de o Rebalancer insistir.
+                    if (startResponse.declaresCeded()) {
+                        if (!isCustodyBlocked(seriesKey)) blockForCustody(seriesKey, true, "originCeded");
+                    } else if (startResponse.declaresFenceLimit()) {
+                        blockForCustody(seriesKey, false, "fenceLimit");
+                    }
+                    return aborted;
                 }
 
                 return pollUntilResolved(seriesKey, migratingPlacement, src, dst, migrationId, startedAt);
@@ -576,6 +644,7 @@ public final class MigrationCoordinator implements LeadershipListener {
                     + seriesKey + " em " + src + " — a cópia órfã fica para o reconciliador (M4)");
         }
         migrationsCompleted.increment();
+        backoffLevels.remove(seriesKey);
         migrationBytes.add(bytes);
         long durationMs = clock.millis() - startedAt;
         migrationLatency.record(durationMs * 1_000_000L);
@@ -623,8 +692,12 @@ public final class MigrationCoordinator implements LeadershipListener {
                     + "original do abort: " + reason);
             return new MigrationResult(MigrationOutcome.FAILED, reason, 0L, clock.millis() - startedAt);
         }
-        safeAbort(NodeId.of(src), seriesKey, migrationId);
+        boolean ceded = safeAbort(NodeId.of(src), seriesKey, migrationId);
         safeAbort(NodeId.of(dst), seriesKey, migrationId);
+        if (ceded) {
+            // A origem ficou com a marca depois do corte (E3): backoff e reconciliação.
+            blockForCustody(seriesKey, true, "abortWithMark");
+        }
         LOGGER.log(Level.WARNING, "Migração de " + seriesKey + " (" + src + " -> " + dst + ") abortada: " + reason);
         return new MigrationResult(MigrationOutcome.FAILED, reason, 0L, clock.millis() - startedAt);
     }
@@ -679,12 +752,15 @@ public final class MigrationCoordinator implements LeadershipListener {
         return false;
     }
 
-    private void safeAbort(NodeId target, String seriesKey, String migrationId) {
+    /** Envia {@code MIGRATE_ABORT} sem retentativa; devolve {@code true} se o nó declarou marca "cedida" na série. */
+    private boolean safeAbort(NodeId target, String seriesKey, String migrationId) {
         try {
-            rpc.call(target, Commands.MIGRATE_ABORT, new MigrateControlRequest(seriesKey, migrationId),
-                    MigrateResponse.class);
+            MigrateResponse response = rpc.call(target, Commands.MIGRATE_ABORT,
+                    new MigrateControlRequest(seriesKey, migrationId), MigrateResponse.class);
+            return response != null && response.declaresCeded();
         } catch (NgrrdClusterException e) {
             LOGGER.log(Level.FINE, "Falha (ignorada) ao abortar migração de " + seriesKey + " em " + target, e);
+            return false;
         }
     }
 

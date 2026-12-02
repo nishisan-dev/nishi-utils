@@ -794,6 +794,32 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     }
 
     @Override
+    public dev.nishisan.utils.oss.cluster.protocol.AdminCustodyReleaseResponse custodyRelease(String nodeId,
+            String seriesKey, boolean force) {
+        Objects.requireNonNull(nodeId, "nodeId");
+        Objects.requireNonNull(seriesKey, "seriesKey");
+        ensureOpen();
+        for (int attempt = 1; ; attempt++) {
+            NodeId leader = awaitLeaderIdOrThrow();
+            capabilities.require(leader.value(), StorageCapabilities.SERIES_CUSTODY, config.leaderWaitTimeout());
+            var response = rpc.call(leader, Commands.ADMIN_CUSTODY_RELEASE,
+                    new dev.nishisan.utils.oss.cluster.protocol.AdminCustodyReleaseRequest(nodeId, seriesKey, force),
+                    dev.nishisan.utils.oss.cluster.protocol.AdminCustodyReleaseResponse.class);
+            if (response == null) {
+                throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "resposta vazia do líder para custody --release");
+            }
+            if (!"NOT_LEADER".equals(response.status())) {
+                return response;
+            }
+            if (attempt >= MAX_NOT_LEADER_ATTEMPTS) {
+                throw new NgrrdClusterException(ErrorCode.NO_LEADER,
+                        "NOT_LEADER persistente ao executar custody --release após " + attempt + " tentativas");
+            }
+            sleepQuietly(LEADER_POLL_INTERVAL_MS);
+        }
+    }
+
+    @Override
     public AdminForgetResponse forgetNode(String nodeId) {
         return forgetNode(nodeId, false);
     }

@@ -208,6 +208,13 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
         this.writerEpochMetrics = supplier;
     }
 
+    /** Métricas da custódia da migração ({@code custody.*}, 8.16.0), no mesmo mapa do lifecycle. */
+    public void custodyMetrics(Supplier<Map<String, Long>> supplier) {
+        this.custodyMetrics = supplier;
+    }
+
+    private volatile Supplier<Map<String, Long>> custodyMetrics;
+
     private Long currentWriterEpochCeiling() {
         Supplier<Long> supplier = writerEpochCeiling;
         return supplier != null ? supplier.get() : null;
@@ -504,6 +511,10 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
         Supplier<Map<String, Long>> epochMetrics = writerEpochMetrics;
         if (epochMetrics != null) {
             merged.putAll(epochMetrics.get());
+        }
+        Supplier<Map<String, Long>> custody = custodyMetrics;
+        if (custody != null) {
+            merged.putAll(custody.get());
         }
         return merged;
     }

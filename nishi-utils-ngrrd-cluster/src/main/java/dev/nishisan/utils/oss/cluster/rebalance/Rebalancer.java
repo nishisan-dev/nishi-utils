@@ -421,15 +421,55 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
      * são logados em {@code NGRRD_REBALANCE_DEST_EXCLUDED} (INFO quando o conjunto muda, FINE quando se
      * repete).
      */
+    /** Séries de nós {@code DRAINING} bloqueadas pela custódia no último ciclo ({@code drain.blockedByCustody}). */
+    private volatile long drainBlockedByCustody;
+
+    /** Gauge {@code drain.blockedByCustody} do último ciclo. */
+    public long drainBlockedByCustody() {
+        return drainBlockedByCustody;
+    }
+
+    /**
+     * Conta as séries de nós em drain que a custódia bloqueia e avisa ({@code NGRRD_DRAIN_BLOCKED_CUSTODY}): sem isso, um
+     * drain que nunca termina não teria alerta (F10).
+     */
+    private void reportDrainBlockedByCustody(Collection<StorageNodeStatus> nodes, Map<String, List<String>> seriesByOwner,
+            Set<String> custodyBlocked) {
+        if (custodyBlocked.isEmpty()) {
+            drainBlockedByCustody = 0L;
+            return;
+        }
+        long blocked = 0L;
+        Map<String, Long> byNode = new TreeMap<>();
+        for (StorageNodeStatus node : nodes) {
+            if (node.state() != NodeState.DRAINING) continue;
+            long count = seriesByOwner.getOrDefault(node.nodeId(), List.of()).stream().filter(custodyBlocked::contains)
+                    .count();
+            if (count > 0) {
+                byNode.put(node.nodeId(), count);
+                blocked += count;
+            }
+        }
+        drainBlockedByCustody = blocked;
+        if (blocked > 0) {
+            LOGGER.warning("NGRRD_DRAIN_BLOCKED_CUSTODY series=" + blocked + " nodes=" + byNode
+                    + " ação='ver NGRRD_CUSTODY_* e ngrrd-admin custody'");
+        }
+    }
+
     private CyclePlan buildPlan() {
         Collection<StorageNodeStatus> nodes = catalog.nodesLocal();
         detectLostMaintenance(nodes);
         Map<String, List<String>> seriesByOwner = catalog.seriesByOwnerLocal();
         Set<String> reachable = leaderView.reachableNodeIds();
+        // 8.16.0 (§5.4): chaves bloqueadas pela custódia (marca na origem ou backoff) saem do plano como as MIGRATING.
+        Set<String> custodyBlocked = coordinator.custodyBlockedKeys();
         Set<String> migratingKeys = catalog.placementsLocal().entrySet().stream()
-                .filter(entry -> entry.getValue().state() == PlacementState.MIGRATING)
+                .filter(entry -> entry.getValue().state() == PlacementState.MIGRATING
+                        || custodyBlocked.contains(entry.getKey()))
                 .map(Map.Entry::getKey)
                 .collect(Collectors.toUnmodifiableSet());
+        reportDrainBlockedByCustody(nodes, seriesByOwner, custodyBlocked);
         Pending pending = pendingFromCatalog(nodes);
         Map<String, String> excluded = excludedDestinations(nodes, reachable, pending);
         return new CyclePlan(planMoves(nodes, seriesByOwner, reachable, migratingKeys, excluded.keySet(), pending),

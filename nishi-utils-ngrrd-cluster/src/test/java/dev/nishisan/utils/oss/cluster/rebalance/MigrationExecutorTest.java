@@ -599,8 +599,13 @@ class MigrationExecutorTest {
         assertEquals(first.bytes(), second.bytes());
     }
 
+    /**
+     * 8.16.0 (§5.6, F8/F9): o handler do ABORT no destino nunca apaga a cópia já commitada nem faz RPC. Sem a
+     * reivindicação desta migração na custódia, a cópia fica para o reconciliador, como órfã comum; com ela, a limpeza
+     * em duas etapas exige a prova da origem.
+     */
     @Test
-    void abortAposCommitApagaACopiaNoDestino() {
+    void abortAposCommitMantemACopiaNoDestino() {
         String seriesKey = "series-abort-pos-commit";
         byte[] original = writeAndCheckpointSeries(seriesKey);
         String migrationId = UUID.randomUUID().toString();
@@ -615,8 +620,8 @@ class MigrationExecutorTest {
                 new MigrateControlRequest(seriesKey, migrationId));
 
         assertEquals(MigrateStatus.OK, abort.status());
-        assertFalse(dstVolume.storage().exists(objectKey(seriesKey)),
-                "abort após commit deveria apagar a cópia no destino");
+        assertTrue(dstVolume.storage().exists(objectKey(seriesKey)),
+                "o abort após o commit mantém a cópia no destino; quem a coleta é o reconciliador ou a limpeza com prova");
     }
 
     @Test

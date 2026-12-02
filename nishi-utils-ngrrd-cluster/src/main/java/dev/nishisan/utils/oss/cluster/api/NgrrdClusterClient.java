@@ -471,6 +471,21 @@ public interface NgrrdClusterClient extends Closeable {
     }
 
     /**
+     * {@code custody <nó> --release <série> [--force]} (8.16.0, marca "cedida"): libera a marca de custódia da série no
+     * nó, depois de o líder mostrar a evidência (custódia do nó marcado e do destino) e regravar o placement. Sem
+     * {@code force}, o líder recusa quando o destino recebeu a migração, quando a época ou o {@code seq} dele mudaram,
+     * ou quando ele não responde.
+     *
+     * @return o desfecho com a evidência ({@code RELEASED}, {@code REFUSED_NEEDS_FORCE}, {@code NOT_MARKED},
+     *         {@code CHANGED} ou {@code ERROR})
+     * @since 8.16.0
+     */
+    default dev.nishisan.utils.oss.cluster.protocol.AdminCustodyReleaseResponse custodyRelease(String nodeId,
+            String seriesKey, boolean force) {
+        throw new UnsupportedOperationException("custodyRelease");
+    }
+
+    /**
      * Esquece um storage node substituído ou desativado ({@code ngrrd.admin.forget}, revisão #178 B9;
      * desde a 8.8.0): o líder remove {@code nodeId} do catálogo e ordena a todos os storages alcançáveis
      * que o esqueçam no transporte do NGrid — ele deixa de contar na maioria de votantes da eleição, que

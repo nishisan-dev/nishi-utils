@@ -1015,6 +1015,74 @@ class MigrationCoordinatorTest {
         }
     }
 
+    // ------------------------------------------------------------------ custódia (8.16.0, §5.4 e E3)
+
+    @Test
+    void startComOrigemMarcadaAbortaBloqueiaAChaveEPedeAReconciliacaoSemRetentar() throws Exception {
+        newCoordinator(8);
+        java.util.List<String> reconciled = new java.util.concurrent.CopyOnWriteArrayList<>();
+        coordinator.custodyReconcile(reconciled::add);
+        catalog.putPlacement("s1", SeriesPlacement.active(SRC, 1_000L));
+        rpc.respond(SRC, Commands.MIGRATE_START, (target, body) ->
+                new MigrateResponse(MigrateStatus.ERROR, "marcada", 0L, null, null, Boolean.TRUE, null));
+        rpc.respond(SRC, Commands.MIGRATE_ABORT, (target, body) ->
+                new MigrateResponse(MigrateStatus.OK, null, 0L, null, null, Boolean.TRUE, null));
+        rpc.respond(DST, Commands.MIGRATE_ABORT, (target, body) -> MigrateResponse.of(MigrateStatus.OK, null));
+        var result = coordinator.migrate("s1", SRC, DST).get(2, TimeUnit.SECONDS);
+        assertEquals(MigrationOutcome.FAILED, result.outcome());
+        assertTrue(catalog.placementStrong("s1").orElseThrow().isOwnedBy(SRC), "o abort devolve ACTIVE(src)");
+        assertTrue(coordinator.isCustodyBlocked("s1"));
+        assertEquals(java.util.List.of("s1"), reconciled);
+        assertEquals(1, rpc.callsTo(SRC, Commands.MIGRATE_START), "o START é enviado uma vez, sem retentativa");
+        var skipped = coordinator.migrate("s1", SRC, DST).get(2, TimeUnit.SECONDS);
+        assertEquals(MigrationOutcome.SKIPPED, skipped.outcome());
+        assertEquals(1, rpc.callsTo(SRC, Commands.MIGRATE_START), "chave bloqueada: nenhum START novo");
+        assertEquals(1L, coordinator.custodyMetrics().get("custody.blockedKeys"));
+    }
+
+    @Test
+    void prepareRecusadoPorCercamentosDemaisEntraEmBackoffExponencialDeUmMinutoAUmaHora() throws Exception {
+        ManualClock clock = new ManualClock(1_000_000L);
+        coordinator = new MigrationCoordinator(catalog, rpc, leaderView, 2, Duration.ofMillis(20),
+                Duration.ofSeconds(5), clock);
+        coordinator.onLeaderChanged(NodeId.of("self"));
+        catalog.putPlacement("s1", SeriesPlacement.active(SRC, 1_000L));
+        rpc.respond(SRC, Commands.MIGRATE_START, (target, body) ->
+                new MigrateResponse(MigrateStatus.ERROR, "cercamentos demais", 0L, null, null, null, Boolean.TRUE));
+        rpc.respond(SRC, Commands.MIGRATE_ABORT, (target, body) -> MigrateResponse.of(MigrateStatus.OK, null));
+        rpc.respond(DST, Commands.MIGRATE_ABORT, (target, body) -> MigrateResponse.of(MigrateStatus.OK, null));
+        assertEquals(MigrationOutcome.FAILED, coordinator.migrate("s1", SRC, DST).get(2, TimeUnit.SECONDS).outcome());
+        assertTrue(coordinator.isCustodyBlocked("s1"));
+        clock.advance(Duration.ofSeconds(61).toMillis());
+        assertTrue(!coordinator.isCustodyBlocked("s1"), "nível 1: 1 min");
+        assertEquals(MigrationOutcome.FAILED, coordinator.migrate("s1", SRC, DST).get(2, TimeUnit.SECONDS).outcome());
+        clock.advance(Duration.ofSeconds(61).toMillis());
+        assertTrue(coordinator.isCustodyBlocked("s1"), "nível 2: 2 min");
+        clock.advance(Duration.ofSeconds(60).toMillis());
+        assertTrue(!coordinator.isCustodyBlocked("s1"));
+        for (int level = 3; level <= 12; level++) {
+            assertEquals(MigrationOutcome.FAILED, coordinator.migrate("s1", SRC, DST).get(2, TimeUnit.SECONDS).outcome());
+            clock.advance(Duration.ofHours(1).minusSeconds(1).toMillis());
+            assertTrue(coordinator.isCustodyBlocked("s1") == (level >= 7), "nível " + level + ": teto de 1 h");
+            clock.advance(Duration.ofSeconds(2).toMillis());
+            assertTrue(!coordinator.isCustodyBlocked("s1"), "nível " + level + ": nunca acima de 1 h");
+        }
+    }
+
+    @Test
+    void abortDepoisDoCorteComMarcaNaOrigemBloqueiaAChave() throws Exception {
+        newCoordinator(8);
+        catalog.putPlacement("s1", SeriesPlacement.active(SRC, 1_000L));
+        rpc.respond(SRC, Commands.MIGRATE_START, (target, body) -> MigrateResponse.of(MigrateStatus.OK, null));
+        rpc.respond(DST, Commands.MIGRATE_STATUS, (target, body) -> MigrateResponse.of(MigrateStatus.ERROR, "commit falhou"));
+        rpc.respond(SRC, Commands.MIGRATE_ABORT, (target, body) ->
+                new MigrateResponse(MigrateStatus.OK, null, 0L, null, null, Boolean.TRUE, null));
+        rpc.respond(DST, Commands.MIGRATE_ABORT, (target, body) -> MigrateResponse.of(MigrateStatus.OK, null));
+        assertEquals(MigrationOutcome.FAILED, coordinator.migrate("s1", SRC, DST).get(2, TimeUnit.SECONDS).outcome());
+        assertTrue(coordinator.isCustodyBlocked("s1"), "a origem ficou com a marca: backoff");
+    }
+
+
     /** {@link CatalogView} fake: um mapa em memória, thread-safe o suficiente para os testes. */
     private static final class FakeCatalog implements CatalogView {
         private final Map<String, SeriesPlacement> placements = new ConcurrentHashMap<>();

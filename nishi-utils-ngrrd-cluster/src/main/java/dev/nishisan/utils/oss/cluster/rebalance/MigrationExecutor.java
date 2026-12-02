@@ -26,6 +26,9 @@ import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.node.CustodyFenceStore;
+import dev.nishisan.utils.oss.cluster.node.CustodyWorker;
+import dev.nishisan.utils.oss.cluster.node.MigrationTag;
 import dev.nishisan.utils.oss.cluster.node.SeriesHandleRegistry;
 import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal;
 import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleService;
@@ -33,6 +36,9 @@ import dev.nishisan.utils.oss.cluster.node.WriterFencing;
 import dev.nishisan.utils.oss.definition.ObjectNaming;
 import dev.nishisan.utils.oss.storage.StorageKey;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.CustodyOutcome;
+import dev.nishisan.utils.oss.cluster.protocol.CustodyReleaseRequest;
+import dev.nishisan.utils.oss.cluster.protocol.CustodyReleaseResponse;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateChunkRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigratePatchRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateCommitRequest;
@@ -41,6 +47,8 @@ import dev.nishisan.utils.oss.cluster.protocol.MigrateResponse;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateStartRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigratePrepareRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateStatus;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyRequest;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyResponse;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.RequestHandlerSupport;
 
@@ -50,7 +58,9 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -58,6 +68,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -145,7 +156,63 @@ public final class MigrationExecutor extends RequestHandlerSupport {
 
     private final ConcurrentMap<String, MigrationState> states = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, StagingBuffer> staging = new ConcurrentHashMap<>();
-    private final java.util.concurrent.atomic.LongAdder commitRestores = new java.util.concurrent.atomic.LongAdder();
+
+    /**
+     * Custódia do destino lida no {@code MIGRATE_PREPARE}, por {@code migrationId} (8.16.0, §3.1). Ausente (ou sem
+     * época) = destino sem a capacidade: a migração segue sem marca e o commit vai sem custódia.
+     */
+    private record PeerCustody(long epoch, long seq) {
+        boolean capable() {
+            return epoch != 0L;
+        }
+    }
+
+    private final ConcurrentMap<String, PeerCustody> peerCustody = new ConcurrentHashMap<>();
+    /** Resolvedor e limpeza do abort da custódia (8.16.0); {@code null} sem a custódia ligada. */
+    private volatile CustodyWorker custodyWorker;
+    /** Prazo da releitura de {@code {eB, sB}} antes do corte (E7): {@code placementInspectTimeout} do nó. */
+    private volatile Duration custodyReadTimeout = Duration.ofSeconds(2);
+    /** Pontos de intercepção da custódia, só para testes de intercalação. */
+    private volatile CustodyHooks custodyHooks = CustodyHooks.NONE;
+    private final LongAdder cededCount = new LongAdder();
+    private final LongAdder finishIdentityMismatches = new LongAdder();
+    private final LongAdder commitRestores = new LongAdder();
+
+    /**
+     * Pontos de intercepção da custódia (8.16.0), usados só pelos testes de intercalação determinística. Não é API
+     * estável.
+     */
+    public interface CustodyHooks {
+        /** Na origem, logo depois do PREPARE responder e antes de retomar o stripe (janela do D4). */
+        default void afterPrepare(String seriesKey, String migrationId) {
+        }
+
+        /** Na origem, com a marca durável e antes de enviar o {@code MIGRATE_COMMIT} (ponto F1). */
+        default void afterCede(String seriesKey, String migrationId) {
+        }
+
+        /** No destino, entre a troca do objeto e a gravação do journal do commit-in (Q1/D2). */
+        default void afterCommitSwap(String seriesKey, String migrationId) {
+        }
+
+        CustodyHooks NONE = new CustodyHooks() {
+        };
+    }
+
+    /** Liga o resolvedor e a limpeza do abort da custódia (8.16.0). */
+    public void custodyWorker(CustodyWorker worker) {
+        this.custodyWorker = worker;
+    }
+
+    /** Prazo da releitura da custódia do destino antes do corte ({@code placementInspectTimeout}, E7). */
+    public void custodyReadTimeout(Duration timeout) {
+        this.custodyReadTimeout = Objects.requireNonNull(timeout, "timeout");
+    }
+
+    /** Gancho de teste: pontos de intercepção da custódia. */
+    public void custodyHooks(CustodyHooks hooks) {
+        this.custodyHooks = Objects.requireNonNull(hooks, "hooks");
+    }
 
     public MigrationExecutor(Transport transport, SeriesHandleRegistry registry, BlobVolume volume, ClusterRpc rpc,
             CatalogView catalog, NodeId self, long migrationChunkBytes, long maxSeriesBytes, Clock clock) {
@@ -178,7 +245,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
     public MigrationExecutor(Transport transport, SeriesHandleRegistry registry, BlobVolume volume, ClusterRpc rpc,
             CatalogView catalog, NodeId self, String seriesObjectPrefix, long migrationChunkBytes,
             long maxSeriesBytes, long migrationBytesPerSecond, Clock clock, long quotaMaxSeries, long quotaMaxBytes) {
-        super(transport, Commands.MIGRATION_COMMANDS);
+        super(transport, handledCommands());
         if (quotaMaxSeries < 0 || quotaMaxBytes < 0) {
             throw new IllegalArgumentException("quota deve ser >= 0 (0 = sem limite)");
         }
@@ -211,6 +278,12 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         });
     }
 
+    private static java.util.Set<String> handledCommands() {
+        java.util.Set<String> commands = new HashSet<>(Commands.MIGRATION_COMMANDS);
+        commands.addAll(Commands.CUSTODY_NODE_COMMANDS);
+        return commands;
+    }
+
     @Override
     protected Object handle(String command, Object body, NodeId source) {
         String seriesKey = switch (body) {
@@ -220,8 +293,14 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             case MigratePatchRequest r -> r.seriesKey();
             case MigrateCommitRequest r -> r.seriesKey();
             case MigrateControlRequest r -> r.seriesKey();
+            case SeriesCustodyRequest r -> r.seriesKey();
+            case CustodyReleaseRequest r -> r.seriesKey();
             default -> throw new IllegalArgumentException("Corpo de migração inválido");
         };
+        if (Commands.MIGRATE_START.equals(command)) {
+            // D4 (trilha A): o START solta o stripe durante o MIGRATE_PREPARE; ele mesmo toma o stripe nas etapas.
+            return handleStart((MigrateStartRequest) body);
+        }
         try (var guard = CoordinationLocks.acquire(seriesLock(seriesKey))) {
             return dispatch(command, body);
         }
@@ -237,75 +316,144 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             case Commands.MIGRATE_ABORT -> handleAbort((MigrateControlRequest) body);
             case Commands.MIGRATE_FINISH -> handleFinish((MigrateControlRequest) body);
             case Commands.MIGRATE_STATUS -> handleStatus((MigrateControlRequest) body);
+            case Commands.SERIES_CUSTODY -> handleCustody((SeriesCustodyRequest) body);
+            case Commands.CUSTODY_RELEASE -> handleCustodyRelease((CustodyReleaseRequest) body);
             default -> throw new IllegalArgumentException("Comando não suportado por MigrationExecutor: " + command);
         };
     }
 
     // ---------------------------------------------------------------- origem (SOURCE)
 
+    /**
+     * {@code MIGRATE_START} na origem, em duas etapas (8.16.0, D4, trilha A): o {@code MIGRATE_PREPARE} ao destino sai
+     * sem o stripe da série.
+     *
+     * <ol>
+     *   <li>Sob o stripe: as validações de sempre, a recusa de série com marca "cedida" ({@code ceded=true}, I4), a cópia
+     *       online e a reserva em memória com identidade ({@code token} em {@link #states}).</li>
+     *   <li>Sem stripe: {@code MIGRATE_PREPARE}. A resposta traz a época e o {@code seq} de custódia do destino.</li>
+     *   <li>Sob o stripe: um PREPARE que falhou (ou foi recusado) remove o token e limpa a cópia (E7). Um token trocado
+     *       na janela (ABORT antecipado, FAILED) limpa a cópia sem transferir. Só então a transferência começa.</li>
+     * </ol>
+     *
+     * <p>Um START duplicado na janela encontra o token e responde OK (idempotente); um START de outra migração da mesma
+     * chave responde {@code ERROR}.</p>
+     */
     private MigrateResponse handleStart(MigrateStartRequest request) {
         String seriesKey = request.seriesKey();
         String migrationId = request.migrationId();
-        MigrationState previous = states.get(migrationId);
-        if (previous != null) {
-            if (!previous.seriesKey().equals(seriesKey) || previous.role() != Role.SOURCE
-                    || previous.phase() == MigratePhase.ABORTED || previous.phase() == MigratePhase.FINISHED
-                    || previous.phase() == MigratePhase.FAILED) {
-                return MigrateResponse.of(MigrateStatus.ERROR, "migração encerrada ou identidade divergente");
-            }
-            return MigrateResponse.of(MigrateStatus.OK, null);
-        }
-        Optional<MigrationState> activeOther = activeSourceStateFor(seriesKey);
-        if (activeOther.isPresent()) {
-            if (!activeOther.get().migrationId().equals(migrationId)) {
-                return MigrateResponse.of(MigrateStatus.ERROR,
-                        "já existe migração ativa para a série " + seriesKey);
-            }
-            // Reenvio idempotente do mesmo START — já em andamento (ou concluído) sob este id.
-            return MigrateResponse.of(MigrateStatus.OK, null);
-        }
+        MigrationState token;
         String storageKey;
-        Optional<byte[]> image;
+        byte[] bytes;
+        try (var guard = CoordinationLocks.acquire(seriesLock(seriesKey))) {
+            MigrationState previous = states.get(migrationId);
+            if (previous != null) {
+                if (!previous.seriesKey().equals(seriesKey) || previous.role() != Role.SOURCE
+                        || previous.phase() == MigratePhase.ABORTED || previous.phase() == MigratePhase.FINISHED
+                        || previous.phase() == MigratePhase.FAILED) {
+                    return MigrateResponse.of(MigrateStatus.ERROR, "migração encerrada ou identidade divergente");
+                }
+                return MigrateResponse.of(MigrateStatus.OK, null);
+            }
+            Optional<MigrationState> activeOther = activeSourceStateFor(seriesKey);
+            if (activeOther.isPresent()) {
+                if (!activeOther.get().migrationId().equals(migrationId)) {
+                    return MigrateResponse.of(MigrateStatus.ERROR,
+                            "já existe migração ativa para a série " + seriesKey);
+                }
+                // Reenvio idempotente do mesmo START — já em andamento (ou concluído) sob este id.
+                return MigrateResponse.of(MigrateStatus.OK, null);
+            }
+            SeriesLifecycleJournal.Entry entry = journalEntry(seriesKey);
+            if (SeriesLifecycleService.custodyBlocks(entry)) {
+                // I4: um nó marcado nunca migra a série. O resolvedor decide; o coordenador aborta e bloqueia a chave.
+                requestResolution(seriesKey);
+                return new MigrateResponse(MigrateStatus.ERROR, "série com marca de custódia (cedida a "
+                        + entry.custody().cededTo() + "): " + seriesKey, 0L, null, null, Boolean.TRUE, null);
+            }
+            Optional<byte[]> image;
+            try {
+                registry.beginMigrationCopy(seriesKey);
+                storageKey = resolveStorageKey(seriesKey);
+                String key = storageKey;
+                image = Optional.ofNullable(registry.migrationSnapshot(seriesKey,
+                        () -> volume.storage().get(key).orElse(null)));
+            } catch (RuntimeException e) {
+                registry.clearMigrating(seriesKey);
+                return MigrateResponse.of(MigrateStatus.ERROR,
+                        "falha ao preparar a imagem de " + seriesKey + ": " + describe(e));
+            }
+            if (image.isEmpty()) {
+                registry.clearMigrating(seriesKey);
+                return MigrateResponse.of(MigrateStatus.ERROR, "série ausente no volume local: " + seriesKey);
+            }
+            bytes = image.get();
+            if (bytes.length > maxSeriesBytes) {
+                registry.clearMigrating(seriesKey);
+                return MigrateResponse.of(MigrateStatus.ERROR,
+                        "série (" + bytes.length + " bytes) excede maxSeriesBytes (" + maxSeriesBytes + ")");
+            }
+            token = new MigrationState(seriesKey, migrationId, Role.SOURCE, MigratePhase.STARTED, 0,
+                    chunkCount(bytes.length), bytes.length, null, storageKey, null, clock.millis());
+            states.put(migrationId, token);
+        }
+        // Etapa 2, sem stripe: nenhuma RPC entre nós de storage segura um stripe (§7.5).
+        MigrateResponse prepared = null;
+        String failure = null;
         try {
-            registry.beginMigrationCopy(seriesKey);
-            storageKey = resolveStorageKey(seriesKey);
-            image = Optional.ofNullable(registry.migrationSnapshot(seriesKey,
-                    () -> volume.storage().get(storageKey).orElse(null)));
-        } catch (RuntimeException e) {
-            registry.clearMigrating(seriesKey);
-            return MigrateResponse.of(MigrateStatus.ERROR,
-                    "falha ao preparar a imagem de " + seriesKey + ": " + describe(e));
-        }
-        if (image.isEmpty()) {
-            registry.clearMigrating(seriesKey);
-            return MigrateResponse.of(MigrateStatus.ERROR, "série ausente no volume local: " + seriesKey);
-        }
-        byte[] bytes = image.get();
-        if (bytes.length > maxSeriesBytes) {
-            registry.clearMigrating(seriesKey);
-            return MigrateResponse.of(MigrateStatus.ERROR,
-                    "série (" + bytes.length + " bytes) excede maxSeriesBytes (" + maxSeriesBytes + ")");
-        }
-        try {
-            MigrateResponse prepared = rpc.call(NodeId.of(request.targetNodeId()), Commands.MIGRATE_PREPARE,
+            prepared = rpc.call(NodeId.of(request.targetNodeId()), Commands.MIGRATE_PREPARE,
                     new MigratePrepareRequest(seriesKey, migrationId, storageKey, bytes.length, true), MigrateResponse.class);
             if (prepared.status() != MigrateStatus.COPY_READY) {
-                registry.clearMigrating(seriesKey);
-                return MigrateResponse.of(MigrateStatus.ERROR, "destination must support live copy: " + prepared.status() + " " + prepared.message());
+                failure = "destination must support live copy: " + prepared.status() + " " + prepared.message();
             }
         } catch (RuntimeException e) {
-            registry.clearMigrating(seriesKey);
-            return MigrateResponse.of(MigrateStatus.ERROR, "destination reservation failed: " + describe(e));
+            failure = "destination reservation failed: " + describe(e);
         }
-        String sha256Hex = sha256Hex(bytes);
-        int totalChunks = chunkCount(bytes.length);
-        states.put(migrationId, new MigrationState(seriesKey, migrationId, Role.SOURCE, MigratePhase.STARTED,
-                0, totalChunks, bytes.length, sha256Hex, storageKey, null, clock.millis()));
-        // The runnable must not retain the initial full image after catch-up replaces it.
-        var pendingImage = new java.util.concurrent.atomic.AtomicReference<>(bytes);
-        transferExecutor.execute(() -> transfer(request.targetNodeId(), seriesKey, migrationId,
-                pendingImage.getAndSet(null), sha256Hex, storageKey));
+        custodyHooks.afterPrepare(seriesKey, migrationId);
+        try (var guard = CoordinationLocks.acquire(seriesLock(seriesKey))) {
+            if (failure != null) {
+                // E7: o token sai e a cópia online é desfeita, para que uma nova migração da chave possa começar.
+                states.remove(migrationId, token);
+                clearCopyIfIdle(seriesKey);
+                Boolean fenceLimit = prepared != null && prepared.declaresFenceLimit() ? Boolean.TRUE : null;
+                return new MigrateResponse(MigrateStatus.ERROR, failure, 0L, null, null, null, fenceLimit);
+            }
+            if (states.get(migrationId) != token) {
+                // ABORT antecipado (ou outro desfecho) na janela do PREPARE: nada é transferido.
+                clearCopyIfIdle(seriesKey);
+                return MigrateResponse.of(MigrateStatus.ERROR, "migração encerrada durante o MIGRATE_PREPARE");
+            }
+            if (prepared.custodyEpoch() != null && prepared.custodyEpoch() != 0L && prepared.custodySeq() != null) {
+                peerCustody.put(migrationId, new PeerCustody(prepared.custodyEpoch(), prepared.custodySeq()));
+            }
+            String sha256Hex = sha256Hex(bytes);
+            // The runnable must not retain the initial full image after catch-up replaces it.
+            var pendingImage = new java.util.concurrent.atomic.AtomicReference<>(bytes);
+            String key = storageKey;
+            transferExecutor.execute(() -> transfer(request.targetNodeId(), seriesKey, migrationId,
+                    pendingImage.getAndSet(null), sha256Hex, key));
+        }
         return MigrateResponse.of(MigrateStatus.OK, null);
+    }
+
+    /** Sob o stripe: desfaz a cópia online se nenhuma migração de saída da chave segue ativa. */
+    private void clearCopyIfIdle(String seriesKey) {
+        if (activeSourceStateFor(seriesKey).isEmpty()) {
+            registry.clearMigrating(seriesKey);
+        }
+    }
+
+    /** Entrada do journal da série, ou {@code null} sem journal. */
+    private SeriesLifecycleJournal.Entry journalEntry(String seriesKey) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        return lifecycle == null ? null : lifecycle.journal().get(seriesKey);
+    }
+
+    private void requestResolution(String seriesKey) {
+        CustodyWorker worker = custodyWorker;
+        if (worker != null) {
+            worker.resolve(seriesKey);
+        }
     }
 
     /** The configured prefix is shared by OPEN, reconciliation and migration; no cached YAML is needed. */
@@ -349,10 +497,14 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             return;
         }
         // Catch up once while writes are still admitted, then freeze only the final dirty ranges.
+        String generationId;
         try {
             byte[] current = snapshotWhileCopying(seriesKey, migrationId, storageKey);
             int patchSequence = sendPatches(target, seriesKey, migrationId, bytes, current, 0, false);
             bytes = current;
+            // §3.1: fora do stripe, o forte precisa ainda ser MIGRATING(X) com este nó como dono e o alvo como destino;
+            // a geração dele é a que a marca vai carregar.
+            generationId = cutoverGeneration(seriesKey, migrationId, targetNodeId);
             byte[] frozen;
             try (var guard = CoordinationLocks.acquire(seriesLock(seriesKey))) {
                 if (!transferActive(migrationId)) { return; }
@@ -385,6 +537,11 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             updatePhase(migrationId, MigratePhase.FAILED, "falha ao ler o vínculo da origem: " + describe(e));
             return;
         }
+        commitRequest = cede(target, seriesKey, migrationId, generationId, bytes, commitRequest);
+        if (commitRequest == null) {
+            return;
+        }
+        custodyHooks.afterCede(seriesKey, migrationId);
         MigrateResponse commitResponse;
         try {
             commitResponse = rpc.call(target, Commands.MIGRATE_COMMIT, commitRequest, MigrateResponse.class);
@@ -401,6 +558,102 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                     "commit recusado pelo destino: " + commitResponse.status()
                             + (commitResponse.message() != null ? " (" + commitResponse.message() + ")" : ""));
         }
+    }
+
+    /**
+     * Geração do placement forte, que precisa estar {@code MIGRATING(migrationId)} com este nó como dono e
+     * {@code targetNodeId} como destino (8.16.0, §3.1). Lê o catálogo fora do stripe.
+     *
+     * @throws IllegalStateException se o forte divergir (a migração falha antes do corte)
+     */
+    private String cutoverGeneration(String seriesKey, String migrationId, String targetNodeId) {
+        SeriesPlacement placement = catalog.placementStrong(seriesKey).orElseThrow(
+                () -> new IllegalStateException("placement ausente no líder antes do corte"));
+        if (placement.state() != PlacementState.MIGRATING || !migrationId.equals(placement.migrationId())
+                || !placement.isOwnedBy(self.value()) || !targetNodeId.equals(placement.targetNodeId())) {
+            throw new IllegalStateException("placement forte não confirma a migração antes do corte: " + placement);
+        }
+        return placement.generationId();
+    }
+
+    /**
+     * Grava, com fsync e antes de qualquer byte do commit sair, a marca "cedida" (par com custódia) ou só o
+     * {@code outTag} (par sem custódia) — §3.1, I1, E1. Com custódia, relê antes {@code {eB, sB}} sem cercamento, com o
+     * prazo {@link #custodyReadTimeout} (E7): uma época diferente da do PREPARE, ou um erro, faz a migração falhar sem
+     * commit.
+     *
+     * @return o commit a enviar (com {@code custody=true} quando houver marca), ou {@code null} se a migração falhou
+     */
+    private MigrateCommitRequest cede(NodeId target, String seriesKey, String migrationId, String generationId,
+            byte[] frozen, MigrateCommitRequest commitRequest) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        if (lifecycle == null) {
+            return commitRequest; // sem journal (montagens de teste): sem custódia, como antes da 8.16
+        }
+        PeerCustody peer = peerCustody.get(migrationId);
+        boolean withCustody = peer != null && peer.capable();
+        long destinationSeq = 0L;
+        if (withCustody) {
+            SeriesCustodyResponse reread;
+            try {
+                reread = rpc.call(target, Commands.SERIES_CUSTODY, new SeriesCustodyRequest(seriesKey, generationId, 0L),
+                        SeriesCustodyResponse.class, custodyReadTimeout);
+            } catch (RuntimeException e) {
+                updatePhase(migrationId, MigratePhase.FAILED, "releitura da custódia do destino falhou: " + describe(e));
+                return null;
+            }
+            if (reread == null || reread.outcome() == CustodyOutcome.ERROR || reread.epoch() != peer.epoch()) {
+                updatePhase(migrationId, MigratePhase.FAILED, "época de custódia do destino mudou ou é desconhecida: "
+                        + (reread == null ? "sem resposta" : reread.outcome() + " época=" + reread.epoch()));
+                return null;
+            }
+            destinationSeq = reread.seq();
+        }
+        long tag = MigrationTag.of(migrationId);
+        long image = MigrationTag.image(frozen);
+        SeriesLifecycleJournal journal = lifecycle.journal();
+        try (var guard = CoordinationLocks.acquire(seriesLock(seriesKey))) {
+            if (!transferActive(migrationId)) {
+                return null;
+            }
+            SeriesLifecycleJournal.Entry current = journal.get(seriesKey);
+            if (current != null && !generationId.equals(current.generationId())) {
+                LOGGER.warning("NGRRD_CUSTODY_GENERATION_MISMATCH série=" + seriesKey + " migrationId=" + migrationId
+                        + " local=" + current.generationId() + " catálogo=" + generationId
+                        + " ação='migração falha antes do commit'");
+                updatePhase(migrationId, MigratePhase.FAILED, "geração local divergente do placement");
+                return null;
+            }
+            SeriesLifecycleJournal.Entry template = new SeriesLifecycleJournal.Entry(generationId,
+                    SeriesLifecycleJournal.upperBound(clock.millis(), 3_600_000L), SeriesLifecycleJournal.Phase.ACTIVE,
+                    null);
+            boolean written;
+            try {
+                written = withCustody
+                        ? journal.cede(seriesKey, template, generationId, tag, target.value(), peer.epoch(),
+                                destinationSeq, image, clock.millis())
+                        : journal.markOutgoing(seriesKey, template, generationId, tag);
+            } catch (RuntimeException e) {
+                updatePhase(migrationId, MigratePhase.FAILED, "falha ao gravar a custódia do corte: " + describe(e));
+                return null;
+            }
+            if (!written) {
+                updatePhase(migrationId, MigratePhase.FAILED, "custódia do corte recusada (geração ou marca)");
+                return null;
+            }
+            if (withCustody) {
+                cededCount.increment();
+                LOGGER.info("NGRRD_CUSTODY_CEDED série=" + seriesKey + " migrationId=" + migrationId + " destino="
+                        + target.value() + " épocaDestino=" + peer.epoch() + " seqDestino=" + destinationSeq);
+            }
+        }
+        if (!withCustody) {
+            return commitRequest;
+        }
+        return new MigrateCommitRequest(commitRequest.seriesKey(), commitRequest.migrationId(), commitRequest.sha256Hex(),
+                commitRequest.totalBytes(), commitRequest.storageKey(), commitRequest.receivedThrough(),
+                commitRequest.definitionYaml(), commitRequest.durability(), commitRequest.writerEpoch(), Boolean.TRUE,
+                journal.custodyEpoch());
     }
 
     /**
@@ -494,7 +747,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
     private MigrateResponse handleStatus(MigrateControlRequest request) {
         MigrationState state = states.get(request.migrationId());
         if (state == null) {
-            return MigrateResponse.of(MigrateStatus.UNKNOWN, null);
+            return statusFromCustody(request.seriesKey(), request.migrationId());
         }
         return switch (state.phase()) {
             case COMMITTED -> new MigrateResponse(MigrateStatus.COMMITTED, null, state.bytes());
@@ -504,6 +757,32 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         };
     }
 
+    /**
+     * E1 (8.16.0, §5.7): sem estado em memória (TTL ou restart), responde pela custódia durável, sem ler o catálogo.
+     * {@code COMMITTED} quando a custódia é válida com {@code inTag == tag(X)}, a entrada está {@code ACTIVE} e o objeto
+     * existe; {@code ERROR} quando X está cercado; senão {@code UNKNOWN}, como antes.
+     */
+    private MigrateResponse statusFromCustody(String seriesKey, String migrationId) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        if (lifecycle == null) {
+            return MigrateResponse.of(MigrateStatus.UNKNOWN, null);
+        }
+        long tag = MigrationTag.of(migrationId);
+        CustodyFenceStore fences = lifecycle.journal().fences();
+        if (fences != null && fences.isFenced(seriesKey, tag)) {
+            return MigrateResponse.of(MigrateStatus.ERROR, "migração cercada");
+        }
+        SeriesLifecycleJournal.Entry entry = lifecycle.journal().get(seriesKey);
+        String storageKey = resolveStorageKey(seriesKey);
+        if (entry != null && entry.custodyValid() && entry.custody().inTag() == tag
+                && entry.phase() == SeriesLifecycleJournal.Phase.ACTIVE && volume.storage().exists(storageKey)) {
+            // Tamanho real da imagem (o canal da série expõe a região alinhada). Caminho raro: só sem estado em memória.
+            long size = volume.storage().get(storageKey).map(image -> (long) image.length).orElse(0L);
+            return new MigrateResponse(MigrateStatus.COMMITTED, null, size);
+        }
+        return MigrateResponse.of(MigrateStatus.UNKNOWN, null);
+    }
+
     /** Records even an early abort, so delayed chunks cannot resurrect its staging. */
     private MigrateResponse handleAbort(MigrateControlRequest request) {
         String seriesKey = request.seriesKey();
@@ -511,13 +790,13 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         MigrationState state = states.get(migrationId);
         if (state == null) {
             updateState(migrationId, seriesKey, Role.TARGET, MigratePhase.ABORTED, null, "abort antecipado");
-            return MigrateResponse.of(MigrateStatus.OK, null);
+            return abortReply(seriesKey, migrationId);
         }
         if (!state.seriesKey().equals(seriesKey)) {
             return MigrateResponse.of(MigrateStatus.ERROR, "migrationId pertence a outra série");
         }
         if (state.phase() == MigratePhase.ABORTED || state.phase() == MigratePhase.FINISHED) {
-            return MigrateResponse.of(MigrateStatus.OK, null);
+            return abortReply(seriesKey, migrationId);
         }
         Optional<SeriesPlacement> current = catalog.placementStrong(seriesKey);
         if (current.isPresent() && current.get().state() == PlacementState.MIGRATING
@@ -526,9 +805,10 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             staging.remove(migrationId);
             volume.storage().releaseReservation(migrationId);
             updateState(migrationId, seriesKey, state.role(), MigratePhase.ABORTED, state.storageKey(), null);
-            return MigrateResponse.of(MigrateStatus.OK, null);
+            return abortReply(seriesKey, migrationId);
         }
         if (state.role() == Role.SOURCE) {
+            // §5.6: a marca (se houver) fica; o resolvedor decide a liberação.
             registry.clearMigrating(seriesKey);
             updateState(migrationId, seriesKey, Role.SOURCE, MigratePhase.ABORTED, state.storageKey(), null);
         } else {
@@ -537,10 +817,8 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             if (state.phase() == MigratePhase.COMMITTED && state.storageKey() != null) {
                 // Achado bloqueante do Refuter (perda de dados): um ABORT pode chegar depois que esta
                 // migração já foi dada como concluída de verdade por outro líder (dual-leader/partição —
-                // ver Javadoc de MigrationCoordinator#abort). Sem esta confirmação, apagar aqui apagaria
-                // a ÚNICA cópia real da série (a origem já a apagou via MIGRATE_FINISH), deixando o
-                // catálogo revertido para ACTIVE(src) sem imagem em lugar nenhum — o próximo OPEN recria
-                // a série VAZIA. Só apaga se o líder NÃO confirmar que esta cópia é a ativa.
+                // ver Javadoc de MigrationCoordinator#abort). Só a cópia confirmada como ativa pelo líder
+                // fica intocada aqui.
                 Optional<SeriesPlacement> strong = catalog.placementStrong(seriesKey);
                 if (strong.isPresent() && strong.get().isOwnedBy(self.value())) {
                     LOGGER.log(Level.WARNING, "MIGRATE_ABORT (destino, COMMITTED) para " + seriesKey
@@ -549,9 +827,35 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                     updateState(migrationId, seriesKey, Role.TARGET, MigratePhase.ABORTED, state.storageKey(), null);
                     return MigrateResponse.of(MigrateStatus.OK, null);
                 }
-                volume.storage().delete(state.storageKey());
+                // 8.16.0 (§5.6, F8/F9): o handler nunca apaga a cópia nem faz RPC. Com a reivindicação desta migração,
+                // a limpeza em duas etapas (AbortCleanup) exige a prova da origem; sem ela, a cópia fica para o
+                // reconciliador, como órfã comum.
+                SeriesLifecycleJournal.Entry entry = journalEntry(seriesKey);
+                if (entry != null && entry.custodyValid() && entry.custody().inTag() == MigrationTag.of(migrationId)) {
+                    CustodyWorker worker = custodyWorker;
+                    if (worker != null) {
+                        worker.abortCleanup(seriesKey, migrationId);
+                    }
+                } else {
+                    LOGGER.log(Level.WARNING, "MIGRATE_ABORT (destino, COMMITTED) para " + seriesKey
+                            + " (migrationId=" + migrationId + "): sem reivindicação desta migração na custódia — "
+                            + "a cópia fica para o reconciliador");
+                }
             }
             updateState(migrationId, seriesKey, Role.TARGET, MigratePhase.ABORTED, state.storageKey(), null);
+        }
+        return abortReply(seriesKey, migrationId);
+    }
+
+    /**
+     * Resposta do ABORT: com marca "cedida" da série neste nó, enfileira o resolvedor e devolve {@code ceded=true}, para
+     * o coordenador pôr a chave em backoff (E3).
+     */
+    private MigrateResponse abortReply(String seriesKey, String migrationId) {
+        SeriesLifecycleJournal.Entry entry = journalEntry(seriesKey);
+        if (SeriesLifecycleService.custodyBlocks(entry)) {
+            requestResolution(seriesKey);
+            return new MigrateResponse(MigrateStatus.OK, null, 0L, null, null, Boolean.TRUE, null);
         }
         return MigrateResponse.of(MigrateStatus.OK, null);
     }
@@ -574,8 +878,28 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             updateState(migrationId, seriesKey, Role.SOURCE, MigratePhase.FINISHED, storageKey, null);
             return MigrateResponse.of(MigrateStatus.OK, null);
         }
+        if (!finishIdentityMatches(seriesKey, migrationId)) {
+            // Responde OK para o coordenador parar de reenviar; a cópia fica para o reconciliador.
+            return MigrateResponse.of(MigrateStatus.OK, null);
+        }
         applyFinishLocally(seriesKey, migrationId, storageKey);
         return MigrateResponse.of(MigrateStatus.OK, null);
+    }
+
+    /**
+     * Identidade do FINISH (8.16.0, D7/E1): com custódia válida, o FINISH(X) só age se o {@code outTag} gravado no corte
+     * for {@code tag(X)}. O commit-in zera o {@code outTag}, então um FINISH de uma migração antiga não apaga uma imagem
+     * recém-instalada. Sem custódia (série anterior à 8.16), o comportamento é o de antes.
+     */
+    private boolean finishIdentityMatches(String seriesKey, String migrationId) {
+        SeriesLifecycleJournal.Entry entry = journalEntry(seriesKey);
+        if (entry == null || !entry.custodyValid() || entry.custody().outTag() == MigrationTag.of(migrationId)) {
+            return true;
+        }
+        finishIdentityMismatches.increment();
+        LOGGER.warning("NGRRD_FINISH_IDENTITY_MISMATCH série=" + seriesKey + " migrationId=" + migrationId
+                + " outTag=" + entry.custody().outTag() + " ação='nada apagado; a cópia fica para o reconciliador'");
+        return false;
     }
 
     /**
@@ -594,6 +918,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         registry.forget(seriesKey);
         if (storageKey != null) {
             volume.storage().delete(storageKey);
+            registry.recordObjectWrite(seriesKey);
             // Confere o próprio delete: se a imagem ainda existir logo em seguida (mesma thread, sem
             // concorrência possível sobre esta chave — só MIGRATE_FINISH apaga), é sinal de que
             // BlobStorage#delete não fez o que prometeu (achado ao investigar RebalanceClusterTest:
@@ -607,6 +932,17 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             }
         }
         updateState(migrationId, seriesKey, Role.SOURCE, MigratePhase.FINISHED, storageKey, null);
+        // §2.2/§3.2: com marca, a marca fica (a série já foi cedida). Sem marca (par sem custódia), a reivindicação de
+        // holder deste nó sai: ele não guarda mais a geração.
+        SeriesLifecycleJournal.Entry entry = journalEntry(seriesKey);
+        if (entry != null && entry.custodyValid() && !entry.marked()) {
+            try {
+                registry.lifecycle().journal().clearInClaim(seriesKey, entry.generationId());
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.WARNING, "Falha ao zerar a reivindicação de custódia de " + seriesKey
+                        + " depois do FINISH (migrationId=" + migrationId + ")", e);
+            }
+        }
         // A partir daqui o catálogo já aponta para o novo dono. Sair de "migrating" é seguro porque a
         // série está esquecida: sem um OPEN explícito (que só acontece com o dono confirmado pelo
         // líder), nada reabre nem recria a cópia local.
@@ -620,6 +956,10 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         if (previous != null && (!previous.seriesKey().equals(request.seriesKey()) || previous.role() != Role.TARGET
                 || isTerminal(previous.phase()))) {
             return MigrateResponse.of(MigrateStatus.ERROR, "migration ended or identity mismatch");
+        }
+        CustodyFenceStore fences = fences();
+        if (fences != null && fences.isFenced(request.seriesKey(), MigrationTag.of(request.migrationId()))) {
+            return MigrateResponse.of(MigrateStatus.ERROR, "migração cercada");
         }
         if (!isCurrentTarget(request.seriesKey(), request.migrationId())
                 || !resolveStorageKey(request.seriesKey()).equals(request.storageKey())) {
@@ -641,8 +981,17 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         if (old != null) {
             return old.expectedBytes == request.totalBytes() && old.storageKey.equals(request.storageKey())
                     && old.liveCopy == request.liveCopy()
-                    ? MigrateResponse.of(old.liveCopy ? MigrateStatus.COPY_READY : MigrateStatus.OK, null)
+                    ? prepared(request.seriesKey(), old.liveCopy ? MigrateStatus.COPY_READY : MigrateStatus.OK)
                     : MigrateResponse.of(MigrateStatus.ERROR, "reservation identity mismatch");
+        }
+        // E3: com cercamentos vivos demais na chave, a migração é recusada antes de qualquer staging; a última vaga do
+        // teto sobra para a migração em voo.
+        if (fences != null && fences.liveFences(request.seriesKey()) >= CustodyFenceStore.PREPARE_REFUSAL_THRESHOLD) {
+            String message = "cercamentos demais na série (" + fences.liveFences(request.seriesKey()) + ")";
+            updateState(request.migrationId(), request.seriesKey(), Role.TARGET, MigratePhase.FAILED, null, message);
+            LOGGER.warning("NGRRD_CUSTODY_FENCE_LIMIT série=" + request.seriesKey() + " migrationId="
+                    + request.migrationId() + " cercamentos=" + fences.liveFences(request.seriesKey()));
+            return new MigrateResponse(MigrateStatus.ERROR, message, 0L, null, null, null, Boolean.TRUE);
         }
         // Issue #167 (item 3): a cota é do PRÓPRIO destino (config local), rechecada aqui porque o líder
         // decide com um status possivelmente defasado. Só migrações novas chegam aqui (o re-PREPARE
@@ -659,7 +1008,28 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         staging.put(request.migrationId(), new StagingBuffer(request.totalBytes(), request.storageKey(), request.liveCopy(), clock.millis()));
         states.put(request.migrationId(), new MigrationState(request.seriesKey(), request.migrationId(), Role.TARGET,
                 MigratePhase.STARTED, 0, 0, request.totalBytes(), null, request.storageKey(), null, clock.millis()));
-        return MigrateResponse.of(request.liveCopy() ? MigrateStatus.COPY_READY : MigrateStatus.OK, null);
+        return prepared(request.seriesKey(), request.liveCopy() ? MigrateStatus.COPY_READY : MigrateStatus.OK);
+    }
+
+    /**
+     * Resposta positiva do PREPARE com a época e o {@code custodySeq} da chave, lidos sob o stripe (F7, D3). Sem
+     * journal, ou com ele em falha, os campos vão nulos e a migração segue sem marca.
+     */
+    private MigrateResponse prepared(String seriesKey, MigrateStatus status) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        if (lifecycle == null || lifecycle.journal().isFailed()) {
+            return MigrateResponse.of(status, null);
+        }
+        SeriesLifecycleJournal journal = lifecycle.journal();
+        SeriesLifecycleJournal.Entry entry = journal.get(seriesKey);
+        return new MigrateResponse(status, null, 0L, journal.custodyEpoch(), entry == null ? 0L : entry.custodySeq(),
+                null, null);
+    }
+
+    /** Cercamentos duráveis deste nó, ou {@code null} sem journal. */
+    private CustodyFenceStore fences() {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        return lifecycle == null ? null : lifecycle.journal().fences();
     }
 
     private boolean destinationActive() {
@@ -712,6 +1082,10 @@ public final class MigrationExecutor extends RequestHandlerSupport {
     }
 
     private MigrateResponse handleChunk(MigrateChunkRequest request) {
+        CustodyFenceStore fences = fences();
+        if (fences != null && fences.isFenced(request.seriesKey(), MigrationTag.of(request.migrationId()))) {
+            return MigrateResponse.of(MigrateStatus.ERROR, "migração cercada");
+        }
         MigrationState existing = states.get(request.migrationId());
         if (existing != null && (!existing.seriesKey().equals(request.seriesKey())
                 || existing.role() != Role.TARGET || isTerminal(existing.phase()))) {
@@ -802,6 +1176,13 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         if (existing != null && isTerminal(existing.phase())) {
             return MigrateResponse.of(MigrateStatus.ERROR, "migração encerrada");
         }
+        // I5: o cercamento é conferido antes de tudo, inclusive antes do catálogo.
+        CustodyFenceStore fences = fences();
+        if (fences != null && fences.isFenced(request.seriesKey(), MigrationTag.of(request.migrationId()))) {
+            staging.remove(request.migrationId());
+            volume.storage().releaseReservation(request.migrationId());
+            return MigrateResponse.of(MigrateStatus.ERROR, "migração cercada");
+        }
         // Strong validation is required even after tombstone expiry or a process restart.
         // Under the series lock, no newer local commit can pass this check and install first.
         // Q1: o placement forte é lido uma vez, aqui, antes de qualquer troca do objeto; a geração gravada vem dele.
@@ -858,6 +1239,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             volume.storage().atomicReplaceReserved(request.storageKey(), bytes, request.migrationId());
             swapped = true;
             registry.recordObjectWrite(request.seriesKey());
+            custodyHooks.afterCommitSwap(request.seriesKey(), request.migrationId());
             if (registry.lifecycle() != null) {
                 long upper = request.receivedThrough() != null ? request.receivedThrough()
                         : SeriesLifecycleJournal.upperBound(clock.millis(), 3_600_000L);
@@ -865,10 +1247,15 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                 // D28: o vínculo do pedido é a fonte de verdade; sem definição no pedido (origem 8.15 ou sem
                 // vínculo), o vínculo fica nulo, sem herdar o de uma entrada antiga deste nó (ida e volta A → B → A).
                 // O epoch fica no máximo entre o local e o recebido, na mesma geração. YAML e entrada vão juntos, sob
-                // o lock de leitura do repositório de definições.
+                // o lock de leitura do repositório de definições. Custódia (8.16.0): com custody=true, a reivindicação
+                // inTag = tag(X) com a origem e a época dela; sem, a custódia vazia. As duas sobem o custodySeq.
+                SeriesLifecycleJournal.CustodyIn custodyIn = request.carriesCustody()
+                        ? new SeriesLifecycleJournal.CustodyIn(MigrationTag.of(request.migrationId()),
+                                placement.ownerNodeId(), request.sourceCustodyEpoch())
+                        : null;
                 registry.commitMigratedEntry(request.seriesKey(), new SeriesLifecycleJournal.Entry(
                         placement.generationId(), upper, SeriesLifecycleJournal.Phase.ACTIVE, placement, null, epoch),
-                        request.definitionYaml(), request.durability());
+                        request.definitionYaml(), request.durability(), custodyIn);
             }
         } catch (RuntimeException e) {
             if (swapped) {
@@ -886,7 +1273,8 @@ public final class MigrationExecutor extends RequestHandlerSupport {
 
     /**
      * Q1: o journal do commit-in falhou depois da troca do objeto. A imagem anterior volta (ou o objeto sai, se não
-     * havia), sob o mesmo stripe.
+     * havia), sob o mesmo stripe. Se a restauração também falhar, o objeto fica com a imagem recebida e a custódia
+     * (marca com impressão diferente, D2) leva a série a AMBIGUOUS, nunca a dois aceitantes.
      */
     private void restoreAfterFailedCommit(MigrateCommitRequest request, byte[] previousImage, RuntimeException cause) {
         try {
@@ -904,9 +1292,96 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             registry.recordObjectWrite(request.seriesKey());
             cause.addSuppressed(restoreFailure);
             LOGGER.log(Level.SEVERE, "NGRRD_MIGRATE_COMMIT_RESTORE_FAILED série=" + request.seriesKey()
-                    + " migrationId=" + request.migrationId() + " ação='objeto fica com a imagem recebida'",
-                    restoreFailure);
+                    + " migrationId=" + request.migrationId()
+                    + " ação='objeto fica com a imagem recebida; a custódia decide (AMBIGUOUS)'", restoreFailure);
         }
+    }
+
+    // ---------------------------------------------------------------- custódia (8.16.0)
+
+    /**
+     * {@code ngrrd.series.custody} (§6.1), sob o stripe da série e sem RPC de saída. Com {@code fenceTag != 0}: se a
+     * custódia válida tem {@code inTag == fenceTag} na geração, {@code RECEIVED}; senão cerca X de forma durável
+     * (append com {@code force} antes de qualquer efeito), põe X em {@code ABORTED}, remove o staging e a reserva, e
+     * responde {@code NOT_RECEIVED_FENCED} com o {@code seq} corrente. Journal ou store em falha, ou teto de
+     * cercamentos: {@code ERROR}.
+     */
+    private SeriesCustodyResponse handleCustody(SeriesCustodyRequest request) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        if (lifecycle == null) {
+            return SeriesCustodyResponse.error(0L, "nó sem journal de lifecycle");
+        }
+        SeriesLifecycleJournal journal = lifecycle.journal();
+        if (journal.isFailed()) {
+            return SeriesCustodyResponse.error(journal.custodyEpoch(), "journal de lifecycle em falha");
+        }
+        String seriesKey = request.seriesKey();
+        SeriesLifecycleJournal.Entry entry = journal.get(seriesKey);
+        CustodyOutcome outcome = CustodyOutcome.QUERIED;
+        if (request.fenceTag() != 0L) {
+            if (entry != null && entry.custodyValid() && entry.custody().inTag() == request.fenceTag()
+                    && Objects.equals(entry.generationId(), request.generationId())) {
+                outcome = CustodyOutcome.RECEIVED;
+            } else {
+                CustodyFenceStore.FenceResult fenced = journal.fences().fence(seriesKey, request.generationId(),
+                        request.fenceTag(), clock.millis());
+                if (fenced == CustodyFenceStore.FenceResult.FAILED || fenced == CustodyFenceStore.FenceResult.FULL) {
+                    LOGGER.warning("NGRRD_CUSTODY_FENCE_REFUSED série=" + seriesKey + " tag=" + request.fenceTag()
+                            + " motivo=" + fenced);
+                    return SeriesCustodyResponse.error(journal.custodyEpoch(), "cercamento recusado: " + fenced);
+                }
+                for (MigrationState state : List.copyOf(states.values())) {
+                    if (state.role() == Role.TARGET && state.seriesKey().equals(seriesKey)
+                            && MigrationTag.of(state.migrationId()) == request.fenceTag()) {
+                        staging.remove(state.migrationId());
+                        volume.storage().releaseReservation(state.migrationId());
+                        updateState(state.migrationId(), seriesKey, Role.TARGET, MigratePhase.ABORTED, state.storageKey(),
+                                "cercada pela custódia");
+                    }
+                }
+                outcome = CustodyOutcome.NOT_RECEIVED_FENCED;
+                LOGGER.info("NGRRD_CUSTODY_FENCED série=" + seriesKey + " tag=" + request.fenceTag() + " geração="
+                        + request.generationId() + " resultado=" + fenced);
+                entry = journal.get(seriesKey);
+            }
+        }
+        return custodyResponse(journal, seriesKey, entry, outcome);
+    }
+
+    private SeriesCustodyResponse custodyResponse(SeriesLifecycleJournal journal, String seriesKey,
+            SeriesLifecycleJournal.Entry entry, CustodyOutcome outcome) {
+        SeriesLifecycleJournal.Custody custody = entry != null && entry.custodyValid() ? entry.custody() : null;
+        boolean present = volume.storage().exists(resolveStorageKey(seriesKey));
+        return new SeriesCustodyResponse(journal.custodyEpoch(), entry == null ? 0L : entry.custodySeq(),
+                entry == null ? null : entry.generationId(), entry == null ? null : entry.phase().name(),
+                custody != null,
+                custody == null ? 0L : custody.inTag(), custody == null ? null : custody.inFrom(),
+                custody == null ? 0L : custody.inFromEpoch(),
+                custody == null || custody.prev() == null ? 0L : custody.prev().inTag(),
+                custody == null ? 0L : custody.cededTag(), custody == null ? null : custody.cededTo(),
+                custody == null ? 0L : custody.cededToEpoch(), custody == null ? 0L : custody.cededToSeq(),
+                custody == null ? 0L : custody.outTag(), present, registry.isOpen(seriesKey), outcome, null);
+    }
+
+    /** {@code ngrrd.custody.release} (líder → nó marcado, §4): CAS local da marca, sob o stripe. */
+    private CustodyReleaseResponse handleCustodyRelease(CustodyReleaseRequest request) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        if (lifecycle == null) {
+            return new CustodyReleaseResponse(false, "nó sem journal de lifecycle");
+        }
+        boolean released = lifecycle.journal().releaseCededAdmin(request.seriesKey(), request.cededTag());
+        if (released) {
+            registry.invalidateOwnership(request.seriesKey());
+            LOGGER.severe("NGRRD_CUSTODY_RELEASED série=" + request.seriesKey() + " tag=" + request.cededTag()
+                    + " origem=admin");
+        }
+        return new CustodyReleaseResponse(released, released ? null : "marca diferente ou ausente");
+    }
+
+    /** Métricas da custódia na origem e no destino ({@code custody.*}). */
+    public Map<String, Long> custodyMetrics() {
+        return Map.of("custody.ceded", cededCount.sum(), "custody.finishIdentityMismatch",
+                finishIdentityMismatches.sum(), "custody.commitRestored", commitRestores.sum());
     }
 
     // ---------------------------------------------------------------- observabilidade
@@ -965,6 +1440,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                 if (isTerminal(state.phase()) && state.updatedAtMs() < threshold
                         && !registry.isMigrating(state.seriesKey())) {
                     if (states.remove(entry.getKey(), state)) {
+                        peerCustody.remove(entry.getKey());
                         staging.remove(entry.getKey());
                         volume.storage().releaseReservation(entry.getKey());
                         removed++;
@@ -1040,9 +1516,22 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                             + "markMigrating há mais de " + timeout + " sem MIGRATE_ABORT — líder confirma "
                             + "ACTIVE(self), liberando de volta ao serviço normal");
                     registry.clearMigrating(seriesKey);
+                    SeriesLifecycleJournal.Entry marked = journalEntry(seriesKey);
+                    if (marked != null && marked.marked()) {
+                        requestResolution(seriesKey); // a marca continua recusando até o resolvedor decidir
+                    }
                     updateState(migrationId, seriesKey, Role.SOURCE, MigratePhase.ABORTED, state.storageKey(),
                             "autocura: MIGRATE_ABORT nunca chegou, placement forte confirma ACTIVE(self)");
                 } else {
+                    if (!finishIdentityMatches(seriesKey, migrationId)) {
+                        // Mesma identidade do FINISH: sem outTag desta migração, não apaga; só libera a marca de
+                        // migração em memória (a custódia durável continua recusando, se houver marca).
+                        registry.clearMigrating(seriesKey);
+                        updateState(migrationId, seriesKey, Role.SOURCE, MigratePhase.FINISHED, state.storageKey(),
+                                "autocura: identidade do FINISH não confere");
+                        healed++;
+                        continue;
+                    }
                     LOGGER.log(Level.WARNING, "Autocura de " + seriesKey + " (migrationId=" + migrationId + "): presa "
                             + "em markMigrating há mais de " + timeout + " sem MIGRATE_FINISH — líder confirma "
                             + "ACTIVE(" + placement.ownerNodeId() + "), aplicando o FINISH local agora");

@@ -24,6 +24,8 @@ import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.CustodyReconcileRequest;
+import dev.nishisan.utils.oss.cluster.protocol.CustodyReconcileResponse;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesExistsRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesExistsResponse;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
@@ -98,6 +100,13 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     private volatile ScheduledFuture<?> periodicTask;
     /** MÉDIO-C: sinaliza {@link #awaitCatalogStable} a sair imediatamente quando {@link #close()} é chamado. */
     private volatile boolean closed = false;
+    /** Trabalho da custódia (8.16.0): resolvedor da marca e limpeza de cópias com reivindicação; pode ser nulo. */
+    private volatile CustodyWorker custodyWorker;
+
+    /** Liga o trabalho da custódia (8.16.0). */
+    public void custodyWorker(CustodyWorker worker) {
+        this.custodyWorker = worker;
+    }
 
     public LocalReconciler(BlobVolume volume, CatalogView catalog, ClusterRpc rpc, SeriesHandleRegistry registry,
             String self, String seriesObjectPrefix, Duration orphanGrace, Duration reconcileInterval,
@@ -227,8 +236,19 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
                 // Origem ou destino de uma migração em curso — o coordenador resolve, nada a fazer aqui.
                 continue;
             }
+            SeriesLifecycleJournal.Entry custodyEntry = registry.lifecycle() == null ? null
+                    : registry.lifecycle().journal().get(seriesKey);
             if (placement.isOwnedBy(self)) {
-                // ACTIVE em self: já correto.
+                // ACTIVE em self: já correto. Com marca "cedida" (§5.8), o resolvedor decide.
+                if (SeriesLifecycleService.custodyBlocks(custodyEntry)) requestResolution(seriesKey);
+                continue;
+            }
+            if (holdsClaim(custodyEntry)) {
+                // N4 (§5.8): cópia com reivindicação de custódia e o forte noutro dono nunca é apagada aqui. A limpeza
+                // exige a prova da origem, e o líder confere a cadeia.
+                CustodyWorker worker = custodyWorker;
+                if (worker != null) worker.claimCleanup(seriesKey, custodyEntry.custody().inTag());
+                requestLeaderReconcile(seriesKey);
                 continue;
             }
             // Candidata a órfã (ACTIVE noutro dono, segundo a visão em lote do início do ciclo).
@@ -271,6 +291,10 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
             if (placement.state() == PlacementState.ACTIVE && placement.isOwnedBy(self)
                     && !volume.storage().exists(objectKey(entry.getKey()))) {
                 missing++;
+                if (registry.lifecycle() != null && SeriesLifecycleService.custodyBlocks(
+                        registry.lifecycle().journal().get(entry.getKey()))) {
+                    requestResolution(entry.getKey()); // marca sem objeto com ACTIVE(self): o líder faz o reflip
+                }
                 LOGGER.log(Level.SEVERE, "MISSING_SERIES série=" + entry.getKey() + " — ACTIVE no catálogo local "
                         + "mas ausente do volume");
             }
@@ -296,10 +320,10 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     }
 
     /**
-     * E4 (8.16.0): o delete da cópia órfã roda sob o stripe da chave. Sob o stripe, reconfere o placement forte
-     * (leitura do mapa do líder, que não toma stripe), {@code isOpen} e {@code isMigrating}, e sobe o {@code writeCount}
-     * da chave. Sem isso, uma volta da série para este nó (reflip ou commit-in) entre a confirmação no dono e o delete
-     * apagava a cópia que acabou de virar a ativa.
+     * E4 (8.16.0, §5.8): o delete da cópia órfã roda sob o stripe da chave. Sob o stripe, reconfere o placement forte
+     * (leitura do mapa do líder, que não toma stripe), a custódia (com marca, só com {@code ACTIVE(outro)}; com
+     * reivindicação sem marca, nunca), {@code isOpen} e {@code isMigrating}, e sobe o {@code writeCount} da chave, o
+     * que restaura a premissa da I7 para o resolvedor.
      *
      * @return {@code true} se apagou
      */
@@ -314,9 +338,34 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
             if (registry.isOpen(seriesKey) || registry.isMigrating(seriesKey)) {
                 return false;
             }
+            SeriesLifecycleJournal.Entry entry = registry.lifecycle() == null ? null
+                    : registry.lifecycle().journal().get(seriesKey);
+            if (holdsClaim(entry)) {
+                return false;
+            }
             volume.storage().delete(objectKey(seriesKey));
             registry.recordObjectWrite(seriesKey);
             return true;
+        }
+    }
+
+    /** Reivindicação de holder sem marca: a cópia só sai com prova positiva (N4). */
+    private static boolean holdsClaim(SeriesLifecycleJournal.Entry entry) {
+        return entry != null && entry.custodyValid() && !entry.marked() && entry.custody().inTag() != 0L;
+    }
+
+    private void requestResolution(String seriesKey) {
+        if (registry.lifecycle() != null) registry.lifecycle().requestCustodyResolution(seriesKey);
+    }
+
+    private void requestLeaderReconcile(String seriesKey) {
+        Optional<NodeId> leader = rpc.leaderId();
+        if (leader.isEmpty()) return;
+        try {
+            CustodyReconcileResponse ignored = rpc.call(leader.get(), Commands.CUSTODY_RECONCILE,
+                    new CustodyReconcileRequest(List.of(seriesKey)), CustodyReconcileResponse.class);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, "Falha ao pedir a reconciliação de custódia de " + seriesKey + " ao líder", e);
         }
     }
 

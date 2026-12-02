@@ -384,9 +384,11 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             if (blocked != null) {
                 recordError(blocked);
                 String message = registry.lifecycle().message(blocked, key);
-                if (body instanceof ReadRequest) return new ReadResponse(blocked, self.value(), null, message);
-                if (body instanceof ReadPresetRequest) return new ReadPresetResponse(blocked, self.value(), null, message);
-                return new SeriesStatusResponse(blocked, self.value(), message);
+                // Marca "cedida" com a réplica local noutro dono: WRONG_OWNER com a dica, como o redirecionamento comum.
+                String owner = blocked == SeriesStatus.WRONG_OWNER ? registry.lifecycle().custodyOwnerHint(key) : self.value();
+                if (body instanceof ReadRequest) return new ReadResponse(blocked, owner, null, message);
+                if (body instanceof ReadPresetRequest) return new ReadPresetResponse(blocked, owner, null, message);
+                return new SeriesStatusResponse(blocked, owner, message);
             }
             result = dispatch(command, body);
         }
@@ -427,6 +429,11 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
     private SeriesExistsResponse handleSeriesExists(SeriesExistsRequest request) {
         String objectKey = SeriesObjectKeys.objectKey(seriesObjectPrefix, request.seriesKey());
         boolean exists = volume.storage().exists(objectKey);
+        // E2 (8.16.0, §5.8): uma série com marca "cedida" não confirma posse a quem pergunta (reconciliadores e PURGE):
+        // a cópia daqui pode não ser a válida. O _BATCH responde a presença física, sem mudança (R-C3).
+        if (exists && registry.lifecycle() != null && registry.lifecycle().custodyBlocks(request.seriesKey())) {
+            exists = false;
+        }
         return new SeriesExistsResponse(exists, exists ? -1L : 0L);
     }
 
@@ -727,6 +734,10 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             if (gates.containsKey(seriesKey)) {
                 SeriesStatus blocked = gates.get(seriesKey);
                 statusBySeries.put(seriesKey, blocked);
+                if (blocked == SeriesStatus.WRONG_OWNER) {
+                    String hint = registry.lifecycle().custodyOwnerHint(seriesKey);
+                    if (hint != null) ownerBySeries.put(seriesKey, hint);
+                }
                 errorBySeries.putIfAbsent(seriesKey, registry.lifecycle().message(blocked, seriesKey));
                 recordError(blocked);
                 samplesFailedCount.add(entry.getValue().size());
