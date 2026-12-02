@@ -398,11 +398,18 @@ final class CustodyHarness implements AutoCloseable {
         void before(NodeId target, String command, Object body) throws Exception;
     }
 
+    /** Resposta no lugar do nó alvo (para destinos que recusam com status, sem exceção). */
+    interface Stub {
+        Object respond(NodeId target, String command, Object body);
+    }
+
     /** Despacha ao handler do nó alvo (executor, ou o reconciliador no líder), sem rede. */
     final class HookRpc implements ClusterRpc {
         private final Map<NodeId, MigrationExecutor> executors = new ConcurrentHashMap<>();
         final List<Call> calls = new CopyOnWriteArrayList<>();
         volatile Interceptor interceptor = (target, command, body) -> { };
+        /** Responde no lugar do nó alvo, sem despachar ({@code null} = despacha normalmente). */
+        volatile Stub stub = (target, command, body) -> null;
         /** Reescreve a resposta (simula um par 8.15 que não devolve os campos de custódia, por exemplo). */
         volatile java.util.function.BiFunction<String, Object, Object> rewriter = (command, response) -> response;
 
@@ -432,6 +439,10 @@ final class CustodyHarness implements AutoCloseable {
                 throw e;
             } catch (Exception e) {
                 throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "interceptado: " + e.getMessage(), e);
+            }
+            Object stubbed = stub.respond(target, command, body);
+            if (stubbed != null) {
+                return (R) stubbed;
             }
             if (Commands.SERIES_EXISTS.equals(command)) {
                 // Mesma resposta do StorageRequestHandler: presença física, exceto série com marca (E2).

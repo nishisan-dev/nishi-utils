@@ -364,6 +364,36 @@ class CustodyMigrationTest {
         assertEquals(0L, h.rpc.count(Commands.MIGRATE_COMMIT));
     }
 
+    /**
+     * A2: o destino recusa com um status negativo (não COPY_READY, não OK, não COMMITTED), sem exceção. PREPARE, CHUNK,
+     * PATCH e COMMIT são enviados uma vez só: nenhum laço repete o envio por causa do status.
+     */
+    @Test
+    void destinoQueRecusaRecebeCadaComandoUmaVezSo() throws Exception {
+        for (String command : List.of(Commands.MIGRATE_PREPARE, Commands.MIGRATE_CHUNK, Commands.MIGRATE_PATCH,
+                Commands.MIGRATE_COMMIT)) {
+            String key = "refused-" + command;
+            h.seed(key, "a", image(9_000, 7 + command.length()));
+            h.rpc.calls.clear();
+            h.rpc.interceptor = (target, cmd, body) -> {
+                if (Commands.MIGRATE_PATCH.equals(command) && Commands.MIGRATE_CHUNK.equals(cmd)) {
+                    h.side("a").volume.storage().put(objectKey(key), image(9_000, 200)); // força patches
+                }
+            };
+            h.rpc.stub = (target, cmd, body) -> cmd.equals(command)
+                    ? MigrateResponse.of(MigrateStatus.ERROR, "recusa do destino") : null;
+            MigrateResponse started = h.start(key, "a", "b", "r-" + command);
+            if (started.status() == MigrateStatus.OK) {
+                assertEquals(MigrateStatus.ERROR, h.awaitOutcome("a", key, "r-" + command));
+            } else {
+                assertEquals(Commands.MIGRATE_PREPARE, command, started.message());
+            }
+            assertEquals(1L, h.rpc.count(command), command + " recusado é enviado uma vez só");
+            h.rpc.stub = (target, cmd, body) -> null;
+            h.rpc.interceptor = (target, cmd, body) -> { };
+        }
+    }
+
     private MigrateStatus migrateQuietly(String key, String src, String dst, String migrationId) {
         try {
             return h.migrate(key, src, dst, migrationId);
