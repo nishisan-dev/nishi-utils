@@ -1,0 +1,335 @@
+/*
+ *  Copyright (C) 2020-2026 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+package dev.nishisan.utils.ngrid.replication;
+
+import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinator;
+import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinatorConfig;
+import dev.nishisan.utils.ngrid.common.ClusterMessage;
+import dev.nishisan.utils.ngrid.common.HeartbeatPayload;
+import dev.nishisan.utils.ngrid.common.MessageType;
+import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.ngrid.common.NodeInfo;
+import dev.nishisan.utils.ngrid.common.RelayStreamBatchPayload;
+import dev.nishisan.utils.ngrid.replication.ReplicationManager.LineageAcceptResult;
+import dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.ListHandler;
+import dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.LogCapture;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
+
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.frames;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.frontier;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.payloads;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.serveSyncRequest;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.status;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.syncRequests;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.writeSequenceState;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 8.16.0 (condição da D2): o comando {@code acceptLeaderLineage} é a única forma de um tópico segurado contra o líder
+ * adotar a linhagem dele, descartando o estado local. Confere todas as pré-condições, recusa sem efeito, vale uma
+ * vez, é revogado na troca de líder e é a única exceção à guarda de rótulo 0 (I-R8a).
+ */
+class TopicLineageAcceptTest {
+
+    private static final String TOPIC = "map:catalog";
+    private static final NodeId LOCAL = NodeId.of("aaa-local");
+    private static final NodeId LEADER = NodeId.of("zzz-leader");
+    private static final NodeId LEADER2 = NodeId.of("yyy-leader");
+    private static final long LEADER_EPOCH = 7L;
+    private static final String ACCEPTED_LINE = "NGRID_TOPIC_LINEAGE_ACCEPTED";
+    private static final String INSTALLED_LINE = "NGRID_TOPIC_LINEAGE_INSTALLED";
+
+    private Path tempDir;
+    private ScheduledExecutorService scheduler;
+    private long savedCooldown;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        tempDir = Files.createTempDirectory("topic-lineage-accept");
+        scheduler = Executors.newScheduledThreadPool(3);
+        savedCooldown = ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS;
+        ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = 200L;
+    }
+
+    @AfterEach
+    void tearDown() {
+        ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = savedCooldown;
+        scheduler.shutdownNow();
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aceitarALinhagemInstalaOSnapshotDoLiderEDescartaOLocal() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.applyAndHold();
+            n.deliver(LEADER, 9L, frames(TOPIC, LEADER_EPOCH, LEADER, 9, 12, "d-"), 12L, false);
+            awaitCondition(() -> n.manager.getTopicHoldStatuses().get(TOPIC).state()
+                    == ReplicationManager.TopicHoldState.DIVERGED, 10_000, "hold divergente");
+
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops-1"));
+            assertTrue(log.contains(Level.SEVERE, ACCEPTED_LINE + " topic=" + TOPIC + " leader=" + LEADER
+                    + " localDiscarded=8 leaderHwm=12 requestedBy=ops-1"));
+            assertFalse(n.manager.isLeadershipEligible(), "durante o bootstrap o nó fica inelegível");
+            serveSyncRequest(n.transport, LEADER, TOPIC, 1, 12L, payloads(1, 12, "d-"));
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "o snapshot instala");
+
+            assertEquals(payloads(1, 12, "d-"), n.handler.entries, "o conteúdo passa a ser o do líder");
+            assertEquals(12L, frontier(n.manager, TOPIC));
+            assertTrue(n.manager.getTopicHoldStatuses().isEmpty(), "marca e estado limpos");
+            assertTrue(n.manager.isLeadershipEligible(), "o nó volta a ser elegível");
+            assertTrue(log.contains(Level.SEVERE, INSTALLED_LINE + " topic=" + TOPIC + " leader=" + LEADER
+                    + " label=12 requestedBy=ops-1"));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aceitarComLiderAindaVazioInstalaRotuloZero() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.applyAndHold();
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
+                    "o rótulo 0 instala com a autorização");
+            assertEquals(1, n.handler.resets.get());
+            assertTrue(n.handler.entries.isEmpty(), "o tópico local fica vazio, como o do líder");
+            assertEquals(0L, frontier(n.manager, TOPIC));
+            assertTrue(log.contains(Level.SEVERE, INSTALLED_LINE + " topic=" + TOPIC + " leader=" + LEADER
+                    + " label=0"));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void semAutorizacaoORotuloZeroContinuaRecusado() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.applyAndHold();
+            // O mesmo roteiro, sem o comando: um bootstrap armado por motivo não confiável recebe o rótulo 0.
+            n.manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.UNCLEAN);
+            serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
+            // A recusa é vista pelo novo pedido, depois do cooldown (o marcador está no limite de taxa do hold).
+            awaitCondition(() -> syncRequests(n.transport, TOPIC) >= 2, 10_000, "o rótulo 0 é recusado e o nó pede de novo");
+            assertEquals(0, n.handler.resets.get());
+            assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "segue armado");
+            assertEquals(payloads(1, 8, "t-"), n.handler.entries);
+            assertFalse(log.contains(Level.SEVERE, INSTALLED_LINE));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"LEADER_MISMATCH", "LOCAL_POSITION_MISMATCH", "NOT_HELD", "UNKNOWN_TOPIC"})
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void recusaSemEfeito(String expected) throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            boolean hold = !"NOT_HELD".equals(expected);
+            n.adoptAndApply();
+            if (hold) {
+                n.hold();
+            }
+            LineageAcceptResult result = switch (expected) {
+                case "LEADER_MISMATCH" -> n.manager.acceptLeaderLineage(TOPIC, LEADER2, 8L, "ops");
+                case "LOCAL_POSITION_MISMATCH" -> n.manager.acceptLeaderLineage(TOPIC, LEADER, 7L, "ops");
+                case "UNKNOWN_TOPIC" -> n.manager.acceptLeaderLineage("map:nope", LEADER, 8L, "ops");
+                default -> n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops");
+            };
+            assertEquals(LineageAcceptResult.valueOf(expected), result);
+            n.assertNothingDone(log, hold);
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void noLiderRecusaSemEfeito() throws Exception {
+        writeSequenceState(tempDir, Map.of(TOPIC, 8L));
+        try (LogCapture log = LogCapture.attach();
+             Node n = new Node(ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60),
+                     Duration.ofSeconds(60), 1, null))) {
+            awaitCondition(n.coordinator::isLeader, 10_000, "o nó assume sozinho");
+            assertEquals(LineageAcceptResult.NOT_A_FOLLOWER, n.manager.acceptLeaderLineage(TOPIC, LOCAL, 8L, "ops"));
+            assertFalse(log.contains(Level.SEVERE, ACCEPTED_LINE));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void trocaDeLiderRevogaAAutorizacaoEMantemOLocal() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.applyAndHold();
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            assertTrue(status(n.manager, TOPIC).relayPendingBootstrap());
+            // Antes de o SYNC ser respondido, outro líder assume.
+            awaitCondition(() -> {
+                n.transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER2, null,
+                        HeartbeatPayload.now(8L, LEADER_EPOCH + 10L, true, Map.of(TOPIC, 8L))));
+                return LEADER2.equals(n.coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null));
+            }, 10_000, "o nó adota o líder novo");
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
+                    "a revogação desarma o bootstrap da autorização");
+            assertEquals(payloads(1, 8, "t-"), n.handler.entries, "o conteúdo local fica");
+            assertEquals(0, n.handler.resets.get());
+            awaitCondition(n.manager::isLeadershipEligible, 10_000, "o nó volta a ser elegível");
+            assertTrue(log.contains(Level.WARNING, "NGRID_TOPIC_LINEAGE_REVOKED topic=" + TOPIC));
+            assertFalse(log.contains(Level.SEVERE, INSTALLED_LINE));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void autorizacaoValeUmaVez() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.applyAndHold();
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            assertEquals(LineageAcceptResult.ALREADY_PENDING, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"),
+                    "um segundo pedido antes da instalação é recusado");
+            serveSyncRequest(n.transport, LEADER, TOPIC, 1, 4L, payloads(1, 4, "d-"));
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "o rótulo 4 instala");
+            assertEquals(1, n.handler.resets.get());
+
+            // Consumida a autorização, um rótulo 0 sobre o tópico (agora com dados) volta a ser recusado.
+            n.manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.UNCLEAN);
+            int before = syncRequests(n.transport, TOPIC);
+            serveSyncRequest(n.transport, LEADER, TOPIC, before + 1, 0L, List.of());
+            awaitCondition(() -> syncRequests(n.transport, TOPIC) >= before + 2, 10_000,
+                    "o rótulo 0 é recusado de novo e o nó pede outra vez");
+            assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "segue armado");
+            assertEquals(1, n.handler.resets.get());
+            assertEquals(payloads(1, 4, "d-"), n.handler.entries);
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void resolveOHoldNaoConfiavel() throws Exception {
+        writeSequenceState(tempDir, Map.of(TOPIC, 10L));
+        Files.createDirectories(tempDir.resolve("relay").resolve(RelayStore.dirName(TOPIC)));
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.adoptLeader();
+            assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "restart sujo arma o tópico");
+            serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
+            awaitCondition(() -> log.contains(Level.SEVERE, "action=hold reason=UNCLEAN labelZeroAnswers=1"), 10_000,
+                    "o rótulo 0 é recusado (hold não confiável)");
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 10L, "ops"));
+            int before = syncRequests(n.transport, TOPIC);
+            serveSyncRequest(n.transport, LEADER, TOPIC, before + 1, 0L, List.of());
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
+                    "com a autorização o rótulo 0 instala");
+            assertEquals(0L, frontier(n.manager, TOPIC));
+            assertTrue(log.contains(Level.SEVERE, INSTALLED_LINE + " topic=" + TOPIC));
+        }
+    }
+
+    /** Seguidor real sobre {@link ScriptedTransport}, seguindo {@link #LEADER}. */
+    private final class Node implements AutoCloseable {
+        final ScriptedTransport transport;
+        final ClusterCoordinator coordinator;
+        final ReplicationManager manager;
+        final ListHandler handler = new ListHandler();
+
+        Node() {
+            this(ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60), Duration.ofSeconds(60), 2,
+                    null));
+        }
+
+        Node(ClusterCoordinatorConfig coordinatorConfig) {
+            transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1),
+                    List.of(new NodeInfo(LEADER, "127.0.0.1", 2), new NodeInfo(LEADER2, "127.0.0.1", 3, Set.of(), 10)));
+            coordinator = new ClusterCoordinator(transport, coordinatorConfig, scheduler);
+            manager = new ReplicationManager(transport, coordinator, ReplicationConfig.builder(1)
+                    .strictConsistency(false)
+                    .leaderLocalApply(false)
+                    .followerIngestMode(FollowerIngestMode.RELAY_STREAM)
+                    .operationTimeout(Duration.ofSeconds(5))
+                    .dataDirectory(tempDir)
+                    .build());
+            manager.registerHandler(TOPIC, handler);
+            manager.start();
+            coordinator.start();
+        }
+
+        void adoptLeader() throws InterruptedException {
+            awaitCondition(() -> {
+                transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER, null,
+                        HeartbeatPayload.now(8L, LEADER_EPOCH, true, Map.of(TOPIC, 8L))));
+                return LEADER.equals(coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null));
+            }, 10_000, "o nó deve adotar o líder");
+        }
+
+        void adoptAndApply() throws InterruptedException {
+            adoptLeader();
+            deliver(LEADER, 1L, frames(TOPIC, LEADER_EPOCH, LEADER, 1, 8, "t-"), 8L, false);
+            awaitCondition(() -> frontier(manager, TOPIC) == 8L, 10_000, "aplica 1..8");
+        }
+
+        void hold() throws InterruptedException {
+            deliver(LEADER, 9L, List.of(), 0L, true);
+            awaitCondition(() -> manager.hasEmptyLeaderHold(TOPIC), 10_000, "hold contra o líder vazio");
+        }
+
+        void applyAndHold() throws InterruptedException {
+            adoptAndApply();
+            hold();
+        }
+
+        void deliver(NodeId leader, long from, List<byte[]> frames, long hwm, boolean needSnapshot) {
+            transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", leader, LOCAL,
+                    new RelayStreamBatchPayload(TOPIC, from, frames, hwm, hwm > 0 ? 1L : -1L, needSnapshot)));
+        }
+
+        /** Recusa sem efeito: nada armado, nenhum SYNC, nenhuma linha de auditoria, estado e marca intactos. */
+        void assertNothingDone(LogCapture log, boolean held) throws InterruptedException {
+            Thread.sleep(300);
+            assertFalse(status(manager, TOPIC).relayPendingBootstrap(), "nada armado");
+            assertEquals(0, syncRequests(transport, TOPIC), "nenhum SYNC_REQUEST");
+            assertFalse(log.contains(Level.SEVERE, ACCEPTED_LINE), "nenhuma linha de auditoria");
+            assertEquals(payloads(1, 8, "t-"), handler.entries);
+            assertEquals(held, manager.hasEmptyLeaderHold(TOPIC), "a marca fica como estava");
+        }
+
+        @Override
+        public void close() {
+            try {
+                manager.close();
+            } catch (Exception ignored) {
+                // teardown best-effort
+            }
+            try {
+                coordinator.close();
+            } catch (Exception ignored) {
+                // teardown best-effort
+            }
+        }
+    }
+}

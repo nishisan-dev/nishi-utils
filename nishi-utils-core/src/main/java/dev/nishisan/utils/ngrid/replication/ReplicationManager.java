@@ -207,6 +207,8 @@ public class ReplicationManager
     private static final String REASON_IDLE_LEADER = "idleLeader";
     /** 8.16.0: minimum spacing of two {@code NGRID_HANDBACK_BLOCKED} lines per leader. */
     private static final long HANDBACK_BLOCKED_LOG_INTERVAL_MS = 60_000L;
+    /** 8.16.0: operator authorizations to take a leader's lineage for a topic ({@link #acceptLeaderLineage}). */
+    private final Map<String, OperatorDiscard> operatorDiscardByTopic = new ConcurrentHashMap<>();
     /** 8.16.0: last {@code NGRID_HANDBACK_BLOCKED} line per leader (rate limit). */
     private final Map<NodeId, Long> lastHandbackBlockedLogMs = new ConcurrentHashMap<>();
     /**
@@ -1613,9 +1615,12 @@ public class ReplicationManager
                         if (leaderSyncTopics.remove(topic) && leaderSyncTopics.isEmpty()) leaderSyncing.set(false);
                         return;
                     }
-                    if (payload.chunkIndex() == 0 && payload.sequence() == 0L && localHasTopic(topic)) {
+                    if (payload.chunkIndex() == 0 && payload.sequence() == 0L && localHasTopic(topic)
+                            && !operatorDiscardAuthorized(topic, source)) {
                         // 8.16.0 (I-R8a): a label-0 snapshot never replaces a topic this node holds, whatever
-                        // armed the bootstrap and whatever the leader's version. Checked before resetState.
+                        // armed the bootstrap and whatever the leader's version, unless the operator explicitly
+                        // authorized it for that topic and that leader (acceptLeaderLineage). Checked before
+                        // resetState.
                         refuseLabelZeroSnapshot(topic, source, install);
                         return;
                     }
@@ -1733,7 +1738,12 @@ public class ReplicationManager
         /** Follower ahead of its leader (8.10.1): the local state is the one of a healthy node. */
         FOLLOWER_AHEAD(true),
         /** A snapshot install reset the local state (or failed midway): the local state is not trusted. */
-        INSTALL_STARTED(false);
+        INSTALL_STARTED(false),
+        /**
+         * The operator accepted the leader's lineage for the topic ({@code acceptLeaderLineage}, 8.16.0): the local
+         * state is discarded on purpose. Never disarmed by the label-0 rule.
+         */
+        OPERATOR_DISCARD(false);
 
         private final boolean trusted;
 
@@ -1859,6 +1869,149 @@ public class ReplicationManager
         }
         NodeId currentLeader = coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null);
         return currentLeader != null && !topicsHeldAgainst(currentLeader).isEmpty();
+    }
+
+    /** Outcome of {@link #acceptLeaderLineage}: {@code ACCEPTED} or why nothing was done. */
+    public enum LineageAcceptResult {
+        /** Authorized: the topic bootstraps from the leader, discarding the local state. */
+        ACCEPTED,
+        /** This node is the leader: there is no other lineage to accept. */
+        NOT_A_FOLLOWER,
+        /** No leader is adopted, or it is not the expected one. */
+        LEADER_MISMATCH,
+        /** The topic is not held against that leader (no empty-leader mark, no refused label-0 bootstrap). */
+        NOT_HELD,
+        /** The local position of the topic is not the expected one: the operator acted on a stale view. */
+        LOCAL_POSITION_MISMATCH,
+        /** Not in stream mode, or no handler for the topic on this node. */
+        UNKNOWN_TOPIC,
+        /** An authorization for the topic is already waiting for its install. */
+        ALREADY_PENDING,
+        /** An affinity handback is in progress on this node. */
+        HANDBACK_IN_PROGRESS
+    }
+
+    /** Operator authorization to discard the local state of a topic for a leader's lineage (8.16.0). */
+    private record OperatorDiscard(NodeId leader, String requestedBy, long atMs) {
+    }
+
+    /** Whether the operator authorized replacing the topic by the snapshot of {@code source} (8.16.0). */
+    private boolean operatorDiscardAuthorized(String topic, NodeId source) {
+        OperatorDiscard discard = operatorDiscardByTopic.get(topic);
+        return discard != null && discard.leader().equals(source);
+    }
+
+    /**
+     * Whether the topic sits in an untrusted bootstrap that keeps refusing the label-0 snapshot of {@code leader}
+     * (8.16.0, A4 hold): it waits for a leader that holds the topic.
+     */
+    private boolean heldByRefusedLabelZero(String topic, NodeId leader) {
+        BootstrapReason reason = armedBootstrapReason(topic);
+        LabelZeroStreak streak = labelZeroStreakByTopic.get(topic);
+        return reason != null && !reason.trusted() && streak != null && streak.leader().equals(leader);
+    }
+
+    /**
+     * Operator command (8.16.0): accepts the current leader's lineage for a topic held against it, discarding the
+     * local state of the topic on this node. Applies when the topic is held by an empty-leader mark (held or
+     * diverged) or sits in an untrusted bootstrap refusing the leader's label-0 snapshot. Every precondition is
+     * checked; on any mismatch nothing is done. There is no way to force it.
+     *
+     * <p>On {@code ACCEPTED} the topic bootstraps from the leader through the normal path: the node advertises
+     * {@code -1} and is not eligible until the install. A label-0 snapshot from that leader installs too (the only
+     * exception to the label-0 guard). The authorization is single use (consumed by the install) and is revoked
+     * when a different leader is adopted or this node is promoted; on revocation a bootstrap armed only by it is
+     * disarmed and the local state is kept. Logs {@code NGRID_TOPIC_LINEAGE_ACCEPTED} and, on the install,
+     * {@code NGRID_TOPIC_LINEAGE_INSTALLED} (SEVERE).
+     *
+     * @param topic                 the replication topic (for example {@code map:catalog})
+     * @param expectedLeader        the leader whose lineage is accepted; must be the adopted leader
+     * @param expectedLocalPosition the local position of the topic the operator saw ({@code local=} of the
+     *                              {@code NGRID_LEADER_MISSING_TOPIC} line, or {@code localPosition} of
+     *                              {@link #getTopicHoldStatuses()}); must match
+     * @param requestedBy           who asked, for the audit line
+     * @return {@code ACCEPTED}, or why nothing was done
+     */
+    public LineageAcceptResult acceptLeaderLineage(String topic, NodeId expectedLeader, long expectedLocalPosition,
+                                                   String requestedBy) {
+        Objects.requireNonNull(topic, "topic");
+        if (!isStreamMode() || !handlers.containsKey(topic)) {
+            return LineageAcceptResult.UNKNOWN_TOPIC;
+        }
+        if (coordinator.isLeader()) {
+            return LineageAcceptResult.NOT_A_FOLLOWER;
+        }
+        NodeId leader = coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null);
+        if (leader == null || !leader.equals(expectedLeader)) {
+            return LineageAcceptResult.LEADER_MISMATCH;
+        }
+        if (handbackRole.get() != HandbackRole.NONE) {
+            return LineageAcceptResult.HANDBACK_IN_PROGRESS;
+        }
+        long local;
+        long leaderHwm;
+        ReentrantLock ingest = relayIngestLock(topic);
+        ingest.lock();
+        try {
+            local = localTopicPosition(topic);
+            bootstrapArmLock.lock();
+            try {
+                if (operatorDiscardByTopic.containsKey(topic)) {
+                    return LineageAcceptResult.ALREADY_PENDING;
+                }
+                EmptyLeaderHold mark = emptyLeaderHoldFor(topic, leader);
+                if (mark == null && !heldByRefusedLabelZero(topic, leader)) {
+                    return LineageAcceptResult.NOT_HELD;
+                }
+                if (local != expectedLocalPosition) {
+                    return LineageAcceptResult.LOCAL_POSITION_MISMATCH;
+                }
+                leaderHwm = mark != null ? mark.lastLeaderHwm() : leaderHwmByTopic.getOrDefault(topic, 0L);
+                operatorDiscardByTopic.put(topic, new OperatorDiscard(leader, String.valueOf(requestedBy),
+                        System.currentTimeMillis()));
+                emptyLeaderHoldByTopic.remove(topic);
+                labelZeroStreakByTopic.remove(topic); // ask the leader again now, not after the refusal cooldown
+                armBootstrap(topic, BootstrapReason.OPERATOR_DISCARD);
+            } finally {
+                bootstrapArmLock.unlock();
+            }
+        } finally {
+            ingest.unlock();
+        }
+        long discarded = local;
+        long hwm = leaderHwm;
+        LOGGER.severe(() -> "NGRID_TOPIC_LINEAGE_ACCEPTED topic=" + topic + " leader=" + leader + " localDiscarded="
+                + discarded + " leaderHwm=" + hwm + " requestedBy=" + requestedBy);
+        coordinator.reevaluateLeadership();
+        signalRelay(topic);
+        return LineageAcceptResult.ACCEPTED;
+    }
+
+    /**
+     * Revokes the operator authorizations given for a leader other than {@code newLeader} (8.16.0): a bootstrap armed
+     * only by the authorization is disarmed, so the local state stays and the node is eligible again.
+     */
+    private void revokeOperatorDiscards(NodeId newLeader) {
+        for (Map.Entry<String, OperatorDiscard> entry : operatorDiscardByTopic.entrySet()) {
+            if (entry.getValue().leader().equals(newLeader)) {
+                continue;
+            }
+            String topic = entry.getKey();
+            if (operatorDiscardByTopic.remove(topic, entry.getValue())) {
+                // Disarmed right here, so no snapshot of the new leader installs without an authorization; the
+                // leadership recompute runs off this callback.
+                boolean disarmed = disarmBootstrapIfReasonQuietly(topic, BootstrapReason.OPERATOR_DISCARD);
+                if (disarmed) {
+                    try {
+                        executor.execute(coordinator::reevaluateLeadership);
+                    } catch (RejectedExecutionException e) {
+                        LOGGER.log(Level.FINE, "Leadership recompute after a revoked lineage authorization skipped", e);
+                    }
+                }
+                LOGGER.warning(() -> "NGRID_TOPIC_LINEAGE_REVOKED topic=" + topic + " leader="
+                        + entry.getValue().leader() + " newLeader=" + newLeader + " disarmed=" + disarmed);
+            }
+        }
     }
 
     /** Whether the topic carries an empty-leader mark (8.16.0). Package-visible for tests. */
@@ -2012,6 +2165,15 @@ public class ReplicationManager
      * @return {@code true} when the bootstrap was disarmed
      */
     boolean disarmBootstrapIfReason(String topic, BootstrapReason expected) {
+        boolean disarmed = disarmBootstrapIfReasonQuietly(topic, expected);
+        if (disarmed) {
+            coordinator.reevaluateLeadership();
+        }
+        return disarmed;
+    }
+
+    /** {@link #disarmBootstrapIfReason} without the leadership recompute, for callers inside a leadership callback. */
+    private boolean disarmBootstrapIfReasonQuietly(String topic, BootstrapReason expected) {
         bootstrapArmLock.lock();
         try {
             if (!relayPendingBootstrap.contains(topic) || bootstrapReasonByTopic.get(topic) != expected) {
@@ -2030,7 +2192,6 @@ public class ReplicationManager
         relayFetchPendingUntilByTopic.put(topic, 0L);
         signalFetch(topic);
         signalRelay(topic);
-        coordinator.reevaluateLeadership();
         return true;
     }
 
@@ -2144,6 +2305,11 @@ public class ReplicationManager
         boolean completedBootstrap = relayPendingBootstrap.remove(topic);
         labelZeroStreakByTopic.remove(topic);
         emptyLeaderHoldByTopic.remove(topic);
+        OperatorDiscard discard = operatorDiscardByTopic.remove(topic); // single use: consumed by the install
+        if (discard != null) {
+            LOGGER.severe(() -> "NGRID_TOPIC_LINEAGE_INSTALLED topic=" + topic + " leader=" + discard.leader()
+                    + " label=" + watermark + " requestedBy=" + discard.requestedBy());
+        }
         restoredTopics.remove(topic);
         if (handbackInstall && handbackRole.get() == HandbackRole.CANDIDATE_INSTALLING) {
             handbackInstalledTopics.add(topic); // 8.11.2: counts toward the GRANT's required set
@@ -3945,6 +4111,7 @@ public class ReplicationManager
         // keeps it, or the same empty leader, re-adopted right after, would be ingested from or installed from.
         if (newLeader != null) {
             emptyLeaderHoldByTopic.values().removeIf(hold -> !hold.leader().equals(newLeader));
+            revokeOperatorDiscards(newLeader);
         }
         NodeId localId = transport.local().nodeId();
         NodeId previousLeader = lastLeader.getAndSet(newLeader);
@@ -4030,6 +4197,7 @@ public class ReplicationManager
         relayPendingBootstrap.clear();
         labelZeroStreakByTopic.clear();
         emptyLeaderHoldByTopic.clear();
+        operatorDiscardByTopic.clear(); // a leader has nobody to take a lineage from
         // A promotion supersedes any in-flight dual-leader yield (issue tems#9, D10c): the rival
         // died mid-yield and this node is the only lineage left — nothing to resync from.
         dualLeaderYielding = false;

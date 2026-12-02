@@ -888,6 +888,23 @@ public final class NGridNode implements Closeable {
                 handbackBlocked);
     }
 
+    /**
+     * Operator command (8.16.0): on this follower, accepts the current leader's lineage for a topic held against it,
+     * discarding the local state of the topic. Every precondition must hold (see
+     * {@link ReplicationManager#acceptLeaderLineage}); otherwise nothing is done and the result says why.
+     *
+     * @param topic                 the replication topic, as reported by {@code NGRID_LEADER_MISSING_TOPIC} (for
+     *                              example {@code map:catalog})
+     * @param expectedLeader        the leader whose lineage is accepted; must be the adopted leader
+     * @param expectedLocalPosition the local position of the topic the operator saw; must match
+     * @param requestedBy           who asked, for the audit line
+     * @return {@code ACCEPTED}, or why nothing was done
+     */
+    public ReplicationManager.LineageAcceptResult acceptLeaderLineage(String topic, NodeId expectedLeader,
+                                                                      long expectedLocalPosition, String requestedBy) {
+        return replicationManager.acceptLeaderLineage(topic, expectedLeader, expectedLocalPosition, requestedBy);
+    }
+
     /** Held (not diverged) and diverged topic counts (8.16.0). */
     record HoldCounts(int held, int diverged) {
     }

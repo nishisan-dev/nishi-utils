@@ -191,6 +191,46 @@ class HandbackEmptyIncumbentTest {
 
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aceitarALinhagemDaLiderDestravaOHandback() throws Exception {
+        try (LogCapture log = LogCapture.attach();
+             Candidate c = new Candidate(Duration.ofSeconds(20), Duration.ofSeconds(2), false)) {
+            c.grantWith(Map.of(TOPIC, 0L, OTHER, 5L));
+            c.serve(LEADER, emptyLeaderFetch(true), emptyLeaderSync());
+            awaitCondition(() -> c.manager.isHandbackBlocked(), 15_000, "o GRANT com T = 0 bloqueia o handback");
+            assertEquals(1, c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size());
+
+            // O operador aceita a linhagem da líder em T: T instala o rótulo 0 e o handback volta a ser pedido.
+            assertEquals(ReplicationManager.LineageAcceptResult.ACCEPTED,
+                    c.manager.acceptLeaderLineage(TOPIC, LEADER, 10L, "ops"));
+            awaitCondition(() -> !c.transport.sentOfType(MessageType.HANDBACK_COMPLETE).isEmpty(), 30_000,
+                    "o handback conclui depois de aceita a linhagem");
+            assertEquals(2, c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size(), "um pedido novo");
+            assertFalse(c.manager.isHandbackBlocked());
+            assertEquals(0L, frontier(c.manager, TOPIC), "T ficou com a linhagem (vazia) da líder");
+            assertTrue(log.contains(Level.SEVERE, "NGRID_TOPIC_LINEAGE_INSTALLED topic=" + TOPIC));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void aceitarDuranteHandbackEmCursoERecusado() throws Exception {
+        try (LogCapture log = LogCapture.attach();
+             Candidate c = new Candidate(Duration.ofSeconds(20), Duration.ofSeconds(60), true)) {
+            // Marca de stream em T (não bloqueia o pedido) e nenhum GRANT: o handback fica em curso.
+            c.serve(LEADER, emptyLeaderFetch(false), emptyLeaderSync());
+            awaitCondition(() -> c.manager.hasEmptyLeaderHold(TOPIC), 15_000, "a marca de stream em T");
+            c.manager.markHandlersReady();
+            awaitCondition(() -> c.manager.isHandbackInProgress(), 15_000, "o pedido de handback sai");
+            assertEquals(ReplicationManager.LineageAcceptResult.HANDBACK_IN_PROGRESS,
+                    c.manager.acceptLeaderLineage(TOPIC, LEADER, 10L, "ops"));
+            assertFalse(status(c.manager, TOPIC).relayPendingBootstrap(), "nada armado");
+            assertTrue(c.manager.hasEmptyLeaderHold(TOPIC), "a marca fica");
+            assertFalse(log.contains(Level.SEVERE, "NGRID_TOPIC_LINEAGE_ACCEPTED"));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void handbackVoltaQuandoALiderMuda() throws Exception {
         try (LogCapture log = LogCapture.attach();
              Candidate c = new Candidate(Duration.ofSeconds(20), Duration.ofSeconds(2), false)) {
