@@ -39,6 +39,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -67,6 +68,7 @@ class EmptyLeaderHoldTest {
     private static final String TOPIC = "map:catalog";
     private static final NodeId LOCAL = NodeId.of("aaa-follower");
     private static final NodeId LEADER = NodeId.of("zzz-leader");
+    private static final NodeId LEADER2 = NodeId.of("yyy-leader");
     private static final long LEADER_EPOCH = 7L;
     private static final String HOLD_MARKER = "NGRID_LEADER_MISSING_TOPIC topic=" + TOPIC + " leader=" + LEADER
             + " local=8 action=hold reason=needSnapshot";
@@ -132,6 +134,68 @@ class EmptyLeaderHoldTest {
         }
     }
 
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void marcaSobreviveAoReStampDoMesmoLider() throws Exception {
+        try (Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            f.deliver(LEADER, 9L, List.of(), 0L, true);
+            awaitCondition(() -> f.manager.hasEmptyLeaderHold(TOPIC), 10_000, "o hold põe a marca");
+
+            // Mesmo líder, época nova (re-stamp): a linhagem é a mesma e a marca fica.
+            f.transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER, null,
+                    HeartbeatPayload.now(4L, LEADER_EPOCH + 1L, true, Map.of("map:other", 3L))));
+            Thread.sleep(200);
+            assertTrue(f.manager.hasEmptyLeaderHold(TOPIC), "o re-stamp não tira a marca");
+            f.deliver(LEADER, 9L, frames(TOPIC, LEADER_EPOCH + 1L, LEADER, 9, 12, "d-"), 12L, false);
+            Thread.sleep(500);
+            assertEquals(8L, f.manager.getRelayStreamCursor(TOPIC), "nenhum quadro do líder marcado entra");
+            assertEquals(payloads(1, 8, "t-"), f.handler.entries);
+            assertTrue(f.manager.hasEmptyLeaderHold(TOPIC));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void marcaSaiNaTrocaDeLider() throws Exception {
+        try (Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            f.deliver(LEADER, 9L, List.of(), 0L, true);
+            awaitCondition(() -> f.manager.hasEmptyLeaderHold(TOPIC), 10_000, "o hold põe a marca");
+
+            // Um líder novo, que tem T, assume: a marca do anterior não vale para ele.
+            awaitCondition(() -> {
+                f.transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER2, null,
+                        HeartbeatPayload.now(10L, LEADER_EPOCH + 10L, true, Map.of(TOPIC, 10L))));
+                return LEADER2.equals(f.coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null));
+            }, 10_000, "o seguidor deve adotar o líder novo");
+            assertFalse(f.manager.hasEmptyLeaderHold(TOPIC), "a troca de líder tira a marca");
+            f.deliver(LEADER2, 9L, frames(TOPIC, LEADER_EPOCH, LEADER2, 9, 10, "t-"), 10L, false);
+            awaitCondition(() -> frontier(f.manager, TOPIC) == 10L, 10_000, "os quadros do líder novo entram");
+            assertEquals(payloads(1, 10, "t-"), f.handler.entries);
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void liderDrenandoNaoDecide() throws Exception {
+        try (Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            f.deliver(LEADER, 9L, List.of(), 0L, true);
+            awaitCondition(() -> f.manager.hasEmptyLeaderHold(TOPIC), 10_000, "o hold põe a marca");
+
+            // Líder drenando (hwm -1): não decide, não ingere, a marca fica.
+            f.deliver(LEADER, 9L, List.of(), -1L, false);
+            f.deliver(LEADER, 9L, frames(TOPIC, LEADER_EPOCH, LEADER, 9, 11, "d-"), -1L, false);
+            Thread.sleep(500);
+            assertTrue(f.manager.hasEmptyLeaderHold(TOPIC), "drenando, a marca fica");
+            assertEquals(8L, f.manager.getRelayStreamCursor(TOPIC), "nada entra do líder drenando");
+            assertEquals(payloads(1, 8, "t-"), f.handler.entries);
+            assertEquals(0, syncRequests(f.transport, TOPIC));
+            assertFalse(status(f.manager, TOPIC).relayPendingBootstrap());
+        }
+    }
+
     /** Seguidor com o tópico aplicado (1..8), diante de um líder sem o tópico. */
     private final class Follower implements AutoCloseable {
         final ScriptedTransport transport;
@@ -144,7 +208,7 @@ class EmptyLeaderHoldTest {
 
         Follower() {
             transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1),
-                    List.of(new NodeInfo(LEADER, "127.0.0.1", 2)));
+                    List.of(new NodeInfo(LEADER, "127.0.0.1", 2), new NodeInfo(LEADER2, "127.0.0.1", 3, Set.of(), 10)));
             coordinator = new ClusterCoordinator(transport,
                     ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60),
                             Duration.ofSeconds(60), 2, null),
@@ -173,6 +237,12 @@ class EmptyLeaderHoldTest {
                             false)));
             awaitCondition(() -> frontier(manager, TOPIC) == 8L, 10_000, "o seguidor deve aplicar 1..8");
             servedFetches.set(transport.sentOfType(MessageType.RELAY_STREAM_FETCH).size());
+        }
+
+        /** Entrega um lote de stream de {@code from} para T, como se viesse de {@code leader}. */
+        void deliver(NodeId leader, long from, List<byte[]> frames, long hwm, boolean needSnapshot) {
+            transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", leader, LOCAL,
+                    new RelayStreamBatchPayload(TOPIC, from, frames, hwm, hwm > 0 ? 1L : -1L, needSnapshot)));
         }
 
         /**

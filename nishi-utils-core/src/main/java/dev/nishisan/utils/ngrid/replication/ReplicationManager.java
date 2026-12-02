@@ -197,6 +197,14 @@ public class ReplicationManager
     private final Map<String, LabelZeroStreak> labelZeroStreakByTopic = new ConcurrentHashMap<>();
     /** 8.16.0: last {@code NGRID_LEADER_MISSING_TOPIC} line per "topic::leader" (rate limit). */
     private final Map<String, Long> lastLeaderMissingTopicLogMs = new ConcurrentHashMap<>();
+    /**
+     * 8.16.0: topics this node holds for which the adopted leader showed strong proof of starting its term with
+     * none of the topic (a stream batch with {@code leaderHighWatermark == 0}). While the mark stands for that
+     * leader, nothing of the topic is ingested from it. Memory only; cleared on a leader change (entries of
+     * other leaders), on promotion and when the topic installs a snapshot. Not cleared on an epoch re-stamp of
+     * the same leader: the lineage is the same.
+     */
+    private final Map<String, EmptyLeaderHold> emptyLeaderHoldByTopic = new ConcurrentHashMap<>();
     /** C5: consecutive failures of the SAME relay head sequence before it is dead-lettered. */
     static volatile int RELAY_DEAD_LETTER_THRESHOLD = 200; // package-visible for tests
     /** C5: per-topic (sequence, consecutive failures) of the relay head. */
@@ -1729,6 +1737,21 @@ public class ReplicationManager
     private record LabelZeroStreak(NodeId leader, int count, long lastAtMs) {
     }
 
+    /** Mark of a leader seen with none of a topic this node holds: who, the local position then, and when. */
+    private record EmptyLeaderHold(NodeId leader, long localAtMark, long markedAtMs) {
+    }
+
+    /** The topic's empty-leader mark for {@code leader}, or {@code null}. */
+    private EmptyLeaderHold emptyLeaderHoldFor(String topic, NodeId leader) {
+        EmptyLeaderHold hold = emptyLeaderHoldByTopic.get(topic);
+        return hold != null && hold.leader().equals(leader) ? hold : null;
+    }
+
+    /** Whether the topic carries an empty-leader mark (8.16.0). Package-visible for tests. */
+    boolean hasEmptyLeaderHold(String topic) {
+        return emptyLeaderHoldByTopic.containsKey(topic);
+    }
+
     /**
      * Arms the topic's bootstrap and records why (8.16.0). A topic armed anew takes the given reason; one
      * already armed keeps the least trusted of the two, so an install that started over a trusted bootstrap
@@ -1967,6 +1990,7 @@ public class ReplicationManager
                 .set(watermark);
         boolean completedBootstrap = relayPendingBootstrap.remove(topic);
         labelZeroStreakByTopic.remove(topic);
+        emptyLeaderHoldByTopic.remove(topic);
         restoredTopics.remove(topic);
         if (handbackInstall && handbackRole.get() == HandbackRole.CANDIDATE_INSTALLING) {
             handbackInstalledTopics.add(topic); // 8.11.2: counts toward the GRANT's required set
@@ -2383,8 +2407,16 @@ public class ReplicationManager
         // 8.16.0 (F7): a needSnapshot from a leader whose frontier for the topic is 0, while this node holds the
         // topic, can only be answered with a label-0 snapshot, which is never installed over a held topic
         // (I-R8a). Requesting it would only loop (an 8.15 leader answers every fetch this way): hold instead.
-        boolean emptyLeaderHold = batch.needSnapshot() && batch.leaderHighWatermark() == 0L && localHasTopic(topic);
-        if (!emptyLeaderHold) {
+        long leaderHwm = batch.leaderHighWatermark();
+        NodeId leader = message.source();
+        boolean emptyLeaderHold = batch.needSnapshot() && leaderHwm == 0L && localHasTopic(topic);
+        // 8.16.0 (A2): with the mark standing for this leader, nothing of the topic is ingested from it. A
+        // draining leader (-1) decides nothing; any sign of production (hwm > 0, frames, needSnapshot) diverged.
+        EmptyLeaderHold mark = emptyLeaderHold ? null : emptyLeaderHoldFor(topic, leader);
+        boolean markedDraining = mark != null && leaderHwm < 0L;
+        boolean markedDiverged = mark != null && !markedDraining
+                && (leaderHwm > 0L || !batch.frames().isEmpty() || batch.needSnapshot());
+        if (!emptyLeaderHold && !markedDraining && !markedDiverged) {
             refusalBackoffMsByTopic.remove(topic);
         }
         // 8.10.1: a leader still draining its relay after promotion (leaderSyncing) advertises -1 ("unknown").
@@ -2404,7 +2436,18 @@ public class ReplicationManager
         }
 
         if (emptyLeaderHold) {
-            holdAgainstEmptyLeader(topic, message.source(), answersFetch);
+            holdAgainstEmptyLeader(topic, leader, answersFetch);
+            return;
+        }
+        if (markedDraining) {
+            if (answersFetch) {
+                relayFetchPendingUntilByTopic.put(topic,
+                        System.currentTimeMillis() + Math.max(1L, config.relayStreamPollInterval().toMillis()));
+            }
+            return;
+        }
+        if (markedDiverged) {
+            onEmptyLeaderHoldDiverged(topic, leader, mark, leaderHwm, answersFetch);
             return;
         }
         if (batch.needSnapshot() && followerAheadSignaledByLeader(topic, message.source(), batch)) {
@@ -2451,6 +2494,13 @@ public class ReplicationManager
                 // post-cutover refetch re-anchors. Everything is re-pulled from watermark+1 afterwards.
                 LOGGER.fine(() -> "Discarding in-flight relay-stream batch for topic " + topic
                         + " while a snapshot install is in progress");
+                return;
+            }
+            if (!batch.frames().isEmpty() && emptyLeaderHoldFor(topic, leader) != null) {
+                // 8.16.0 (A2): re-checked under the ingest lock, where the mark is put. A batch that raced the
+                // batch putting the mark never lands frames of the empty leader over the held topic.
+                LOGGER.fine(() -> "Discarding relay-stream frames for topic " + topic + " from " + leader
+                        + ": held against an empty leader");
                 return;
             }
             java.util.concurrent.atomic.AtomicLong cursor = relayStreamCursor(topic);
@@ -2516,10 +2566,20 @@ public class ReplicationManager
      * Holds the topic against a leader that has none of it (8.16.0, F7): a {@code needSnapshot} with {@code
      * leaderHighWatermark == 0} while this node holds the topic. No {@code SYNC_REQUEST} goes out and no
      * bootstrap is armed; the next fetch waits the refusal backoff (poll interval doubling up to 1 s), and
-     * {@code NGRID_LEADER_MISSING_TOPIC ... action=hold} is logged at most once per interval.
+     * {@code NGRID_LEADER_MISSING_TOPIC ... action=hold} is logged at most once per interval. The topic gets
+     * the empty-leader mark for this leader ({@link #emptyLeaderHoldByTopic}).
      */
     private void holdAgainstEmptyLeader(String topic, NodeId leader, boolean answersFetch) {
         long now = System.currentTimeMillis();
+        // 8.16.0 (A2): the mark is put under the ingest lock, before the next fetch is released.
+        java.util.concurrent.locks.ReentrantLock ingest = relayIngestLock(topic);
+        ingest.lock();
+        try {
+            emptyLeaderHoldByTopic.compute(topic, (key, current) -> current != null && current.leader().equals(leader)
+                    ? current : new EmptyLeaderHold(leader, localTopicPosition(topic), now));
+        } finally {
+            ingest.unlock();
+        }
         long backoff = refusalBackoffMsByTopic.merge(topic, Math.max(1L, config.relayStreamPollInterval().toMillis()),
                 (cur, initial) -> Math.min(1_000L, cur * 2L));
         if (answersFetch) {
@@ -2527,6 +2587,16 @@ public class ReplicationManager
         }
         followerAheadDetector.reset(topic);
         logLeaderMissingTopic(topic, leader, localTopicPosition(topic), "hold", "needSnapshot", 0, false);
+    }
+
+    /**
+     * The marked leader shows production in the held topic (8.16.0, A2): {@code leaderHighWatermark > 0},
+     * frames or {@code needSnapshot}. Nothing of it is ingested; the mark stays.
+     */
+    private void onEmptyLeaderHoldDiverged(String topic, NodeId leader, EmptyLeaderHold mark, long leaderHwm,
+                                           boolean answersFetch) {
+        LOGGER.fine(() -> "Relay-stream batch for topic " + topic + " from " + leader + " not ingested: held"
+                + " against an empty leader since local=" + mark.localAtMark() + " (leaderHwm=" + leaderHwm + ")");
     }
 
     /**
@@ -3663,6 +3733,8 @@ public class ReplicationManager
     @Override
     public void onLeaderChanged(NodeId newLeader) {
         long promotionGeneration = leadershipGeneration.incrementAndGet();
+        // 8.16.0 (A2): an empty-leader mark is only valid for the leader that produced it.
+        emptyLeaderHoldByTopic.values().removeIf(hold -> !hold.leader().equals(newLeader));
         NodeId localId = transport.local().nodeId();
         NodeId previousLeader = lastLeader.getAndSet(newLeader);
         if (!localId.equals(newLeader)) {
@@ -3746,6 +3818,7 @@ public class ReplicationManager
         syncingTopics.clear();
         relayPendingBootstrap.clear();
         labelZeroStreakByTopic.clear();
+        emptyLeaderHoldByTopic.clear();
         // A promotion supersedes any in-flight dual-leader yield (issue tems#9, D10c): the rival
         // died mid-yield and this node is the only lineage left — nothing to resync from.
         dualLeaderYielding = false;
