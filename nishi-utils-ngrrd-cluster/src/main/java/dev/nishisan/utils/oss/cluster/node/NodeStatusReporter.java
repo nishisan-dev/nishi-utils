@@ -193,6 +193,17 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     /** Teto de época reportado ao líder (8.16.0, só informativo); {@code null} = não configurado. */
     private volatile Supplier<Long> writerEpochCeiling;
 
+    /**
+     * Gauges do hold de tópico do NGrid (8.16.0, {@link NgridLineagePort#holdMetrics()}), mesclados em
+     * {@code lifecycleMetrics} e logados no {@code NGRRD_NODE_STATUS}; {@code null} = não configurado (zeros na linha).
+     */
+    private volatile Supplier<Map<String, Long>> ngridHoldMetrics;
+
+    /** Configura a fonte dos gauges do hold de tópico do NGrid (ver {@link #ngridHoldMetrics}). */
+    public void ngridHoldMetrics(Supplier<Map<String, Long>> supplier) {
+        this.ngridHoldMetrics = supplier;
+    }
+
     /** Configura a fonte do teto de época enviado em cada status (só informativo). */
     public void writerEpochCeiling(Supplier<Long> supplier) {
         this.writerEpochCeiling = supplier;
@@ -383,13 +394,27 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     private void publishMetrics() {
         NodeMetricsSnapshot snapshot = metricsSnapshot();
         double samplesPerSecond = computeSamplesPerSecond(snapshot.samplesWritten(), snapshot.capturedAtEpochMs());
-        LOGGER.info(String.format(Locale.ROOT,
+        LOGGER.info(statusLine(snapshot, samplesPerSecond));
+        logFillBandChange(snapshot.blobStats());
+        if (metricsListener != null) {
+            metricsListener.onNodeMetrics(snapshot);
+        }
+    }
+
+    /**
+     * A linha {@code NGRRD_NODE_STATUS} do snapshot. Campos novos entram só no fim (8.16.0: {@code ngridHeld=},
+     * {@code ngridHoldDiverged=} e {@code ngridHandbackBlocked=}, os gauges do hold de tópico do NGrid). Visível ao
+     * pacote para teste.
+     */
+    String statusLine(NodeMetricsSnapshot snapshot, double samplesPerSecond) {
+        return String.format(Locale.ROOT,
                 "NGRRD_NODE_STATUS nodeId=%s leader=%s series=%d usedBytes=%d openHandles=%d samples/s=%.1f "
                         + "writeBatchP99us=%d checkpointP99us=%d readP99us=%d leaderConfirmations=%d "
                         + "leaderConfirmationP99us=%d catalogLag=%s redirectConfirmations=%d redirectOverrides=%d "
                         + "redirectConfirmationFailures=%d redirectCacheHits=%d lcEnabled=%d lcDirty=%d lcCycles=%d "
                         + "lcLastCycleMs=%d lcLastCycleSeries=%d lcCheckpointed=%d lcSkippedBusy=%d lcFailures=%d "
-                        + "lcOverruns=%d lcQwP99=%d lcForceP99=%d fillDeclared=%.3f",
+                        + "lcOverruns=%d lcQwP99=%d lcForceP99=%d fillDeclared=%.3f ngridHeld=%d ngridHoldDiverged=%d "
+                        + "ngridHandbackBlocked=%d",
                 snapshot.nodeId(), snapshot.leader(), snapshot.seriesCount(), snapshot.usedBytes(),
                 snapshot.openHandles(), samplesPerSecond, snapshot.writeBatchLatency().p99Micros(),
                 snapshot.checkpointLatency().p99Micros(), snapshot.readLatency().p99Micros(),
@@ -401,11 +426,10 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
                 localCheckpointMetric(snapshot, "lastCycleSeries"), localCheckpointMetric(snapshot, "checkpointed"),
                 localCheckpointMetric(snapshot, "skippedBusy"), localCheckpointMetric(snapshot, "failures"),
                 localCheckpointMetric(snapshot, "overruns"), localCheckpointMetric(snapshot, "queueWaitMsP99"),
-                localCheckpointMetric(snapshot, "forceMsP99"), snapshot.blobStats().fillOfDeclaredCapacity()));
-        logFillBandChange(snapshot.blobStats());
-        if (metricsListener != null) {
-            metricsListener.onNodeMetrics(snapshot);
-        }
+                localCheckpointMetric(snapshot, "forceMsP99"), snapshot.blobStats().fillOfDeclaredCapacity(),
+                lifecycleMetric(snapshot, NgridLineagePort.HELD_METRIC),
+                lifecycleMetric(snapshot, NgridLineagePort.DIVERGED_METRIC),
+                lifecycleMetric(snapshot, NgridLineagePort.HANDBACK_BLOCKED_METRIC));
     }
 
     /**
@@ -516,6 +540,10 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
         if (custody != null) {
             merged.putAll(custody.get());
         }
+        Supplier<Map<String, Long>> holdMetrics = ngridHoldMetrics;
+        if (holdMetrics != null) {
+            merged.putAll(holdMetrics.get());
+        }
         return merged;
     }
 
@@ -543,7 +571,11 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     }
 
     private static long localCheckpointMetric(NodeMetricsSnapshot snapshot, String name) {
-        return snapshot.lifecycleMetrics().getOrDefault("localCheckpoint." + name, 0L);
+        return lifecycleMetric(snapshot, "localCheckpoint." + name);
+    }
+
+    private static long lifecycleMetric(NodeMetricsSnapshot snapshot, String key) {
+        return snapshot.lifecycleMetrics().getOrDefault(key, 0L);
     }
 
     /**

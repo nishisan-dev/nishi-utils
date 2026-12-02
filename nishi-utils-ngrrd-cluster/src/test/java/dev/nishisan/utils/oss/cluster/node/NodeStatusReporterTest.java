@@ -18,6 +18,7 @@
 package dev.nishisan.utils.oss.cluster.node;
 
 import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.ngrid.replication.ReplicationManager;
 import dev.nishisan.utils.ngrid.structures.NGrid;
 import dev.nishisan.utils.ngrid.structures.NGridCluster;
 import dev.nishisan.utils.ngrid.structures.NGridNode;
@@ -78,6 +79,7 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -283,6 +285,34 @@ class NodeStatusReporterTest {
         assertEquals(1_000_000L, snapshot.blobStats().declaredCapacityBytes());
         assertEquals(0L, snapshot.blobStats().reservedBytes());
         assertEquals(0.0, snapshot.blobStats().fillOfDeclaredCapacity(), 1e-9);
+    }
+
+    /** Marca de hold de um tópico no estado {@code state} (8.16.0). */
+    private static ReplicationManager.TopicHoldStatus hold(String topic, ReplicationManager.TopicHoldState state) {
+        return new ReplicationManager.TopicHoldStatus(topic, "storage-lead", state, 5L, 5L, 0L, 1_000L, false, false, null);
+    }
+
+    @Test
+    void linhaDeStatusEGaugesLevamOHoldDeTopicoDoNgridNoFim() {
+        NodeStatusReporter reporter = newReporter(Clock.systemUTC(), null, Duration.ofMinutes(1));
+        NodeMetricsSnapshot unconfigured = reporter.metricsSnapshot();
+        assertFalse(unconfigured.lifecycleMetrics().containsKey(NgridLineagePort.DIVERGED_METRIC));
+        String plain = reporter.statusLine(unconfigured, 0.0);
+        assertTrue(plain.endsWith(" ngridHeld=0 ngridHoldDiverged=0 ngridHandbackBlocked=0"), plain);
+
+        reporter.ngridHoldMetrics(() -> NgridLineagePort.holdMetrics(List.of(
+                hold("map:a", ReplicationManager.TopicHoldState.HELD),
+                hold("map:b", ReplicationManager.TopicHoldState.DIVERGED),
+                hold("map:c", ReplicationManager.TopicHoldState.DIVERGED)), true));
+        NodeMetricsSnapshot snapshot = reporter.metricsSnapshot();
+
+        assertEquals(1L, snapshot.lifecycleMetrics().get(NgridLineagePort.HELD_METRIC));
+        assertEquals(2L, snapshot.lifecycleMetrics().get(NgridLineagePort.DIVERGED_METRIC));
+        assertEquals(1L, snapshot.lifecycleMetrics().get(NgridLineagePort.HANDBACK_BLOCKED_METRIC));
+        String line = reporter.statusLine(snapshot, 0.0);
+        assertTrue(line.startsWith("NGRRD_NODE_STATUS nodeId=storage-real "), line);
+        assertTrue(line.endsWith(" ngridHeld=1 ngridHoldDiverged=2 ngridHandbackBlocked=1"), line);
+        assertTrue(line.indexOf("fillDeclared=") < line.indexOf("ngridHeld="), "os campos novos entram no fim: " + line);
     }
 
     @Test
