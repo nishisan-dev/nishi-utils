@@ -2409,7 +2409,12 @@ public class ReplicationManager
         // (I-R8a). Requesting it would only loop (an 8.15 leader answers every fetch this way): hold instead.
         long leaderHwm = batch.leaderHighWatermark();
         NodeId leader = message.source();
-        boolean emptyLeaderHold = batch.needSnapshot() && leaderHwm == 0L && localHasTopic(topic);
+        // 8.16.0 (A3): an idle leader (empty batch, no needSnapshot) with frontier 0 holds the topic too, instead of
+        // feeding the follower-ahead detector, but only when the leader advertises the frontier vector: before
+        // 8.8.0 its watermark is the raw production counter, 0 on an idle topic after a promotion (#177).
+        boolean emptyLeaderHold = leaderHwm == 0L && batch.frames().isEmpty()
+                && (batch.needSnapshot() || coordinator.peerAdvertisesTopicFrontiers(leader))
+                && localHasTopic(topic);
         // 8.16.0 (A2): with the mark standing for this leader, nothing of the topic is ingested from it. A
         // draining leader (-1) decides nothing; any sign of production (hwm > 0, frames, needSnapshot) diverged.
         EmptyLeaderHold mark = emptyLeaderHold ? null : emptyLeaderHoldFor(topic, leader);
@@ -2436,7 +2441,7 @@ public class ReplicationManager
         }
 
         if (emptyLeaderHold) {
-            holdAgainstEmptyLeader(topic, leader, answersFetch);
+            holdAgainstEmptyLeader(topic, leader, answersFetch, batch.needSnapshot() ? "needSnapshot" : "idleLeader");
             return;
         }
         if (markedDraining) {
@@ -2563,13 +2568,15 @@ public class ReplicationManager
     }
 
     /**
-     * Holds the topic against a leader that has none of it (8.16.0, F7): a {@code needSnapshot} with {@code
-     * leaderHighWatermark == 0} while this node holds the topic. No {@code SYNC_REQUEST} goes out and no
+     * Holds the topic against a leader that has none of it (8.16.0, F7 and A3): a {@code needSnapshot} with {@code
+     * leaderHighWatermark == 0} while this node holds the topic ({@code reason=needSnapshot}), or an empty batch
+     * with {@code leaderHighWatermark == 0} from a leader that advertises the frontier vector
+     * ({@code reason=idleLeader}), which never reaches the follower-ahead detector. No {@code SYNC_REQUEST} goes out and no
      * bootstrap is armed; the next fetch waits the refusal backoff (poll interval doubling up to 1 s), and
      * {@code NGRID_LEADER_MISSING_TOPIC ... action=hold} is logged at most once per interval. The topic gets
      * the empty-leader mark for this leader ({@link #emptyLeaderHoldByTopic}).
      */
-    private void holdAgainstEmptyLeader(String topic, NodeId leader, boolean answersFetch) {
+    private void holdAgainstEmptyLeader(String topic, NodeId leader, boolean answersFetch, String reason) {
         long now = System.currentTimeMillis();
         // 8.16.0 (A2): the mark is put under the ingest lock, before the next fetch is released.
         java.util.concurrent.locks.ReentrantLock ingest = relayIngestLock(topic);
@@ -2586,7 +2593,7 @@ public class ReplicationManager
             relayFetchPendingUntilByTopic.put(topic, now + backoff);
         }
         followerAheadDetector.reset(topic);
-        logLeaderMissingTopic(topic, leader, localTopicPosition(topic), "hold", "needSnapshot", 0, false);
+        logLeaderMissingTopic(topic, leader, localTopicPosition(topic), "hold", reason, 0, false);
     }
 
     /**

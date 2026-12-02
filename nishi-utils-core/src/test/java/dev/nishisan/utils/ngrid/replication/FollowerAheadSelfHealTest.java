@@ -135,6 +135,7 @@ class FollowerAheadSelfHealTest {
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void liderSemVetorDeFronteirasAnteriorA880NaoArmaOBootstrap() throws Exception {
+        LogCapture capture = LogCapture.attach();
         try (Follower f = new Follower()) {
             // Líder ≤ 8.7.0: heartbeat sem vetor por tópico; o HWM dele pode ser o contador cru (0 num
             // tópico ocioso após a promoção, #177) e não serve como prova de divergência.
@@ -150,6 +151,11 @@ class FollowerAheadSelfHealTest {
             }
             assertFalse(status(env.manager).relayPendingBootstrap(),
                     "contra um líder anterior à 8.8.0 a autocura do seguidor fica inerte");
+            // 8.16.0 (A3): o hold de líder ocioso exige o vetor; o hwm cru 0 de um líder antigo não segura o tópico.
+            assertFalse(capture.contains(Level.SEVERE, "NGRID_LEADER_MISSING_TOPIC"),
+                    "contra um líder anterior à 8.8.0 não há hold de líder vazio");
+        } finally {
+            capture.detach();
         }
     }
 

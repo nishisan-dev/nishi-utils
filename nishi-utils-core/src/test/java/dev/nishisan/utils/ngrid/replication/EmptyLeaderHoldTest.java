@@ -76,12 +76,16 @@ class EmptyLeaderHoldTest {
     private Path tempDir;
     private ScheduledExecutorService scheduler;
     private long savedCooldown;
+    private long savedFaMin;
+    private long savedFaCooldown;
 
     @BeforeEach
     void setUp() throws Exception {
         tempDir = Files.createTempDirectory("empty-leader-hold");
         scheduler = Executors.newScheduledThreadPool(3);
         savedCooldown = ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS;
+        savedFaMin = ReplicationManager.FOLLOWER_AHEAD_MIN_DURATION_MS;
+        savedFaCooldown = ReplicationManager.FOLLOWER_AHEAD_COOLDOWN_MS;
         // Cooldown curto: se houvesse laço de SYNC, ele apareceria várias vezes na janela do teste.
         ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = 200L;
     }
@@ -89,6 +93,8 @@ class EmptyLeaderHoldTest {
     @AfterEach
     void tearDown() {
         ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = savedCooldown;
+        ReplicationManager.FOLLOWER_AHEAD_MIN_DURATION_MS = savedFaMin;
+        ReplicationManager.FOLLOWER_AHEAD_COOLDOWN_MS = savedFaCooldown;
         scheduler.shutdownNow();
     }
 
@@ -131,6 +137,38 @@ class EmptyLeaderHoldTest {
             }
             assertEquals(1, log.count(Level.SEVERE, HOLD_MARKER),
                     "várias respostas em menos de 10 s geram um marcador só");
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void liderOciosoDeFronteiraZeroNaoArmaODetector() throws Exception {
+        // Detector do seguidor no modo mais sensível: sem o hold, armaria logo e de novo a cada segundo.
+        ReplicationManager.FOLLOWER_AHEAD_MIN_DURATION_MS = 0L;
+        ReplicationManager.FOLLOWER_AHEAD_COOLDOWN_MS = 1_000L;
+        try (LogCapture log = LogCapture.attach(); Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            ScheduledFuture<?> leader = f.startLeader(false);
+            int ineligible = 0;
+            try {
+                long end = System.currentTimeMillis() + 12_000L;
+                while (System.currentTimeMillis() < end) {
+                    if (!f.manager.isLeadershipEligible()) {
+                        ineligible++;
+                    }
+                    Thread.sleep(100);
+                }
+            } finally {
+                leader.cancel(true);
+            }
+            assertTrue(f.answered.get() > 0, "o líder ocioso respondeu às buscas");
+            assertEquals(0, syncRequests(f.transport, TOPIC), "nenhum SYNC_REQUEST contra o líder ocioso");
+            assertEquals(0, log.countAny("NGRID_FOLLOWER_AHEAD_OF_LEADER"), "o detector não arma");
+            assertEquals(0, log.countAny("action=keep-local"));
+            assertEquals(0, ineligible, "o nó nunca fica inelegível");
+            assertEquals(payloads(1, 8, "t-"), f.handler.entries);
+            assertTrue(log.contains(Level.SEVERE, "NGRID_LEADER_MISSING_TOPIC topic=" + TOPIC + " leader=" + LEADER
+                    + " local=8 action=hold reason=idleLeader"), "o hold do líder ocioso loga o marcador");
         }
     }
 
@@ -251,6 +289,14 @@ class EmptyLeaderHoldTest {
          * {@code SYNC_REQUEST} recebe um snapshot de rótulo 0.
          */
         ScheduledFuture<?> startEmptyLeader() {
+            return startLeader(true);
+        }
+
+        /**
+         * Responde como um líder sem o tópico; {@code needSnapshotWhenAhead} = o líder já produziu em outro
+         * tópico e acusa o seguidor à frente; senão é um líder ocioso, que só devolve lotes vazios com hwm 0.
+         */
+        ScheduledFuture<?> startLeader(boolean needSnapshotWhenAhead) {
             // Um heartbeat com outro tópico mantém o vetor anunciado: o líder é 8.8.0+ para o seguidor.
             transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER, null,
                     HeartbeatPayload.now(3L, LEADER_EPOCH, true, Map.of("map:other", 3L))));
@@ -259,7 +305,7 @@ class EmptyLeaderHoldTest {
                 for (int i = servedFetches.get(); i < fetches.size(); i++) {
                     RelayStreamFetchPayload fetch = fetches.get(i).payload(RelayStreamFetchPayload.class);
                     long from = Math.max(1L, fetch.fromSequence());
-                    boolean ahead = from - 1L > 0L;
+                    boolean ahead = needSnapshotWhenAhead && from - 1L > 0L;
                     transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", LEADER, LOCAL,
                             new RelayStreamBatchPayload(fetch.topic(), from, List.of(), 0L, -1L, ahead)));
                     answered.incrementAndGet();
