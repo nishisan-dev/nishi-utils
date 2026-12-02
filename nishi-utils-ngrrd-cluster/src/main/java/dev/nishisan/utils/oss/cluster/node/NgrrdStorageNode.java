@@ -466,8 +466,9 @@ public final class NgrrdStorageNode implements Closeable {
                         cfg.placementRules(), peerId -> node.decommissionPeer(NodeId.of(peerId)));
 
                 adminHandler.nodesCatchUp(nodesFence);
-                // 8.16.0: hold de tópico do NGrid exposto ao operador (status e gauges).
+                // 8.16.0: hold de tópico do NGrid exposto ao operador (status, gauges e comando de resolução).
                 NgridLineagePort ngridLineage = NgridLineagePort.of(node);
+                adminHandler.ngridLineage(ngridLineage);
                 // 8.16.0 (§3.3.6): registrador de época do escritor, com o mesmo catch-up de ngrrd.nodes.
                 WriterEpochRequestHandler writerEpochHandler = WriterEpochRequestHandler.forNode(node, catalog,
                         WriterEpochState.open(cfg.volumeDir().resolve(cfg.volumeName()), node.transport().local()

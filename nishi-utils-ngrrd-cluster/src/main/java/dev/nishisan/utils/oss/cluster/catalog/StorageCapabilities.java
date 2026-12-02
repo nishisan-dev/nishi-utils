@@ -90,13 +90,19 @@ public final class StorageCapabilities {
      */
     public static final String SERIES_CUSTODY = "series.custody";
     /**
+     * O nó atende {@code ngrrd.admin.ngridLineage} (8.16.0): mostra o hold de um tópico do NGrid contra o líder e,
+     * com confirmação do operador, aceita a linhagem do líder para ele. Fixa da versão: o cliente a exige do líder e
+     * o líder a exige do nó alvo antes de encaminhar o pedido.
+     */
+    public static final String NGRID_LINEAGE = "ngrid.lineage";
+    /**
      * Capacidades fixas anunciadas por todo storage node desta versão. As dinâmicas
      * ({@link #SERIES_DEFINITION_PERSISTED}, {@link #WRITER_EPOCH_PROVIDER} e o marcador
      * {@link #WRITER_EPOCH_STATE_CORRUPT}) dependem da configuração ou do estado do nó e ficam fora.
      */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
             SERIES_DELETE, RECONCILE, WRITE_FENCING, NODE_MAINTENANCE,
-            NODE_STATUS_REPORT, WRITER_EPOCH_ACQUIRE, SERIES_CUSTODY);
+            NODE_STATUS_REPORT, WRITER_EPOCH_ACQUIRE, SERIES_CUSTODY, NGRID_LINEAGE);
 
     private StorageCapabilities() {
     }

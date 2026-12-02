@@ -223,9 +223,10 @@ class StorageNodeStatusTest {
         assertEquals("series.exists.batch", StorageCapabilities.SERIES_EXISTS_BATCH);
         assertEquals("series.definition.persisted", StorageCapabilities.SERIES_DEFINITION_PERSISTED);
         assertEquals("write.fencing", StorageCapabilities.WRITE_FENCING);
+        assertEquals("ngrid.lineage", StorageCapabilities.NGRID_LINEAGE);
         assertEquals(Set.of("catalog.lookup", "open.createIfMissing", "series.exists.batch", "series.delete",
                 "series.reconcile", "write.fencing", "node.maintenance", "node.statusReport",
-                "writer.epoch.acquire", "series.custody"), StorageCapabilities.ALL);
+                "writer.epoch.acquire", "series.custody", "ngrid.lineage"), StorageCapabilities.ALL);
         // Dinâmicas (8.16.0): dependem da configuração (persistência de definições) ou do estado do registrador de
         // época, e nunca fazem parte das capacidades fixas.
         assertFalse(StorageCapabilities.ALL.contains(StorageCapabilities.SERIES_DEFINITION_PERSISTED));

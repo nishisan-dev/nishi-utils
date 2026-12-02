@@ -24,6 +24,7 @@ import dev.nishisan.utils.oss.format.SeriesGeometry;
 import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
 import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.ngrid.replication.ReplicationManager;
 import dev.nishisan.utils.ngrid.structures.NGrid;
 import dev.nishisan.utils.ngrid.structures.NGridCluster;
 import dev.nishisan.utils.ngrid.structures.NGridNode;
@@ -41,6 +42,8 @@ import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRule;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRules;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminMaintenanceRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
@@ -67,6 +70,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -960,6 +964,161 @@ class AdminRequestHandlerTest {
         allocator.acquire("t", Duration.ofSeconds(5));
         AdminStatusResponse status = (AdminStatusResponse) epoch.handle(Commands.ADMIN_STATUS, null, CLIENT);
         assertEquals(List.of("storage-b"), status.writerEpochPendingAdmit());
+    }
+
+    // ---- 8.16.0: hold de tópico do NGrid (ngrrd.admin.ngridLineage) ----
+
+    private static final String TOPIC = "map:ngrrd.catalog";
+
+    private static AdminLineageRequest lineageRequest(String nodeId, boolean confirm, boolean forwarded) {
+        return new AdminLineageRequest(nodeId, TOPIC, "storage-lead", 12L, "operador", confirm, forwarded);
+    }
+
+    /** Porta do NGrid fake: retrato fixo de um tópico divergente e gravação de cada aceitação. */
+    private static final class LineagePortFake implements NgridLineagePort {
+        private final List<String> accepted = new CopyOnWriteArrayList<>();
+        private volatile ReplicationManager.LineageAcceptResult result = ReplicationManager.LineageAcceptResult.ACCEPTED;
+
+        @Override
+        public TopicView view(String topic) {
+            return new TopicView(false, "storage-lead", true, 12L, 3L,
+                    new ReplicationManager.TopicHoldStatus(topic, "storage-lead",
+                            ReplicationManager.TopicHoldState.DIVERGED, 12L, 10L, 3L, 1_000L, true, false, null), false);
+        }
+
+        @Override
+        public long frontier(String topic) {
+            return 7L;
+        }
+
+        @Override
+        public ReplicationManager.LineageAcceptResult accept(String topic, NodeId expectedLeader,
+                long expectedLocalPosition, String requestedBy) {
+            accepted.add(topic + "|" + expectedLeader + "|" + expectedLocalPosition + "|" + requestedBy);
+            return result;
+        }
+
+        @Override
+        public Map<String, Long> holdMetrics() {
+            return Map.of();
+        }
+    }
+
+    @Test
+    void lineageSemPortaDoNgridRespondeError() {
+        leaderView.leader = true;
+
+        AdminLineageResponse response = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest("storage-b", true, false), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(rpc.calls.isEmpty());
+    }
+
+    @Test
+    void lineageForaDoLiderRespondeNotLeaderSemEncaminhar() {
+        handler.ngridLineage(new LineagePortFake());
+        leaderView.leader = false;
+        leaderView.leaderId = Optional.of("storage-lead");
+
+        AdminLineageResponse response = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest("storage-b", true, false), CLIENT);
+
+        assertEquals(SeriesStatus.NOT_LEADER, response.status());
+        assertEquals("storage-lead", response.leaderNodeId());
+        assertTrue(rpc.calls.isEmpty());
+    }
+
+    @Test
+    void lineageNoLiderEncaminhaAoNoAlvoComOSolicitanteEAFronteiraDoLider() {
+        LineagePortFake port = new LineagePortFake();
+        handler.ngridLineage(port);
+        leaderView.leader = true;
+        catalog.putNodeStatus(new StorageNodeStatus("storage-b", NodeState.ACTIVE, 0, 0, 0, 1_000L,
+                DistributionMode.COUNT, 1, 0, StorageCapabilities.ALL));
+        AdminLineageResponse fromTarget = new AdminLineageResponse(SeriesStatus.OK, null, null, "storage-b", TOPIC,
+                false, "storage-lead", true, "DIVERGED", "storage-lead", 12L, 10L, 3L, 1_000L, false, false, -1L,
+                "ACCEPTED");
+        rpc.responseFor("storage-b", fromTarget);
+
+        AdminLineageResponse response = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest("storage-b", true, false), CLIENT);
+
+        assertEquals(1, rpc.calls.size());
+        RecordingRpc.Call call = rpc.calls.get(0);
+        assertEquals(NodeId.of("storage-b"), call.target());
+        assertEquals(Commands.ADMIN_NGRID_LINEAGE, call.command());
+        AdminLineageRequest forwarded = (AdminLineageRequest) call.body();
+        assertTrue(forwarded.forwarded(), "o encaminhamento marca forwarded=true");
+        assertTrue(forwarded.confirm());
+        assertEquals("operador via " + CLIENT.value(), forwarded.requestedBy());
+        assertEquals(SeriesStatus.OK, response.status());
+        assertEquals(SELF.value(), response.leaderNodeId());
+        assertEquals(7L, response.leaderTopicFrontier(), "o líder acrescenta a fronteira do tópico nele");
+        assertEquals("ACCEPTED", response.result());
+        assertTrue(port.accepted.isEmpty(), "o líder não aceita nada por conta própria");
+    }
+
+    @Test
+    void lineageParaNoDeVersaoAnteriorOuDesconhecidoRespondeErrorSemEncaminhar() {
+        handler.ngridLineage(new LineagePortFake());
+        leaderView.leader = true;
+        Set<String> previous = new HashSet<>(StorageCapabilities.ALL);
+        previous.remove(StorageCapabilities.NGRID_LINEAGE);
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.ACTIVE, 0, 0, 0, 1_000L,
+                DistributionMode.COUNT, 1, 0, previous));
+
+        AdminLineageResponse old = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest("storage-old", true, false), CLIENT);
+        AdminLineageResponse unknown = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest("storage-x", true, false), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, old.status());
+        assertTrue(old.message().contains("versão anterior à 8.16.0"), old.message());
+        assertEquals(SeriesStatus.ERROR, unknown.status());
+        assertTrue(unknown.message().contains("storage-x"), unknown.message());
+        assertTrue(rpc.calls.isEmpty());
+    }
+
+    @Test
+    void lineageNoNoAlvoSoAceitaComConfirmEDevolveORetratoDeAntes() {
+        LineagePortFake port = new LineagePortFake();
+        handler.ngridLineage(port);
+
+        AdminLineageResponse preview = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest(SELF.value(), false, true), NodeId.of("storage-lead"));
+
+        assertTrue(port.accepted.isEmpty(), "a prévia não executa nada");
+        assertEquals(SeriesStatus.OK, preview.status());
+        assertNull(preview.result());
+        assertEquals("DIVERGED", preview.holdState());
+        assertEquals("storage-lead", preview.holdLeaderId());
+        assertEquals(12L, preview.localPosition());
+        assertEquals(10L, preview.localAtMark());
+        assertEquals(3L, preview.leaderHwmSeenByNode());
+        assertTrue(preview.holdBlocksHandback());
+
+        port.result = ReplicationManager.LineageAcceptResult.LOCAL_POSITION_MISMATCH;
+        AdminLineageResponse refused = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest(SELF.value(), true, true), NodeId.of("storage-lead"));
+
+        assertEquals(List.of(TOPIC + "|storage-lead|12|operador"), port.accepted);
+        assertEquals("LOCAL_POSITION_MISMATCH", refused.result());
+    }
+
+    @Test
+    void lineageComOProprioLiderComoAlvoRespondeSemRpc() {
+        LineagePortFake port = new LineagePortFake();
+        handler.ngridLineage(port);
+        leaderView.leader = true;
+
+        AdminLineageResponse response = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest(SELF.value(), false, false), CLIENT);
+
+        assertTrue(rpc.calls.isEmpty());
+        assertEquals(SELF.value(), response.leaderNodeId());
+        assertEquals(7L, response.leaderTopicFrontier());
+        assertTrue(port.accepted.isEmpty());
     }
 
     private static final class LeaderViewFake implements PlacementRequestHandler.LeaderView {

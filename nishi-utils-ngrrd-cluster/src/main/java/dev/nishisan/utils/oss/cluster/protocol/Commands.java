@@ -126,6 +126,13 @@ public final class Commands {
      * ({@code NGridNode.decommissionPeer}), saindo da maioria de votantes.
      */
     public static final String ADMIN_FORGET = "ngrrd.admin.forget";
+    /**
+     * Hold de tópico do NGrid contra o líder (8.16.0). Sem {@code forwarded}: coordenador (líder) — confere que o nó
+     * alvo anuncia a capacidade {@code ngrid.lineage}, encaminha o pedido e acrescenta a fronteira do tópico no
+     * próprio líder. Com {@code forwarded}: o nó alvo devolve o retrato do tópico e, só com {@code confirm}, aceita a
+     * linhagem do líder ({@code NGridNode.acceptLeaderLineage}).
+     */
+    public static final String ADMIN_NGRID_LINEAGE = "ngrrd.admin.ngridLineage";
 
     /**
      * Qualquer storage node: lê o registrador de época do escritor (8.16.0, §3.3.6, R1). Os comandos do

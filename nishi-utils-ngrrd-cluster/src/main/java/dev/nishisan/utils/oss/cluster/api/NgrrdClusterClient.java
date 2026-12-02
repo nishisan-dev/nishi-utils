@@ -24,6 +24,8 @@ import dev.nishisan.utils.oss.api.SeriesNotFoundException;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminStatusResponse;
 
@@ -539,6 +541,24 @@ public interface NgrrdClusterClient extends Closeable {
         }
         throw new UnsupportedOperationException("forgetNode --assume-uninitialized não suportado por "
                 + getClass().getName());
+    }
+
+    /**
+     * Hold de tópico do NGrid num storage node ({@code ngrrd.admin.ngridLineage}, 8.16.0): com
+     * {@link AdminLineageRequest#confirm()} falso, só o retrato do tópico no nó (o que seria descartado: a posição
+     * local, o líder adotado, o hwm do líder e a marca de hold); com {@code confirm}, o nó aceita a linhagem do líder
+     * para o tópico, descartando o estado local dele, se todas as pré-condições do pedido batem
+     * ({@code NGridNode.acceptLeaderLineage}). O resultado da aceitação vem em {@link AdminLineageResponse#result()}.
+     * Vai ao líder, com a mesma re-resolução automática de {@code NOT_LEADER} de {@link #clusterStatus()}; o líder
+     * encaminha ao nó alvo.
+     *
+     * @throws NgrrdClusterException {@code UNSUPPORTED_BY_NODE} se o líder não anuncia {@code ngrid.lineage};
+     *                               {@code REMOTE_ERROR} se o pedido não chegou ao nó alvo (nó desconhecido, nó de
+     *                               versão anterior)
+     * @since 8.16.0
+     */
+    default AdminLineageResponse ngridLeaderLineage(AdminLineageRequest request) {
+        throw new UnsupportedOperationException("ngridLeaderLineage não suportado por " + getClass().getName());
     }
 
     /** Identificador deste cliente no cluster NGrid. */

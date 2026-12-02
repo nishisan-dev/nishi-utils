@@ -23,10 +23,13 @@ import dev.nishisan.utils.oss.cluster.admin.AdminService;
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRules;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminMaintenanceRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
@@ -53,6 +56,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
@@ -103,6 +107,13 @@ import java.util.stream.Collectors;
  * propagado" e nada é removido. Os comandos {@code ngrrd.admin.writerEpoch.init}/{@code .admit}/{@code .reset} (só o
  * líder, depois do catch-up de {@code ngrrd.nodes}) formam, admitem e apagam registradores, e o status do admin traz
  * os membros reencarnados à espera de {@code writer-epoch-admit}.</p>
+ *
+ * <p>{@code ADMIN_NGRID_LINEAGE} (8.16.0): sem {@link AdminLineageRequest#forwarded()}, só o líder responde; ele
+ * completa o solicitante com o nó de origem, encaminha o pedido ao nó alvo (que tem de anunciar
+ * {@link StorageCapabilities#NGRID_LINEAGE} no catálogo) e acrescenta a fronteira do tópico no próprio líder. Com
+ * {@code forwarded}, o nó alvo devolve o retrato do tópico e, só com {@code confirm}, chama
+ * {@code acceptLeaderLineage}, registrando {@code NGRRD_NGRID_LINEAGE} em WARNING. Sem a porta do NGrid
+ * ({@link #ngridLineage}), responde {@code ERROR}.</p>
  */
 public final class AdminRequestHandler extends RequestHandlerSupport {
 
@@ -132,6 +143,8 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
     private volatile WriterEpochAllocator writerEpochAllocator;
     /** Espera máxima pelo lock do alocador (uma rodada em curso). */
     private volatile Duration writerEpochLockWait = Duration.ofSeconds(10);
+    /** Hold de tópico do NGrid deste nó (8.16.0); {@code null} = {@code ngrrd.admin.ngridLineage} responde ERROR. */
+    private volatile NgridLineagePort ngridLineage;
 
     public AdminRequestHandler(Transport transport, NodeId self, PlacementRequestHandler.LeaderView leaderView,
             CatalogService catalog, Supplier<NodeMetricsSnapshot> localMetricsSupplier, ClusterRpc rpc,
@@ -165,7 +178,7 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         super(transport, Set.of(Commands.ADMIN_STATUS, Commands.ADMIN_METRICS, Commands.ADMIN_REBALANCE,
                 Commands.ADMIN_DRAIN, Commands.ADMIN_ACTIVATE, Commands.ADMIN_FORGET, Commands.ADMIN_MAINTENANCE,
                 Commands.NODE_STATUS_REPORT, Commands.ADMIN_WRITER_EPOCH_INIT, Commands.ADMIN_WRITER_EPOCH_ADMIT,
-                Commands.ADMIN_WRITER_EPOCH_RESET));
+                Commands.ADMIN_WRITER_EPOCH_RESET, Commands.ADMIN_NGRID_LINEAGE));
         this.placementRules = Objects.requireNonNullElse(placementRules, PlacementRules.NONE);
         this.peerDecommissioner = peerDecommissioner;
         this.self = Objects.requireNonNull(self, "self");
@@ -189,6 +202,11 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         this.writerEpochLockWait = Objects.requireNonNull(lockWait, "lockWait");
     }
 
+    /** Liga {@code ngrrd.admin.ngridLineage} à porta do NGrid deste nó (8.16.0). */
+    public void ngridLineage(NgridLineagePort port) {
+        this.ngridLineage = Objects.requireNonNull(port, "port");
+    }
+
     /** Configura a fonte do catch-up de {@code ngrrd.nodes} do líder (ver {@link #nodesCaughtUp}). */
     public void nodesCatchUp(BooleanSupplier nodesCaughtUp) {
         this.nodesCaughtUp = Objects.requireNonNull(nodesCaughtUp, "nodesCaughtUp");
@@ -208,6 +226,7 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             case Commands.ADMIN_WRITER_EPOCH_INIT -> handleWriterEpochInit((AdminWriterEpochInitRequest) body);
             case Commands.ADMIN_WRITER_EPOCH_ADMIT -> handleWriterEpochAdmit((AdminWriterEpochAdmitRequest) body);
             case Commands.ADMIN_WRITER_EPOCH_RESET -> handleWriterEpochReset((AdminWriterEpochResetRequest) body);
+            case Commands.ADMIN_NGRID_LINEAGE -> handleNgridLineage((AdminLineageRequest) body, source);
             default -> throw new IllegalArgumentException("Comando não suportado por AdminRequestHandler: " + command);
         };
     }
@@ -504,6 +523,63 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
                 catalog.placementsLocal().values().stream().filter(p -> !p.geometryConfirmed()).count(),
                 placementRules.fingerprint(), placementRules.size(),
                 writerEpochAllocator != null ? writerEpochAllocator.pendingAdmit() : List.of());
+    }
+
+    /**
+     * {@code ngrrd.admin.ngridLineage} (8.16.0): no líder, encaminha ao nó alvo e acrescenta a fronteira do tópico no
+     * líder; no nó alvo ({@code forwarded}), retrato do tópico e, com {@code confirm}, a aceitação. Uma falha do
+     * encaminhamento sobe como erro do comando ({@code RequestHandlerSupport}).
+     */
+    private AdminLineageResponse handleNgridLineage(AdminLineageRequest request, NodeId source) {
+        NgridLineagePort port = ngridLineage;
+        if (port == null) {
+            return AdminLineageResponse.error(self.value(), request, "porta do NGrid não configurada em " + self.value());
+        }
+        if (request.forwarded()) {
+            return lineageOnThisNode(port, request);
+        }
+        if (!leaderView.isLeader()) {
+            return AdminLineageResponse.notLeader(leaderView.leaderId().orElse(null), request);
+        }
+        String requester = request.requestedBy() == null || request.requestedBy().isBlank()
+                ? "desconhecido" : request.requestedBy();
+        AdminLineageRequest forward = request.forwardedAs(requester + " via " + source.value());
+        long leaderFrontier = port.frontier(request.topic());
+        if (self.value().equals(request.nodeId())) {
+            return lineageOnThisNode(port, forward).coordinatedBy(self.value(), leaderFrontier);
+        }
+        Optional<StorageNodeStatus> target = catalog.nodeStatusLocal(request.nodeId());
+        if (target.isEmpty()) {
+            return AdminLineageResponse.error(self.value(), request, "nó desconhecido do catálogo: " + request.nodeId());
+        }
+        if (!target.get().advertises(StorageCapabilities.NGRID_LINEAGE)) {
+            return AdminLineageResponse.error(self.value(), request, request.nodeId() + " não anuncia "
+                    + StorageCapabilities.NGRID_LINEAGE + " (versão anterior à 8.16.0)");
+        }
+        AdminLineageResponse response = rpc.call(NodeId.of(request.nodeId()), Commands.ADMIN_NGRID_LINEAGE, forward,
+                AdminLineageResponse.class);
+        return response.coordinatedBy(self.value(), leaderFrontier);
+    }
+
+    /** Retrato do tópico neste nó, tirado antes de qualquer efeito, e a aceitação só com {@code confirm}. */
+    private AdminLineageResponse lineageOnThisNode(NgridLineagePort port, AdminLineageRequest request) {
+        NgridLineagePort.TopicView view = port.view(request.topic());
+        String result = null;
+        if (request.confirm()) {
+            NodeId expectedLeader = request.expectedLeader() == null ? null : NodeId.of(request.expectedLeader());
+            result = port.accept(request.topic(), expectedLeader, request.expectedLocalPosition(),
+                    request.requestedBy()).name();
+            String outcome = result;
+            LOGGER.warning(() -> "NGRRD_NGRID_LINEAGE nodeId=" + self.value() + " topic=" + request.topic()
+                    + " expectedLeader=" + request.expectedLeader() + " expectedLocal="
+                    + request.expectedLocalPosition() + " result=" + outcome + " requestedBy=" + request.requestedBy());
+        }
+        var hold = view.hold();
+        return new AdminLineageResponse(SeriesStatus.OK, null, null, self.value(), request.topic(), view.leader(),
+                view.adoptedLeaderId(), view.topicKnown(), hold == null ? null : hold.state().name(),
+                hold == null ? null : hold.leaderId(), view.localPosition(), hold == null ? -1L : hold.localAtMark(),
+                view.leaderHwmSeen(), hold == null ? 0L : hold.sinceMs(), hold != null && hold.blocksHandback(),
+                view.handbackBlocked(), -1L, result);
     }
 
     private NodeMetricsSnapshot handleMetrics(AdminNodeRequest request) {

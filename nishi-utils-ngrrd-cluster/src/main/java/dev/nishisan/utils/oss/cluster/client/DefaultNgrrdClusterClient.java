@@ -51,6 +51,8 @@ import dev.nishisan.utils.oss.cluster.client.DefinitionInterner.InternedDefiniti
 import dev.nishisan.utils.oss.cluster.metrics.LatencySnapshot;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminMaintenanceRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeRequest;
 import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
@@ -884,6 +886,50 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             if (attempt >= MAX_NOT_LEADER_ATTEMPTS) {
                 throw new NgrrdClusterException(ErrorCode.NO_LEADER,
                         "NOT_LEADER persistente ao executar ngrrd.admin.forget após " + attempt + " tentativas");
+            }
+            if (response.leaderNodeId() != null) {
+                leaderHint = NodeId.of(response.leaderNodeId());
+            } else {
+                sleepQuietly(LEADER_POLL_INTERVAL_MS);
+            }
+        }
+    }
+
+    @Override
+    public AdminLineageResponse ngridLeaderLineage(AdminLineageRequest request) {
+        ensureOpen();
+        return ngridLeaderLineage(rpc, capabilities, config.leaderWaitTimeout(), this::awaitLeaderIdOrThrow, request);
+    }
+
+    /**
+     * {@code ngrrd.admin.ngridLineage} ao líder (8.16.0): exige {@code ngrid.lineage} de cada líder alvo, inclusive o
+     * de uma dica {@code NOT_LEADER}, antes de enviar (um líder 8.15 não conhece o comando), e retenta
+     * {@code NOT_LEADER} como o {@code forget}. {@code ERROR} do líder vira {@code REMOTE_ERROR} com o motivo.
+     */
+    static AdminLineageResponse ngridLeaderLineage(ClusterRpc rpc, NodeCapabilities capabilities,
+            Duration capabilityWait, Supplier<NodeId> leaderLookup, AdminLineageRequest request) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(request.nodeId(), "nodeId");
+        Objects.requireNonNull(request.topic(), "topic");
+        int attempt = 0;
+        NodeId leaderHint = null;
+        for (;;) {
+            attempt++;
+            NodeId leader = leaderHint != null ? leaderHint : leaderLookup.get();
+            leaderHint = null;
+            capabilities.require(leader.value(), StorageCapabilities.NGRID_LINEAGE, capabilityWait);
+            AdminLineageResponse response = rpc.call(leader, Commands.ADMIN_NGRID_LINEAGE, request,
+                    AdminLineageResponse.class);
+            if (response.status() == SeriesStatus.OK) {
+                return response;
+            }
+            if (response.status() != SeriesStatus.NOT_LEADER) {
+                throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "ngrrd.admin.ngridLineage respondeu "
+                        + response.status() + (response.message() != null ? " (" + response.message() + ")" : ""));
+            }
+            if (attempt >= MAX_NOT_LEADER_ATTEMPTS) {
+                throw new NgrrdClusterException(ErrorCode.NO_LEADER,
+                        "NOT_LEADER persistente ao executar ngrrd.admin.ngridLineage após " + attempt + " tentativas");
             }
             if (response.leaderNodeId() != null) {
                 leaderHint = NodeId.of(response.leaderNodeId());
