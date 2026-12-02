@@ -395,6 +395,10 @@ public final class NgrrdStorageNode implements Closeable {
                         leaderView, node.replicationManager()::isLeaderSyncing, new LeastLoadedPlacementPolicy(),
                         cfg.nodeStatusStaleAfter(), cfg.placementGraceAfterLeadership(), Clock.systemUTC(),
                         cfg.placementRules());
+                // Q2 (8.16.0): OPEN e PLACE contam chaves com barra na borda no mesmo contador.
+                SeriesKeyAudit seriesKeyAudit = new SeriesKeyAudit(Clock.systemUTC());
+                storageHandler.seriesKeyAudit(seriesKeyAudit);
+                placementHandler.seriesKeyAudit(seriesKeyAudit);
                 wirePlacementHandler(placementHandler, self, node.coordinator()::addLeadershipListener,
                         node.transport()::addListener, rpc::registerLocalHandler);
 
@@ -477,6 +481,7 @@ public final class NgrrdStorageNode implements Closeable {
                     custody.putAll(custodyReconciler.metrics());
                     custody.putAll(migrationCoordinator.custodyMetrics());
                     custody.put("drain.blockedByCustody", rebalancer.drainBlockedByCustody());
+                    custody.putAll(seriesKeyAudit.metrics());
                     return custody;
                 });
                 statusReporter.writerEpochCeiling(writerEpochHandler::reportedCeiling);

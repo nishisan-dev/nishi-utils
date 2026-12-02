@@ -369,10 +369,19 @@ public final class PlacementRequestHandler extends RequestHandlerSupport impleme
      * <p>A adoção explícita ({@link PlaceRequest#explicitAdoption()}) não passa pelo gate e roda numa fase
      * só, como antes.</p>
      */
+    /** Detecção de chave com barra na borda (Q2, 8.16.0). */
+    private volatile SeriesKeyAudit seriesKeyAudit = new SeriesKeyAudit(java.time.Clock.systemUTC());
+
+    /** Usa o auditor de chaves compartilhado pelo nó (OPEN e PLACE contam no mesmo {@code seriesKey.slashEdge}). */
+    public void seriesKeyAudit(SeriesKeyAudit audit) {
+        this.seriesKeyAudit = java.util.Objects.requireNonNull(audit, "audit");
+    }
+
     private PlaceResponse handlePlace(PlaceRequest request) {
         if (!leaderView.isLeader()) {
             return notLeaderResponse();
         }
+        seriesKeyAudit.check(request.seriesKey(), "PLACE");
         CreationGateResult gate = CreationGateResult.OPEN;
         if (!request.explicitAdoption()) {
             PlaceResponse decided = underAdmission(request.seriesKey(), () -> precheck(request));
