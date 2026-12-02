@@ -1762,8 +1762,47 @@ public class ReplicationManager
         GRANT
     }
 
-    /** Mark of a leader seen with none of a topic this node holds: who, the local position then, when and how. */
-    private record EmptyLeaderHold(NodeId leader, long localAtMark, long markedAtMs, EmptyLeaderHoldOrigin origin) {
+    /**
+     * Mark of a leader seen with none of a topic this node holds: who, the local position then, when and how. Once the
+     * marked leader shows production in the topic, {@code divergedSinceMs} records when (0 while only held) and
+     * {@code lastLeaderHwm} the last leader watermark seen.
+     */
+    private record EmptyLeaderHold(NodeId leader, long localAtMark, long markedAtMs, EmptyLeaderHoldOrigin origin,
+                                   long divergedSinceMs, long lastLeaderHwm) {
+
+        EmptyLeaderHold(NodeId leader, long localAtMark, long markedAtMs, EmptyLeaderHoldOrigin origin) {
+            this(leader, localAtMark, markedAtMs, origin, 0L, 0L);
+        }
+
+        /** This mark after the leader showed production at {@code leaderHwm}; the divergence start is kept. */
+        EmptyLeaderHold diverged(long nowMs, long leaderHwm) {
+            return new EmptyLeaderHold(leader, localAtMark, markedAtMs, origin,
+                    divergedSinceMs == 0L ? nowMs : divergedSinceMs, Math.max(lastLeaderHwm, leaderHwm));
+        }
+    }
+
+    /** State of a topic held against the leader (8.16.0). */
+    public enum TopicHoldState {
+        /** The leader showed it has none of the topic; nothing of it is ingested. */
+        HELD,
+        /** The leader then produced in the topic: the two lineages diverged and the operator must decide. */
+        DIVERGED
+    }
+
+    /**
+     * A topic this node holds while its leader showed it has none of it (8.16.0), as exposed for monitoring.
+     *
+     * @param topic               the topic
+     * @param leaderId            the leader the topic is held against
+     * @param state               held, or diverged once the leader produced in it
+     * @param localPosition       the local position of the topic now (highest of applied frontier and relay cursor)
+     * @param localAtMark         the local position when the hold started
+     * @param leaderHighWatermark the last leader watermark seen for the topic ({@code 0} while only held)
+     * @param sinceMs             epoch millis of the hold start ({@code HELD}) or of the divergence ({@code DIVERGED})
+     * @param blocksHandback      whether the hold came from the leader's handback GRANT and blocks the handback
+     */
+    public record TopicHoldStatus(String topic, String leaderId, TopicHoldState state, long localPosition,
+                                  long localAtMark, long leaderHighWatermark, long sinceMs, boolean blocksHandback) {
     }
 
     /** The topic's empty-leader mark for {@code leader}, or {@code null}. */
@@ -1778,6 +1817,48 @@ public class ReplicationManager
      */
     boolean isDualLeaderYieldPending() {
         return dualLeaderYielding;
+    }
+
+    /**
+     * Records that the marked leader showed production in the held topic (8.16.0): the mark becomes {@code DIVERGED}
+     * from the first sign on, with the last leader watermark seen.
+     */
+    private void noteEmptyLeaderHoldDiverged(String topic, NodeId leader, long leaderHwm) {
+        long now = System.currentTimeMillis();
+        emptyLeaderHoldByTopic.computeIfPresent(topic, (key, hold) -> hold.leader().equals(leader)
+                ? hold.diverged(now, leaderHwm) : hold);
+    }
+
+    /**
+     * Topics this node holds against its leader (8.16.0), sorted by topic: held while the leader showed it has none of
+     * the topic, diverged once it produced in it. Empty when nothing is held.
+     *
+     * @return the hold status per topic
+     */
+    public Map<String, TopicHoldStatus> getTopicHoldStatuses() {
+        Map<String, TopicHoldStatus> out = new TreeMap<>();
+        emptyLeaderHoldByTopic.forEach((topic, hold) -> {
+            boolean diverged = hold.divergedSinceMs() > 0L;
+            out.put(topic, new TopicHoldStatus(topic, hold.leader().value(),
+                    diverged ? TopicHoldState.DIVERGED : TopicHoldState.HELD, localTopicPosition(topic),
+                    hold.localAtMark(), hold.lastLeaderHwm(), diverged ? hold.divergedSinceMs() : hold.markedAtMs(),
+                    hold.origin() == EmptyLeaderHoldOrigin.GRANT));
+        });
+        return Collections.unmodifiableMap(out);
+    }
+
+    /**
+     * Whether this node does not ask for the affinity handback because of a held topic (8.16.0, A1-a): handback mode is
+     * on, this node is the preferred leader, and the current leader's GRANT froze at 0 a topic this node holds.
+     *
+     * @return {@code true} while the handback is blocked
+     */
+    public boolean isHandbackBlocked() {
+        if (!config.affinityHandbackMode() || coordinator.isLeader() || !coordinator.localIsPreferredLeader()) {
+            return false;
+        }
+        NodeId currentLeader = coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null);
+        return currentLeader != null && !topicsHeldAgainst(currentLeader).isEmpty();
     }
 
     /** Whether the topic carries an empty-leader mark (8.16.0). Package-visible for tests. */
@@ -2524,6 +2605,7 @@ public class ReplicationManager
             return;
         }
         if (markedDiverged) {
+            noteEmptyLeaderHoldDiverged(topic, leader, leaderHwm);
             onEmptyLeaderHoldDiverged(topic, leader, mark, leaderHwm, answersFetch);
             return;
         }
@@ -2739,6 +2821,7 @@ public class ReplicationManager
         if (mark != null) {
             // 8.16.0 (B3): the mark may have been put after this batch was classified. Never arm a bootstrap (and so
             // install the snapshot) from a leader marked as empty for the topic: held as a divergence instead.
+            noteEmptyLeaderHoldDiverged(topic, leader, leaderHwm);
             onEmptyLeaderHoldDiverged(topic, leader, mark, leaderHwm, true);
             return true;
         }

@@ -387,6 +387,35 @@ class EmptyLeaderHoldTest {
 
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void holdDivergenteNaoPerdeNadaEExpoeOEstado() throws Exception {
+        try (Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            assertTrue(f.manager.getTopicHoldStatuses().isEmpty(), "sem hold, nada exposto");
+            f.deliver(LEADER, 9L, List.of(), 0L, true);
+            awaitCondition(() -> f.manager.hasEmptyLeaderHold(TOPIC), 10_000, "a marca");
+            ReplicationManager.TopicHoldStatus held = f.manager.getTopicHoldStatuses().get(TOPIC);
+            assertEquals(ReplicationManager.TopicHoldState.HELD, held.state());
+            assertEquals(LEADER.value(), held.leaderId());
+            assertEquals(8L, held.localAtMark());
+            assertEquals(0L, held.leaderHighWatermark());
+            assertFalse(held.blocksHandback(), "a marca de stream não bloqueia o handback");
+
+            f.deliver(LEADER, 9L, frames(TOPIC, LEADER_EPOCH, LEADER, 9, 12, "d-"), 12L, false);
+            awaitCondition(() -> f.manager.getTopicHoldStatuses().get(TOPIC).state()
+                    == ReplicationManager.TopicHoldState.DIVERGED, 10_000, "o estado passa a divergente");
+            ReplicationManager.TopicHoldStatus diverged = f.manager.getTopicHoldStatuses().get(TOPIC);
+            assertEquals(12L, diverged.leaderHighWatermark());
+            assertEquals(8L, diverged.localAtMark());
+            assertEquals(8L, diverged.localPosition());
+            assertTrue(diverged.sinceMs() >= held.sinceMs(), "o divergente conta desde a primeira produção vista");
+            assertEquals(payloads(1, 8, "t-"), f.handler.entries, "nada se perde");
+            assertEquals(0, f.handler.resets.get());
+            assertEquals(8L, frontier(f.manager, TOPIC));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void marcaSobreviveAoReStampDoMesmoLider() throws Exception {
         try (Follower f = new Follower()) {
             f.adoptLeaderAndApply();
