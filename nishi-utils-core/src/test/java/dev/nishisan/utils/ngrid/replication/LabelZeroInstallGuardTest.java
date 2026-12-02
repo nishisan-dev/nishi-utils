@@ -71,6 +71,7 @@ class LabelZeroInstallGuardTest {
     private static final String OTHER = "map:nodes";
     private static final NodeId LOCAL = NodeId.of("aaa-local");
     private static final NodeId LEADER = NodeId.of("zzz-leader");
+    private static final NodeId LEADER2 = NodeId.of("yyy-leader");
     private static final long LEADER_EPOCH = 7L;
     private static final long COOLDOWN_MS = 400L;
 
@@ -337,6 +338,76 @@ class LabelZeroInstallGuardTest {
         }
     }
 
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void rotulosZeroDeLideresDiferentesNaoSomamParaODesarme() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = follower(new ListHandler())) {
+            n.adoptLeader();
+            n.applyStream(TOPIC, 1, 10);
+            n.armFollowerAhead();
+            serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
+            serveSyncRequest(n.transport, LEADER, TOPIC, 2, 0L, List.of());
+            awaitCondition(() -> syncRequests(n.transport, TOPIC) >= 3, 10_000, "o nó deve pedir de novo a X");
+
+            // O líder adotado passa a Y (época maior): a contagem de X não vale para Y.
+            awaitCondition(() -> {
+                n.transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER2, null,
+                        HeartbeatPayload.now(10L, LEADER_EPOCH + 10L, true, Map.of(TOPIC, 10L))));
+                return LEADER2.equals(n.coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null));
+            }, 10_000, "o nó deve adotar Y");
+            // O pedido em voo para X só é liberado pelo vigia de sync parado (15 s); depois o nó pede a Y.
+            awaitCondition(() -> n.transport.sentOfType(MessageType.SYNC_REQUEST).stream()
+                    .anyMatch(m -> LEADER2.equals(m.destination())), 25_000, "o nó deve pedir T a Y");
+            int toY = syncRequests(n.transport, TOPIC);
+            serveSyncRequest(n.transport, LEADER2, TOPIC, toY, 0L, List.of());
+            awaitCondition(() -> log.contains(Level.SEVERE, "NGRID_LEADER_MISSING_TOPIC topic=" + TOPIC + " leader="
+                    + LEADER2 + " local=10 action=hold reason=FOLLOWER_AHEAD labelZeroAnswers=1"), 10_000,
+                    "a primeira recusa de Y conta 1");
+            assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(),
+                    "duas recusas de X e uma de Y não desarmam");
+            assertFalse(log.contains(Level.SEVERE, "action=keep-local"));
+            assertLocalKept(n, log, TOPIC, 10L);
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void desarmeNaoRemoveBootstrapRearmadoComMotivoNaoConfiavel() throws Exception {
+        try (Node n = follower(new ListHandler())) {
+            n.adoptLeader();
+            n.applyStream(TOPIC, 1, 10);
+            assertTrue(n.manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.HANDBACK));
+            assertFalse(n.manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.INSTALL_STARTED));
+            assertFalse(n.manager.disarmBootstrapIfReason(TOPIC, ReplicationManager.BootstrapReason.HANDBACK),
+                    "o desarme pelo motivo antigo não vale para o tópico rearmado por motivo não confiável");
+            assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "o tópico segue armado");
+            assertTrue(n.manager.disarmBootstrapIfReason(TOPIC, ReplicationManager.BootstrapReason.INSTALL_STARTED),
+                    "com o motivo corrente o desarme vale");
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void novoArmeZeraAContagemDeRotulosZero() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = follower(new ListHandler())) {
+            n.adoptLeader();
+            n.applyStream(TOPIC, 1, 10);
+            n.armFollowerAhead();
+            serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
+            serveSyncRequest(n.transport, LEADER, TOPIC, 2, 0L, List.of());
+            serveSyncRequest(n.transport, LEADER, TOPIC, 3, 4L, payloads(1, 4, "new-"));
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "o rótulo 4 instala");
+
+            // Novo arme: uma recusa só não pode somar com as duas do arme anterior.
+            n.armFollowerAhead();
+            serveSyncRequest(n.transport, LEADER, TOPIC, 4, 0L, List.of());
+            Thread.sleep(3 * COOLDOWN_MS);
+            assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "uma recusa do arme novo não desarma");
+            assertFalse(log.contains(Level.SEVERE, "action=keep-local"));
+            assertEquals(4L, frontier(n.manager, TOPIC));
+        }
+    }
+
     // ---- apoio ----
 
     private static void assertLocalKept(Node n, LogCapture log, String topic, long expectedFrontier) {
@@ -353,7 +424,7 @@ class LabelZeroInstallGuardTest {
 
     private Node follower(ListHandler handler) throws Exception {
         return new Node(new NodeInfo(LOCAL, "127.0.0.1", 1),
-                List.of(new NodeInfo(LEADER, "127.0.0.1", 2)),
+                List.of(new NodeInfo(LEADER, "127.0.0.1", 2), new NodeInfo(LEADER2, "127.0.0.1", 3, Set.of(), 10)),
                 ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60),
                         Duration.ofSeconds(60), 2, null),
                 false, Map.of(TOPIC, handler));

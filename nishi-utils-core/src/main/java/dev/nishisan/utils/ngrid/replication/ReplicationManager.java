@@ -1732,16 +1732,18 @@ public class ReplicationManager
     /**
      * Arms the topic's bootstrap and records why (8.16.0). A topic armed anew takes the given reason; one
      * already armed keeps the least trusted of the two, so an install that started over a trusted bootstrap
-     * is no longer trusted.
+     * is no longer trusted. Arming anew also restarts the label-0 count: refusals of a previous arming never
+     * add up with the ones of this one.
      *
      * @return {@code true} when the topic was not armed before (same as {@code relayPendingBootstrap.add})
      */
-    private boolean armBootstrap(String topic, BootstrapReason reason) {
+    boolean armBootstrap(String topic, BootstrapReason reason) {
         bootstrapArmLock.lock();
         try {
             boolean armed = relayPendingBootstrap.add(topic);
             if (armed) {
                 bootstrapReasonByTopic.put(topic, reason);
+                labelZeroStreakByTopic.remove(topic);
             } else {
                 bootstrapReasonByTopic.merge(topic, reason, (current, next) -> current.trusted() ? next : current);
             }
@@ -1812,17 +1814,33 @@ public class ReplicationManager
             return;
         }
         if (reason.trusted() && streak.count() >= LABEL_ZERO_DISARM_CONFIRMATIONS) {
-            disarmBootstrapKeepingLocalState(topic);
-            logLeaderMissingTopic(topic, leader, local, "keep-local", reason.name(), streak.count(), true);
+            if (disarmBootstrapIfReason(topic, reason)) {
+                logLeaderMissingTopic(topic, leader, local, "keep-local", reason.name(), streak.count(), true);
+                return;
+            }
+            // Re-armed meanwhile for another reason (possibly untrusted): the disarm no longer applies.
+            BootstrapReason current = armedBootstrapReason(topic);
+            logLeaderMissingTopic(topic, leader, local, "hold", current == null ? "none" : current.name(),
+                    streak.count(), false);
             return;
         }
         logLeaderMissingTopic(topic, leader, local, "hold", reason.name(), streak.count(), false);
     }
 
-    /** Disarms a trusted bootstrap after the label-0 confirmations: the local state stays, fetch resumes. */
-    private void disarmBootstrapKeepingLocalState(String topic) {
+    /**
+     * Disarms a bootstrap after the label-0 confirmations, only if it is still armed for {@code expected}
+     * (8.16.0): the reason is re-checked under {@link #bootstrapArmLock}, so a topic re-armed meanwhile for an
+     * untrusted reason is never disarmed by the trusted-state rule. On success the local state stays and the
+     * fetch resumes.
+     *
+     * @return {@code true} when the bootstrap was disarmed
+     */
+    boolean disarmBootstrapIfReason(String topic, BootstrapReason expected) {
         bootstrapArmLock.lock();
         try {
+            if (!relayPendingBootstrap.contains(topic) || bootstrapReasonByTopic.get(topic) != expected) {
+                return false;
+            }
             relayPendingBootstrap.remove(topic);
             bootstrapReasonByTopic.remove(topic);
         } finally {
@@ -1837,6 +1855,7 @@ public class ReplicationManager
         signalFetch(topic);
         signalRelay(topic);
         coordinator.reevaluateLeadership();
+        return true;
     }
 
     /** {@code NGRID_LEADER_MISSING_TOPIC} in SEVERE, at most once per interval per topic and leader unless forced. */
