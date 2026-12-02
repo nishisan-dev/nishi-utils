@@ -2638,12 +2638,29 @@ public class ReplicationManager
 
     /**
      * The marked leader shows production in the held topic (8.16.0, A2): {@code leaderHighWatermark > 0},
-     * frames or {@code needSnapshot}. Nothing of it is ingested; the mark stays.
+     * frames or {@code needSnapshot}. Divergent hold: nothing of it is ingested nor installed, no bootstrap is
+     * armed, no {@code SYNC_REQUEST} goes out and the mark stays. The local state is kept until the operator
+     * decides (or the leader changes); the node stays eligible and advertising its own frontier. The next fetch
+     * waits {@link #SNAPSHOT_REQUEST_COOLDOWN_MS}, so a leader that answers every fetch with frames costs one
+     * discarded batch per cooldown. Logs {@code NGRID_LEADER_MISSING_TOPIC ... action=hold-diverged leaderHwm=}
+     * at most once per interval.
      */
     private void onEmptyLeaderHoldDiverged(String topic, NodeId leader, EmptyLeaderHold mark, long leaderHwm,
                                            boolean answersFetch) {
-        LOGGER.fine(() -> "Relay-stream batch for topic " + topic + " from " + leader + " not ingested: held"
-                + " against an empty leader since local=" + mark.localAtMark() + " (leaderHwm=" + leaderHwm + ")");
+        long now = System.currentTimeMillis();
+        if (answersFetch) {
+            relayFetchPendingUntilByTopic.put(topic, now + SNAPSHOT_REQUEST_COOLDOWN_MS);
+        }
+        followerAheadDetector.reset(topic);
+        String key = topic + "::" + leader + "::diverged"; // own rate limit: the hold line must not hide it
+        Long last = lastLeaderMissingTopicLogMs.get(key);
+        if (last != null && now - last < LEADER_MISSING_TOPIC_LOG_INTERVAL_MS) {
+            return;
+        }
+        lastLeaderMissingTopicLogMs.put(key, now);
+        long local = localTopicPosition(topic);
+        LOGGER.severe(() -> "NGRID_LEADER_MISSING_TOPIC topic=" + topic + " leader=" + leader + " local=" + local
+                + " action=hold-diverged leaderHwm=" + leaderHwm + " localAtMark=" + mark.localAtMark());
     }
 
     /**

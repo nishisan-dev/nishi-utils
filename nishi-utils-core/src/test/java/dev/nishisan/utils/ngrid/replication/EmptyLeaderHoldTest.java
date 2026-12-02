@@ -33,10 +33,13 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -45,6 +48,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
@@ -172,6 +176,86 @@ class EmptyLeaderHoldTest {
         }
     }
 
+    /**
+     * Regressão permanente (sonda P1 do Refuter, I-R8b'): em hold, o líder passa a produzir em T. k = cursor + 4
+     * chega com quadros, k = cursor como lote vazio com hwm = k, k = 1 como {@code needSnapshot}. Hold divergente:
+     * nada entra, nada se instala, nenhum SYNC.
+     */
+    @ParameterizedTest
+    @ValueSource(longs = {12L, 8L, 1L})
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void liderDeFronteiraZeroQueProduzNaoMisturaLinhagens(long k) throws Exception {
+        try (LogCapture log = LogCapture.attach(); Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            AtomicLong leaderHwm = new AtomicLong(0L);
+            ScheduledFuture<?> leader = f.startProducingLeader(leaderHwm, new ArrayList<>());
+            try {
+                awaitCondition(() -> f.manager.hasEmptyLeaderHold(TOPIC), 10_000, "o seguidor entra em hold");
+                leaderHwm.set(k);
+                awaitCondition(() -> log.contains(Level.SEVERE, "NGRID_LEADER_MISSING_TOPIC topic=" + TOPIC + " leader="
+                        + LEADER + " local=8 action=hold-diverged leaderHwm=" + k), 10_000,
+                        "a produção do líder marcado vira hold divergente");
+                Thread.sleep(1_500);
+            } finally {
+                leader.cancel(true);
+            }
+            assertEquals(8L, f.manager.getRelayStreamCursor(TOPIC), "nenhum quadro do líder vazio entra");
+            assertEquals(payloads(1, 8, "t-"), f.handler.entries, "o conteúdo local fica");
+            assertEquals(0, f.handler.resets.get(), "nada se instala");
+            assertEquals(0, syncRequests(f.transport, TOPIC), "nenhum SYNC_REQUEST");
+            assertFalse(status(f.manager, TOPIC).relayPendingBootstrap(), "nenhum bootstrap armado");
+            assertTrue(f.manager.hasEmptyLeaderHold(TOPIC), "a marca fica");
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void holdDivergenteMantemONoElegivelEAnunciando() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            AtomicLong leaderHwm = new AtomicLong(0L);
+            ScheduledFuture<?> leader = f.startProducingLeader(leaderHwm, new ArrayList<>());
+            try {
+                awaitCondition(() -> f.manager.hasEmptyLeaderHold(TOPIC), 10_000, "o seguidor entra em hold");
+                leaderHwm.set(12L);
+                awaitCondition(() -> log.contains(Level.SEVERE, "action=hold-diverged"), 10_000, "hold divergente");
+                assertTrue(f.manager.isLeadershipEligible(), "em hold divergente o nó segue elegível");
+                assertEquals(8L, f.manager.getAdvertisedHighWatermark(), "e anunciando a própria fronteira");
+            } finally {
+                leader.cancel(true);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void holdDivergenteEspacaAsBuscasPeloCooldown() throws Exception {
+        ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = 500L;
+        try (LogCapture log = LogCapture.attach(); Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            AtomicLong leaderHwm = new AtomicLong(0L);
+            List<Long> fetchTimes = new java.util.concurrent.CopyOnWriteArrayList<>();
+            ScheduledFuture<?> leader = f.startProducingLeader(leaderHwm, fetchTimes);
+            try {
+                awaitCondition(() -> f.manager.hasEmptyLeaderHold(TOPIC), 10_000, "o seguidor entra em hold");
+                leaderHwm.set(12L);
+                awaitCondition(() -> log.contains(Level.SEVERE, "action=hold-diverged"), 10_000, "hold divergente");
+                fetchTimes.clear();
+                Thread.sleep(5_000);
+            } finally {
+                leader.cancel(true);
+            }
+            List<Long> times = new ArrayList<>(fetchTimes);
+            // O líder responde toda busca com quadros: sem o espaçamento seria uma busca a cada poll (50 ms).
+            assertTrue(times.size() >= 6 && times.size() <= 12, "uma busca por cooldown (500 ms): " + times.size());
+            for (int i = 1; i < times.size(); i++) {
+                assertTrue(times.get(i) - times.get(i - 1) >= 400L,
+                        "intervalo entre buscas abaixo do cooldown: " + (times.get(i) - times.get(i - 1)) + " ms");
+            }
+            assertEquals(8L, f.manager.getRelayStreamCursor(TOPIC));
+        }
+    }
+
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void marcaSobreviveAoReStampDoMesmoLider() throws Exception {
@@ -275,6 +359,34 @@ class EmptyLeaderHoldTest {
                             false)));
             awaitCondition(() -> frontier(manager, TOPIC) == 8L, 10_000, "o seguidor deve aplicar 1..8");
             servedFetches.set(transport.sentOfType(MessageType.RELAY_STREAM_FETCH).size());
+        }
+
+        /**
+         * Responde como um líder que começou sem T e depois produz nele até {@code hwm}: busca com {@code from <= hwm}
+         * recebe quadros {@code d-from..d-hwm}; acima, lote vazio, com {@code needSnapshot} quando {@code from - 1 >
+         * hwm} (o líder já produziu em outro tópico). Anota o instante de cada busca vista.
+         */
+        ScheduledFuture<?> startProducingLeader(AtomicLong hwm, List<Long> fetchTimes) {
+            transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER, null,
+                    HeartbeatPayload.now(3L, LEADER_EPOCH, true, Map.of("map:other", 3L))));
+            return scheduler.scheduleWithFixedDelay(() -> {
+                List<ClusterMessage> fetches = transport.sentOfType(MessageType.RELAY_STREAM_FETCH);
+                for (int i = servedFetches.get(); i < fetches.size(); i++) {
+                    fetchTimes.add(System.currentTimeMillis());
+                    RelayStreamFetchPayload fetch = fetches.get(i).payload(RelayStreamFetchPayload.class);
+                    long from = Math.max(1L, fetch.fromSequence());
+                    long h = hwm.get();
+                    RelayStreamBatchPayload batch = from <= h
+                            ? new RelayStreamBatchPayload(fetch.topic(), from,
+                            frames(fetch.topic(), LEADER_EPOCH + 1L, LEADER, (int) from, (int) h, "d-"), h, 1L, false)
+                            : new RelayStreamBatchPayload(fetch.topic(), from, List.of(), h, h > 0 ? 1L : -1L,
+                            from - 1L > h);
+                    transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", LEADER, LOCAL,
+                            batch));
+                    answered.incrementAndGet();
+                }
+                servedFetches.set(fetches.size());
+            }, 0, 20, TimeUnit.MILLISECONDS);
         }
 
         /** Entrega um lote de stream de {@code from} para T, como se viesse de {@code leader}. */
