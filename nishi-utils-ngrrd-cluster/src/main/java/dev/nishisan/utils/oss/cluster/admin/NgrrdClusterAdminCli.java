@@ -29,6 +29,8 @@ import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
 import dev.nishisan.utils.oss.cluster.protocol.AdminForgetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminStatusResponse;
 import dev.nishisan.utils.oss.cluster.protocol.AdminWriterEpochResponse;
 import dev.nishisan.utils.oss.cluster.protocol.NodeStatusView;
@@ -47,17 +49,25 @@ import java.util.stream.Collectors;
 /**
  * CLI de administração do cluster ngrrd (seção 4 da spec do M4):
  * {@code java -cp ... dev.nishisan.utils.oss.cluster.admin.NgrrdClusterAdminCli --seed host:port
- * [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason "<texto>"|--off]|forget-node <nodeId> [--assume-uninitialized]|writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]|writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]|custody <nodeId> --release <seriesKey> [--force]>}.
+ * [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason "<texto>"|--off]|forget-node <nodeId> [--assume-uninitialized]|writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]|writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]|custody <nodeId> --release <seriesKey> [--force]|ngrid-accept-leader-lineage <nodeId> --topic <t> --expect-leader <l> --expect-local <p> [--requested-by <quem>] [--confirm]>}.
  *
  * <p>Entra na malha como cliente transparente ({@code roles client+leader-ineligible}, o mesmo papel de
  * {@link NgrrdClusterClient}), executa um único comando e sai — sem dependência de nenhuma biblioteca de
  * CLI, saída em texto tabular simples. {@link #run(String[], PrintStream, PrintStream)} é o método
  * testável (usado tanto por {@code main} quanto pelos testes, inclusive de cluster real).</p>
+ *
+ * <p>{@code ngrid-accept-leader-lineage} (8.16.0) resolve um tópico do NGrid segurado contra o líder num nó
+ * ({@code NGRID_LEADER_MISSING_TOPIC}, {@code ngridHoldDiverged=} no {@code NGRRD_NODE_STATUS}): o nó descarta o
+ * estado local do tópico e passa a seguir a linhagem do líder. Sem {@code --confirm} só mostra o que seria
+ * descartado (prévia); com ele, executa se o tópico, o líder esperado e a posição local esperada batem no nó.</p>
  */
 public final class NgrrdClusterAdminCli {
 
+    /** Comando de resolução do hold de tópico do NGrid (8.16.0). */
+    static final String LINEAGE_COMMAND = "ngrid-accept-leader-lineage";
+
     private static final String USAGE = "uso: NgrrdClusterAdminCli --seed host:port [--client-id x] "
-            + "<status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason \"<texto>\"|--off]|forget-node <nodeId> [--assume-uninitialized]|writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]|writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]|custody <nodeId> --release <seriesKey> [--force]>";
+            + "<status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason \"<texto>\"|--off]|forget-node <nodeId> [--assume-uninitialized]|writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]|writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]|custody <nodeId> --release <seriesKey> [--force]|ngrid-accept-leader-lineage <nodeId> --topic <t> --expect-leader <l> --expect-local <p> [--requested-by <quem>] [--confirm]>";
 
     public static void main(String[] args) {
         int exitCode = new NgrrdClusterAdminCli().run(args, System.out, System.err);
@@ -171,6 +181,11 @@ public final class NgrrdClusterAdminCli {
                     out.println(response.status() + " série=" + parsed.release + " nó=" + parsed.nodeId);
                     if (response.message() != null) out.println(response.message());
                     return "RELEASED".equals(response.status()) ? 0 : 1;
+                }
+                case LINEAGE_COMMAND -> {
+                    AdminLineageRequest request = new AdminLineageRequest(parsed.nodeId, parsed.topic,
+                            parsed.expectLeader, parsed.expectLocal, parsed.requestedBy, parsed.confirm, false);
+                    return printLineage(parsed, client.ngridLeaderLineage(request), out, err);
                 }
                 default -> {
                     err.println("erro: comando desconhecido: " + parsed.command);
@@ -327,6 +342,132 @@ public final class NgrrdClusterAdminCli {
         }
     }
 
+    /**
+     * Prévia ou resultado de {@code ngrid-accept-leader-lineage}: o que o nó descarta (tópico, posição local, líder e
+     * hwm do líder) e, com {@code --confirm}, a mensagem do resultado. Código 0 na prévia em que as pré-condições
+     * visíveis batem e no {@code ACCEPTED}; 1 em qualquer outro caso.
+     */
+    private int printLineage(ParsedArgs parsed, AdminLineageResponse response, PrintStream out, PrintStream err) {
+        out.println(parsed.confirm ? LINEAGE_COMMAND + " (executado com --confirm)"
+                : "PREVIA de " + LINEAGE_COMMAND + ": nada foi executado");
+        out.println("NO: " + response.nodeId());
+        out.println("TOPICO: " + response.topic());
+        out.println("LIDER DO CLUSTER: " + orDash(response.leaderNodeId()));
+        out.println("LIDER ADOTADO PELO NO: " + (response.nodeIsLeader() ? response.nodeId() + " (o próprio nó)"
+                : orDash(response.adoptedLeaderId())) + " (esperado: " + parsed.expectLeader + ")");
+        out.println("ESTADO DO TOPICO: " + describeHold(response));
+        out.println("POSICAO LOCAL: " + formatPosition(response.localPosition()) + " (esperada: " + parsed.expectLocal
+                + ")");
+        out.println("HWM DO LIDER: " + formatPosition(response.leaderTopicFrontier()) + " (último visto pelo nó: "
+                + formatPosition(response.leaderHwmSeenByNode()) + ")");
+        out.println("HANDBACK BLOQUEADO NO NO: " + (response.handbackBlocked() ? "sim" : "nao"));
+        out.println("SERA DESCARTADO: o estado local de " + response.topic() + " em " + response.nodeId()
+                + " (posição " + formatPosition(response.localPosition()) + "); o tópico passa a seguir a linhagem de "
+                + parsed.expectLeader + " (hwm " + formatPosition(response.leaderTopicFrontier())
+                + "). Até a instalação o nó anuncia -1 e não é elegível a líder.");
+        if (!parsed.confirm) {
+            List<String> mismatches = lineageMismatches(parsed, response);
+            if (response.holdState() == null && mismatches.isEmpty()) {
+                err.println("aviso: o tópico não tem marca de hold no nó; o comando só é aceito se ele estiver num "
+                        + "bootstrap que recusa o rótulo 0 deste líder (senão: NOT_HELD)");
+            }
+            if (mismatches.isEmpty()) {
+                out.println("pré-condições visíveis conferem; para executar, repita o comando com --confirm");
+                return 0;
+            }
+            mismatches.forEach(mismatch -> err.println("ATENCAO: " + mismatch));
+            err.println("com --confirm, o nó recusaria o comando sem efeito");
+            return 1;
+        }
+        String result = response.result();
+        String message = describeLineageResult(result, parsed, response);
+        if ("ACCEPTED".equals(result)) {
+            out.println(message);
+            return 0;
+        }
+        err.println(message);
+        return 1;
+    }
+
+    /** Pré-condições que a prévia já mostra que não batem, cada uma com o resultado que o nó daria. */
+    private static List<String> lineageMismatches(ParsedArgs parsed, AdminLineageResponse response) {
+        List<String> mismatches = new ArrayList<>();
+        if (!response.topicKnown()) {
+            mismatches.add("o nó não replica " + response.topic() + " (UNKNOWN_TOPIC)");
+        }
+        if (response.nodeIsLeader()) {
+            mismatches.add("o nó é o líder (NOT_A_FOLLOWER)");
+        } else if (!parsed.expectLeader.equals(response.adoptedLeaderId())) {
+            mismatches.add("o líder adotado pelo nó é " + orDash(response.adoptedLeaderId()) + ", não "
+                    + parsed.expectLeader + " (LEADER_MISMATCH)");
+        }
+        if (response.holdState() != null && !parsed.expectLeader.equals(response.holdLeaderId())) {
+            mismatches.add("o tópico está segurado contra " + response.holdLeaderId() + ", não " + parsed.expectLeader
+                    + " (NOT_HELD)");
+        }
+        if (response.localPosition() != parsed.expectLocal) {
+            mismatches.add("a posição local é " + formatPosition(response.localPosition()) + ", não "
+                    + parsed.expectLocal + " (LOCAL_POSITION_MISMATCH)");
+        }
+        return mismatches;
+    }
+
+    /** {@code DIVERGED/HELD contra <líder> desde <ms> (posição na marca ...)}, ou a ausência de marca. */
+    private static String describeHold(AdminLineageResponse response) {
+        if (!response.topicKnown()) {
+            return "desconhecido no nó";
+        }
+        if (response.holdState() == null) {
+            return "sem marca de hold";
+        }
+        String meaning = "DIVERGED".equals(response.holdState())
+                ? "o líder já produziu no tópico: as duas linhagens divergiram"
+                : "o líder mostrou não ter nada do tópico";
+        return response.holdState() + " contra " + response.holdLeaderId() + " desde " + response.holdSinceMs()
+                + " (" + meaning + "; posição na marca " + formatPosition(response.localAtMark())
+                + (response.holdBlocksHandback() ? "; bloqueia o handback" : "") + ")";
+    }
+
+    private static String formatPosition(long position) {
+        return position < 0 ? "-" : String.valueOf(position);
+    }
+
+    /** Mensagem de cada {@code LineageAcceptResult}. */
+    private static String describeLineageResult(String result, ParsedArgs parsed, AdminLineageResponse response) {
+        String node = response.nodeId();
+        String topic = response.topic();
+        if (result == null) {
+            return "SEM RESULTADO: o nó não informou o resultado da aceitação";
+        }
+        return switch (result) {
+            case "ACCEPTED" -> "ACEITO: " + node + " descarta o estado local de " + topic + " (posição "
+                    + parsed.expectLocal + ") e instala a linhagem de " + parsed.expectLeader + ". Até a instalação o"
+                    + " nó anuncia -1 e não é elegível a líder; confirme com NGRID_TOPIC_LINEAGE_INSTALLED no log do"
+                    + " nó ou com a prévia (estado sem marca, posição do líder).";
+            case "NOT_A_FOLLOWER" -> "RECUSADO (NOT_A_FOLLOWER): " + node
+                    + " é o líder; não há outra linhagem a aceitar. Nada foi feito.";
+            case "LEADER_MISMATCH" -> "RECUSADO (LEADER_MISMATCH): o líder adotado por " + node + " não é "
+                    + parsed.expectLeader + " (é " + orDash(response.adoptedLeaderId())
+                    + "). Nada foi feito; rode a prévia de novo.";
+            case "NOT_HELD" -> "RECUSADO (NOT_HELD): " + topic + " não está segurado contra " + parsed.expectLeader
+                    + " em " + node + "; não há o que resolver. Nada foi feito.";
+            case "LOCAL_POSITION_MISMATCH" -> "RECUSADO (LOCAL_POSITION_MISMATCH): a posição local de " + topic
+                    + " em " + node + " não é " + parsed.expectLocal + " (é " + formatPosition(response.localPosition())
+                    + "); a visão estava velha. Nada foi feito; rode a prévia de novo.";
+            case "UNKNOWN_TOPIC" -> "RECUSADO (UNKNOWN_TOPIC): " + node + " não replica " + topic
+                    + " em modo stream. Nada foi feito.";
+            case "ALREADY_PENDING" -> "RECUSADO (ALREADY_PENDING): já há uma aceitação de " + topic + " em " + node
+                    + " esperando a instalação. Nada foi feito; acompanhe NGRID_TOPIC_LINEAGE_INSTALLED.";
+            case "HANDBACK_IN_PROGRESS" -> "RECUSADO (HANDBACK_IN_PROGRESS): há um handback de afinidade em curso em "
+                    + node + ". Nada foi feito; repita depois que ele terminar.";
+            case "AMBIGUOUS_HOLD" -> "RECUSADO (AMBIGUOUS_HOLD): a marca de " + topic + " em " + node
+                    + " veio só de lotes ociosos com fronteira 0 de " + parsed.expectLeader + "; o líder pode não servir"
+                    + " o tópico, então não há linhagem a aceitar. Nada foi feito. Se " + parsed.expectLeader
+                    + " serve o tópico, a marca vira DIVERGED quando ele produzir nele; aí repita.";
+            default -> "RESULTADO DESCONHECIDO (" + result + "): versão do nó mais nova que a da CLI";
+        };
+    }
+
     private void printNodeStatus(String command, StorageNodeStatus status, PrintStream out) {
         out.println(command + " OK");
         out.printf(Locale.ROOT, "%-24s %-10s %8s %14s%n", "NODE", "STATE", "SERIES", "BYTES");
@@ -340,9 +481,10 @@ public final class NgrrdClusterAdminCli {
     private record ParsedArgs(String seed, String clientId, String command, String nodeId,
                               long cutoff, ReconcileRequest.Action reconcileAction, String series,
                               String reason, boolean maintenanceOff, List<String> expect, List<String> absent,
-                              boolean force, boolean assumeUninitialized, String release) {
+                              boolean force, boolean assumeUninitialized, String release, String topic,
+                              String expectLeader, long expectLocal, String requestedBy, boolean confirm) {
 
-        private static final List<String> NODE_ID_COMMANDS = List.of("metrics", "drain", "activate", "maintenance", "forget-node", "reconcile", "series-delete", "writer-epoch-admit", "custody");
+        private static final List<String> NODE_ID_COMMANDS = List.of("metrics", "drain", "activate", "maintenance", "forget-node", "reconcile", "series-delete", "writer-epoch-admit", "custody", LINEAGE_COMMAND);
 
         static ParsedArgs parse(String[] args) {
             if (args == null) {
@@ -361,6 +503,11 @@ public final class NgrrdClusterAdminCli {
             boolean force = false;
             boolean assumeUninitialized = false;
             String release = null;
+            String topic = null;
+            String expectLeader = null;
+            Long expectLocal = null;
+            String requestedBy = null;
+            boolean confirm = false;
             List<String> positional = new ArrayList<>();
             int i = 0;
             while (i < args.length) {
@@ -387,6 +534,16 @@ public final class NgrrdClusterAdminCli {
                     force = true; i++;
                 } else if ("--release".equals(arg)) {
                     release = requireValue(args, i + 1, arg); i += 2;
+                } else if ("--topic".equals(arg)) {
+                    topic = requireValue(args, i + 1, arg); i += 2;
+                } else if ("--expect-leader".equals(arg)) {
+                    expectLeader = requireValue(args, i + 1, arg); i += 2;
+                } else if ("--expect-local".equals(arg)) {
+                    expectLocal = parsePosition(requireValue(args, i + 1, arg)); i += 2;
+                } else if ("--requested-by".equals(arg)) {
+                    requestedBy = requireValue(args, i + 1, arg); i += 2;
+                } else if ("--confirm".equals(arg)) {
+                    confirm = true; i++;
                 } else if ("--series".equals(arg)) {
                     series = requireValue(args, i + 1, arg); i += 2;
                 } else if ("--adopt".equals(arg) || "--purge-orphans".equals(arg)) {
@@ -403,7 +560,7 @@ public final class NgrrdClusterAdminCli {
             }
             if (positional.isEmpty()) {
                 throw new IllegalArgumentException(
-                        "comando é obrigatório: status|metrics|drain|activate|maintenance|forget-node|writer-epoch-init|writer-epoch-admit|writer-epoch-reset|rebalance");
+                        "comando é obrigatório: status|metrics|drain|activate|maintenance|forget-node|writer-epoch-init|writer-epoch-admit|writer-epoch-reset|rebalance|" + LINEAGE_COMMAND);
             }
             String command = positional.get(0).toLowerCase(Locale.ROOT);
             String nodeId = positional.size() > 1 ? positional.get(1) : null;
@@ -445,9 +602,25 @@ public final class NgrrdClusterAdminCli {
                 throw new IllegalArgumentException("unexpected arguments for " + command);
             if ("writer-epoch-admit".equals(command) && positional.size() != 2)
                 throw new IllegalArgumentException("unexpected arguments for " + command);
+            boolean lineage = LINEAGE_COMMAND.equals(command);
+            if (!lineage && (topic != null || expectLeader != null || expectLocal != null || requestedBy != null
+                    || confirm))
+                throw new IllegalArgumentException("--topic, --expect-leader, --expect-local, --requested-by e "
+                        + "--confirm exigem " + LINEAGE_COMMAND);
+            if (lineage) {
+                if (positional.size() != 2)
+                    throw new IllegalArgumentException("unexpected arguments for " + command);
+                if (topic == null || topic.isBlank() || expectLeader == null || expectLeader.isBlank()
+                        || expectLocal == null)
+                    throw new IllegalArgumentException("comando '" + command + "' exige --topic <t>, "
+                            + "--expect-leader <l> e --expect-local <p> (copie da prévia ou do NGRID_LEADER_MISSING_TOPIC)");
+                if (requestedBy == null || requestedBy.isBlank())
+                    requestedBy = System.getProperty("user.name", "desconhecido");
+            }
             return new ParsedArgs(seed, resolvedClientId, command, nodeId, cutoff, action, series, reason, maintenanceOff,
                     expect == null ? List.of() : expect, absent == null ? List.of() : absent, force,
-                    assumeUninitialized, release);
+                    assumeUninitialized, release, topic, expectLeader, expectLocal == null ? -1L : expectLocal,
+                    requestedBy, confirm);
         }
 
         /** Lista de nós separada por vírgula, sem vazios. */
@@ -462,6 +635,19 @@ public final class NgrrdClusterAdminCli {
                 throw new IllegalArgumentException(flag + " exige pelo menos um nó");
             }
             return List.copyOf(nodes);
+        }
+
+        /** Posição local esperada: inteiro não negativo. */
+        private static long parsePosition(String value) {
+            try {
+                long position = Long.parseLong(value.trim());
+                if (position < 0) {
+                    throw new IllegalArgumentException("--expect-local deve ser >= 0: " + value);
+                }
+                return position;
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("--expect-local deve ser um inteiro: " + value, e);
+            }
         }
 
         private static String requireValue(String[] args, int index, String flag) {

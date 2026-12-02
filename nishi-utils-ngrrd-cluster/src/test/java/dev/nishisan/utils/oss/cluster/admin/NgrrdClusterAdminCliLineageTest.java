@@ -1,0 +1,226 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+
+package dev.nishisan.utils.oss.cluster.admin;
+
+import dev.nishisan.utils.ngrid.replication.ReplicationManager;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterClient;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageRequest;
+import dev.nishisan.utils.oss.cluster.protocol.AdminLineageResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Function;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * {@code ngrid-accept-leader-lineage} (8.16.0) sem cluster real: prévia, {@code --confirm}, a mensagem de cada
+ * {@code LineageAcceptResult} e a validação dos argumentos.
+ */
+class NgrrdClusterAdminCliLineageTest {
+
+    private static final String SEED = "127.0.0.1:9000";
+    private static final String TOPIC = "map:ngrrd.catalog";
+
+    private final NgrrdClusterAdminCli cli = new NgrrdClusterAdminCli();
+
+    /** Retrato de um tópico divergente em storage-2, segurado contra storage-0, com posição local 12. */
+    private static AdminLineageResponse diverged(String result) {
+        return new AdminLineageResponse(SeriesStatus.OK, "storage-0", null, "storage-2", TOPIC, false, "storage-0",
+                true, "DIVERGED", "storage-0", 12L, 10L, 3L, 1_700_000_000_000L, false, false, 4L, result);
+    }
+
+    private static String[] args(String... extra) {
+        List<String> all = new ArrayList<>(List.of("--seed", SEED, NgrrdClusterAdminCli.LINEAGE_COMMAND, "storage-2",
+                "--topic", TOPIC, "--expect-leader", "storage-0", "--expect-local", "12"));
+        all.addAll(List.of(extra));
+        return all.toArray(new String[0]);
+    }
+
+    @Test
+    void previaMostraOQueSeraDescartadoENaoExecuta() {
+        LineageClient client = new LineageClient(request -> diverged(null));
+
+        Capture capture = run(args(), client);
+
+        assertEquals(0, capture.exitCode, capture.err);
+        AdminLineageRequest sent = client.requests.get(0);
+        assertFalse(sent.confirm(), "sem --confirm o pedido é só a prévia");
+        assertFalse(sent.forwarded());
+        assertEquals("storage-2", sent.nodeId());
+        assertEquals(TOPIC, sent.topic());
+        assertEquals("storage-0", sent.expectedLeader());
+        assertEquals(12L, sent.expectedLocalPosition());
+        assertTrue(capture.out.contains("PREVIA de ngrid-accept-leader-lineage: nada foi executado"), capture.out);
+        assertTrue(capture.out.contains("TOPICO: " + TOPIC), capture.out);
+        assertTrue(capture.out.contains("POSICAO LOCAL: 12 (esperada: 12)"), capture.out);
+        assertTrue(capture.out.contains("LIDER ADOTADO PELO NO: storage-0 (esperado: storage-0)"), capture.out);
+        assertTrue(capture.out.contains("HWM DO LIDER: 4 (último visto pelo nó: 3)"), capture.out);
+        assertTrue(capture.out.contains("ESTADO DO TOPICO: DIVERGED contra storage-0"), capture.out);
+        assertTrue(capture.out.contains("SERA DESCARTADO: o estado local de " + TOPIC + " em storage-2 (posição 12)"),
+                capture.out);
+        assertTrue(capture.out.contains("repita o comando com --confirm"), capture.out);
+        assertTrue(client.closed, "a CLI sai da malha no fim");
+    }
+
+    @Test
+    void previaComPreCondicaoQueNaoBateRetornaUmEDizOMotivo() {
+        LineageClient client = new LineageClient(request -> new AdminLineageResponse(SeriesStatus.OK, "storage-0",
+                null, "storage-2", TOPIC, false, "storage-1", true, null, null, 15L, -1L, 3L, 0L, false, false, 4L,
+                null));
+
+        Capture capture = run(args(), client);
+
+        assertEquals(1, capture.exitCode);
+        assertTrue(capture.err.contains("(LEADER_MISMATCH)"), capture.err);
+        assertTrue(capture.err.contains("a posição local é 15, não 12 (LOCAL_POSITION_MISMATCH)"), capture.err);
+        assertTrue(capture.err.contains("o nó recusaria o comando sem efeito"), capture.err);
+        assertTrue(capture.out.contains("ESTADO DO TOPICO: sem marca de hold"), capture.out);
+    }
+
+    @Test
+    void confirmExecutaEImprimeOAceite() {
+        LineageClient client = new LineageClient(request -> diverged("ACCEPTED"));
+
+        Capture capture = run(args("--confirm", "--requested-by", "plantao"), client);
+
+        assertEquals(0, capture.exitCode, capture.err);
+        AdminLineageRequest sent = client.requests.get(0);
+        assertTrue(sent.confirm());
+        assertEquals("plantao", sent.requestedBy());
+        assertTrue(capture.out.contains("SERA DESCARTADO"), "o que é descartado aparece antes do resultado");
+        assertTrue(capture.out.contains("ACEITO: storage-2 descarta o estado local de " + TOPIC
+                + " (posição 12) e instala a linhagem de storage-0"), capture.out);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ReplicationManager.LineageAcceptResult.class, names = "ACCEPTED",
+            mode = EnumSource.Mode.EXCLUDE)
+    void cadaRecusaTemMensagemClaraECodigoUm(ReplicationManager.LineageAcceptResult result) {
+        LineageClient client = new LineageClient(request -> diverged(result.name()));
+
+        Capture capture = run(args("--confirm"), client);
+
+        assertEquals(1, capture.exitCode, capture.out);
+        assertTrue(capture.err.contains("RECUSADO (" + result.name() + "): "), capture.err);
+        assertTrue(capture.err.contains("Nada foi feito"), capture.err);
+        assertFalse(capture.err.contains("RESULTADO DESCONHECIDO"), capture.err);
+    }
+
+    @Test
+    void solicitantePadraoEOUsuarioDoSistema() {
+        LineageClient client = new LineageClient(request -> diverged(null));
+
+        run(args(), client);
+
+        assertEquals(System.getProperty("user.name", "desconhecido"), client.requests.get(0).requestedBy());
+    }
+
+    @Test
+    void argumentosIncompletosOuForaDoComandoFalhamSemConectar() {
+        assertArgumentError("exige --topic <t>, --expect-leader <l> e --expect-local <p>",
+                "--seed", SEED, NgrrdClusterAdminCli.LINEAGE_COMMAND, "storage-2", "--topic", TOPIC,
+                "--expect-leader", "storage-0");
+        assertArgumentError("comando 'ngrid-accept-leader-lineage' exige <nodeId>",
+                "--seed", SEED, NgrrdClusterAdminCli.LINEAGE_COMMAND);
+        assertArgumentError("--expect-local deve ser >= 0", args("--expect-local", "-1"));
+        assertArgumentError("--expect-local deve ser um inteiro", args("--expect-local", "doze"));
+        assertArgumentError("exigem ngrid-accept-leader-lineage", "--seed", SEED, "drain", "storage-2", "--confirm");
+        assertArgumentError("exigem ngrid-accept-leader-lineage", "--seed", SEED, "status", "--topic", TOPIC);
+    }
+
+    @Test
+    void erroDoClusterViraCodigoUmComOMotivo() {
+        LineageClient client = new LineageClient(request -> {
+            throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR,
+                    "ngrrd.admin.ngridLineage respondeu ERROR (storage-2 não anuncia ngrid.lineage)");
+        });
+
+        Capture capture = run(args("--confirm"), client);
+
+        assertEquals(1, capture.exitCode);
+        assertTrue(capture.err.contains("REMOTE_ERROR"), capture.err);
+        assertTrue(capture.err.contains("não anuncia ngrid.lineage"), capture.err);
+    }
+
+    private void assertArgumentError(String expected, String... arguments) {
+        Capture capture = cliRun(arguments, config -> {
+            throw new AssertionError("argumento inválido não pode conectar");
+        });
+        assertEquals(1, capture.exitCode);
+        assertTrue(capture.err.contains(expected), capture.err);
+    }
+
+    private Capture run(String[] arguments, LineageClient client) {
+        return cliRun(arguments, config -> client.proxy());
+    }
+
+    private Capture cliRun(String[] arguments,
+            Function<dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig, NgrrdClusterClient> factory) {
+        ByteArrayOutputStream outBytes = new ByteArrayOutputStream();
+        ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+        int exitCode;
+        try (PrintStream out = new PrintStream(outBytes, true, StandardCharsets.UTF_8);
+                PrintStream err = new PrintStream(errBytes, true, StandardCharsets.UTF_8)) {
+            exitCode = cli.run(arguments, out, err, factory);
+        }
+        return new Capture(exitCode, outBytes.toString(StandardCharsets.UTF_8), errBytes.toString(StandardCharsets.UTF_8));
+    }
+
+    private record Capture(int exitCode, String out, String err) {
+    }
+
+    /** Cliente que só atende {@code ngridLeaderLineage} (e {@code close}); qualquer outra chamada falha. */
+    private static final class LineageClient {
+        private final Function<AdminLineageRequest, AdminLineageResponse> responder;
+        private final List<AdminLineageRequest> requests = new ArrayList<>();
+        private boolean closed;
+
+        LineageClient(Function<AdminLineageRequest, AdminLineageResponse> responder) {
+            this.responder = responder;
+        }
+
+        NgrrdClusterClient proxy() {
+            return (NgrrdClusterClient) Proxy.newProxyInstance(NgrrdClusterClient.class.getClassLoader(),
+                    new Class<?>[] {NgrrdClusterClient.class}, (proxy, method, methodArgs) -> switch (method.getName()) {
+                        case "ngridLeaderLineage" -> {
+                            AdminLineageRequest request = (AdminLineageRequest) methodArgs[0];
+                            requests.add(request);
+                            yield responder.apply(request);
+                        }
+                        case "close" -> {
+                            closed = true;
+                            yield null;
+                        }
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+        }
+    }
+}
