@@ -1259,7 +1259,16 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             }
         } catch (RuntimeException e) {
             if (swapped) {
-                restoreAfterFailedCommit(request, previousImage, e);
+                if (commitCertainlyNotDurable(request)) {
+                    restoreAfterFailedCommit(request, previousImage, e);
+                } else {
+                    // O registro do commit-in pode ter ficado durável (fsync feito antes da compactação, ou journal em
+                    // falha depois do write): a imagem de X fica, e o E1 decide no restart. Restaurar aqui deixaria a
+                    // imagem velha sob uma custódia que prova X.
+                    LOGGER.log(Level.WARNING, "NGRRD_MIGRATE_COMMIT_KEPT série=" + request.seriesKey()
+                            + " migrationId=" + request.migrationId() + " causa='" + describe(e)
+                            + "' ação='imagem de X mantida; o journal decide no restart'");
+                }
             }
             return failTarget(request.seriesKey(), request.migrationId(), describe(e));
         }
@@ -1272,7 +1281,25 @@ public final class MigrationExecutor extends RequestHandlerSupport {
     }
 
     /**
-     * Q1: o journal do commit-in falhou depois da troca do objeto. A imagem anterior volta (ou o objeto sai, se não
+     * Q1 com o journal durável (A1): só é certo que o commit-in não ficou durável se o journal não está em falha (uma
+     * falha de I/O pode ter vindo depois do write ou do fsync, por exemplo na compactação) e a entrada em memória não
+     * mostra a reivindicação {@code inTag == tag(X)}. Sem journal, nada foi gravado.
+     */
+    private boolean commitCertainlyNotDurable(MigrateCommitRequest request) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        if (lifecycle == null) {
+            return true;
+        }
+        SeriesLifecycleJournal journal = lifecycle.journal();
+        if (journal.isFailed()) {
+            return false;
+        }
+        SeriesLifecycleJournal.Entry entry = journal.get(request.seriesKey());
+        return entry == null || !entry.custodyValid() || entry.custody().inTag() != MigrationTag.of(request.migrationId());
+    }
+
+    /**
+     * Q1: o commit-in falhou depois da troca do objeto, e é certo que o journal não o registrou. A imagem anterior volta (ou o objeto sai, se não
      * havia), sob o mesmo stripe. Se a restauração também falhar, o objeto fica com a imagem recebida e a custódia
      * (marca com impressão diferente, D2) leva a série a AMBIGUOUS, nunca a dois aceitantes.
      */

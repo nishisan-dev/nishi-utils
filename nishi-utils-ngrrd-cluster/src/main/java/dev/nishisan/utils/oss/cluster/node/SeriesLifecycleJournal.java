@@ -270,6 +270,8 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
     private final Set<Long> replayStamps = new HashSet<>();
     private volatile long custodyInvalidations;
     private volatile String custodyEpochChange;
+    /** Gancho de teste: a próxima gravação falha no force, depois do write (só sob o lock). */
+    private boolean failNextForce;
 
     /**
      * Registro do journal.
@@ -442,6 +444,16 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
 
     /** Indica se o journal está em falha fechada (I/O) até o restart. */
     public boolean isFailed() { return failed; }
+
+    /** Gancho de teste: a próxima gravação escreve o registro e falha no {@code force}, como um erro de I/O. */
+    void failNextForceForTests() {
+        lock.lock();
+        try {
+            failNextForce = true;
+        } finally {
+            lock.unlock();
+        }
+    }
 
     /** Quantas vezes a custódia do nó foi invalidada na abertura deste processo (0 ou 1). */
     public long custodyInvalidations() { return custodyInvalidations; }
@@ -721,6 +733,10 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
             // E2: o bit stamped fica durável antes do primeiro append carimbado do processo.
             fences.ensureStamped();
             for (var update : changed.entrySet()) append(channel, new Update(update.getKey(), update.getValue(), custodyEpoch));
+            if (failNextForce) {
+                failNextForce = false;
+                throw new IOException("falha injetada no force (teste)");
+            }
             long forceStart = LOG.isLoggable(Level.FINE) ? System.nanoTime() : 0;
             channel.force(true); forces++;
             if (forceStart != 0) LOG.fine("NGRRD_LIFECYCLE_FSYNC entries=" + changed.size()

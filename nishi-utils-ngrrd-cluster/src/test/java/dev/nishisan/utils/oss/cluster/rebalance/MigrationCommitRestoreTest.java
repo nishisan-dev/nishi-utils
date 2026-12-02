@@ -45,8 +45,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Q1 (8.16.0): no destino, o {@code MIGRATE_COMMIT} não pode deixar o objeto trocado sem a entrada do journal. O
- * placement forte é conferido antes da troca, e uma falha depois dela devolve a imagem anterior. Usa só a API que já
- * existia, para provar o defeito na base.
+ * placement forte é conferido antes da troca, e uma falha depois dela, quando é certo que o journal não registrou o
+ * commit-in, devolve a imagem anterior (A1: com o journal em falha, a imagem recebida fica).
  */
 class MigrationCommitRestoreTest {
     private static final NodeId SELF = NodeId.of("storage-dst");
@@ -105,15 +105,34 @@ class MigrationCommitRestoreTest {
     }
 
     @Test
-    void falhaDoJournalDepoisDaTrocaRestauraAImagemAnterior() throws Exception {
+    void falhaAntesDoJournalDepoisDaTrocaRestauraAImagemAnterior() throws Exception {
         byte[] previous = volume.storage().get(STORAGE_KEY).orElseThrow();
         byte[] incoming = image(5_000, 2);
         assertEquals(MigrateStatus.OK, prepareAndChunk(incoming).status());
-        journal.close(); // o journal falha na gravação do commit-in
+        executor.custodyHooks(new MigrationExecutor.CustodyHooks() {
+            @Override public void afterCommitSwap(String seriesKey, String migrationId) {
+                throw new IllegalStateException("falha entre a troca e o journal");
+            }
+        });
         MigrateResponse response = (MigrateResponse) executor.handleLocal(Commands.MIGRATE_COMMIT, commit(incoming));
         assertNotEquals(MigrateStatus.COMMITTED, response.status());
         assertArrayEquals(previous, volume.storage().get(STORAGE_KEY).orElseThrow(),
                 "sem a entrada do journal, o objeto volta à imagem anterior");
+    }
+
+    /**
+     * A1: com o journal em falha, o registro do commit-in pode ter chegado ao disco; a imagem recebida fica e o journal
+     * decide no restart (a durabilidade está em {@code MigrationCommitDurabilityTest}).
+     */
+    @Test
+    void journalEmFalhaDepoisDaTrocaMantemAImagemRecebida() throws Exception {
+        byte[] incoming = image(5_000, 5);
+        assertEquals(MigrateStatus.OK, prepareAndChunk(incoming).status());
+        journal.close(); // o journal falha na gravação do commit-in
+        MigrateResponse response = (MigrateResponse) executor.handleLocal(Commands.MIGRATE_COMMIT, commit(incoming));
+        assertNotEquals(MigrateStatus.COMMITTED, response.status());
+        assertTrue(journal.isFailed());
+        assertArrayEquals(incoming, volume.storage().get(STORAGE_KEY).orElseThrow());
     }
 
     @Test
