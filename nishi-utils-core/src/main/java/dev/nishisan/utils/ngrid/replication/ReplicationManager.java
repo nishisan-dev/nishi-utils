@@ -197,6 +197,8 @@ public class ReplicationManager
     private final Map<String, LabelZeroStreak> labelZeroStreakByTopic = new ConcurrentHashMap<>();
     /** 8.16.0: last {@code NGRID_LEADER_MISSING_TOPIC} line per "topic::leader" (rate limit). */
     private final Map<String, Long> lastLeaderMissingTopicLogMs = new ConcurrentHashMap<>();
+    /** 8.16.0: hold reason of an idle batch with {@code leaderHighWatermark == 0} (logged once, in WARNING). */
+    private static final String REASON_IDLE_LEADER = "idleLeader";
     /** 8.16.0: minimum spacing of two {@code NGRID_HANDBACK_BLOCKED} lines per leader. */
     private static final long HANDBACK_BLOCKED_LOG_INTERVAL_MS = 60_000L;
     /** 8.16.0: last {@code NGRID_HANDBACK_BLOCKED} line per leader (rate limit). */
@@ -2504,7 +2506,7 @@ public class ReplicationManager
         }
 
         if (emptyLeaderHold) {
-            holdAgainstEmptyLeader(topic, leader, answersFetch, batch.needSnapshot() ? "needSnapshot" : "idleLeader");
+            holdAgainstEmptyLeader(topic, leader, answersFetch, batch.needSnapshot() ? "needSnapshot" : REASON_IDLE_LEADER);
             return;
         }
         if (markedDraining) {
@@ -2636,18 +2638,24 @@ public class ReplicationManager
      * with {@code leaderHighWatermark == 0} from a leader that advertises the frontier vector
      * ({@code reason=idleLeader}), which never reaches the follower-ahead detector. No {@code SYNC_REQUEST} goes out and no
      * bootstrap is armed; the next fetch waits the refusal backoff (poll interval doubling up to 1 s), and
-     * {@code NGRID_LEADER_MISSING_TOPIC ... action=hold} is logged at most once per interval. The topic gets
-     * the empty-leader mark for this leader ({@link #emptyLeaderHoldByTopic}).
+     * {@code NGRID_LEADER_MISSING_TOPIC ... action=hold} is logged: in SEVERE at most once per interval for
+     * {@code reason=needSnapshot}, and once in WARNING, when the mark is created, for {@code reason=idleLeader}.
+     * The topic gets the empty-leader mark for this leader ({@link #emptyLeaderHoldByTopic}).
      */
     private void holdAgainstEmptyLeader(String topic, NodeId leader, boolean answersFetch, String reason) {
         long now = System.currentTimeMillis();
-        // 8.16.0 (A2): the mark is put under the ingest lock, before the next fetch is released.
+        long local = localTopicPosition(topic);
+        // 8.16.0 (A2): the mark is put under the ingest lock, before the next fetch is released. A mark of the same
+        // leader is kept as is (a GRANT mark is never downgraded to STREAM).
+        boolean created;
         java.util.concurrent.locks.ReentrantLock ingest = relayIngestLock(topic);
         ingest.lock();
         try {
-            emptyLeaderHoldByTopic.compute(topic, (key, current) -> current != null && current.leader().equals(leader)
-                    ? current : new EmptyLeaderHold(leader, localTopicPosition(topic), now,
-                    EmptyLeaderHoldOrigin.STREAM));
+            EmptyLeaderHold current = emptyLeaderHoldByTopic.get(topic);
+            created = current == null || !current.leader().equals(leader);
+            if (created) {
+                emptyLeaderHoldByTopic.put(topic, new EmptyLeaderHold(leader, local, now, EmptyLeaderHoldOrigin.STREAM));
+            }
         } finally {
             ingest.unlock();
         }
@@ -2657,7 +2665,17 @@ public class ReplicationManager
             relayFetchPendingUntilByTopic.put(topic, now + backoff);
         }
         followerAheadDetector.reset(topic);
-        logLeaderMissingTopic(topic, leader, localTopicPosition(topic), "hold", reason, 0, false);
+        if (REASON_IDLE_LEADER.equals(reason)) {
+            // 8.16.0 (r3.2): an idle batch with hwm 0 is ambiguous: the leader does not serve the topic at all, or
+            // serves it empty and has not produced in its term yet. One WARNING when the mark is created, no repeats.
+            if (created) {
+                LOGGER.warning(() -> "NGRID_LEADER_MISSING_TOPIC topic=" + topic + " leader=" + leader + " local="
+                        + local + " action=hold reason=" + REASON_IDLE_LEADER
+                        + " (the leader does not serve the topic, or serves it empty)");
+            }
+            return;
+        }
+        logLeaderMissingTopic(topic, leader, local, "hold", reason, 0, false);
     }
 
     /**

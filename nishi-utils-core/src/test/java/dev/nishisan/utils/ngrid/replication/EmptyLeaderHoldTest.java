@@ -171,8 +171,8 @@ class EmptyLeaderHoldTest {
             assertEquals(0, log.countAny("action=keep-local"));
             assertEquals(0, ineligible, "o nó nunca fica inelegível");
             assertEquals(payloads(1, 8, "t-"), f.handler.entries);
-            assertTrue(log.contains(Level.SEVERE, "NGRID_LEADER_MISSING_TOPIC topic=" + TOPIC + " leader=" + LEADER
-                    + " local=8 action=hold reason=idleLeader"), "o hold do líder ocioso loga o marcador");
+            assertTrue(log.contains(Level.WARNING, "NGRID_LEADER_MISSING_TOPIC topic=" + TOPIC + " leader=" + LEADER
+                    + " local=8 action=hold reason=idleLeader"), "o hold do líder ocioso loga o marcador, em WARNING");
         }
     }
 
@@ -253,6 +253,88 @@ class EmptyLeaderHoldTest {
                         "intervalo entre buscas abaixo do cooldown: " + (times.get(i) - times.get(i - 1)) + " ms");
             }
             assertEquals(8L, f.manager.getRelayStreamCursor(TOPIC));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void liderOciosoLogaUmaVezEmWarningSemSevereRepetido() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            ScheduledFuture<?> leader = f.startLeader(false);
+            try {
+                // Mais que dois intervalos do limite de taxa (10 s) do marcador SEVERE.
+                Thread.sleep(22_000);
+            } finally {
+                leader.cancel(true);
+            }
+            assertTrue(f.answered.get() > 3, "o líder ocioso respondeu várias buscas");
+            assertEquals(1, log.count(Level.WARNING, "NGRID_LEADER_MISSING_TOPIC topic=" + TOPIC + " leader=" + LEADER
+                    + " local=8 action=hold reason=idleLeader"), "uma linha só, quando a marca nasce");
+            assertEquals(0, log.count(Level.SEVERE, "NGRID_LEADER_MISSING_TOPIC"), "o ocioso não loga em SEVERE");
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void needSnapshotDepoisDoOciosoPassaASevere() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            f.deliver(LEADER, 9L, List.of(), 0L, false);
+            awaitCondition(() -> log.contains(Level.WARNING, "action=hold reason=idleLeader"), 10_000,
+                    "o ocioso loga em WARNING");
+            // needSnapshot com hwm 0: o líder serve T vazio e já produziu no mandato (prova certa).
+            f.deliver(LEADER, 9L, List.of(), 0L, true);
+            awaitCondition(() -> log.contains(Level.SEVERE, "NGRID_LEADER_MISSING_TOPIC topic=" + TOPIC + " leader="
+                    + LEADER + " local=8 action=hold reason=needSnapshot"), 10_000, "o needSnapshot loga em SEVERE");
+            assertTrue(f.manager.hasEmptyLeaderHold(TOPIC));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void topicoQueOLiderNaoServeNuncaArmaBootstrap() throws Exception {
+        // Líder que não serve T (sem handler): só lotes vazios com hwm 0. Detector no modo sensível.
+        ReplicationManager.FOLLOWER_AHEAD_MIN_DURATION_MS = 500L;
+        ReplicationManager.FOLLOWER_AHEAD_COOLDOWN_MS = 1_000L;
+        try (LogCapture log = LogCapture.attach(); Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            ScheduledFuture<?> leader = f.startLeader(false);
+            int ineligible = 0;
+            try {
+                long end = System.currentTimeMillis() + 4_000L;
+                while (System.currentTimeMillis() < end) {
+                    if (!f.manager.isLeadershipEligible()) {
+                        ineligible++;
+                    }
+                    Thread.sleep(50);
+                }
+            } finally {
+                leader.cancel(true);
+            }
+            assertFalse(status(f.manager, TOPIC).relayPendingBootstrap(), "o detector não arma o bootstrap");
+            assertEquals(0, syncRequests(f.transport, TOPIC), "nenhum SYNC_REQUEST, que nunca seria respondido");
+            assertEquals(0, log.countAny("NGRID_FOLLOWER_AHEAD_OF_LEADER"));
+            assertEquals(0, ineligible, "o nó segue elegível");
+            assertEquals(8L, f.manager.getAdvertisedHighWatermark(), "e anunciando a própria fronteira");
+        }
+    }
+
+    /** Documenta a decisão do adendo r3.2: o líder que abre o mapa depois, do zero, e produz não mistura linhagens. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void liderQueAbreOMapaDepoisEProduzFicaEmHoldDivergente() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            f.deliver(LEADER, 9L, List.of(), 0L, false);
+            awaitCondition(() -> f.manager.hasEmptyLeaderHold(TOPIC), 10_000, "o lote ocioso põe a marca");
+            // O líder abre o mapa do zero e produz: a linhagem dele em T não contém os dados do seguidor.
+            f.deliver(LEADER, 9L, frames(TOPIC, LEADER_EPOCH, LEADER, 9, 12, "d-"), 12L, false);
+            awaitCondition(() -> log.contains(Level.SEVERE, "action=hold-diverged leaderHwm=12"), 10_000,
+                    "a produção do líder marcado vira hold divergente");
+            assertEquals(8L, f.manager.getRelayStreamCursor(TOPIC), "nada é ingerido");
+            assertEquals(payloads(1, 8, "t-"), f.handler.entries);
+            assertEquals(0, syncRequests(f.transport, TOPIC));
         }
     }
 
