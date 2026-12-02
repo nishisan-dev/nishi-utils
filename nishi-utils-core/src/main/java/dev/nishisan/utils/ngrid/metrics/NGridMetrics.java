@@ -31,6 +31,12 @@ public final class NGridMetrics {
     private static final String MAP_REMOVE_PREFIX = "ngrid.map.remove.";
     private static final String RTT_PREFIX = "ngrid.rtt.ms.node.";
     private static final String RTT_FAILURE_PREFIX = "ngrid.rtt.fail.node.";
+    /** Gauge (8.16.0): topics held against the leader in which it then produced. */
+    public static final String TOPICS_HOLD_DIVERGED = "ngrid.replication.topics_hold_diverged";
+    /** Gauge (8.16.0): topics held against a leader that showed it has none of them (not diverged). */
+    public static final String TOPICS_HELD_AGAINST_LEADER = "ngrid.replication.topics_held_against_leader";
+    /** Gauge (8.16.0): {@code 1} while the affinity handback is blocked by a held topic, else {@code 0}. */
+    public static final String HANDBACK_BLOCKED = "ngrid.replication.handback_blocked";
 
     private NGridMetrics() {
     }

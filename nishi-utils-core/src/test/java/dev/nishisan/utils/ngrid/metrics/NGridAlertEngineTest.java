@@ -56,6 +56,84 @@ class NGridAlertEngineTest {
                 reachable, total, Map.of(), Map.of(), ioStats, Instant.now());
     }
 
+    /** Snapshot de seguidor saudável com os campos de tópico segurado da 8.16.0. */
+    private NGridOperationalSnapshot holdSnapshot(int held, int diverged, boolean handbackBlocked) {
+        NGridStatsSnapshot ioStats = new NGridStatsSnapshot(
+                Instant.now(), Map.of(), Map.of(), Map.of(), Map.of(),
+                Map.of(), Map.of(), Map.of(), Map.of());
+        return new NGridOperationalSnapshot(
+                "node-2", "node-1", 1L, 1L, 3,
+                false, false, 1000L,
+                1000L, 1000L, 0L,
+                0L, 0L, 0L, 0.0, 0,
+                3, 3, Map.of(), Map.of(), ioStats, Instant.now(), Map.of(), held, diverged, handbackBlocked);
+    }
+
+    private List<NGridAlert> ofType(String type) {
+        List<NGridAlert> out = new ArrayList<>();
+        for (NGridAlert alert : captured) {
+            if (alert.alertType().equals(type)) {
+                out.add(alert);
+            }
+        }
+        return out;
+    }
+
+    @Test
+    void holdDivergenteDisparaAlertaCriticoERepeteNoCooldown() throws Exception {
+        NGridAlertEngine engine = NGridAlertEngine.builder(currentSnapshot::get, scheduler)
+                .evaluationInterval(Duration.ofSeconds(60))
+                .alertCooldown(Duration.ofMillis(200))
+                .build();
+        engine.addListener(captured::add);
+        currentSnapshot.set(holdSnapshot(1, 2, false));
+
+        engine.evaluate();
+        engine.evaluate(); // dentro do cooldown: suprimido
+        List<NGridAlert> diverged = ofType(NGridAlertEngine.TOPIC_HOLD_DIVERGED);
+        assertEquals(1, diverged.size());
+        assertEquals(AlertSeverity.CRITICAL, diverged.get(0).severity());
+        assertEquals("2", diverged.get(0).metadata().get("topicCount"));
+        assertEquals("node-1", diverged.get(0).metadata().get("leader"));
+        List<NGridAlert> held = ofType(NGridAlertEngine.TOPIC_HELD_AGAINST_LEADER);
+        assertEquals(1, held.size());
+        assertEquals(AlertSeverity.WARNING, held.get(0).severity());
+        assertEquals("1", held.get(0).metadata().get("topicCount"));
+
+        // O alerta é por estado: com o estado ainda presente, repete a cada cooldown.
+        Thread.sleep(300);
+        engine.evaluate();
+        assertEquals(2, ofType(NGridAlertEngine.TOPIC_HOLD_DIVERGED).size());
+    }
+
+    @Test
+    void handbackBloqueadoDisparaAlerta() {
+        NGridAlertEngine engine = buildEngine(50, 500, 100, 100);
+        engine.addListener(captured::add);
+        currentSnapshot.set(holdSnapshot(0, 0, true));
+        engine.evaluate();
+        List<NGridAlert> blocked = ofType(NGridAlertEngine.HANDBACK_BLOCKED);
+        assertEquals(1, blocked.size());
+        assertEquals(AlertSeverity.CRITICAL, blocked.get(0).severity());
+        assertEquals("node-1", blocked.get(0).metadata().get("leader"));
+    }
+
+    @Test
+    void semHoldNaoHaAlerta() {
+        NGridAlertEngine engine = buildEngine(50, 500, 100, 100);
+        engine.addListener(captured::add);
+        currentSnapshot.set(holdSnapshot(0, 0, false));
+        engine.evaluate();
+        assertTrue(ofType(NGridAlertEngine.TOPIC_HOLD_DIVERGED).isEmpty());
+        assertTrue(ofType(NGridAlertEngine.HANDBACK_BLOCKED).isEmpty());
+        assertTrue(ofType(NGridAlertEngine.TOPIC_HELD_AGAINST_LEADER).isEmpty());
+        // O construtor anterior à 8.16.0 continua valendo, sem hold.
+        NGridOperationalSnapshot legacy = snapshot(0, false, false, 3, 3, 0, 0);
+        assertEquals(0, legacy.topicsHeldAgainstLeader());
+        assertEquals(0, legacy.topicsHoldDiverged());
+        assertFalse(legacy.handbackBlocked());
+    }
+
     @Test
     void highReplicationLagWarning() {
         NGridAlertEngine engine = buildEngine(50, 500, 100, 100);

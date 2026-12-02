@@ -850,16 +850,14 @@ public final class NGridNode implements Closeable {
         Map<String, Long> outboundDroppedByNode = new HashMap<>();
         transport.outboundDropped().forEach((nodeId, count) -> outboundDroppedByNode.put(nodeId.value(), count));
 
-        int topicsHeld = 0;
-        int topicsDiverged = 0;
-        for (ReplicationManager.TopicHoldStatus hold : replicationManager.getTopicHoldStatuses().values()) {
-            if (hold.state() == ReplicationManager.TopicHoldState.DIVERGED) {
-                topicsDiverged++;
-            } else {
-                topicsHeld++;
-            }
-        }
+        HoldCounts holds = holdCounts(replicationManager.getTopicHoldStatuses().values());
+        int topicsHeld = holds.held();
+        int topicsDiverged = holds.diverged();
         boolean handbackBlocked = replicationManager.isHandbackBlocked();
+        // 8.16.0: gauges written on every snapshot, so on every alert evaluation tick.
+        stats.notifyCurrentValue(NGridMetrics.TOPICS_HOLD_DIVERGED, (long) topicsDiverged);
+        stats.notifyCurrentValue(NGridMetrics.TOPICS_HELD_AGAINST_LEADER, (long) topicsHeld);
+        stats.notifyCurrentValue(NGridMetrics.HANDBACK_BLOCKED, handbackBlocked ? 1L : 0L);
 
         return new NGridOperationalSnapshot(
                 localId,
@@ -888,6 +886,24 @@ public final class NGridNode implements Closeable {
                 topicsHeld,
                 topicsDiverged,
                 handbackBlocked);
+    }
+
+    /** Held (not diverged) and diverged topic counts (8.16.0). */
+    record HoldCounts(int held, int diverged) {
+    }
+
+    /** Counts the topics held against the leader by state (8.16.0). Package-visible for tests. */
+    static HoldCounts holdCounts(java.util.Collection<ReplicationManager.TopicHoldStatus> holds) {
+        int held = 0;
+        int diverged = 0;
+        for (ReplicationManager.TopicHoldStatus hold : holds) {
+            if (hold.state() == ReplicationManager.TopicHoldState.DIVERGED) {
+                diverged++;
+            } else {
+                held++;
+            }
+        }
+        return new HoldCounts(held, diverged);
     }
 
     @Override

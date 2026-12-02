@@ -140,6 +140,17 @@ public class StatsUtils {
     }
 
     /**
+     * Retrieves a value set by {@link #notifyCurrentValue(String, Long)}, without logging if it is missing.
+     *
+     * @param name the name of the value
+     * @return the current value, or {@code null} if it was never notified
+     */
+    public Long getCurrentValueOrNull(String name) {
+        SimpleValueDTO value = this.values.get(name);
+        return value != null ? value.getValue() : null;
+    }
+
+    /**
      * Retrieves the current value of a specific hit counter based on its name.
      * If the counter with the specified name exists, its value is returned.
      * If the counter is not found, a warning is logged, and -1 is returned.

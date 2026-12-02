@@ -50,7 +50,20 @@ import java.util.logging.Logger;
  * (WARNING)</li>
  * <li>{@code SNAPSHOT_FALLBACK_SPIKE} — full sync fallbacks growing above
  * threshold (WARNING)</li>
+ * <li>{@code TOPIC_HOLD_DIVERGED} — a topic held against an empty leader in
+ * which that leader then produced: the lineages diverged and the operator must
+ * decide (CRITICAL, 8.16.0)</li>
+ * <li>{@code HANDBACK_BLOCKED} — the preferred node does not ask for the
+ * affinity handback because the leader's GRANT froze at 0 a topic it holds
+ * (CRITICAL, 8.16.0)</li>
+ * <li>{@code TOPIC_HELD_AGAINST_LEADER} — a topic held against a leader that
+ * showed it has none of it (WARNING, 8.16.0)</li>
  * </ul>
+ *
+ * <p>
+ * The three 8.16.0 alerts fire for as long as the state lasts, once per
+ * cooldown, not only on the transition.
+ * </p>
  *
  * <p>
  * Each alert type has a configurable cooldown to prevent alert storms.
@@ -75,6 +88,12 @@ public final class NGridAlertEngine implements Closeable {
     public static final String HIGH_GAP_RATE = "HIGH_GAP_RATE";
     /** Alert type for snapshot fallback spikes. */
     public static final String SNAPSHOT_FALLBACK_SPIKE = "SNAPSHOT_FALLBACK_SPIKE";
+    /** Alert type for topics held against an empty leader that then produced in them (8.16.0). */
+    public static final String TOPIC_HOLD_DIVERGED = "TOPIC_HOLD_DIVERGED";
+    /** Alert type for an affinity handback blocked by a topic the leader froze at 0 (8.16.0). */
+    public static final String HANDBACK_BLOCKED = "HANDBACK_BLOCKED";
+    /** Alert type for topics held against a leader that showed it has none of them (8.16.0). */
+    public static final String TOPIC_HELD_AGAINST_LEADER = "TOPIC_HELD_AGAINST_LEADER";
 
     private final Supplier<NGridOperationalSnapshot> snapshotSupplier;
     private final ScheduledExecutorService scheduler;
@@ -170,6 +189,7 @@ public final class NGridAlertEngine implements Closeable {
             evaluateQuorum(snapshot);
             evaluateGapRate(snapshot);
             evaluateSnapshotFallback(snapshot);
+            evaluateTopicHolds(snapshot);
 
         } catch (Throwable t) {
             LOGGER.log(Level.WARNING, "Alert evaluation failed", t);
@@ -263,6 +283,36 @@ public final class NGridAlertEngine implements Closeable {
             }
         }
         previousSnapshotFallbackCount = current;
+    }
+
+    private void evaluateTopicHolds(NGridOperationalSnapshot snapshot) {
+        String leader = String.valueOf(snapshot.leaderId());
+        if (snapshot.topicsHoldDiverged() > 0) {
+            dispatchIfCooldownExpired(NGridAlert.of(
+                    TOPIC_HOLD_DIVERGED,
+                    AlertSeverity.CRITICAL,
+                    snapshot.topicsHoldDiverged() + " topic(s) held against leader " + leader
+                            + " diverged: the leader produced in a topic it did not have; nothing of it is applied"
+                            + " until the operator decides",
+                    Map.of("topicCount", String.valueOf(snapshot.topicsHoldDiverged()),
+                            "leader", leader)));
+        }
+        if (snapshot.handbackBlocked()) {
+            dispatchIfCooldownExpired(NGridAlert.of(
+                    HANDBACK_BLOCKED,
+                    AlertSeverity.CRITICAL,
+                    "Affinity handback blocked: leader " + leader + " froze at 0 a topic this node holds",
+                    Map.of("leader", leader)));
+        }
+        if (snapshot.topicsHeldAgainstLeader() > 0) {
+            dispatchIfCooldownExpired(NGridAlert.of(
+                    TOPIC_HELD_AGAINST_LEADER,
+                    AlertSeverity.WARNING,
+                    snapshot.topicsHeldAgainstLeader() + " topic(s) held against leader " + leader
+                            + ", which has none of them",
+                    Map.of("topicCount", String.valueOf(snapshot.topicsHeldAgainstLeader()),
+                            "leader", leader)));
+        }
     }
 
     private void dispatchIfCooldownExpired(NGridAlert alert) {
