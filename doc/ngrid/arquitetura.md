@@ -423,6 +423,40 @@ O NGrid implementa um mecanismo de **sincronização de estado (State Sync)** pa
 2. **Snapshot Transfer:** O nó solicita ao líder um snapshot do estado atual. Para evitar gargalos de rede e memória, a transferência é feita em **chunks** (paginada).
 3. **Instalação:** O nó limpa seu estado local (`resetState`) e instala os chunks recebidos. Ao finalizar, atualiza sua sequência local para corresponder à do líder e retoma a replicação incremental normal.
 
+### Tópico segurado contra um líder sem o tópico (8.16.0)
+
+O NGrid replica de forma assíncrona e elege por afinidade. Por isso um nó que nunca recebeu um tópico pode virar líder enquanto os seguidores têm esse tópico inteiro. Até a 8.15, isso podia apagar o tópico: o seguidor instalava o snapshot vazio desse líder (rótulo 0) ou, quando o líder passava a produzir no tópico, descartava o estado local ou misturava as duas linhagens.
+
+Na 8.16.0 o seguidor que tem o tópico se protege:
+
+- **Rótulo 0 nunca substitui um tópico local** (invariante I-R8a). A única exceção é o comando do operador, descrito abaixo.
+- **Hold.** Se o líder responde com fronteira 0 num tópico que o seguidor tem, o seguidor marca o tópico contra esse líder e não ingere nada dele. Ele segue elegível e anunciando a própria fronteira, e loga `NGRID_LEADER_MISSING_TOPIC ... action=hold`.
+- **Hold divergente.** Se esse líder depois produz no tópico, nada dele é ingerido nem instalado (`action=hold-diverged`). A decisão fica com o operador.
+- **Handback.** O nó preferido não pede handback a uma líder cujo GRANT congelou em 0 um tópico que ele tem (`NGRID_HANDBACK_BLOCKED`).
+
+**Risco aceito, e mudança em relação ao desenho anterior.** O desenho da C1 (§11.3) dizia que, depois da primeira produção do líder no tópico, o descarte do tópico local era ordenado. Na 8.16.0 isso foi revertido (decisão D2, variante V2): um líder que começou o mandato sem o tópico **nunca** ordena o descarte dele. O custo:
+
+- o tópico fica divergente até o operador agir, e as escritas novas nele ficam só no líder;
+- a regra também vale para a cauda pequena de um tópico recém-criado que só alguns nós receberam antes de o líder cair.
+
+**Sinais para monitoração:**
+
+- `ReplicationManager.getTopicHoldStatuses()` e `isHandbackBlocked()`;
+- no `NGridOperationalSnapshot`, os campos `topicsHeldAgainstLeader`, `topicsHoldDiverged` e `handbackBlocked`;
+- alertas `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL) e `TOPIC_HELD_AGAINST_LEADER` (WARNING), repetidos a cada cooldown enquanto o estado durar;
+- gauges `ngrid.replication.topics_hold_diverged`, `ngrid.replication.topics_held_against_leader` e `ngrid.replication.handback_blocked`.
+
+**Resolução.** Há duas saídas:
+
+- **Ficar com a linhagem do líder**, descartando o tópico local: no seguidor, `NGridNode.acceptLeaderLineage(topic, expectedLeader, expectedLocalPosition, requestedBy)`.
+  - O comando confere o líder esperado e a posição local esperada (o `local=` do marcador) e recusa sem efeito se algo não bate.
+  - Vale uma vez e é revogado se o líder mudar antes da instalação.
+  - Gera as linhas de auditoria `NGRID_TOPIC_LINEAGE_ACCEPTED` e `NGRID_TOPIC_LINEAGE_INSTALLED`.
+  - Vale por nó: rode em cada seguidor que deve descartar.
+- **Ficar com a cópia dos seguidores**, quando o líder é que está sem o tópico: não há comando. Pare o líder de forma graciosa; a eleição escolhe um nó que tem o tópico.
+
+O runbook completo de rolling e de saída fica na documentação de operação da 8.16.0.
+
 ### Limitações Atuais (MVP)
 - **Escrita Centralizada:** Todas as escritas dependem do líder, o que simplifica a consistência mas pode ser um gargalo em clusters muito grandes.
 - **Mapa em Memória:** O tamanho do mapa é limitado pela RAM disponível nos nós (embora a persistência em disco ajude na durabilidade, ela não estende a capacidade de armazenamento).
