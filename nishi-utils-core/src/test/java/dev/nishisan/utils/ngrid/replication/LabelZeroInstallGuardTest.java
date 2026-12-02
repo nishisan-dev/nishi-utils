@@ -156,11 +156,10 @@ class LabelZeroInstallGuardTest {
             try {
                 awaitCondition(() -> !n.transport.sentOfType(MessageType.HANDBACK_REQUEST).isEmpty(), 15_000,
                         "a candidata deve pedir o handback");
-                Map<String, Long> frozen = new LinkedHashMap<>();
-                frozen.put(TOPIC, 0L);
-                frozen.put(OTHER, 5L);
+                // GRANT sem vetor congelado (incumbente anterior à 8.8.0): exige todos os handlers locais. Com o
+                // vetor e T = 0, a candidata aborta antes de armar (A1-b) e a F1 nem é exercitada.
                 n.transport.deliver(ClusterMessage.request(MessageType.HANDBACK_GRANT, "handback", interim, LOCAL,
-                        new HandbackGrantPayload(OTHER, 5L, interimEpoch, frozen)));
+                        new HandbackGrantPayload(OTHER, 5L, interimEpoch)));
 
                 serveSyncRequest(n.transport, interim, OTHER, 1, 5L, payloads(1, 5, "u-"));
                 serveSyncRequest(n.transport, interim, TOPIC, 1, 0L, List.of());

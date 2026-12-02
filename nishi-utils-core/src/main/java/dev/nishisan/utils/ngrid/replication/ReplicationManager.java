@@ -197,6 +197,10 @@ public class ReplicationManager
     private final Map<String, LabelZeroStreak> labelZeroStreakByTopic = new ConcurrentHashMap<>();
     /** 8.16.0: last {@code NGRID_LEADER_MISSING_TOPIC} line per "topic::leader" (rate limit). */
     private final Map<String, Long> lastLeaderMissingTopicLogMs = new ConcurrentHashMap<>();
+    /** 8.16.0: minimum spacing of two {@code NGRID_HANDBACK_BLOCKED} lines per leader. */
+    private static final long HANDBACK_BLOCKED_LOG_INTERVAL_MS = 60_000L;
+    /** 8.16.0: last {@code NGRID_HANDBACK_BLOCKED} line per leader (rate limit). */
+    private final Map<NodeId, Long> lastHandbackBlockedLogMs = new ConcurrentHashMap<>();
     /**
      * 8.16.0: topics this node holds for which the adopted leader showed strong proof of starting its term with
      * none of the topic (a stream batch with {@code leaderHighWatermark == 0}). While the mark stands for that
@@ -1752,6 +1756,32 @@ public class ReplicationManager
         return emptyLeaderHoldByTopic.containsKey(topic);
     }
 
+    /** Topics held against {@code leader} by an empty-leader mark, sorted. */
+    private Set<String> topicsHeldAgainst(NodeId leader) {
+        Set<String> topics = new TreeSet<>();
+        emptyLeaderHoldByTopic.forEach((topic, hold) -> {
+            if (hold.leader().equals(leader)) {
+                topics.add(topic);
+            }
+        });
+        return topics;
+    }
+
+    /**
+     * {@code NGRID_HANDBACK_BLOCKED leader= topics= reason=leader-missing-topic} in SEVERE (8.16.0, A1), at most
+     * once per {@link #HANDBACK_BLOCKED_LOG_INTERVAL_MS} per leader unless forced.
+     */
+    private void logHandbackBlocked(NodeId leader, Set<String> topics, boolean force) {
+        long now = System.currentTimeMillis();
+        Long last = lastHandbackBlockedLogMs.get(leader);
+        if (!force && last != null && now - last < HANDBACK_BLOCKED_LOG_INTERVAL_MS) {
+            return;
+        }
+        lastHandbackBlockedLogMs.put(leader, now);
+        LOGGER.severe(() -> "NGRID_HANDBACK_BLOCKED leader=" + leader + " topics=" + topics
+                + " reason=leader-missing-topic");
+    }
+
     /**
      * Arms the topic's bootstrap and records why (8.16.0). A topic armed anew takes the given reason; one
      * already armed keeps the least trusted of the two, so an install that started over a trusted bootstrap
@@ -1830,6 +1860,16 @@ public class ReplicationManager
             if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);
         } finally {
             snapshotLifecycleLock.unlock();
+        }
+        NodeId incumbent = handbackPeer;
+        if (handbackRole.get() == HandbackRole.CANDIDATE_INSTALLING && leader.equals(incumbent)
+                && handbackRequiredTopics.contains(topic)) {
+            // 8.16.0 (A1-c): the incumbent serves a required topic at label 0 (a GRANT without the frozen vector,
+            // older than 8.8.0, or an anomaly). The install can never complete: abort at the first refusal instead
+            // of freezing the incumbent until handoverSnapshotTimeout. No mark: a label 0 is not strong proof.
+            sendHandbackAbort(incumbent, "incumbent lacks topic " + topic);
+            clearCandidateHandback("incumbent lacks topic " + topic, true);
+            logHandbackBlocked(incumbent, Set.of(topic), true);
         }
         if (streak == null) {
             // Plain sync (not a bootstrap): nothing to disarm, the local state is simply kept.
@@ -4249,6 +4289,14 @@ public class ReplicationManager
         if (!coordinator.localIsPreferredLeader() || !coordinator.isAgreedLeaderHealthy()) {
             return; // not the preferred node, or no healthy distinct leader to hand back FROM
         }
+        NodeId currentLeader = coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null);
+        Set<String> heldAgainstLeader = currentLeader == null ? Set.of() : topicsHeldAgainst(currentLeader);
+        if (!heldAgainstLeader.isEmpty()) {
+            // 8.16.0 (A1-a): the leader showed it has none of a topic this node holds. A handback would freeze it
+            // waiting for a topic it cannot serve (its snapshot is label 0, never installed here): do not ask.
+            logHandbackBlocked(currentLeader, heldAgainstLeader, false);
+            return;
+        }
         coordinator.leaderInfo().ifPresent(leader -> {
             NodeId localId = transport.local().nodeId();
             if (leader.nodeId().equals(localId)) {
@@ -4459,6 +4507,34 @@ public class ReplicationManager
                     + " (8.11.2)");
             sendHandbackAbort(message.source(), "candidate lacks handlers for " + missing);
             clearCandidateHandback("missing handlers " + missing, true);
+            return;
+        }
+        Set<String> emptyAtIncumbent = new TreeSet<>();
+        for (String topic : required) {
+            Long frozen = payload.frozenByTopic().get(topic);
+            if (frozen != null && frozen == 0L && localHasTopic(topic)) {
+                emptyAtIncumbent.add(topic);
+            }
+        }
+        if (!emptyAtIncumbent.isEmpty()) {
+            // 8.16.0 (A1-b): the incumbent froze a topic this node holds at 0. Its snapshot would be label 0, which
+            // is never installed over a held topic, so the install could never complete: abort before arming
+            // anything (the node keeps advertising and stays eligible) and mark the incumbent as empty for those
+            // topics, so the next ticks do not ask again (A1-a).
+            NodeId incumbent = message.source();
+            long now = System.currentTimeMillis();
+            for (String topic : emptyAtIncumbent) {
+                java.util.concurrent.locks.ReentrantLock ingest = relayIngestLock(topic);
+                ingest.lock();
+                try {
+                    emptyLeaderHoldByTopic.put(topic, new EmptyLeaderHold(incumbent, localTopicPosition(topic), now));
+                } finally {
+                    ingest.unlock();
+                }
+            }
+            sendHandbackAbort(incumbent, "incumbent lacks topics " + emptyAtIncumbent);
+            clearCandidateHandback("incumbent lacks topics " + emptyAtIncumbent, true);
+            logHandbackBlocked(incumbent, emptyAtIncumbent, true);
             return;
         }
         LOGGER.info(() -> "Affinity handback: GRANT received (frozenWatermark=" + payload.frozenWatermark()
