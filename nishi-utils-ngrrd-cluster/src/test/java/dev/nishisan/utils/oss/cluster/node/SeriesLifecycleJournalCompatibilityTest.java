@@ -68,16 +68,18 @@ class SeriesLifecycleJournalCompatibilityTest {
     }
 
     /**
-     * Portão opcional com o leitor real da 8.10.2. Desde a 8.16.0 (N1 do desenho da marca "cedida"), todo registro leva
-     * o carimbo de escritor {@code w}, e o leitor da 8.10.2 rejeita campo desconhecido: o rollback suportado é só para a
-     * 8.15 (D-8.15-3), e este portão, se ligado, falha por construção.
+     * Portão opcional com o leitor real da 8.10.2: o rollback direto para antes da 8.15 falha fechado. Desde a 8.16.0 (N1
+     * do desenho da marca "cedida"), todo registro leva o carimbo de escritor {@code w}, e o leitor da 8.10.2 rejeita
+     * campo desconhecido: o journal não abre, e o nó não sobe, em vez de servir séries com o estado errado. O rollback
+     * suportado é só para a 8.15 (D-8.15-3), que ignora o campo.
      */
     @Test
     @EnabledIf("legacyReaderConfigured")
-    void actual8102ReaderAcceptsNewActiveEntriesAndAdvancesReceipts() throws Exception {
+    void actual8102ReaderFailsClosedOnStampedJournal() throws Exception {
         try (var journal = new SeriesLifecycleJournal(base, 1)) {
             journal.put("active", new SeriesLifecycleJournal.Entry("generation", 3_600_000L, ACTIVE, null));
         }
+        byte[] before = Files.readAllBytes(base.resolve("series-lifecycle.wal"));
         String name = SeriesLifecycleJournal.class.getName();
         try (var loader = new URLClassLoader(new java.net.URL[]{legacyReaderClasses().toUri().toURL()}, getClass().getClassLoader()) {
             @Override protected synchronized Class<?> loadClass(String className, boolean resolve) throws ClassNotFoundException {
@@ -89,23 +91,12 @@ class SeriesLifecycleJournalCompatibilityTest {
             }
         }) {
             Class<?> journalClass = loader.loadClass(name);
-            Object oldJournal = journalClass.getConstructor(Path.class).newInstance(base);
-            try {
-                Object entry = journalClass.getMethod("get", String.class).invoke(oldJournal, "active");
-                assertNull(entry.getClass().getMethod("placement").invoke(entry));
-                Class<?> phase = loader.loadClass(name + "$Phase");
-                @SuppressWarnings({"unchecked", "rawtypes"})
-                Object active = Enum.valueOf((Class) phase, "ACTIVE");
-                Class<?> entryClass = loader.loadClass(name + "$Entry");
-                Object next = entryClass.getConstructor(String.class, long.class, phase, SeriesPlacement.class)
-                        .newInstance("generation", 7_200_000L, active, null);
-                journalClass.getMethod("put", String.class, entryClass).invoke(oldJournal, "active", next);
-            } finally { ((AutoCloseable) oldJournal).close(); }
+            var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> journalClass.getConstructor(Path.class).newInstance(base));
+            assertInstanceOf(java.io.IOException.class, failure.getCause(), "a 8.10.2 recusa o registro carimbado");
         }
-        try (var journal = new SeriesLifecycleJournal(base)) {
-            assertEquals(7_200_000L, journal.get("active").receivedThrough());
-            assertNull(journal.get("active").placement());
-        }
+        assertArrayEquals(before, Files.readAllBytes(base.resolve("series-lifecycle.wal")),
+                "a falha fechada não altera o journal");
     }
 
     private static boolean legacyReaderConfigured() {
