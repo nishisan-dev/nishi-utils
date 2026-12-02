@@ -202,8 +202,9 @@ public class ReplicationManager
     /** 8.16.0: last {@code NGRID_HANDBACK_BLOCKED} line per leader (rate limit). */
     private final Map<NodeId, Long> lastHandbackBlockedLogMs = new ConcurrentHashMap<>();
     /**
-     * 8.16.0: topics this node holds for which the adopted leader showed strong proof of starting its term with
-     * none of the topic (a stream batch with {@code leaderHighWatermark == 0}). While the mark stands for that
+     * 8.16.0: topics this node holds for which the adopted leader showed proof of having none of the topic: a
+     * stream batch with {@code leaderHighWatermark == 0} ({@link EmptyLeaderHoldOrigin#STREAM}) or a GRANT that
+     * froze the topic at 0 ({@link EmptyLeaderHoldOrigin#GRANT}). While the mark stands for that
      * leader, nothing of the topic is ingested from it. Memory only; cleared on a leader change (entries of
      * other leaders), on promotion and when the topic installs a snapshot. Not cleared on an epoch re-stamp of
      * the same leader: the lineage is the same.
@@ -1741,8 +1742,19 @@ public class ReplicationManager
     private record LabelZeroStreak(NodeId leader, int count, long lastAtMs) {
     }
 
-    /** Mark of a leader seen with none of a topic this node holds: who, the local position then, and when. */
-    private record EmptyLeaderHold(NodeId leader, long localAtMark, long markedAtMs) {
+    /**
+     * Where an empty-leader mark came from (8.16.0, r3.1). {@code STREAM}: a stream batch with {@code
+     * leaderHighWatermark == 0}, which is also what a leader that does not serve the topic at all answers, so it
+     * only holds ingestion. {@code GRANT}: the incumbent froze the topic at 0 in a handback GRANT, the
+     * authoritative statement of what it serves; only this origin blocks the handback request (A1-a).
+     */
+    enum EmptyLeaderHoldOrigin {
+        STREAM,
+        GRANT
+    }
+
+    /** Mark of a leader seen with none of a topic this node holds: who, the local position then, when and how. */
+    private record EmptyLeaderHold(NodeId leader, long localAtMark, long markedAtMs, EmptyLeaderHoldOrigin origin) {
     }
 
     /** The topic's empty-leader mark for {@code leader}, or {@code null}. */
@@ -1764,11 +1776,14 @@ public class ReplicationManager
         return emptyLeaderHoldByTopic.containsKey(topic);
     }
 
-    /** Topics held against {@code leader} by an empty-leader mark, sorted. */
+    /**
+     * Topics held against {@code leader} by a {@code GRANT} empty-leader mark, sorted (8.16.0, r3.1): a stream mark
+     * may come from a topic the leader does not serve at all, so it never blocks the handback.
+     */
     private Set<String> topicsHeldAgainst(NodeId leader) {
         Set<String> topics = new TreeSet<>();
         emptyLeaderHoldByTopic.forEach((topic, hold) -> {
-            if (hold.leader().equals(leader)) {
+            if (hold.leader().equals(leader) && hold.origin() == EmptyLeaderHoldOrigin.GRANT) {
                 topics.add(topic);
             }
         });
@@ -2631,7 +2646,8 @@ public class ReplicationManager
         ingest.lock();
         try {
             emptyLeaderHoldByTopic.compute(topic, (key, current) -> current != null && current.leader().equals(leader)
-                    ? current : new EmptyLeaderHold(leader, localTopicPosition(topic), now));
+                    ? current : new EmptyLeaderHold(leader, localTopicPosition(topic), now,
+                    EmptyLeaderHoldOrigin.STREAM));
         } finally {
             ingest.unlock();
         }
@@ -4317,8 +4333,9 @@ public class ReplicationManager
         NodeId currentLeader = coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null);
         Set<String> heldAgainstLeader = currentLeader == null ? Set.of() : topicsHeldAgainst(currentLeader);
         if (!heldAgainstLeader.isEmpty()) {
-            // 8.16.0 (A1-a): the leader showed it has none of a topic this node holds. A handback would freeze it
-            // waiting for a topic it cannot serve (its snapshot is label 0, never installed here): do not ask.
+            // 8.16.0 (A1-a, r3.1): this leader's GRANT froze at 0 a topic this node holds. Another handback would
+            // freeze it again waiting for a topic it cannot serve (label 0, never installed here): do not ask again.
+            // Stream marks do not count: a leader that does not serve a topic also answers hwm 0.
             logHandbackBlocked(currentLeader, heldAgainstLeader, false);
             return;
         }
@@ -4552,7 +4569,8 @@ public class ReplicationManager
                 java.util.concurrent.locks.ReentrantLock ingest = relayIngestLock(topic);
                 ingest.lock();
                 try {
-                    emptyLeaderHoldByTopic.put(topic, new EmptyLeaderHold(incumbent, localTopicPosition(topic), now));
+                    emptyLeaderHoldByTopic.put(topic, new EmptyLeaderHold(incumbent, localTopicPosition(topic), now,
+                            EmptyLeaderHoldOrigin.GRANT));
                 } finally {
                     ingest.unlock();
                 }

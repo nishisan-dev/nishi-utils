@@ -104,7 +104,7 @@ class HandbackEmptyIncumbentTest {
             c.grantWith(Map.of(TOPIC, 0L, OTHER, 5L));
             c.serve(LEADER, emptyLeaderFetch(true), emptyLeaderSync());
             Thread.sleep(25_000);
-            assertTrue(c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size() <= 1,
+            assertEquals(1, c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size(),
                     "handback em ciclo contra incumbente sem T: "
                             + c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size() + " pedidos");
             assertEquals(10L, frontier(c.manager, TOPIC), "T local fica");
@@ -147,20 +147,45 @@ class HandbackEmptyIncumbentTest {
 
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
-    void holdContraALiderImpedeOPedidoDeHandback() throws Exception {
+    void holdContraALiderPedeUmaVezEOGrantBloqueia() throws Exception {
         try (LogCapture log = LogCapture.attach();
              Candidate c = new Candidate(Duration.ofSeconds(20), Duration.ofSeconds(2), true)) {
             c.grantWith(Map.of(TOPIC, 0L, OTHER, 5L));
             c.serve(LEADER, emptyLeaderFetch(true), emptyLeaderSync());
             awaitCondition(() -> c.manager.hasEmptyLeaderHold(TOPIC), 15_000,
-                    "o lote com hwm 0 põe a marca antes do primeiro tick do handback");
+                    "o lote com hwm 0 põe a marca de stream antes do primeiro tick do handback");
             c.manager.markHandlersReady();
-            Thread.sleep(3_000);
-            assertEquals(0, c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size(),
-                    "com T em hold contra a líder, nenhum pedido de handback");
+            // A marca de stream não bloqueia (r3.1): a candidata pede uma vez, o GRANT congela T em 0 e ela aborta.
+            awaitCondition(() -> !c.transport.sentOfType(MessageType.HANDBACK_ABORT).isEmpty(), 15_000,
+                    "o GRANT com T = 0 aborta o handback");
+            // Cooldown de 2 s: sem a marca do GRANT haveria um segundo pedido nesta janela.
+            Thread.sleep(4_000);
+            assertEquals(1, c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size(),
+                    "exatamente um pedido de handback a esta líder");
+            assertEquals(1, c.transport.sentOfType(MessageType.HANDBACK_ABORT).size());
             assertTrue(log.contains(Level.SEVERE, "NGRID_HANDBACK_BLOCKED leader=" + LEADER + " topics=[" + TOPIC
                     + "] reason=leader-missing-topic"));
-            assertEquals(1, log.count(Level.SEVERE, "NGRID_HANDBACK_BLOCKED"), "um marcador por minuto e líder");
+            assertEquals(10L, frontier(c.manager, TOPIC));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void marcaDeStreamNaoImpedeOPedidoDeHandback() throws Exception {
+        try (LogCapture log = LogCapture.attach();
+             Candidate c = new Candidate(Duration.ofSeconds(20), Duration.ofSeconds(60), true)) {
+            // T é um mapa que a líder não serve: as buscas voltam vazias com hwm 0 e T recebe marca de stream.
+            c.grantWith(Map.of(OTHER, 5L)); // o GRANT só nomeia o que a líder serve
+            c.serve(LEADER, emptyLeaderFetch(false), emptyLeaderSync());
+            awaitCondition(() -> c.manager.hasEmptyLeaderHold(TOPIC), 15_000, "a marca de stream em T");
+            c.manager.markHandlersReady();
+            awaitCondition(() -> !c.transport.sentOfType(MessageType.HANDBACK_COMPLETE).isEmpty(), 20_000,
+                    "o handback conclui: a marca de stream não o bloqueia");
+            assertEquals(1, c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size());
+            assertTrue(c.transport.sentOfType(MessageType.HANDBACK_ABORT).isEmpty(), "nenhum ABORT");
+            assertFalse(log.contains(Level.SEVERE, "NGRID_HANDBACK_BLOCKED"), "nenhum bloqueio");
+            assertEquals(10L, frontier(c.manager, TOPIC), "o tópico que a líder não serve fica intocado");
+            assertEquals(5L, frontier(c.manager, OTHER));
         }
     }
 
@@ -168,13 +193,13 @@ class HandbackEmptyIncumbentTest {
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void handbackVoltaQuandoALiderMuda() throws Exception {
         try (LogCapture log = LogCapture.attach();
-             Candidate c = new Candidate(Duration.ofSeconds(20), Duration.ofSeconds(2), true)) {
+             Candidate c = new Candidate(Duration.ofSeconds(20), Duration.ofSeconds(2), false)) {
+            c.grantWith(Map.of(TOPIC, 0L, OTHER, 5L));
             c.serve(LEADER, emptyLeaderFetch(true), emptyLeaderSync());
-            awaitCondition(() -> c.manager.hasEmptyLeaderHold(TOPIC), 15_000, "a marca contra D");
-            c.manager.markHandlersReady();
-            awaitCondition(() -> log.contains(Level.SEVERE, "NGRID_HANDBACK_BLOCKED leader=" + LEADER), 10_000,
-                    "bloqueado contra D");
-            assertEquals(0, c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size());
+            awaitCondition(() -> log.contains(Level.SEVERE, "NGRID_HANDBACK_BLOCKED leader=" + LEADER), 15_000,
+                    "o GRANT de D bloqueia");
+            Thread.sleep(3_000);
+            assertEquals(1, c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size(), "um pedido só a D");
 
             // Um líder com T assume: a marca de D não vale e o handback volta a ser pedido, a ele.
             c.heartbeatsFrom(LEADER2, LEADER_EPOCH + 10L, Map.of(TOPIC, 10L, OTHER, 5L));
@@ -182,7 +207,6 @@ class HandbackEmptyIncumbentTest {
                     15_000, "a candidata deve seguir o líder novo");
             awaitCondition(() -> c.transport.sentOfType(MessageType.HANDBACK_REQUEST).stream()
                     .anyMatch(m -> LEADER2.equals(m.destination())), 15_000, "um pedido novo sai para o líder novo");
-            assertFalse(c.manager.hasEmptyLeaderHold(TOPIC));
         }
     }
 
