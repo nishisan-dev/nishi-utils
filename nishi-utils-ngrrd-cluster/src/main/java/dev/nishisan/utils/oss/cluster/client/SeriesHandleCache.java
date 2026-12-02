@@ -60,7 +60,8 @@ import java.util.function.Supplier;
  * ao chamador só é reaproveitado se o epoch dele for igual; maior no pedido, o principal sobe o epoch
  * ({@link RemoteSeriesHandle#raiseWriterEpoch}, sob o lock da chave) e então é reaproveitado; menor no pedido,
  * {@link ErrorCode#FENCED} na hora, sem RPC. Sem epoch no pedido, o principal é reaproveitado e mantém o epoch dele.
- * Um principal sem epoch diante de um pedido com epoch é o caso "maior".</p>
+ * Um principal sem epoch diante de um pedido com epoch é o caso "maior". Epoch com pedido sem criação (somente
+ * leitura) é recusado com {@link IllegalArgumentException}.</p>
  *
  * <p>O lock da chave só sai de {@code openLocks} quando o último usuário (dono ou em espera) o devolve: a contagem
  * muda dentro de {@code compute}, então quem chega depois sempre recebe o mesmo lock de quem ainda espera por ele. Sem
@@ -104,6 +105,10 @@ final class SeriesHandleCache {
     NgrrdHandle open(String seriesKey, boolean createIfMissing, long writerEpoch, Supplier<RemoteSeriesHandle> opener) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         Objects.requireNonNull(opener, "opener");
+        if (writerEpoch > 0 && !createIfMissing) {
+            // Um leitor nunca sobe o epoch do gravável (a vista somente leitura não cerca o escritor).
+            throw new IllegalArgumentException("WriterOptions exige handle gravável (createIfMissing=true)");
+        }
         NgrrdHandle reusable = reusable(handles.get(seriesKey), createIfMissing, writerEpoch);
         if (reusable != null) {
             return reusable;

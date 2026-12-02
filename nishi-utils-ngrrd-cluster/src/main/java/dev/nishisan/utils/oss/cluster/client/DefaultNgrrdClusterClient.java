@@ -371,6 +371,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         InternedDefinition definition = interner.intern(yaml);
         String seriesKey = SeriesKeyTemplate.resolve(definition.seriesKeyTemplate(), tags);
         Ngrrd.OpenOptions effective = options != null ? options : Ngrrd.OpenOptions.defaults();
+        requireWritableForWriter(effective, writer);
         RemoteSeriesHandle cached = handles.get(seriesKey);
         if (cached != null && cached.isOpen()) {
             var current = resolver.resolveExistingAtLeader(List.of(seriesKey), config.retryTimeout()).get(seriesKey);
@@ -382,6 +383,17 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         long writerEpoch = writer == null ? 0L : writer.writerEpoch();
         return handles.open(seriesKey, effective.createIfMissing(), writerEpoch,
                 () -> openNewHandle(seriesKey, definition, tags, effective, writerEpoch));
+    }
+
+    /**
+     * {@code WriterOptions} exige handle gravável: um leitor ({@code createIfMissing=false}) nunca leva epoch ao dono
+     * nem cerca o escritor. Recusado antes de qualquer RPC.
+     */
+    static void requireWritableForWriter(Ngrrd.OpenOptions options, WriterOptions writer) {
+        if (writer != null && !options.createIfMissing()) {
+            throw new IllegalArgumentException("WriterOptions exige handle gravável (createIfMissing=true): um open"
+                    + " somente leitura não leva epoch nem cerca o escritor");
+        }
     }
 
     @Override

@@ -26,6 +26,7 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.api.WriteMarkResult;
+import dev.nishisan.utils.oss.cluster.api.WriterOptions;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
@@ -477,20 +478,41 @@ class WriterFencingClientTest {
     }
 
     @Test
-    void handleSomenteLeituraComWriterOptionsLevaOEpochNoOpen() {
-        newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        RemoteSeriesHandle readOnly = newHandle(K, false, 4L);
-        readOnly.open();
-        assertEquals(4L, nodes.opens.getLast().writerEpoch());
-        assertEquals(Boolean.FALSE, nodes.opens.getLast().createIfMissing());
-        assertEquals(4L, nodes.stored.get(K), "o epoch cerca o dono como qualquer outro");
-        assertFalse(dispatcher.hasRoute(K), "somente leitura não cria rota");
+    void leitorComWriterOptionsERecusadoSemOpenEOEscritorSegueGravandoSemCerca() {
+        newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        SeriesHandleCache cache = new SeriesHandleCache();
+        NgrrdHandle writer = cache.open(K, true, 5L, opener(cache, K, true, 5L));
+        writer.write("in", new Sample(1L, 1d));
+        int opensBefore = nodes.opens.size();
+        int rpcBefore = nodes.calls();
+
+        // Pela API do cliente, antes do cache; pelo cache (a vista somente leitura); e no próprio handle.
+        IllegalArgumentException api = assertThrows(IllegalArgumentException.class,
+                () -> DefaultNgrrdClusterClient.requireWritableForWriter(
+                        Ngrrd.OpenOptions.defaults().withCreateIfMissing(false), WriterOptions.epoch(9L)));
+        assertTrue(api.getMessage().contains("WriterOptions exige handle gravável"), api.getMessage());
+        DefaultNgrrdClusterClient.requireWritableForWriter(Ngrrd.OpenOptions.defaults().withCreateIfMissing(false),
+                null);
+        assertThrows(IllegalArgumentException.class, () -> cache.open(K, false, 9L, opener(cache, K, false, 9L)));
+        assertThrows(IllegalArgumentException.class, () -> newHandle("k2", false, 4L));
+
+        assertEquals(opensBefore, nodes.opens.size(), "nenhum OPEN do leitor");
+        assertEquals(rpcBefore, nodes.calls(), "nenhum RPC do leitor");
+        assertEquals(5L, nodes.stored.get(K), "nada foi cercado");
+        assertEquals(5L, ((RemoteSeriesHandle) writer).writerEpoch(), "o epoch do escritor fica intacto");
+        assertEquals(5L, dispatcher.routeWriterEpoch(K));
+        assertInstanceOf(ReadOnlyHandleView.class, cache.open(K, false, 0L, opener(cache, K, false, 0L)),
+                "sem WriterOptions, o leitor recebe a vista de sempre");
+        writer.write("in", new Sample(2L, 2d));
+        writer.flush();
+        assertEquals(Map.of(1L, 5L, 2L, 5L), nodes.acceptedEpochs(K), "o escritor legítimo segue gravando com 5");
+        assertTrue(terminals.isEmpty());
     }
 
     // ------------------------------------------------------------------ matriz do cache (§3.3.4 item 2)
 
     @Test
-    void matrizDoCacheIgualMaiorMenorSemWriterOptionsEVistaSomenteLeitura() {
+    void matrizDoCacheIgualMaiorMenorSemWriterOptionsELeitorRecusado() {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
         SeriesHandleCache cache = new SeriesHandleCache();
 
@@ -517,10 +539,11 @@ class WriterFencingClientTest {
         assertEquals(7L, dispatcher.routeWriterEpoch(K));
         assertEquals(2, nodes.opensOf(K).size());
 
-        NgrrdHandle view = cache.open(K, false, 9L, opener(cache, K, false, 9L));
-        assertInstanceOf(ReadOnlyHandleView.class, view, "createIfMissing=false sobre o gravável: vista");
-        assertEquals(9L, ((RemoteSeriesHandle) first).writerEpoch(), "a vista sobe o epoch do gravável");
-        assertEquals(9L, dispatcher.routeWriterEpoch(K));
+        assertThrows(IllegalArgumentException.class, () -> cache.open(K, false, 9L, opener(cache, K, false, 9L)),
+                "createIfMissing=false com WriterOptions é recusado");
+        assertEquals(7L, ((RemoteSeriesHandle) first).writerEpoch(), "a vista nunca sobe o epoch do gravável");
+        assertEquals(7L, dispatcher.routeWriterEpoch(K));
+        assertEquals(2, nodes.opensOf(K).size());
 
         // Handle aberto sem epoch diante de WriterOptions: tratado como "maior".
         NgrrdHandle plain = cache.open("k2", true, 0L, opener(cache, "k2", true, 0L));

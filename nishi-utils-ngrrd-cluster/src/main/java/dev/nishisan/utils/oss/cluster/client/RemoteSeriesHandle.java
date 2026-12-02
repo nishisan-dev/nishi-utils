@@ -445,6 +445,10 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         if (epoch < 0) {
             throw new IllegalArgumentException("writerEpoch deve ser >= 0: " + epoch);
         }
+        if (epoch > 0 && !state.get().writable()) {
+            throw new IllegalArgumentException("WriterOptions exige handle gravável (createIfMissing=true): "
+                    + seriesKey);
+        }
         this.writerEpoch = epoch;
     }
 

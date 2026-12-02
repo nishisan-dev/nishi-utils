@@ -34,8 +34,9 @@ package dev.nishisan.utils.oss.cluster.api;
  * mesmo vale quando o cliente segue a série para outro dono (redirecionamento). Um handle já aberto com epoch menor é
  * reaberto com o novo, depois de esperar, dentro do prazo do próprio {@code open}, as amostras admitidas sob o
  * anterior; um {@code open} com epoch menor que o do handle aberto lança {@code FENCED} sem ir ao dono; um
- * {@code open} sem {@code WriterOptions} reaproveita o handle e mantém o epoch dele. Também vale com
- * {@code createIfMissing=false} (handle somente leitura): o epoch vai em todo {@code OPEN} dele.</p>
+ * {@code open} sem {@code WriterOptions} reaproveita o handle e mantém o epoch dele. {@code WriterOptions} exige
+ * handle gravável: com {@code createIfMissing=false} (somente leitura), o {@code open} lança
+ * {@link IllegalArgumentException} antes de ir ao dono, e nada é cercado.</p>
  *
  * <p><b>Reabertura e envio sem eco.</b> Se o dono deixar de confirmar a cerca numa reabertura automática ou num
  * lote (por exemplo, um nó revertido para uma versão anterior), a série passa a ser tratada como não cercada: o

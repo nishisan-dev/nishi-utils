@@ -104,7 +104,9 @@ public interface NgrrdClusterClient extends Closeable {
      * Variante de {@link #open(String, Map, Ngrrd.OpenOptions)} com o epoch do escritor (cerca por escritor, 8.16.0;
      * ver {@link WriterOptions}). Com {@code writer == null}, é a variante sem epoch.
      *
-     * @param writer opções do escritor; {@code null} = sem epoch
+     * @param writer opções do escritor; {@code null} = sem epoch. Exige handle gravável ({@code createIfMissing=true})
+     * @throws IllegalArgumentException se {@code writer != null} e {@code options.createIfMissing()} for {@code false}
+     *         ("WriterOptions exige handle gravável"): um leitor não cerca o escritor; nenhum OPEN é enviado
      * @throws NgrrdClusterException {@link ErrorCode#FENCED} se o epoch for menor que o do dono (ou que o do handle já
      *         aberto neste cliente), com o epoch atual na mensagem; {@link ErrorCode#UNSUPPORTED_BY_NODE} se o dono não
      *         anunciar {@code write.fencing} ou não confirmar a cerca

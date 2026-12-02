@@ -144,6 +144,15 @@ class WriterFencingClusterTest {
         writeStep(b7, 8);
         b7.checkpoint();
         assertEquals(7L, node(destinationId).registry().lifecycle().journal().get(seriesKey).writerEpoch());
+
+        // ---- um leitor com WriterOptions é recusado e não cerca o escritor
+        IllegalArgumentException reader = assertThrows(IllegalArgumentException.class, () -> writerA.open(yaml,
+                tags("zombie"), Ngrrd.OpenOptions.defaults().withCreateIfMissing(false), WriterOptions.epoch(99L)));
+        assertTrue(reader.getMessage().contains("WriterOptions exige handle gravável"), reader.getMessage());
+        writeStep(b7, 9);
+        b7.checkpoint();
+        assertEquals(7L, node(destinationId).registry().lifecycle().journal().get(seriesKey).writerEpoch(),
+                "o leitor recusado não subiu o epoch");
         assertEquals(0L, writerB.metrics().samplesFailed(), "nenhuma amostra de B falhou");
         assertEquals(0L, writerB.metrics().fenced());
         writerA.close();
