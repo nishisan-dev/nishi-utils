@@ -27,6 +27,7 @@ import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesExistsRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesExistsResponse;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
+import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 
 import java.io.Closeable;
 import java.time.Clock;
@@ -257,7 +258,9 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
             if (!confirmExistsAtOwner(strong.ownerNodeId(), seriesKey)) {
                 continue;
             }
-            volume.storage().delete(objectKey(seriesKey));
+            if (!deleteOrphanUnderStripe(seriesKey, strong)) {
+                continue;
+            }
             orphansDeleted++;
             LOGGER.log(Level.INFO, "NGRRD_RECONCILE_ORPHAN_DELETED série=" + seriesKey + " dono=" + strong.ownerNodeId());
         }
@@ -290,6 +293,31 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
                 + " missing=" + report.missing() + " forgottenPruned=" + report.forgottenPruned()
                 + " durationMs=" + report.durationMs());
         return report;
+    }
+
+    /**
+     * E4 (8.16.0): o delete da cópia órfã roda sob o stripe da chave. Sob o stripe, reconfere o placement forte
+     * (leitura do mapa do líder, que não toma stripe), {@code isOpen} e {@code isMigrating}, e sobe o {@code writeCount}
+     * da chave. Sem isso, uma volta da série para este nó (reflip ou commit-in) entre a confirmação no dono e o delete
+     * apagava a cópia que acabou de virar a ativa.
+     *
+     * @return {@code true} se apagou
+     */
+    boolean deleteOrphanUnderStripe(String seriesKey, SeriesPlacement expected) {
+        try (var guard = CoordinationLocks.acquire(registry.operationLock(seriesKey))) {
+            Optional<SeriesPlacement> strong = safePlacementStrong(seriesKey);
+            if (strong.isEmpty() || strong.get().state() != PlacementState.ACTIVE || strong.get().isOwnedBy(self)
+                    || strong.get().deletion() != null || !strong.get().ownerNodeId().equals(expected.ownerNodeId())
+                    || !strong.get().generationId().equals(expected.generationId())) {
+                return false;
+            }
+            if (registry.isOpen(seriesKey) || registry.isMigrating(seriesKey)) {
+                return false;
+            }
+            volume.storage().delete(objectKey(seriesKey));
+            registry.recordObjectWrite(seriesKey);
+            return true;
+        }
     }
 
     /** {@link CatalogView#placementStrong}, mas nunca lança — falha vira {@link Optional#empty()} (não apaga). */
