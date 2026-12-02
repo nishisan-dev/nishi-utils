@@ -42,9 +42,25 @@ import dev.nishisan.utils.oss.api.Durability;
  *                        {@code definitionYaml}
  * @param writerEpoch     epoch do escritor da série na origem; {@code null} ou {@code <= 0} = sem epoch. O destino
  *                        grava o máximo entre o dele e o recebido, na mesma geração
+ * @param custody         (8.16.0) {@code true} quando a origem gravou a marca "cedida" antes de enviar este commit: o
+ *                        destino grava a reivindicação {@code inTag}. Ausente = commit sem custódia (custódia vazia)
+ * @param sourceCustodyEpoch (8.16.0) época de custódia da origem, junto com {@code custody}
  */
 public record MigrateCommitRequest(String seriesKey, String migrationId, String sha256Hex, long totalBytes,
-        String storageKey, Long receivedThrough, String definitionYaml, Durability durability, Long writerEpoch) {
+        String storageKey, Long receivedThrough, String definitionYaml, Durability durability, Long writerEpoch,
+        Boolean custody, Long sourceCustodyEpoch) {
+
+    /** Construtor com a assinatura da 8.16 sem custódia (9 componentes). */
+    public MigrateCommitRequest(String seriesKey, String migrationId, String sha256Hex, long totalBytes,
+            String storageKey, Long receivedThrough, String definitionYaml, Durability durability, Long writerEpoch) {
+        this(seriesKey, migrationId, sha256Hex, totalBytes, storageKey, receivedThrough, definitionYaml, durability,
+                writerEpoch, null, null);
+    }
+
+    /** Indica se o commit leva custódia ({@code custody=true} com a época da origem). */
+    public boolean carriesCustody() {
+        return Boolean.TRUE.equals(custody) && sourceCustodyEpoch != null && sourceCustodyEpoch != 0L;
+    }
 
     /** Construtor de compatibilidade com a assinatura da 8.15 (6 argumentos), sem vínculo nem epoch. */
     public MigrateCommitRequest(String seriesKey, String migrationId, String sha256Hex, long totalBytes,

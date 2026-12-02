@@ -82,6 +82,13 @@ public final class StorageCapabilities {
      * anterior), e o cliente a exige do líder antes do {@code acquireWriterEpoch}.
      */
     public static final String WRITER_EPOCH_ACQUIRE = "writer.epoch.acquire";
+
+    /**
+     * O nó grava a custódia durável da migração (marca "cedida", 8.16.0) e atende {@code ngrrd.series.custody},
+     * {@code ngrrd.custody.release} e, como líder, {@code ngrrd.custody.reconcile}. Informativa: a ativação da marca é
+     * provada na troca (época no {@code MIGRATE_PREPARE} e {@code custody=true} no {@code MIGRATE_COMMIT}, F7).
+     */
+    public static final String SERIES_CUSTODY = "series.custody";
     /**
      * Capacidades fixas anunciadas por todo storage node desta versão. As dinâmicas
      * ({@link #SERIES_DEFINITION_PERSISTED}, {@link #WRITER_EPOCH_PROVIDER} e o marcador
@@ -89,7 +96,7 @@ public final class StorageCapabilities {
      */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
             SERIES_DELETE, RECONCILE, WRITE_FENCING, NODE_MAINTENANCE,
-            NODE_STATUS_REPORT, WRITER_EPOCH_ACQUIRE);
+            NODE_STATUS_REPORT, WRITER_EPOCH_ACQUIRE, SERIES_CUSTODY);
 
     private StorageCapabilities() {
     }

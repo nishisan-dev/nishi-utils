@@ -83,6 +83,21 @@ public final class Commands {
     /** Destino: consulta o status de uma migração. */
     public static final String MIGRATE_STATUS = "ngrrd.migrate.status";
 
+    /**
+     * Qualquer nó (8.16.0, marca "cedida", §6.1): consulta a custódia de uma série e, com {@code fenceTag != 0}, cerca a
+     * migração de forma durável. Responde sob o stripe da série, sem RPC de saída.
+     */
+    public static final String SERIES_CUSTODY = "ngrrd.series.custody";
+    /** Coordenador (líder): reconcilia a custódia das séries apontadas, com reflip pela cadeia de tags (8.16.0, §6.3). */
+    public static final String CUSTODY_RECONCILE = "ngrrd.custody.reconcile";
+    /** Líder → nó marcado: libera a marca "cedida" por CAS local (8.16.0, liberação administrativa, §4). */
+    public static final String CUSTODY_RELEASE = "ngrrd.custody.release";
+    /**
+     * Coordenador (líder): {@code ngrrd-admin custody <nó> --release <série> [--force]} (8.16.0, §4, D6). Mostra a
+     * evidência, regrava o placement e só então libera o nó marcado.
+     */
+    public static final String ADMIN_CUSTODY_RELEASE = "ngrrd.admin.custody.release";
+
     /** Coordenador (líder): marca um nó como {@code DRAINING}. */
     public static final String ADMIN_DRAIN = "ngrrd.admin.drain";
     /** Coordenador (líder): marca um nó como {@code ACTIVE} novamente. */
@@ -155,7 +170,7 @@ public final class Commands {
     public static final Set<String> LEADER_COMMANDS = Set.of(
             PLACE, GEOMETRY_UPDATE, CATALOG_LOOKUP, ADMIN_DRAIN, ADMIN_ACTIVATE, ADMIN_MAINTENANCE, NODE_STATUS_REPORT,
             ADMIN_STATUS, ADMIN_REBALANCE, WRITER_EPOCH_ACQUIRE, ADMIN_WRITER_EPOCH_INIT, ADMIN_WRITER_EPOCH_ADMIT,
-            ADMIN_WRITER_EPOCH_RESET);
+            ADMIN_WRITER_EPOCH_RESET, CUSTODY_RECONCILE, ADMIN_CUSTODY_RELEASE);
 
     /** Comandos atendidos pelo dono da série. */
     public static final Set<String> OWNER_COMMANDS = Set.of(
@@ -164,6 +179,9 @@ public final class Commands {
     /** Comandos do protocolo de migração, atendidos pela origem e/ou pelo destino. */
     public static final Set<String> MIGRATION_COMMANDS = Set.of(
             MIGRATE_START, MIGRATE_PREPARE, MIGRATE_CHUNK, MIGRATE_PATCH, MIGRATE_COMMIT, MIGRATE_ABORT, MIGRATE_FINISH, MIGRATE_STATUS);
+
+    /** Comandos de custódia atendidos por qualquer storage node (8.16.0), sob o stripe da série. */
+    public static final Set<String> CUSTODY_NODE_COMMANDS = Set.of(SERIES_CUSTODY, CUSTODY_RELEASE);
 
     public static final String SERIES_DELETE = "ngrrd.series.delete";
     public static final String SERIES_DELETE_BATCH = "ngrrd.series.delete.batch";
