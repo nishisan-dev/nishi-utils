@@ -850,6 +850,17 @@ public final class NGridNode implements Closeable {
         Map<String, Long> outboundDroppedByNode = new HashMap<>();
         transport.outboundDropped().forEach((nodeId, count) -> outboundDroppedByNode.put(nodeId.value(), count));
 
+        int topicsHeld = 0;
+        int topicsDiverged = 0;
+        for (ReplicationManager.TopicHoldStatus hold : replicationManager.getTopicHoldStatuses().values()) {
+            if (hold.state() == ReplicationManager.TopicHoldState.DIVERGED) {
+                topicsDiverged++;
+            } else {
+                topicsHeld++;
+            }
+        }
+        boolean handbackBlocked = replicationManager.isHandbackBlocked();
+
         return new NGridOperationalSnapshot(
                 localId,
                 leaderId,
@@ -873,7 +884,10 @@ public final class NGridNode implements Closeable {
                 outboundDroppedByNode,
                 ioStats,
                 Instant.now(),
-                replicationManager.appliedFrontiers().byTopic());
+                replicationManager.appliedFrontiers().byTopic(),
+                topicsHeld,
+                topicsDiverged,
+                handbackBlocked);
     }
 
     @Override

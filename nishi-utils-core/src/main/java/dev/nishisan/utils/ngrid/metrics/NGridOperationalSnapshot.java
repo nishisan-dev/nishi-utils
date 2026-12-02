@@ -62,6 +62,13 @@ import java.util.Map;
  * @param capturedAt                 the timestamp when the snapshot was taken
  * @param appliedByTopic             the applied frontier per replication topic (issue #178); the sum
  *                                   equals {@code lastAppliedSequence}
+ * @param topicsHeldAgainstLeader    topics this node holds while its leader showed it has none of them
+ *                                   (8.16.0), still only held: nothing of them is ingested from that leader
+ * @param topicsHoldDiverged         held topics in which that leader then produced (8.16.0): the two lineages
+ *                                   diverged and the operator must decide ({@code acceptLeaderLineage} or
+ *                                   replacing the leader)
+ * @param handbackBlocked            whether this preferred node does not ask for the affinity handback because the
+ *                                   current leader's GRANT froze at 0 a topic it holds (8.16.0)
  */
 public record NGridOperationalSnapshot(
                 // ── Cluster ──
@@ -99,7 +106,27 @@ public record NGridOperationalSnapshot(
                 Instant capturedAt,
 
                 // ── Per-topic applied frontiers (issue #178) ──
-                Map<String, Long> appliedByTopic) {
+                Map<String, Long> appliedByTopic,
+
+                // ── Topics held against the leader (8.16.0) ──
+                int topicsHeldAgainstLeader,
+                int topicsHoldDiverged,
+                boolean handbackBlocked) {
+
+    /** Compatibility constructor (pre-8.16.0): no topic held against the leader, handback not blocked. */
+    public NGridOperationalSnapshot(String localNodeId, String leaderId, long leaderEpoch, long trackedLeaderEpoch,
+            int activeMembersCount, boolean isLeader, boolean hasValidLease, long trackedLeaderHighWatermark,
+            long globalSequence, long lastAppliedSequence, long replicationLag, long gapsDetected,
+            long resendSuccessCount, long snapshotFallbackCount, double averageConvergenceTimeMs,
+            int pendingOperationsCount, int reachableNodesCount, int totalNodesCount,
+            Map<String, Integer> outboundQueueDepthByNode, Map<String, Long> outboundDroppedByNode,
+            NGridStatsSnapshot ioStats, Instant capturedAt, Map<String, Long> appliedByTopic) {
+        this(localNodeId, leaderId, leaderEpoch, trackedLeaderEpoch, activeMembersCount, isLeader, hasValidLease,
+                trackedLeaderHighWatermark, globalSequence, lastAppliedSequence, replicationLag, gapsDetected,
+                resendSuccessCount, snapshotFallbackCount, averageConvergenceTimeMs, pendingOperationsCount,
+                reachableNodesCount, totalNodesCount, outboundQueueDepthByNode, outboundDroppedByNode, ioStats,
+                capturedAt, appliedByTopic, 0, 0, false);
+    }
 
     /** Compatibility constructor (pre-#178): no per-topic frontiers. */
     public NGridOperationalSnapshot(String localNodeId, String leaderId, long leaderEpoch, long trackedLeaderEpoch,
@@ -113,7 +140,7 @@ public record NGridOperationalSnapshot(
                 trackedLeaderHighWatermark, globalSequence, lastAppliedSequence, replicationLag, gapsDetected,
                 resendSuccessCount, snapshotFallbackCount, averageConvergenceTimeMs, pendingOperationsCount,
                 reachableNodesCount, totalNodesCount, outboundQueueDepthByNode, outboundDroppedByNode, ioStats,
-                capturedAt, Map.of());
+                capturedAt, Map.of(), 0, 0, false);
     }
 
     public NGridOperationalSnapshot {
