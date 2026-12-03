@@ -1,0 +1,60 @@
+@startuml rolling_upgrade_sequence
+title ngrrd Cluster — rolling upgrade 8.15 → 8.16.0
+
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+
+actor "Operador" as op
+participant "ngrrd-admin\n(CLI)" as cli
+participant "Storages seguidores\n(menor afinidade primeiro)" as followers
+participant "Storage de maior\nafinidade" as preferred
+participant "Líder corrente" as leader
+participant "Clientes" as clients
+
+== Pré-requisitos (todos na 8.15.x) ==
+op -> cli : status (CAT_LAG de cada nó)
+note right of op
+  Nó com lag que não baixa (HIGH_REPLICATION_LAG,
+  CAT_LAG alto) pode estar sem um tópico do NGrid:
+  reinstale a réplica dele ANTES do rolling
+  (obrigatório: na 8.16 ele ainda pode ser eleito).
+end note
+
+== Seguidores, um por vez ==
+loop cada seguidor, do de menor afinidade ao de maior
+  op -> followers : SIGTERM, troca o jar, sobe
+  followers --> op : NGRRD_STORAGE_NODE_STARTED
+  note right of followers
+    Primeiro restart na 8.16: última rodada de
+    NOT_OPEN (o journal da 8.15 não tem vínculos).
+    Espere notOpen.restart parar, CAT_LAG pequeno,
+    ngridHeld=0 e ngridBootstrapPending=0.
+  end note
+end
+
+op -> preferred : SIGTERM, troca o jar, sobe\n(por último entre os seguidores)
+note right of preferred
+  A volta dele dispara o handback; as guardas
+  do hold de tópico já estão nos demais.
+end note
+
+== Líder por último ==
+op -> cli : status (sucessor com CAT_LAG 0, sem bootstrap)
+op -> leader : parada graciosa, troca o jar, sobe
+leader --> followers : nova eleição (já entre nós 8.16)
+
+== Depois de todos os nós ==
+op -> clients : atualiza os clientes
+opt usa acquireWriterEpoch
+  op -> cli : writer-epoch-init --expect <todos os storages>
+  cli -> leader : ngrrd.admin.writerEpoch.init
+  leader --> cli : OK: formado (LINHAGEM, VOTANTES)
+  op -> clients : liga WriterOptions\n(epoch de acquireWriterEpoch a cada assign)
+end
+
+note over op, clients
+  Próximas atualizações (a partir da 8.16): envolva cada parada em
+  maintenance <nó> --reason "..." / maintenance <nó> --off.
+  Rollback suportado só para a 8.15.
+end note
+@enduml

@@ -1,0 +1,52 @@
+@startuml ngrid_lineage_accept_sequence
+title ngrrd Cluster — aceite da linhagem do líder pelo operador (ngrid-accept-leader-lineage, 8.16.0)
+
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+
+actor "Operador" as op
+participant "ngrrd-admin\n(CLI)" as cli
+participant "Líder ngrrd/NGrid" as leader
+participant "Nó alvo\n(tópico segurado)" as node
+
+== Sinal ==
+node -> node : NGRID_LEADER_MISSING_TOPIC ... action=hold | hold-diverged
+node -> op : NGRRD_NODE_STATUS ngridHeld= ngridHoldDiverged=\nngridHandbackBlocked= ngridBootstrapPending=
+note right of op
+  Decida qual linhagem vale.
+  Vale a cópia do nó: pare o líder (sem comando).
+  Vale a do líder: siga abaixo.
+end note
+
+== Prévia (sem --confirm) ==
+op -> cli : ngrid-accept-leader-lineage <nó>\n--topic T --expect-leader L --expect-local P
+cli -> leader : ngrrd.admin.ngridLineage\n(exige ngrid.lineage do líder)
+leader -> node : encaminha (exige ngrid.lineage do nó)
+node --> leader : estado do hold, posição local, motivo do bootstrap
+leader --> cli : + hwm do líder no tópico
+cli --> op : o que seria descartado;\ncódigo 0 se as pré-condições conferem
+
+== Execução (--confirm) ==
+op -> cli : mesmo comando + --confirm [--requested-by quem]
+cli -> leader : ngrrd.admin.ngridLineage (confirm)
+leader -> node : encaminha
+node -> node : reconfere tópico, líder e posição local
+alt tudo confere
+  node -> node : NGRRD_NGRID_LINEAGE ... result=ACCEPTED\nNGRID_TOPIC_LINEAGE_ACCEPTED
+  node --> cli : ACEITO (ACCEPT_PENDING; nó inelegível)
+  node -> leader : pede o snapshot do tópico
+  leader --> node : snapshot do tópico (instalação autorizada uma vez)
+  node -> node : NGRID_TOPIC_LINEAGE_INSTALLED
+else algo não confere
+  node --> cli : RECUSADO (LEADER_MISMATCH | NOT_HELD |\nLOCAL_POSITION_MISMATCH | AMBIGUOUS_HOLD | ...)
+end
+
+== Troca de líder antes do cutover ==
+node -> node : NGRID_TOPIC_LINEAGE_REVOKED
+note right of node
+  Mapa: rollback devolve o estado local.
+  Fila depois do reset: tópico armado com INSTALL_STARTED;
+  após ~15 s, BOOTSTRAP_PENDING. Rode a prévia contra o
+  líder novo e, conferindo, o --confirm.
+end note
+@enduml
