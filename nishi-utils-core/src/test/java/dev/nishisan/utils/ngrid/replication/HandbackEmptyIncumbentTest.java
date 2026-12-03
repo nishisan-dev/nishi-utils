@@ -268,8 +268,10 @@ class HandbackEmptyIncumbentTest {
                     .payload(HandbackAbortPayload.class).reason().contains(TOPIC));
             assertEquals(10L, frontier(c.manager, TOPIC), "T intacto");
             assertEquals(0, c.handlers.get(TOPIC).resets.get(), "T intacto");
-            assertFalse(c.manager.isHandbackInProgress(), "o papel de candidata é liberado");
-            assertTrue(log.contains(Level.SEVERE, "NGRID_HANDBACK_BLOCKED leader=" + LEADER + " topics=[" + TOPIC + "]"));
+            // O ABORT sai antes de o papel ser liberado e do marcador: espera os dois, em vez de ler logo depois do ABORT.
+            awaitCondition(() -> !c.manager.isHandbackInProgress(), 10_000, "o papel de candidata é liberado");
+            awaitCondition(() -> log.contains(Level.SEVERE, "NGRID_HANDBACK_BLOCKED leader=" + LEADER + " topics=["
+                    + TOPIC + "]"), 10_000, "o bloqueio é logado");
             assertFalse(c.manager.hasEmptyLeaderHold(TOPIC), "rótulo 0 não é prova forte: sem marca");
         }
     }
