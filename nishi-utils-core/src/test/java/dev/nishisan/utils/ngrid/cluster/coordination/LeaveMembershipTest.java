@@ -90,9 +90,12 @@ class LeaveMembershipTest {
         Harness h = harness();
         h.join(h.client);
         awaitTrue(() -> h.activeIds().contains(CLIENT), "cliente ativo");
+        int joined = h.membershipEvents.get();
         h.transport.connected.remove(CLIENT);
         h.coord.onPeerDisconnected(CLIENT);
         awaitTrue(() -> !h.activeIds().contains(CLIENT), "cliente inativo após o grace");
+        // O membro fica inativo antes de a notificação do grace sair: espera a notificação antes de contar.
+        awaitTrue(() -> h.membershipEvents.get() == joined + 1, "notificação do grace");
         int before = h.membershipEvents.get();
 
         h.transport.departed.add(CLIENT);
