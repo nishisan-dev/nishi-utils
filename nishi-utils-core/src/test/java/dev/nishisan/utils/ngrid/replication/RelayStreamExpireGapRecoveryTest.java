@@ -135,7 +135,10 @@ class RelayStreamExpireGapRecoveryTest {
                 n.getQueue("fq", String.class);
             }
 
-            NGridNode leader = findLeader(nodes);
+            // O consenso de membros não implica gate de escrita liberado: o líder recém-promovido segura
+            // leaderSyncing até o apply drenar o relay (finishLeaderPromotion). Espera o gate como no failover.
+            NGridNode leader = awaitNewLeader(nodes, 20_000);
+            assertNotNull(leader, "o líder inicial deve liberar o gate de escrita antes do backlog");
             DistributedQueue<String> queue = leader.getQueue("fq", String.class);
             // Produz um backlog grande a taxa máxima para que os followers fiquem bem para trás e o TTL
             // morda os heads não-aplicados dos relays.
@@ -200,15 +203,6 @@ class RelayStreamExpireGapRecoveryTest {
                 .replicationOperationTimeout(Duration.ofSeconds(10))
                 .heartbeatInterval(Duration.ofMillis(200))
                 .build());
-    }
-
-    private static NGridNode findLeader(List<NGridNode> nodes) {
-        for (NGridNode n : nodes) {
-            if (n.coordinator().isLeader()) {
-                return n;
-            }
-        }
-        throw new IllegalStateException("no leader elected");
     }
 
     private static NGridNode awaitNewLeader(List<NGridNode> nodes, long timeoutMs) throws InterruptedException {
