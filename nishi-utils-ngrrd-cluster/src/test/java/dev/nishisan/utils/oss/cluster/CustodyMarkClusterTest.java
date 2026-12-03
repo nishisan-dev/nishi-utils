@@ -14,8 +14,6 @@ import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateControlRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateResponse;
-import dev.nishisan.utils.oss.cluster.protocol.MigrateStartRequest;
-import dev.nishisan.utils.oss.cluster.protocol.MigrateStatus;
 import dev.nishisan.utils.oss.cluster.protocol.OpenRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatusResponse;
@@ -32,7 +30,6 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -52,25 +49,8 @@ class CustodyMarkClusterTest {
 
     private static final Duration AWAIT_TIMEOUT = Duration.ofSeconds(150);
     private static final long T0 = 1_700_000_000_000L;
-    /**
-     * Janela da varredura {@code resumeInFlight} do líder recém-eleito (20 tentativas de 500 ms em
-     * {@code MigrationCoordinator}, mais folga para o fence do catálogo). Nela, todo {@code MIGRATING} sem
-     * {@code COMMITTED} no destino é abortado; um {@code MIGRATING} gravado à mão pelo teste precisa vir depois dela.
-     */
-    private static final Duration LEADER_RESUME_SCAN_WINDOW = Duration.ofSeconds(15);
     private NgrrdClusterTestHarness harness;
     private NgrrdClusterClient client;
-    private long leaderElectedAtMs;
-
-    /**
-     * Espera a varredura {@code resumeInFlight} do líder eleito na subida terminar: sem isso, o {@code MIGRATING} gravado
-     * à mão, com o commit segurado pelo teste, é abortado pelo coordenador ({@code NGRRD_MIGRATION_BACKOFF
-     * motivo=abortWithMark}), e o resolvedor da origem cerca e libera a marca com o destino ainda de pé.
-     */
-    private void awaitLeaderResumeScan() throws InterruptedException {
-        long remainingMs = leaderElectedAtMs + LEADER_RESUME_SCAN_WINDOW.toMillis() - System.currentTimeMillis();
-        if (remainingMs > 0) Thread.sleep(remainingMs);
-    }
 
     @AfterEach
     void tearDown() {
@@ -119,9 +99,9 @@ class CustodyMarkClusterTest {
 
     @Test
     void abortDepoisDoFinishMantemACopiaDoDestinoEOReflipVoltaParaEle(@TempDir Path base) throws Exception {
-        harness = NgrrdClusterTestHarness.start(base, 3, builder -> builder.rebalanceEnabled(false));
+        CaptureStart started = new CaptureStart();
+        harness = NgrrdClusterTestHarness.start(base, 3, builder -> builder.rebalanceEnabled(false), index -> started);
         harness.awaitLeader();
-        leaderElectedAtMs = System.currentTimeMillis();
         harness.awaitNodeStatuses(3);
         client = connect();
         NgrrdHandle handle = openOnNonLeader();
@@ -129,16 +109,16 @@ class CustodyMarkClusterTest {
         String src = owner(key);
         String dst = otherThan(harness.leaderNode().nodeId(), src);
         harness.awaitCatalogReplicaCaughtUp(dst);
-        awaitLeaderResumeScan();
-        String id = UUID.randomUUID().toString();
         SeriesPlacement active = placement(key);
-        SeriesPlacement migrating = SeriesPlacement.migrating(active, dst, id, System.currentTimeMillis());
-        put(key, migrating);
-        assertEquals(MigrateStatus.OK, call(src, Commands.MIGRATE_START, new MigrateStartRequest(key, id, dst)).status());
-        awaitTrue("COMMITTED no destino", () -> statusOrNull(dst, key, id) == MigrateStatus.COMMITTED);
-        put(key, SeriesPlacement.completed(migrating, System.currentTimeMillis()));
-        call(src, Commands.MIGRATE_FINISH, new MigrateControlRequest(key, id));
+        // O coordenador conduz a migração: ele reivindica o id antes de gravar o MIGRATING, e a varredura de retomada
+        // do líder recém-eleito pula ids reivindicados (um MIGRATING gravado à mão cairia nela e seria abortado).
+        var done = harness.leaderNode().migrationCoordinator().migrate(key, src, dst)
+                .get(AWAIT_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        assertEquals(MigrationCoordinator.MigrationOutcome.COMPLETED, done.outcome(), done.reason());
+        String id = started.migrationId(key);
         awaitTrue("FINISH apagou a origem", () -> !node(src).volume().storage().exists(objectKey(key)));
+        assertTrue(journal(src).get(key).marked(), "a marca fica depois do FINISH");
+        SeriesPlacement migrating = SeriesPlacement.migrating(active, dst, id, System.currentTimeMillis());
 
         // Um líder atrasado aborta a migração já concluída: reverte o catálogo e manda ABORT aos dois lados.
         put(key, SeriesPlacement.aborted(migrating, System.currentTimeMillis()));
@@ -156,7 +136,6 @@ class CustodyMarkClusterTest {
     void destinoParadoNoCorteDeixaAOrigemRecusandoAteVoltarEDepoisLibera(@TempDir Path base) throws Exception {
         harness = NgrrdClusterTestHarness.start(base, 3, builder -> builder.rebalanceEnabled(false));
         harness.awaitLeader();
-        leaderElectedAtMs = System.currentTimeMillis();
         harness.awaitNodeStatuses(3);
         client = connect();
         NgrrdHandle handle = openOnNonLeader();
@@ -179,34 +158,18 @@ class CustodyMarkClusterTest {
                 }
             }
         });
-        // A migração pode falhar antes do corte (por exemplo, a releitura da custódia do destino estoura o
-        // placementInspectTimeout num host carregado, E7): sem marca, o teste reverte e tenta de novo.
-        awaitLeaderResumeScan();
-        String id = null;
-        SeriesPlacement migrating = null;
-        for (int attempt = 0; attempt < 5 && ceded.getCount() > 0; attempt++) {
-            id = UUID.randomUUID().toString();
-            migrating = SeriesPlacement.migrating(placement(key), dst, id, System.currentTimeMillis());
-            put(key, migrating);
-            assertEquals(MigrateStatus.OK, call(src, Commands.MIGRATE_START, new MigrateStartRequest(key, id, dst)).status());
-            String current = id;
-            awaitTrue("corte ou falha antes dele", () -> ceded.getCount() == 0
-                    || statusOrNull(src, key, current) == MigrateStatus.ERROR);
-            if (ceded.getCount() > 0) {
-                assertFalse(journal(src).get(key).marked(), "falha antes do corte não deixa marca");
-                put(key, SeriesPlacement.aborted(migrating, System.currentTimeMillis()));
-                call(src, Commands.MIGRATE_ABORT, new MigrateControlRequest(key, current));
-                call(dst, Commands.MIGRATE_ABORT, new MigrateControlRequest(key, current));
-            }
-        }
-        assertEquals(0L, ceded.getCount(), "marca gravada");
-        String cutId = id;
-        SeriesPlacement cutMigrating = migrating;
+        // O coordenador conduz a migração (id reivindicado antes do MIGRATING, fora da varredura de retomada).
+        CompletableFuture<MigrationCoordinator.MigrationResult> migration =
+                harness.leaderNode().migrationCoordinator().migrate(key, src, dst);
+        awaitTrue("corte ou desfecho da migração", () -> ceded.getCount() == 0 || migration.isDone());
+        assertEquals(0L, ceded.getCount(), () -> "a migração terminou antes do corte: "
+                + (migration.isDone() ? migration.join().reason() : "?"));
+        assertTrue(journal(src).get(key).marked(), "marca gravada no corte");
         harness.stopStorageNode(dstIndex); // o destino cai antes de receber o commit
         release.countDown();
-        awaitTrue("a origem desiste do commit", () -> statusOrNull(src, key, cutId) == MigrateStatus.ERROR);
-        put(key, SeriesPlacement.aborted(cutMigrating, System.currentTimeMillis()));
-        call(src, Commands.MIGRATE_ABORT, new MigrateControlRequest(key, cutId));
+        var result = migration.get(AWAIT_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        assertEquals(MigrationCoordinator.MigrationOutcome.FAILED, result.outcome(), "o coordenador aborta");
+        assertTrue(isActive(key, src, dst), "o abort devolve o placement à origem");
         assertTrue(journal(src).get(key).marked(), "N2: com o destino fora, a origem fica marcada e recusa");
         SeriesStatusResponse refused = harness.leaderNode().rpc().call(NodeId.of(src), Commands.OPEN,
                 new OpenRequest(key, yaml(), tags(key), null, null, null, true), SeriesStatusResponse.class);
@@ -315,14 +278,6 @@ class CustodyMarkClusterTest {
         return harness.leaderNode().rpc().call(NodeId.of(target), command, body, MigrateResponse.class);
     }
 
-    private MigrateStatus statusOrNull(String target, String key, String id) {
-        try {
-            return call(target, Commands.MIGRATE_STATUS, new MigrateControlRequest(key, id)).status();
-        } catch (RuntimeException e) {
-            return null;
-        }
-    }
-
     private boolean isActive(String key, String owner, String excluded) {
         try {
             NgrrdStorageNode reader = survivors(excluded).findFirst().orElseThrow();
@@ -367,6 +322,21 @@ class CustodyMarkClusterTest {
             Thread.sleep(200L);
         }
         fail("Condição não satisfeita a tempo: " + description);
+    }
+
+    /** Guarda o {@code migrationId} de cada série no {@code beforeStart} do coordenador. */
+    private static final class CaptureStart implements MigrationCoordinator.MigrationHooks {
+        private final Map<String, String> ids = new java.util.concurrent.ConcurrentHashMap<>();
+
+        @Override public void beforeStart(String seriesKey, String migrationId) {
+            ids.put(seriesKey, migrationId);
+        }
+
+        String migrationId(String seriesKey) {
+            String id = ids.get(seriesKey);
+            assertNotNull(id, "o coordenador começou a migração de " + seriesKey);
+            return id;
+        }
     }
 
     /** Segura o primeiro {@code beforeComplete} (o destino já confirmou COMMITTED) até o teste derrubar o líder. */
