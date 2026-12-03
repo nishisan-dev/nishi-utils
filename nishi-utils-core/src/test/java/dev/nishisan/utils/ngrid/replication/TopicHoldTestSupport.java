@@ -201,6 +201,17 @@ final class TopicHoldTestSupport {
             preReset = null;
         }
 
+        /** Chamado no checkpoint final da instalação ({@code onSnapshotInstalled}); o teste pode segurá-lo. */
+        volatile Runnable onInstalled;
+
+        @Override
+        public void onSnapshotInstalled() {
+            Runnable hook = onInstalled;
+            if (hook != null) {
+                hook.run();
+            }
+        }
+
         @Override
         public void installSnapshot(Object snapshot) {
             if (failNextInstall.getAndSet(false)) {

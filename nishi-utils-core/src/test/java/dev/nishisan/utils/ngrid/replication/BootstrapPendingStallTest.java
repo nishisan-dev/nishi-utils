@@ -37,6 +37,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -209,6 +210,48 @@ class BootstrapPendingStallTest {
             assertNull(n.manager.getTopicHoldStatuses().get(TOPIC), "com progresso recente, não aparece");
             n.serve(1, 5L, false, payloads(4, 5, "d-"));
             awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "instala");
+            assertTrue(n.manager.getTopicHoldStatuses().isEmpty());
+        }
+    }
+
+    /**
+     * E1 (r6): o checkpoint final de um mapa transacional que dura mais que G é progresso, como já é para o vigia de
+     * sync parado. Enquanto ele roda, o tópico não aparece; terminado, o bootstrap desarma. Mata o mutante "checkpoint
+     * não conta".
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void checkpointFinalMaisLongoQueGNaoAparece() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (Node n = new Node()) {
+            n.handler.transactional = true;
+            n.handler.onInstalled = () -> {
+                entered.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            n.adopt(Map.of(TOPIC, 50L));
+            n.deliver(1L, List.of(), 50L, true);
+            n.serve(0, 50L, true, payloads(1, 25, "d-"));
+            n.serve(1, 50L, false, payloads(26, 50, "d-"));
+            assertTrue(entered.await(10, TimeUnit.SECONDS), "o checkpoint final começa");
+            try {
+                long deadline = System.currentTimeMillis() + 2 * G_MS + 500L;
+                while (System.currentTimeMillis() < deadline) {
+                    assertNull(n.manager.getTopicHoldStatuses().get(TOPIC),
+                            "checkpoint final em curso exposto como bootstrap parado");
+                    Thread.sleep(50);
+                }
+                assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "o checkpoint ainda segura o bootstrap");
+            } finally {
+                release.countDown();
+            }
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "o checkpoint conclui");
+            assertEquals(50L, frontier(n.manager, TOPIC));
             assertTrue(n.manager.getTopicHoldStatuses().isEmpty());
         }
     }

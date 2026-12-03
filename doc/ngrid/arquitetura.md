@@ -458,6 +458,8 @@ O tópico só aparece em `getTopicHoldStatuses()` no estado `BOOTSTRAP_PENDING` 
 
 **Progresso** é receber um chunk de snapshot além do maior já recebido desde o arme. Por isso uma instalação que recomeça do zero em laço não avança e aparece depois de G, mesmo recebendo chunks. Já uma instalação rotineira que progride nunca aparece.
 
+O checkpoint final da instalação (`onSnapshotInstalled`, que num mapa grande ou num disco lento pode durar mais que G) também é progresso enquanto roda. O vigia de sync parado e a regra do status usam a mesma verificação, então só existe uma noção de "parado". Se o checkpoint falha, o tópico continua armado e aparece.
+
 Uma troca de líder no meio da instalação recomeça a transferência do chunk 0. Até passar do maior chunk já recebido, isso não conta como progresso, e o tópico pode aparecer por um tempo: a direção é segura.
 
 O que aparece depois de G:

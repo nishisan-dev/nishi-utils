@@ -1965,7 +1965,8 @@ public class ReplicationManager
         // 8.16.0 (r5): a pending bootstrap, for any reason, keeps the node not eligible. It is exposed once it is
         // stalled: armed for longer than G and with no install progress in the last G (G = SYNC_STUCK_TIMEOUT_MS). A
         // routine install that keeps progressing never shows; an abandoned chain, an unanswered SYNC_REQUEST or an
-        // install that restarts from scratch in a loop does.
+        // install that restarts from scratch in a loop does. A final checkpoint in course is progress, as it is for the
+        // stuck-sync janitor (r6): both use isSnapshotCheckpointing, so there is one notion of "stalled".
         String leaderId = coordinator.leaderInfo().map(info -> info.nodeId().value()).orElse(null);
         long now = System.currentTimeMillis();
         long grace = SYNC_STUCK_TIMEOUT_MS;
@@ -1974,7 +1975,7 @@ public class ReplicationManager
                 continue;
             }
             BootstrapReason reason = armedBootstrapReason(topic);
-            if (reason == null) {
+            if (reason == null || isSnapshotCheckpointing(topic)) {
                 continue;
             }
             InstallProgress progress = installProgressByTopic.get(topic);
@@ -1988,6 +1989,15 @@ public class ReplicationManager
                     false, reason.name()));
         }
         return Collections.unmodifiableMap(out);
+    }
+
+    /**
+     * Whether the topic's current snapshot install is running its final checkpoint (8.16.0). A checkpoint is progress,
+     * not a stall: the stuck-sync janitor and the {@code BOOTSTRAP_PENDING} rule both skip a topic while it holds.
+     */
+    private boolean isSnapshotCheckpointing(String topic) {
+        SnapshotInstall install = snapshotInstalls.get(topic);
+        return install != null && install.checkpointing;
     }
 
     /** Highest snapshot chunk received for the current arming of a topic's bootstrap, and when it was first reached. */
@@ -3917,10 +3927,9 @@ public class ReplicationManager
             snapshotLifecycleLock.lock();
             try {
                 if (!syncingTopics.contains(topic)) continue;
-                SnapshotInstall install = snapshotInstalls.get(topic);
                 // The checkpoint phase transition and this expiry decision use one lock.
                 // A healthy checkpoint cannot be invalidated by a stale inactivity observation.
-                if (install != null && install.checkpointing) continue;
+                if (isSnapshotCheckpointing(topic)) continue;
                 long lastActivity = lastSyncActivityByTopic.computeIfAbsent(topic, k -> now);
                 if (now - lastActivity > SYNC_STUCK_TIMEOUT_MS) {
                     long stuckMs = now - lastActivity;
