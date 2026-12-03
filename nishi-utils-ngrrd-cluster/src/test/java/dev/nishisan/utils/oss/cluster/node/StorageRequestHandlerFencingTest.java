@@ -409,6 +409,24 @@ class StorageRequestHandlerFencingTest {
                 "construtor da 8.15 sem eco");
     }
 
+    @Test
+    void escritaComEpochSemEntradaNoJournalAdotaOEpochEOEcoNaoMente() {
+        // Série com placement ACTIVE(self) e sem entrada no journal (nenhum OPEN passou por beforeOpen aqui):
+        // receipts() cria a entrada inicial, e a escrita com epoch precisa adotá-lo nesse mesmo putAll.
+        String key = "s-sem-entrada";
+        place(key);
+        assertNull(node.journal.get(key));
+        WriterFencing.WriteDecision decision = node.lifecycle.fencing().onWrite(key, 5L, true);
+        assertNull(decision.status());
+        assertEquals(5L, decision.adopt(), "sem entrada, o epoch da escrita é adotado na criação da entrada");
+        node.lifecycle.receipts(List.of(key), Map.of(key, decision.adopt()));
+        assertEquals(5L, node.journal.get(key).writerEpoch());
+        assertEquals(SeriesStatus.FENCED, node.lifecycle.fencing().onWrite(key, 4L, true).status(),
+                "um escritor de epoch menor passa a ser cercado");
+        assertEquals(0L, node.lifecycle.fencing().onWrite("s-sem-entrada-2", null, true).adopt(),
+                "sem epoch, nada a adotar");
+    }
+
     /** Forma da resposta na 8.15, sem o eco. */
     record LegacyWriteBatchResponse(Map<String, SeriesStatus> statusBySeries, Map<String, String> ownerBySeries,
             Map<String, String> errorBySeries) {

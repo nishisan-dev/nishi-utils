@@ -169,7 +169,12 @@ public final class WriterFencing {
     public WriteDecision onWrite(String seriesKey, Long epoch, boolean requestHasEpochs) {
         SeriesLifecycleJournal.Entry entry = journal.get(seriesKey);
         if (entry == null) {
-            return WriteDecision.ACCEPT;
+            // Alcançável: série com placement ACTIVE(self) e handle aberto, mas sem entrada no journal (a escrita
+            // chega sem um OPEN que passe por beforeOpen, ex.: série aberta antes do journal de lifecycle). Nesse
+            // caso receipts() cria a entrada inicial (SeriesLifecycleService.receipts, "entry == null"); com epoch, a
+            // escrita adota-o nesse mesmo putAll, e o eco do lote (writerEpochsHonored) continua verdadeiro: sem isso
+            // a série ficaria com epoch 0 e um escritor de epoch menor seria aceito.
+            return epoch != null && epoch > 0 ? new WriteDecision(null, epoch, null) : WriteDecision.ACCEPT;
         }
         long stored = current(seriesKey, entry);
         if (epoch == null || epoch <= 0) {
