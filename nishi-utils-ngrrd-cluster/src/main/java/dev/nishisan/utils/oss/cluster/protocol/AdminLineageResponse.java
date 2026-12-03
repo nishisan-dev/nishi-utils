@@ -35,7 +35,8 @@ package dev.nishisan.utils.oss.cluster.protocol;
  * @param adoptedLeaderId     líder adotado pelo nó alvo; {@code null} = nenhum
  * @param topicKnown          se o nó alvo replica o tópico (tem handler para ele)
  * @param holdState           {@code HELD} ou {@code DIVERGED} quando o tópico tem a marca de líder vazio no nó,
- *                            {@code ACCEPT_PENDING} quando o aceite do operador espera a instalação; {@code null} sem
+ *                            {@code ACCEPT_PENDING} quando o aceite do operador espera a instalação,
+ *                            {@code BOOTSTRAP_PENDING} quando o bootstrap está parado há mais de 15 s; {@code null} sem
  *                            marca
  * @param holdLeaderId        líder contra o qual o tópico está segurado; {@code null} sem marca
  * @param localPosition       posição local do tópico no nó (a que o comando confere e descarta)
@@ -49,6 +50,9 @@ package dev.nishisan.utils.oss.cluster.protocol;
  *                            na prévia
  * @param holdAmbiguous       marca {@code HELD} só de lotes ociosos com fronteira 0: o líder pode não servir o tópico,
  *                            e o nó recusa o aceite ({@code AMBIGUOUS_HOLD})
+ * @param bootstrapReason     motivo do bootstrap armado do tópico ({@code UNCLEAN}, {@code MISSING_STATE},
+ *                            {@code INSTALL_STARTED}, {@code OPERATOR_DISCARD}, {@code YIELD}, {@code HANDBACK},
+ *                            {@code FOLLOWER_AHEAD}...); {@code null} sem bootstrap armado
  */
 public record AdminLineageResponse(
         SeriesStatus status,
@@ -69,7 +73,8 @@ public record AdminLineageResponse(
         boolean handbackBlocked,
         long leaderTopicFrontier,
         String result,
-        boolean holdAmbiguous) {
+        boolean holdAmbiguous,
+        String bootstrapReason) {
 
     /** Recusa fora do líder, com o líder conhecido como dica. */
     public static AdminLineageResponse notLeader(String leaderNodeId, AdminLineageRequest request) {
@@ -84,13 +89,14 @@ public record AdminLineageResponse(
     private static AdminLineageResponse failure(SeriesStatus status, String leaderNodeId, AdminLineageRequest request,
             String message) {
         return new AdminLineageResponse(status, leaderNodeId, message, request.nodeId(), request.topic(), false, null,
-                false, null, null, -1L, -1L, -1L, 0L, false, false, -1L, null, false);
+                false, null, null, -1L, -1L, -1L, 0L, false, false, -1L, null, false, null);
     }
 
     /** Cópia com o líder que coordenou o pedido e a fronteira do tópico nele. */
     public AdminLineageResponse coordinatedBy(String leader, long leaderFrontier) {
         return new AdminLineageResponse(status, leader, message, nodeId, topic, nodeIsLeader, adoptedLeaderId,
                 topicKnown, holdState, holdLeaderId, localPosition, localAtMark, leaderHwmSeenByNode, holdSinceMs,
-                holdBlocksHandback, handbackBlocked, leaderFrontier, result, holdAmbiguous);
+                holdBlocksHandback, handbackBlocked, leaderFrontier, result, holdAmbiguous,
+                bootstrapReason);
     }
 }

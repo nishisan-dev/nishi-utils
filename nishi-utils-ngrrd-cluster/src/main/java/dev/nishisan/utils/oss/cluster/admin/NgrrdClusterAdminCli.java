@@ -40,6 +40,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
@@ -65,6 +66,13 @@ public final class NgrrdClusterAdminCli {
 
     /** Comando de resolução do hold de tópico do NGrid (8.16.0). */
     static final String LINEAGE_COMMAND = "ngrid-accept-leader-lineage";
+
+    /**
+     * Motivos de bootstrap que o core trata como confiáveis (o estado local é o de um nó saudável): um bootstrap parado
+     * por um deles não se resolve com {@code ngrid-accept-leader-lineage} (o nó responde {@code NOT_HELD}). Espelho de
+     * {@code ReplicationManager.BootstrapReason#trusted()}, travado por teste.
+     */
+    static final Set<String> TRUSTED_BOOTSTRAP_REASONS = Set.of("YIELD", "HANDBACK", "FOLLOWER_AHEAD");
 
     private static final String USAGE = "uso: NgrrdClusterAdminCli --seed host:port [--client-id x] "
             + "<status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|maintenance <nodeId> [--reason \"<texto>\"|--off]|forget-node <nodeId> [--assume-uninitialized]|writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]|writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]|reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]|custody <nodeId> --release <seriesKey> [--force]|ngrid-accept-leader-lineage <nodeId> --topic <t> --expect-leader <l> --expect-local <p> [--requested-by <quem>] [--confirm]>";
@@ -385,6 +393,13 @@ public final class NgrrdClusterAdminCli {
                 err.println("aviso: o tópico não tem marca de hold no nó; o comando só é aceito se ele estiver num "
                         + "bootstrap que recusa o rótulo 0 deste líder (senão: NOT_HELD)");
             }
+            if ("BOOTSTRAP_PENDING".equals(response.holdState()) && mismatches.isEmpty()) {
+                err.println("aviso: bootstrap parado por motivo não confiável (" + orDash(response.bootstrapReason())
+                        + "). O nó só aceita se " + parsed.expectLeader + " estiver respondendo o snapshot com rótulo 0"
+                        + " (líder sem o tópico: NGRID_LEADER_MISSING_TOPIC ... action=hold no log do nó); senão"
+                        + " recusa com NOT_HELD e nada é feito, e a causa é outra (SYNC sem resposta ou instalação que"
+                        + " não avança).");
+            }
             if (mismatches.isEmpty()) {
                 out.println("pré-condições visíveis conferem; para executar, repita o comando com --confirm");
                 return 0;
@@ -415,13 +430,20 @@ public final class NgrrdClusterAdminCli {
             mismatches.add("o líder adotado pelo nó é " + orDash(response.adoptedLeaderId()) + ", não "
                     + parsed.expectLeader + " (LEADER_MISMATCH)");
         }
+        boolean bootstrapPending = "BOOTSTRAP_PENDING".equals(response.holdState());
         if ("ACCEPT_PENDING".equals(response.holdState())) {
             mismatches.add("o aceite de " + response.topic() + " já foi dado e espera a instalação (ALREADY_PENDING)");
+        } else if (bootstrapPending && TRUSTED_BOOTSTRAP_REASONS.contains(response.bootstrapReason())) {
+            mismatches.add("bootstrap parado por motivo confiável (" + response.bootstrapReason() + "): o comando não"
+                    + " se aplica (NOT_HELD). Diante de um líder sem o tópico, o nó mantém o estado local sozinho"
+                    + " depois de 3 respostas de rótulo 0; parado aqui indica SYNC sem resposta ou instalação que não"
+                    + " avança: confira o líder e as linhas NGRID_* no log do nó, ou troque o líder");
         } else if (response.holdAmbiguous()) {
             mismatches.add("a marca vem só de lotes ociosos com fronteira 0: o líder pode não servir o tópico, não há "
                     + "linhagem a aceitar (AMBIGUOUS_HOLD)");
         }
-        if (response.holdState() != null && !parsed.expectLeader.equals(response.holdLeaderId())) {
+        if (response.holdState() != null && !bootstrapPending
+                && !parsed.expectLeader.equals(response.holdLeaderId())) {
             mismatches.add("o tópico está segurado contra " + response.holdLeaderId() + ", não " + parsed.expectLeader
                     + " (NOT_HELD)");
         }
@@ -443,13 +465,17 @@ public final class NgrrdClusterAdminCli {
         String meaning = switch (response.holdState()) {
             case "DIVERGED" -> "o líder já produziu no tópico: as duas linhagens divergiram";
             case "ACCEPT_PENDING" -> "aceite já dado, esperando a instalação do snapshot; o nó não é elegível a líder";
+            case "BOOTSTRAP_PENDING" -> "bootstrap armado há mais de 15 s e sem progresso da instalação nos últimos 15 s;"
+                    + " o nó não é elegível a líder até instalar o tópico";
             default -> response.holdAmbiguous()
                     ? "ambíguo: só lotes ociosos com fronteira 0; o líder pode não servir o tópico"
                     : "o líder mostrou não ter nada do tópico";
         };
         return response.holdState() + " contra " + response.holdLeaderId() + " desde " + response.holdSinceMs()
                 + " (" + meaning + "; posição na marca " + formatPosition(response.localAtMark())
-                + (response.holdBlocksHandback() ? "; bloqueia o handback" : "") + ")";
+                + (response.holdBlocksHandback() ? "; bloqueia o handback" : "")
+                + (response.bootstrapReason() != null ? "; motivo do bootstrap " + response.bootstrapReason() : "")
+                + ")";
     }
 
     private static String formatPosition(long position) {

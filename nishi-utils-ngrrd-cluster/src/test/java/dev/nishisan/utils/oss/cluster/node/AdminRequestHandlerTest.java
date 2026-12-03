@@ -979,12 +979,13 @@ class AdminRequestHandlerTest {
         private final List<String> accepted = new CopyOnWriteArrayList<>();
         private volatile ReplicationManager.LineageAcceptResult result = ReplicationManager.LineageAcceptResult.ACCEPTED;
         private volatile boolean ambiguous;
+        private volatile String bootstrapReason;
 
         @Override
         public TopicView view(String topic) {
             return new TopicView(false, "storage-lead", true, 12L, 3L,
                     new ReplicationManager.TopicHoldStatus(topic, "storage-lead",
-                            ReplicationManager.TopicHoldState.DIVERGED, 12L, 10L, 3L, 1_000L, true, ambiguous, null), false);
+                            ReplicationManager.TopicHoldState.DIVERGED, 12L, 10L, 3L, 1_000L, true, ambiguous, bootstrapReason), false);
         }
 
         @Override
@@ -1039,7 +1040,7 @@ class AdminRequestHandlerTest {
                 DistributionMode.COUNT, 1, 0, StorageCapabilities.ALL));
         AdminLineageResponse fromTarget = new AdminLineageResponse(SeriesStatus.OK, null, null, "storage-b", TOPIC,
                 false, "storage-lead", true, "DIVERGED", "storage-lead", 12L, 10L, 3L, 1_000L, false, false, -1L,
-                "ACCEPTED", false);
+                "ACCEPTED", false, null);
         rpc.responseFor("storage-b", fromTarget);
 
         AdminLineageResponse response = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
@@ -1100,6 +1101,7 @@ class AdminRequestHandlerTest {
     void lineageRetratoLevaAMarcaAmbigua() {
         LineagePortFake port = new LineagePortFake();
         port.ambiguous = true;
+        port.bootstrapReason = "INSTALL_STARTED";
         handler.ngridLineage(port);
 
         AdminLineageResponse preview = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
@@ -1107,6 +1109,7 @@ class AdminRequestHandlerTest {
 
         assertEquals(SeriesStatus.OK, preview.status());
         assertTrue(preview.holdAmbiguous(), "o retrato repassa a marca ambígua do core");
+        assertEquals("INSTALL_STARTED", preview.bootstrapReason(), "e o motivo do bootstrap armado");
     }
 
     @Test

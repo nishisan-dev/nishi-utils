@@ -30,10 +30,13 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -55,7 +58,7 @@ class NgrrdClusterAdminCliLineageTest {
     private static AdminLineageResponse diverged(String result) {
         return new AdminLineageResponse(SeriesStatus.OK, "storage-0", null, "storage-2", TOPIC, false, "storage-0",
                 true, "DIVERGED", "storage-0", 12L, 10L, 3L, 1_700_000_000_000L, false, false, 4L, result,
-                false);
+                false, null);
     }
 
     private static String[] args(String... extra) {
@@ -95,7 +98,7 @@ class NgrrdClusterAdminCliLineageTest {
     void previaComPreCondicaoQueNaoBateRetornaUmEDizOMotivo() {
         LineageClient client = new LineageClient(request -> new AdminLineageResponse(SeriesStatus.OK, "storage-0",
                 null, "storage-2", TOPIC, false, "storage-1", true, null, null, 15L, -1L, 3L, 0L, false, false, 4L,
-                null, false));
+                null, false, null));
 
         Capture capture = run(args(), client);
 
@@ -110,7 +113,7 @@ class NgrrdClusterAdminCliLineageTest {
     void previaDeHoldAmbiguoRetornaUmComAmbiguousHold() {
         LineageClient client = new LineageClient(request -> new AdminLineageResponse(SeriesStatus.OK, "storage-0",
                 null, "storage-2", TOPIC, false, "storage-0", true, "HELD", "storage-0", 12L, 12L, 0L, 1L, false, false,
-                0L, null, true));
+                0L, null, true, null));
 
         Capture capture = run(args(), client);
 
@@ -124,7 +127,7 @@ class NgrrdClusterAdminCliLineageTest {
     void previaComAceitePendenteRetornaUmComAlreadyPending() {
         LineageClient client = new LineageClient(request -> new AdminLineageResponse(SeriesStatus.OK, "storage-0",
                 null, "storage-2", TOPIC, false, "storage-0", true, "ACCEPT_PENDING", "storage-0", 12L, 12L, 4L, 1L,
-                false, false, 4L, null, false));
+                false, false, 4L, null, false, null));
 
         Capture capture = run(args(), client);
 
@@ -132,6 +135,65 @@ class NgrrdClusterAdminCliLineageTest {
         assertTrue(capture.out.contains("ESTADO DO TOPICO: ACCEPT_PENDING contra storage-0"), capture.out);
         assertTrue(capture.out.contains("esperando a instalação do snapshot"), capture.out);
         assertTrue(capture.err.contains("(ALREADY_PENDING)"), capture.err);
+    }
+
+    /** Retrato de um tópico com o bootstrap parado em storage-2 pelo motivo {@code reason}, posição local 12. */
+    private static AdminLineageResponse bootstrapPending(String reason) {
+        return new AdminLineageResponse(SeriesStatus.OK, "storage-0", null, "storage-2", TOPIC, false, "storage-0",
+                true, "BOOTSTRAP_PENDING", "storage-0", 12L, 12L, 0L, 1L, false, false, 0L, null, false, reason);
+    }
+
+    @Test
+    void previaDeBootstrapParadoNaoConfiavelMostraOMotivoEConfereAsPreCondicoes() {
+        Capture capture = run(args(), new LineageClient(request -> bootstrapPending("INSTALL_STARTED")));
+
+        assertEquals(0, capture.exitCode, capture.out + capture.err);
+        assertTrue(capture.out.contains("ESTADO DO TOPICO: BOOTSTRAP_PENDING contra storage-0 desde 1 (bootstrap"
+                + " armado há mais de 15 s"), capture.out);
+        assertTrue(capture.out.contains("motivo do bootstrap INSTALL_STARTED"), capture.out);
+        assertTrue(capture.err.contains("motivo não confiável (INSTALL_STARTED)")
+                && capture.err.contains("rótulo 0") && capture.err.contains("NOT_HELD"), capture.err);
+    }
+
+    @Test
+    void previaDeBootstrapParadoConfiavelRetornaUmEDizOQueFazer() {
+        for (String reason : NgrrdClusterAdminCli.TRUSTED_BOOTSTRAP_REASONS) {
+            Capture capture = run(args(), new LineageClient(request -> bootstrapPending(reason)));
+
+            assertEquals(1, capture.exitCode, capture.out);
+            assertTrue(capture.err.contains("motivo confiável (" + reason + "): o comando não se aplica (NOT_HELD)"),
+                    capture.err);
+            assertTrue(capture.err.contains("troque o líder"), capture.err);
+        }
+    }
+
+    @Test
+    void previaDeAceitePendenteMostraOMotivoDoBootstrap() {
+        Capture capture = run(args(), new LineageClient(request -> new AdminLineageResponse(SeriesStatus.OK,
+                "storage-0", null, "storage-2", TOPIC, false, "storage-0", true, "ACCEPT_PENDING", "storage-0", 12L,
+                12L, 4L, 1L, false, false, 4L, null, false, "OPERATOR_DISCARD")));
+
+        assertEquals(1, capture.exitCode, capture.out);
+        assertTrue(capture.out.contains("motivo do bootstrap OPERATOR_DISCARD"), capture.out);
+        assertTrue(capture.err.contains("(ALREADY_PENDING)"), capture.err);
+    }
+
+    /**
+     * Trava o espelho dos motivos confiáveis com o core: {@code ReplicationManager.BootstrapReason} é package-private e
+     * é lido por reflexão; se um motivo mudar de confiança, aparecer ou sumir, este teste falha.
+     */
+    @Test
+    void motivosConfiaveisDaCliSaoOsDoCore() throws Exception {
+        Class<?> reasons = Class.forName(ReplicationManager.class.getName() + "$BootstrapReason");
+        Method trusted = reasons.getDeclaredMethod("trusted");
+        trusted.setAccessible(true);
+        Set<String> fromCore = new HashSet<>();
+        for (Object reason : reasons.getEnumConstants()) {
+            if ((Boolean) trusted.invoke(reason)) {
+                fromCore.add(((Enum<?>) reason).name());
+            }
+        }
+        assertEquals(fromCore, NgrrdClusterAdminCli.TRUSTED_BOOTSTRAP_REASONS);
     }
 
     @Test

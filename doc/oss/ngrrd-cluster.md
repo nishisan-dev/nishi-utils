@@ -1385,6 +1385,27 @@ ngrid-accept-leader-lineage storage-2 --topic map:ngrrd.catalog --expect-leader 
   linhagem a aceitar; se ele serve, a marca vira `DIVERGED` quando ele produzir, e aí o comando vale).
 - O aceite vale uma vez e é revogado se o nó adotar outro líder antes da instalação (o estado local fica); repita
   contra o líder novo, se ainda for o caso. Vale por nó: quem quer descartar o tópico em dois nós roda nos dois.
+- **Bootstrap parado (`BOOTSTRAP_PENDING`).** Um tópico armado para bootstrap, por qualquer motivo, que passa de
+  15 s sem progresso da instalação (prazo `SYNC_STUCK_TIMEOUT_MS` do core, sem chave de configuração) aparece em
+  `ngridBootstrapPending=` no `NGRRD_NODE_STATUS` e na prévia, com o motivo (`motivo do bootstrap X`). Antes dos
+  15 s, ou enquanto a instalação avança, nada aparece: espere esse tempo antes de concluir que está parado. O que
+  fazer depende do motivo:
+  - motivo **não confiável** (`UNCLEAN`, `MISSING_STATE`, `INSTALL_STARTED`): se o líder não tem o tópico, ele
+    responde o snapshot com rótulo 0 e o nó o recusa (`NGRID_LEADER_MISSING_TOPIC ... action=hold` no log do nó). Aí
+    aceitar a linhagem do líder resolve: a prévia sai com `0` e o `--confirm` instala o tópico vazio do líder. Se o
+    líder não está respondendo com rótulo 0, o nó recusa com `NOT_HELD` sem efeito: a causa é outra (SYNC sem
+    resposta ou instalação que não avança);
+  - motivo **confiável** (`YIELD`, `HANDBACK`, `FOLLOWER_AHEAD`): o comando não se aplica e a prévia sai com `1`.
+    Diante de um líder sem o tópico, o nó mantém o estado local sozinho depois de 3 respostas de rótulo 0; parado
+    aqui indica SYNC sem resposta ou instalação que não avança: confira o líder e as linhas `NGRID_*` no log do nó,
+    ou troque o líder.
+- **Troca de líder entre o reset e o cutover de um aceite.** Se o nó adota outro líder depois que a instalação do
+  snapshot aceito começou (o estado local já foi zerado) e antes do cutover, o aceite é revogado, mas o tópico segue
+  armado com o motivo `INSTALL_STARTED`. Se o líder novo tem o tópico, o nó instala dele sozinho. Se não tem, o
+  tópico fica parado: depois de ~15 s aparece em `ngridBootstrapPending=1` no `NGRRD_NODE_STATUS` e, na prévia, como
+  `BOOTSTRAP_PENDING ... motivo do bootstrap INSTALL_STARTED`. Rode a prévia contra o líder novo
+  (`--expect-leader <novo>`, `--expect-local` da `POSICAO LOCAL` mostrada) e, conferindo, o `--confirm`: o nó aceita
+  a linhagem do líder novo e instala o tópico dele.
 
 **Semente que ainda não reconhece o líder (8.16.0).** Um cliente (o CLI inclusive) que entra pela semente de
 um storage recém-subido pode adotar como líder esse storage, que recusa as leituras fortes do catálogo enquanto

@@ -589,7 +589,8 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
                 view.adoptedLeaderId(), view.topicKnown(), hold == null ? null : hold.state().name(),
                 hold == null ? null : hold.leaderId(), view.localPosition(), hold == null ? -1L : hold.localAtMark(),
                 view.leaderHwmSeen(), hold == null ? 0L : hold.sinceMs(), hold != null && hold.blocksHandback(),
-                view.handbackBlocked(), -1L, result, hold != null && hold.ambiguous());
+                view.handbackBlocked(), -1L, result, hold != null && hold.ambiguous(),
+                hold == null ? null : hold.bootstrapReason());
     }
 
     private NodeMetricsSnapshot handleMetrics(AdminNodeRequest request) {
