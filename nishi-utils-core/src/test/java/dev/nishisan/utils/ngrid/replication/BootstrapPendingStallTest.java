@@ -68,6 +68,7 @@ class BootstrapPendingStallTest {
     private static final NodeId LEADER = NodeId.of("zzz-leader");
     private static final long EPOCH = 7L;
     private static final long G_MS = 1_500L;
+    private static final int PRIOR_LAST_CHUNK = 8;
 
     private Path tempDir;
     private ScheduledExecutorService scheduler;
@@ -256,6 +257,60 @@ class BootstrapPendingStallTest {
         }
     }
 
+    /**
+     * E2 (r6): o progresso é contado por arme. Uma instalação anterior chegou ao chunk {@link #PRIOR_LAST_CHUNK} e
+     * concluiu; a nova, num arme novo, avança chunk a chunk abaixo desse máximo, com intervalos menores que G e duração
+     * total maior que 2G: não pode aparecer como parada por causa do máximo do arme antigo. Mata o mutante "o arme novo
+     * não zera o progresso".
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void novoArmeQueAvancaAbaixoDoMaximoAntigoNaoAparece() throws Exception {
+        try (Node n = new Node()) {
+            n.adopt(Map.of(TOPIC, 50L));
+            n.installPrior();
+            n.requestNewSnapshot();
+            n.serveNew(0, 100L, true, payloads(1, 10, "e-"), 2);
+            awaitCondition(() -> status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "a nova instalação arma");
+            for (int chunk = 1; chunk <= 5; chunk++) {
+                long until = System.currentTimeMillis() + G_MS * 2 / 5;
+                while (System.currentTimeMillis() < until) {
+                    assertNull(n.manager.getTopicHoldStatuses().get(TOPIC),
+                            "instalação avançando abaixo do máximo antigo exposta como parada");
+                    Thread.sleep(50);
+                }
+                n.serveNew(chunk, 100L, chunk < 5, payloads(chunk * 10 + 1, chunk * 10 + 10, "e-"), 2);
+            }
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "a nova instalação conclui");
+            assertTrue(n.manager.getTopicHoldStatuses().isEmpty());
+        }
+    }
+
+    /**
+     * E2 (r6): num arme novo, depois de uma instalação que chegou ao chunk {@link #PRIOR_LAST_CHUNK} e concluiu, a nova
+     * instalação que trava num chunk abaixo desse máximo aparece depois de G, e não antes.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void novoArmeQueTravaAbaixoDoMaximoAntigoApareceDepoisDeG() throws Exception {
+        try (Node n = new Node()) {
+            n.adopt(Map.of(TOPIC, 50L));
+            n.installPrior();
+            n.requestNewSnapshot();
+            n.serveNew(0, 100L, true, payloads(1, 10, "e-"), 2);
+            n.serveNew(1, 100L, true, payloads(11, 20, "e-"), 2);
+            awaitCondition(() -> n.chunkRequests(2) >= 2, 10_000, "o chunk 2 é pedido e nunca chega");
+            long stalledAt = System.currentTimeMillis();
+            assertNull(n.manager.getTopicHoldStatuses().get(TOPIC), "logo depois do chunk 1 não aparece");
+            awaitCondition(() -> n.manager.getTopicHoldStatuses().containsKey(TOPIC), 10_000,
+                    "a nova instalação parada aparece depois de G");
+            assertTrue(System.currentTimeMillis() - stalledAt >= G_MS - 300L, "não aparece antes de G");
+            ReplicationManager.TopicHoldStatus pending = n.manager.getTopicHoldStatuses().get(TOPIC);
+            assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING, pending.state());
+            assertEquals("INSTALL_STARTED", pending.bootstrapReason());
+        }
+    }
+
     /** Seguidor real sobre {@link ScriptedTransport}, seguindo {@link #LEADER}. */
     private final class Node implements AutoCloseable {
         final ScriptedTransport transport;
@@ -310,6 +365,33 @@ class BootstrapPendingStallTest {
             awaitCondition(() -> chunkRequests(chunk) >= Math.max(1, before), 10_000, "o nó pede o chunk " + chunk);
             transport.deliver(ScriptedTransport.syncResponse(transport.sentOfType(MessageType.SYNC_REQUEST), LEADER,
                     new SyncResponsePayload(TOPIC, label, chunk, hasMore, data)));
+        }
+
+        /** Espera o pedido número {@code nth} do chunk e responde o último pedido dele. */
+        void serveNew(int chunk, long label, boolean hasMore, Object data, int nth) throws InterruptedException {
+            awaitCondition(() -> chunkRequests(chunk) >= nth, 10_000, "o nó pede de novo o chunk " + chunk);
+            transport.deliver(ScriptedTransport.syncResponse(transport.sentOfType(MessageType.SYNC_REQUEST), LEADER,
+                    new SyncResponsePayload(TOPIC, label, chunk, hasMore, data)));
+        }
+
+        /** Anuncia um rótulo novo (100) com pedido de snapshot até o nó pedir de novo o chunk 0. */
+        void requestNewSnapshot() throws InterruptedException {
+            long deadline = System.currentTimeMillis() + 10_000L;
+            while (chunkRequests(0) < 2 && System.currentTimeMillis() < deadline) {
+                deliver(51L, List.of(), 100L, true);
+                Thread.sleep(300);
+            }
+            assertTrue(chunkRequests(0) >= 2, "o nó pede o snapshot novo");
+        }
+
+        /** Instalação anterior completa, do chunk 0 ao {@link #PRIOR_LAST_CHUNK}, com rótulo 50; o bootstrap desarma. */
+        void installPrior() throws InterruptedException {
+            deliver(1L, List.of(), 50L, true);
+            for (int chunk = 0; chunk <= PRIOR_LAST_CHUNK; chunk++) {
+                serve(chunk, 50L, chunk < PRIOR_LAST_CHUNK, List.of("p-" + chunk));
+            }
+            awaitCondition(() -> frontier(manager, TOPIC) == 50L && !status(manager, TOPIC).relayPendingBootstrap(),
+                    10_000, "a instalação anterior conclui");
         }
 
         int cycles() {

@@ -456,7 +456,7 @@ O tópico só aparece em `getTopicHoldStatuses()` no estado `BOOTSTRAP_PENDING` 
 
 **G** é o prazo do vigia de sync parado, `ReplicationManager.SYNC_STUCK_TIMEOUT_MS`: 15 s, sem chave de configuração.
 
-**Progresso** é receber um chunk de snapshot além do maior já recebido desde o arme. Por isso uma instalação que recomeça do zero em laço não avança e aparece depois de G, mesmo recebendo chunks. Já uma instalação rotineira que progride nunca aparece.
+**Progresso** é receber um chunk de snapshot além do maior já recebido desde o arme. Por isso uma instalação que recomeça do zero em laço não avança e aparece depois de G, mesmo recebendo chunks. Já uma instalação rotineira que progride nunca aparece. O máximo é contado por arme: um arme novo zera o progresso do anterior.
 
 O checkpoint final da instalação (`onSnapshotInstalled`, que num mapa grande ou num disco lento pode durar mais que G) também é progresso enquanto roda. O vigia de sync parado e a regra do status usam a mesma verificação, então só existe uma noção de "parado". Se o checkpoint falha, o tópico continua armado e aparece.
 
