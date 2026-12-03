@@ -52,8 +52,25 @@ class CustodyMarkClusterTest {
 
     private static final Duration AWAIT_TIMEOUT = Duration.ofSeconds(150);
     private static final long T0 = 1_700_000_000_000L;
+    /**
+     * Janela da varredura {@code resumeInFlight} do líder recém-eleito (20 tentativas de 500 ms em
+     * {@code MigrationCoordinator}, mais folga para o fence do catálogo). Nela, todo {@code MIGRATING} sem
+     * {@code COMMITTED} no destino é abortado; um {@code MIGRATING} gravado à mão pelo teste precisa vir depois dela.
+     */
+    private static final Duration LEADER_RESUME_SCAN_WINDOW = Duration.ofSeconds(15);
     private NgrrdClusterTestHarness harness;
     private NgrrdClusterClient client;
+    private long leaderElectedAtMs;
+
+    /**
+     * Espera a varredura {@code resumeInFlight} do líder eleito na subida terminar: sem isso, o {@code MIGRATING} gravado
+     * à mão, com o commit segurado pelo teste, é abortado pelo coordenador ({@code NGRRD_MIGRATION_BACKOFF
+     * motivo=abortWithMark}), e o resolvedor da origem cerca e libera a marca com o destino ainda de pé.
+     */
+    private void awaitLeaderResumeScan() throws InterruptedException {
+        long remainingMs = leaderElectedAtMs + LEADER_RESUME_SCAN_WINDOW.toMillis() - System.currentTimeMillis();
+        if (remainingMs > 0) Thread.sleep(remainingMs);
+    }
 
     @AfterEach
     void tearDown() {
@@ -104,6 +121,7 @@ class CustodyMarkClusterTest {
     void abortDepoisDoFinishMantemACopiaDoDestinoEOReflipVoltaParaEle(@TempDir Path base) throws Exception {
         harness = NgrrdClusterTestHarness.start(base, 3, builder -> builder.rebalanceEnabled(false));
         harness.awaitLeader();
+        leaderElectedAtMs = System.currentTimeMillis();
         harness.awaitNodeStatuses(3);
         client = connect();
         NgrrdHandle handle = openOnNonLeader();
@@ -111,6 +129,7 @@ class CustodyMarkClusterTest {
         String src = owner(key);
         String dst = otherThan(harness.leaderNode().nodeId(), src);
         harness.awaitCatalogReplicaCaughtUp(dst);
+        awaitLeaderResumeScan();
         String id = UUID.randomUUID().toString();
         SeriesPlacement active = placement(key);
         SeriesPlacement migrating = SeriesPlacement.migrating(active, dst, id, System.currentTimeMillis());
@@ -137,6 +156,7 @@ class CustodyMarkClusterTest {
     void destinoParadoNoCorteDeixaAOrigemRecusandoAteVoltarEDepoisLibera(@TempDir Path base) throws Exception {
         harness = NgrrdClusterTestHarness.start(base, 3, builder -> builder.rebalanceEnabled(false));
         harness.awaitLeader();
+        leaderElectedAtMs = System.currentTimeMillis();
         harness.awaitNodeStatuses(3);
         client = connect();
         NgrrdHandle handle = openOnNonLeader();
@@ -161,6 +181,7 @@ class CustodyMarkClusterTest {
         });
         // A migração pode falhar antes do corte (por exemplo, a releitura da custódia do destino estoura o
         // placementInspectTimeout num host carregado, E7): sem marca, o teste reverte e tenta de novo.
+        awaitLeaderResumeScan();
         String id = null;
         SeriesPlacement migrating = null;
         for (int attempt = 0; attempt < 5 && ceded.getCount() > 0; attempt++) {
