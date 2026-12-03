@@ -204,10 +204,16 @@ public class ReplicationManager
      */
     static volatile Runnable BEFORE_RELAY_INGEST_LOCK_FOR_TEST;
     /**
-     * Test hook (8.16.0): runs right before {@code resetState} of a snapshot install (chunk 0), inside the window an
-     * operator authorization is checked for. {@code null} in production. Package-visible for tests.
+     * Test hook (8.16.0): runs right before {@code resetState} of a snapshot install (chunk 0), after the operator
+     * authorization was re-checked and outside {@code operatorDiscardLock}. {@code null} in production.
+     * Package-visible for tests.
      */
     static volatile Runnable BEFORE_SNAPSHOT_RESET_FOR_TEST;
+    /**
+     * Test hook (8.16.0): runs after the label-0 guard let an authorized install through and before the authorization
+     * is re-checked under {@code operatorDiscardLock}. {@code null} in production. Package-visible for tests.
+     */
+    static volatile Runnable AFTER_LABEL_ZERO_GUARD_FOR_TEST;
     /**
      * Test hook (8.16.0): runs in {@code handleRelayStreamBatch} after a {@code needSnapshot} batch is classified and
      * before the follower-ahead signal is handled. {@code null} in production. Package-visible for tests.
@@ -220,8 +226,10 @@ public class ReplicationManager
     /** 8.16.0: operator authorizations to take a leader's lineage for a topic ({@link #acceptLeaderLineage}). */
     private final Map<String, OperatorDiscard> operatorDiscardByTopic = new ConcurrentHashMap<>();
     /**
-     * 8.16.0: orders the revocation of an authorization against an authorized label-0 install, held by the install
-     * through {@code resetState}, so a revoked authorization never resets the local state.
+     * 8.16.0: orders the revocation of an authorization against an authorized label-0 install. The install holds it,
+     * with no I/O, while it re-checks the authorization, marks itself started and, for a queue, hands the bootstrap
+     * over to {@code INSTALL_STARTED}: a revocation before that keeps the local state (never reset), one after it
+     * leaves the topic armed (it is reset). The revocation never waits for {@code resetState}.
      */
     private final ReentrantLock operatorDiscardLock = new ReentrantLock();
     /** 8.16.0: last {@code NGRID_HANDBACK_BLOCKED} line per leader (rate limit). */
@@ -1641,12 +1649,20 @@ public class ReplicationManager
                     }
                     if (payload.chunkIndex() == 0) {
                         labelZeroStreakByTopic.remove(topic);
-                        // 8.16.0 (r3.4): a label 0 over a held topic only got here by the operator authorization. It
-                        // is re-checked under operatorDiscardLock, held through resetState, so a revocation that
-                        // raced the guard above never lets the local state be reset (a queue handler has no
-                        // transactional rollback).
+                        SnapshotInstall previous = physicalSnapshotInstalls.get(topic);
+                        if (previous != null && previous != install) restoreSnapshotInstallation(topic, previous);
+                        // 8.16.0 (r4): a label 0 over a held topic only got here by the operator authorization. Under
+                        // operatorDiscardLock, with no I/O, the authorization is re-checked and the install is marked
+                        // started; for a handler without transactional rollback (a queue) the bootstrap reason also
+                        // becomes INSTALL_STARTED, so a revocation that comes after this point can no longer disarm
+                        // it: the local state is about to be reset and only a new install can restore the topic. A
+                        // map keeps OPERATOR_DISCARD: on revocation its rollback restores the local state.
                         boolean byAuthorization = payload.sequence() == 0L && localHasTopic(topic);
                         if (byAuthorization) {
+                            Runnable afterGuard = AFTER_LABEL_ZERO_GUARD_FOR_TEST;
+                            if (afterGuard != null) {
+                                afterGuard.run();
+                            }
                             operatorDiscardLock.lock();
                         }
                         try {
@@ -1654,8 +1670,6 @@ public class ReplicationManager
                                 refuseLabelZeroSnapshot(topic, source, install);
                                 return;
                             }
-                            SnapshotInstall previous = physicalSnapshotInstalls.get(topic);
-                            if (previous != null && previous != install) restoreSnapshotInstallation(topic, previous);
                             snapshotLifecycleLock.lock();
                             try {
                                 if (!isCurrentSnapshotInstall(topic, install)) return;
@@ -1664,19 +1678,23 @@ public class ReplicationManager
                             } finally {
                                 snapshotLifecycleLock.unlock();
                             }
-                            LOGGER.info(() -> "Starting sync for " + topic + " at sequence " + payload.sequence());
-                            failedSnapshotInstalls.add(topic);
-                            armBootstrap(topic, BootstrapReason.INSTALL_STARTED);
-                            Runnable beforeReset = BEFORE_SNAPSHOT_RESET_FOR_TEST;
-                            if (beforeReset != null) {
-                                beforeReset.run();
+                            if (byAuthorization && !handler.usesTransactionalSnapshotInstallation()) {
+                                replaceBootstrapReason(topic, BootstrapReason.OPERATOR_DISCARD,
+                                        BootstrapReason.INSTALL_STARTED);
                             }
-                            handler.resetState();
                         } finally {
                             if (byAuthorization) {
                                 operatorDiscardLock.unlock();
                             }
                         }
+                        LOGGER.info(() -> "Starting sync for " + topic + " at sequence " + payload.sequence());
+                        failedSnapshotInstalls.add(topic);
+                        armBootstrap(topic, BootstrapReason.INSTALL_STARTED);
+                        Runnable beforeReset = BEFORE_SNAPSHOT_RESET_FOR_TEST;
+                        if (beforeReset != null) {
+                            beforeReset.run();
+                        }
+                        handler.resetState();
                     }
                     handler.installSnapshot(payload.data());
                     if (payload.hasMore()) {
@@ -2072,7 +2090,7 @@ public class ReplicationManager
      * Revokes the operator authorizations given for a leader other than {@code newLeader} (8.16.0): a bootstrap armed
      * only by the authorization is disarmed, so the local state stays and the node is eligible again.
      */
-    private void revokeOperatorDiscards(NodeId newLeader) {
+    void revokeOperatorDiscards(NodeId newLeader) {
         for (Map.Entry<String, OperatorDiscard> entry : operatorDiscardByTopic.entrySet()) {
             if (entry.getValue().leader().equals(newLeader)) {
                 continue;
@@ -2160,6 +2178,22 @@ public class ReplicationManager
                 bootstrapReasonByTopic.merge(topic, reason, (current, next) -> current.trusted() ? next : current);
             }
             return armed;
+        } finally {
+            bootstrapArmLock.unlock();
+        }
+    }
+
+    /**
+     * Replaces the reason of an armed bootstrap when it is still {@code expected} (8.16.0), under
+     * {@link #bootstrapArmLock}. Unlike {@link #armBootstrap}, which keeps the least trusted reason, this is an
+     * explicit hand-over between two untrusted reasons.
+     */
+    private void replaceBootstrapReason(String topic, BootstrapReason expected, BootstrapReason replacement) {
+        bootstrapArmLock.lock();
+        try {
+            if (relayPendingBootstrap.contains(topic) && bootstrapReasonByTopic.get(topic) == expected) {
+                bootstrapReasonByTopic.put(topic, replacement);
+            }
         } finally {
             bootstrapArmLock.unlock();
         }

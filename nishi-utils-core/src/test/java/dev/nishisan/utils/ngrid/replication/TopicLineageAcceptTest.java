@@ -240,13 +240,13 @@ class TopicLineageAcceptTest {
     }
 
     /**
-     * A revogação nunca chega antes do {@code resetState} de uma instalação autorizada que já passou pela guarda de
-     * rótulo 0: o handler da fila não tem restauração transacional. O gancho de teste dispara a troca de líder logo
-     * antes do reset e espera até 1 s pela revogação.
+     * A revogação não espera o I/O do {@code resetState} (ressalva R1): o gancho antes do reset, agora fora do lock,
+     * troca a líder e a revogação conclui antes do reset. Como a fila já passou do ponto sem volta, a revogação não
+     * desarma: o nó fica armado e inelegível, como no teste da revogação tardia. Mata o mutante sem a troca de razão.
      */
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
-    void revogacaoNaoPassaNaFrenteDoResetDeUmaInstalacaoAutorizada() throws Exception {
+    void revogacaoConcluiSemEsperarOResetEMantemAFilaArmada() throws Exception {
         java.util.concurrent.atomic.AtomicBoolean revokedBeforeReset = new java.util.concurrent.atomic.AtomicBoolean();
         java.util.concurrent.atomic.AtomicBoolean resetSeen = new java.util.concurrent.atomic.AtomicBoolean();
         try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
@@ -262,20 +262,14 @@ class TopicLineageAcceptTest {
                     return;
                 }
                 Thread switcher = new Thread(() -> {
-                    long deadline = System.currentTimeMillis() + 5_000L;
-                    while (System.currentTimeMillis() < deadline
-                            && !LEADER2.equals(n.coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null))) {
-                        n.transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER2, null,
-                                HeartbeatPayload.now(8L, LEADER_EPOCH + 10L, true, Map.of(TOPIC, 8L))));
-                        try {
-                            Thread.sleep(20);
-                        } catch (InterruptedException e) {
-                            return;
-                        }
+                    try {
+                        n.adoptLeader2();
+                    } catch (Throwable e) {
+                        // a asserção abaixo acusa
                     }
                 }, "leader-switch");
                 switcher.start();
-                long deadline = System.currentTimeMillis() + 1_000L;
+                long deadline = System.currentTimeMillis() + 10_000L;
                 while (System.currentTimeMillis() < deadline && log.countAny("NGRID_TOPIC_LINEAGE_REVOKED") == 0) {
                     try {
                         Thread.sleep(20);
@@ -285,14 +279,100 @@ class TopicLineageAcceptTest {
                 }
             };
             try {
-                serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
-                awaitCondition(resetSeen::get, 10_000, "a instalação autorizada chega ao resetState");
-                awaitCondition(() -> log.countAny("NGRID_TOPIC_LINEAGE_REVOKED") > 0, 10_000, "a troca de líder revoga");
+                n.serveChunk(0, 0L, false, List.of());
+                awaitCondition(resetSeen::get, 15_000, "a instalação autorizada chega ao resetState");
             } finally {
                 ReplicationManager.BEFORE_SNAPSHOT_RESET_FOR_TEST = null;
             }
-            assertFalse(revokedBeforeReset.get(),
-                    "a revogação passou na frente do resetState de uma instalação que ela deveria barrar");
+            assertTrue(revokedBeforeReset.get(), "a revogação concluiu antes do reset, sem esperar o I/O dele");
+            assertTrue(log.contains(Level.WARNING, "NGRID_TOPIC_LINEAGE_REVOKED topic=" + TOPIC + " leader=" + LEADER
+                    + " newLeader=" + LEADER2 + " disarmed=false"), "passado o ponto sem volta, não desarma");
+            Thread.sleep(500);
+            assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "segue armado, como instalação interrompida");
+            assertFalse(n.manager.isLeadershipEligible(), "e inelegível");
+            assertEquals(1, n.handler.resets.get());
+        }
+    }
+
+    /**
+     * Mata o mutante W5 (sem a reconferência sob o lock): a revogação acontece entre a guarda de rótulo 0 e o lock,
+     * chamada direto, sem trocar a líder. A instalação vê a autorização revogada e não reseta.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void revogacaoEntreAGuardaEOLockNaoReseta() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.applyAndHold();
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+            ReplicationManager.AFTER_LABEL_ZERO_GUARD_FOR_TEST = () -> {
+                if (fired.compareAndSet(false, true)) {
+                    n.manager.revokeOperatorDiscards(LEADER2);
+                }
+            };
+            try {
+                n.serveChunk(0, 0L, false, List.of());
+                awaitCondition(fired::get, 10_000, "a instalação passa pela guarda");
+                awaitCondition(() -> log.countAny("NGRID_TOPIC_LINEAGE_REVOKED") > 0, 10_000, "a revogação ocorre");
+            } finally {
+                ReplicationManager.AFTER_LABEL_ZERO_GUARD_FOR_TEST = null;
+            }
+            Thread.sleep(500);
+            assertEquals(0, n.handler.resets.get(), "a autorização revogada não chega ao reset");
+            assertEquals(payloads(1, 8, "t-"), n.handler.entries, "o conteúdo local fica intacto");
+            assertFalse(status(n.manager, TOPIC).relayPendingBootstrap(), "a revogação desarmou o bootstrap");
+        }
+    }
+
+    /**
+     * Mapa (instalação transacional): revogada depois do reset, a autorização é removida e o bootstrap desarmado; o
+     * rollback devolve o conteúdo local e o nó volta a ser elegível.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void revogacaoDepoisDoResetDeMapaRestauraODadoLocal() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.handler.transactional = true;
+            n.applyAndHold();
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            n.serveChunk(0, 0L, true, List.of());
+            awaitCondition(() -> n.chunkRequests(1) >= 1, 10_000, "o chunk 0 instala e o chunk 1 é pedido");
+            assertEquals(1, n.handler.resets.get());
+
+            n.adoptLeader2();
+            awaitCondition(() -> log.contains(Level.WARNING, "NGRID_TOPIC_LINEAGE_REVOKED topic=" + TOPIC
+                    + " leader=" + LEADER + " newLeader=" + LEADER2 + " disarmed=true"), 10_000,
+                    "no mapa a revogação desarma");
+            awaitCondition(() -> payloads(1, 8, "t-").equals(n.handler.entries), 10_000,
+                    "o rollback devolve o conteúdo local");
+            assertFalse(status(n.manager, TOPIC).relayPendingBootstrap(), "desarmado");
+            awaitCondition(n.manager::isLeadershipEligible, 10_000, "e elegível");
+        }
+    }
+
+    /**
+     * Handler sem restauração transacional (fila): a instalação autorizada reseta o estado no chunk 0 e a líder troca
+     * antes do chunk 1. A revogação tardia tira a autorização mas não pode desarmar o bootstrap: o estado local já foi
+     * descartado, então o nó segue armado e inelegível, como uma instalação interrompida.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void revogacaoDepoisDoResetDeFilaMantemONoArmado() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.applyAndHold();
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            n.serveChunk(0, 0L, true, List.of());
+            awaitCondition(() -> n.chunkRequests(1) >= 1, 10_000, "o chunk 0 instala e o chunk 1 é pedido");
+            assertEquals(1, n.handler.resets.get(), "o chunk 0 resetou o estado local");
+
+            n.adoptLeader2();
+            awaitCondition(() -> log.countAny("NGRID_TOPIC_LINEAGE_REVOKED") > 0, 10_000, "a troca de líder revoga");
+            assertTrue(log.contains(Level.WARNING, "NGRID_TOPIC_LINEAGE_REVOKED topic=" + TOPIC + " leader=" + LEADER
+                    + " newLeader=" + LEADER2 + " disarmed=false"), "estado já descartado: a revogação não desarma");
+            Thread.sleep(500);
+            assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "segue armado, como instalação interrompida");
+            assertFalse(n.manager.isLeadershipEligible(), "e inelegível, anunciando -1");
+            assertEquals(1, n.handler.resets.get());
         }
     }
 
@@ -414,6 +494,29 @@ class TopicLineageAcceptTest {
         void applyAndHold() throws InterruptedException {
             adoptAndApply();
             hold();
+        }
+
+        /** Responde o último SYNC_REQUEST do chunk dado com um chunk de snapshot da líder. */
+        void serveChunk(int chunk, long label, boolean hasMore, Object data) throws InterruptedException {
+            awaitCondition(() -> chunkRequests(chunk) >= 1, 10_000, "o nó deve pedir o chunk " + chunk);
+            transport.deliver(ScriptedTransport.syncResponse(transport.sentOfType(MessageType.SYNC_REQUEST), LEADER,
+                    new dev.nishisan.utils.ngrid.common.SyncResponsePayload(TOPIC, label, chunk, hasMore, data)));
+        }
+
+        /** {@code SYNC_REQUEST} do tópico para o chunk dado. */
+        int chunkRequests(int chunk) {
+            return (int) transport.sentOfType(MessageType.SYNC_REQUEST).stream()
+                    .map(m -> m.payload(dev.nishisan.utils.ngrid.common.SyncRequestPayload.class))
+                    .filter(p -> p.topic().equals(TOPIC) && p.chunkIndex() == chunk).count();
+        }
+
+        /** O nó adota {@link #LEADER2}, de época maior. */
+        void adoptLeader2() throws InterruptedException {
+            awaitCondition(() -> {
+                transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER2, null,
+                        HeartbeatPayload.now(8L, LEADER_EPOCH + 10L, true, Map.of(TOPIC, 8L))));
+                return LEADER2.equals(coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null));
+            }, 10_000, "o nó adota o líder novo");
         }
 
         void deliver(NodeId leader, long from, List<byte[]> frames, long hwm, boolean needSnapshot) {

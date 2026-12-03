@@ -167,7 +167,38 @@ final class TopicHoldTestSupport {
                 hook.run();
             }
             resets.incrementAndGet();
+            if (transactional) {
+                preReset = List.copyOf(entries);
+            }
             entries.clear();
+        }
+
+        /** Instalação transacional, como a de um mapa: o reset guarda a imagem e o abort a devolve. */
+        volatile boolean transactional;
+        private volatile List<String> preReset;
+
+        @Override
+        public boolean usesTransactionalSnapshotInstallation() {
+            return transactional;
+        }
+
+        @Override
+        public boolean onSnapshotAborted() {
+            if (!transactional) {
+                return false;
+            }
+            List<String> image = preReset;
+            if (image != null) {
+                entries.clear();
+                entries.addAll(image);
+                preReset = null;
+            }
+            return true;
+        }
+
+        @Override
+        public void onSnapshotCommitted() {
+            preReset = null;
         }
 
         @Override
