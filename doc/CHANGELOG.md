@@ -4,6 +4,132 @@
 
 ---
 
+## Data de publicação a definir (não publicada) — Custódia da migração, registrador de época, cerca por escritor, manutenção de nó e hold de tópico do NGrid — 8.16.0
+
+Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`) com mudanças no NGrid (`nishi-utils-core`). O protocolo ganha
+comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w`. Guia de atualização em
+`doc/oss/ngrrd-cluster-operacao.md` ("Atualização para 8.16.0"); especificação em
+`planning/2026-11-25-spec-8.16.0.md`.
+
+### Mudanças de operação (leia antes do deploy)
+- **`forget-node --assume-uninitialized`**: `forget-node` de um nó parado num cluster que nunca rodou
+  `writer-epoch-init` passa a exigir a flag. Todo cluster vindo da 8.15 está nessa situação até alguém rodar o
+  `init`. Sem a flag, o líder recusa e explica as duas saídas. O uso da flag gera
+  `NGRRD_WRITER_EPOCH_FORGET_ASSUMED_UNINITIALIZED` (WARN).
+- **`forget-node` de um votante do registrador** decide com a maioria da configuração: se a leitura do registrador
+  fica sem resposta, o líder recusa e não remove o nó do catálogo (antes removia).
+- **Ordem do rolling upgrade**: seguidores de menor chance de liderar primeiro, o nó de maior afinidade depois dos
+  outros seguidores e o **líder corrente por último**, com parada graciosa e sucessor com `CAT_LAG 0`. A proteção
+  do hold de tópico age no nó que já está na 8.16, por isso a ordem importa. Pré-requisito obrigatório: antes de
+  começar, localizar e reinstalar (bootstrap limpo) qualquer nó que não tenha recebido um tópico inteiro do NGrid
+  (`map:ngrrd.catalog` ou `map:ngrrd.nodes`). Detalhes em
+  [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#ordem-do-rolling).
+- **Rollback só para a 8.15.** Todo registro do journal da 8.16 leva o carimbo `w`: a 8.15 o ignora, mas as versões
+  anteriores rejeitam o campo. Quem está abaixo da 8.15 atualiza primeiro para a 8.15 e só depois para a 8.16.
+  Época de escritor, vínculo de definição e custódia da migração não atravessam o rollback (ver o guia).
+- **`CLOSE` não revoga mais a reabertura automática** da série no nó.
+- **Nó em manutenção** não recebe séries novas, não entra no rebalanceamento e recusa `drain` até o
+  `maintenance <nó> --off`.
+- Pré-requisito de versão: todos os storage nodes e clientes na 8.15.x antes de atualizar para a 8.16.
+
+### nishi-utils-ngrrd-cluster
+
+#### Custódia da migração (trilha A)
+- **Marca de série "cedida"**: a migração grava no journal do nó de origem a custódia, o carimbo de escritor e a
+  época. Cercamento durável no destino (`custody-fences.wal`). Impede que a regressão do catálogo forte devolva a
+  série a um dono que já a cedeu.
+- Cópia marcada sem prova de entrega no dono forte é retida pelo reconciliador local (`NGRRD_CUSTODY_COPY_RETAINED`);
+  a saída é `custody <nó> --release <série>` antes de qualquer `reconcile --adopt`/`--purge-orphans`.
+- A restauração da imagem anterior no commit-in só ocorre quando o registro certamente não ficou durável; caso
+  contrário o journal decide no restart (`NGRRD_MIGRATE_COMMIT_KEPT`). Detecção de chave de série com barra na borda
+  (`NGRRD_SERIES_KEY_SLASH`).
+- O leitor do journal passa a falhar fechado diante de journal carimbado por escritor desconhecido.
+- Capacidade anunciada: `series.custody`.
+
+#### Exclusão de série presa (trilha B)
+- Conclui a exclusão quando o participante não tem a série, e recusa o pulo de participante com geração viva. O CLI
+  limita a espera por líder que recusa e restringe o corte ao `reconcile`.
+- Marcadores `NGRRD_DELETE_PARTICIPANT_ABSENT` e `NGRRD_DELETE_STUCK`.
+
+#### Registrador de época do escritor (T14/T15)
+- Registrador com votantes **no próprio quórum**: a configuração de votantes fica gravada no registrador (formato
+  v2, `writer-epoch.state`), sem depender do catálogo. Sem bootstrap nem admissão automáticos.
+- Comandos de administração `writer-epoch-init`, `writer-epoch-admit` e `writer-epoch-reset`; `acquireWriterEpoch`
+  exposto no cliente. Capacidades `writer.epoch.provider`, `writer.epoch.acquire` e `writer.epoch.stateCorrupt`.
+- Model check limitado e simulação do registrador, excluídos da execução padrão (perfil `writer-epoch-model`, uso
+  intensivo de CPU).
+
+#### Cerca por escritor no cliente (T7)
+- `WriterOptions`/`writerEpoch` no `open`; o storage node confirma a cerca no eco do `WRITE_BATCH`.
+- `client.requireFencing`: sem confirmação do dono, a rota fica terminal com `UNSUPPORTED_BY_NODE`. Sem ele, o
+  cliente avisa por `NGRRD_WRITER_UNFENCED` (WARN, no máximo uma vez a cada 60 s por nó).
+- `WriterOptions` em `open` somente leitura e `createIfMissing=false` junto da cerca são recusados.
+- Contrato `FENCED`: um escritor com época antiga é recusado **enquanto o dono não regride** (por exemplo, numa
+  regressão do catálogo ou num rollback para a 8.15 a garantia não se mantém). Capacidade `write.fencing`.
+
+#### Manutenção de nó e modo degradado (T9)
+- `maintenance <nó> [--off]` na CLI e `NodeMaintenanceView` no cliente: escritas retidas sem `WARNING` e prazos
+  estendidos enquanto o dono está em manutenção (`client.maintenanceTimeout`, padrão `15m`; métricas
+  `maintenance.*`). Capacidades `node.maintenance` e `node.statusReport`.
+- Reabertura estendida com uma vaga por dono em manutenção e teto global; o modo degradado reabre por sonda por dono.
+- Buffer por nó dimensionado em amostras, bytes ou tempo e política `SPILL` (transbordo para disco, `dataDir`
+  explícito).
+
+#### Persistência de definição de série
+- Vínculo de definição e época do escritor persistidos no journal; repositório local de definições com coleta de
+  lixo (`definitions/`). O nó reabre as séries sozinho depois de um restart, confirmando o dono no líder. A
+  definição e a época acompanham a série na migração. Capacidade `series.definition.persisted` (anunciada só com a
+  persistência ligada).
+
+#### Hold de tópico do NGrid no storage node e na CLI
+- `NGRRD_NODE_STATUS` ganha `ngridHeld=`, `ngridHoldDiverged=`, `ngridHandbackBlocked=`, `ngridAcceptPending=` e
+  `ngridBootstrapPending=`, com os gauges `ngrid.topicsHeldAgainstLeader`, `ngrid.topicsHoldDiverged`,
+  `ngrid.handbackBlocked`, `ngrid.topicsAcceptPending` e `ngrid.topicsBootstrapPending`.
+- Comando **`ngrid-accept-leader-lineage`** na CLI de administração (RPC `ngrrd.admin.ngridLineage`, capacidade
+  `ngrid.lineage`), com prévia que mostra o hold ambíguo, o aceite pendente e o bootstrap parado. Marcador
+  `NGRRD_NGRID_LINEAGE`.
+
+#### Marcadores de log novos
+- Custódia: `NGRRD_CUSTODY_*`, `NGRRD_FINISH_IDENTITY_MISMATCH`, `NGRRD_MIGRATION_BACKOFF`,
+  `NGRRD_DRAIN_BLOCKED_CUSTODY`, `NGRRD_MIGRATE_COMMIT_*`, `NGRRD_SERIES_KEY_SLASH`.
+- Época: `NGRRD_WRITER_EPOCH_*`. Cerca: `NGRRD_WRITER_UNFENCED`. Definições: `NGRRD_DEFINITION_*`,
+  `NGRRD_DEFINITIONS_FULL`, `NGRRD_BINDING_COMMIT_FAILED`. Manutenção: `NGRRD_CLIENT_NODE_MAINTENANCE*`,
+  `NGRRD_MAINTENANCE_LOST`, `NGRRD_NODES_CATCHUP_PENDING`. Spill: `NGRRD_CLIENT_SPILL_*`. Exclusão:
+  `NGRRD_DELETE_PARTICIPANT_ABSENT`, `NGRRD_DELETE_STUCK`. NGrid: `NGRRD_NGRID_LINEAGE`.
+
+### nishi-utils-core (NGrid)
+- **Hold de tópico contra líder vazio ou divergente**: o seguidor que tem um tópico não o substitui pelo snapshot
+  de um líder que não o tem (rótulo 0) e não ingere dele. A saída é manual: `acceptLeaderLineage`.
+- Estados `HELD`, `DIVERGED`, `ACCEPT_PENDING` e `BOOTSTRAP_PENDING`, e o resultado `AMBIGUOUS_HOLD` (o hold
+  ambíguo é recusado e não conta nos alertas). A autorização do operador vale só para a líder nomeada.
+- Alertas `TOPIC_HOLD_DIVERGED`, `HANDBACK_BLOCKED` e `TOPIC_HELD_AGAINST_LEADER`; o handback é bloqueado enquanto
+  a líder não tem um tópico que a candidata tem. Marcadores `NGRID_LEADER_MISSING_TOPIC` e
+  `NGRID_HANDBACK_BLOCKED`.
+- Sonda de latência do scheduler de virtual threads (`NGRID_VT_STALL`; receita de diagnóstico no guia do NGrid).
+- Trilha D: `ReentrantLock` no lugar de monitor (ResendLog e escrita de meta da NQueue) e I/O fora de
+  `computeIfAbsent` no relay e no `ResendLogStore`, para não prender carriers de virtual threads. Fetch pendente do
+  seguidor com prazo, sem reenvio.
+- `NQueue` pode ser fechada sem a compactação final.
+
+### Documentação
+- Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
+  assíncrona (`RELAY_STREAM`, quórum efetivo 1). `quorum` e `strictConsistency` não alteram a confirmação. Uma
+  escrita confirmada pode se perder numa queda abrupta do líder, e um líder novo pode assumir atrasado. O Javadoc e
+  o documento de endurecimento do op-log da 4.1.3 (marcado como histórico) foram ajustados.
+- Guia de operação com a atualização para a 8.16.0, o runbook do hold de tópico e do registrador de época;
+  referência do ngrrd-cluster, arquitetura do NGrid e `CLAUDE.md` com os marcadores novos.
+
+### Limitações conhecidas
+- Replicação assíncrona do NGrid: escrita confirmada pode se perder numa queda abrupta do líder; é a raiz das
+  ressalvas do `FENCED` e da regressão do catálogo forte. Séries sem marca de custódia seguem expostas a ela.
+- Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
+- Falha intermitente de um teste de entrega com `closeOnNode` (issue #218), anterior à 8.16 e sem causa conhecida.
+- Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
+- Releitura antes do corte da migração sem métrica própria (prazo `placementInspectTimeout`, 2 s).
+- Sem comando para "vale a cópia do seguidor" no hold de tópico: a saída é trocar o líder.
+
+---
+
 ## 2026-11-26 — Entrega de séries entre clientes, pool de force do checkpoint e métricas de operação — 8.15.0
 
 Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`) com apoio no `nishi-utils-oss`. O formato em disco e o
