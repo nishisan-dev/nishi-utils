@@ -1276,6 +1276,11 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
   participante pulado numa exclusão confirmada por não ter a geração em exclusão (seção 6.5);
 - (8.16.0) `NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=... nó=...` (`SEVERE`): exclusão parada
   por bytes de outra geração num participante (seção 6.5, "Exclusão em conflito");
+- (8.16.0) `NGRRD_MIGRATE_COMMIT_KEPT série=... migrationId=... causa=...` (`WARNING`): o commit-in de uma migração
+  falhou no destino depois da troca do objeto, e não é certo que o registro não ficou durável (journal em falha, ou
+  a entrada já prova a migração). A imagem recebida fica e o journal decide no restart. Quando é certo que o registro
+  não ficou durável, a imagem anterior volta (`NGRRD_MIGRATE_COMMIT_RESTORED`, ou
+  `NGRRD_MIGRATE_COMMIT_RESTORE_FAILED` se a restauração também falhar);
 - (8.16.0) `NGRRD_CUSTODY_COPY_RETAINED série=... nó=... dono=... tag=... cededTo=... motivo=...` (`WARNING`, na
   entrada): o reconciliador local manteve uma cópia com marca "cedida" porque o dono forte não provou a entrega
   (não é o `cededTo`, ou não tem a reivindicação da marca na geração, ou está sem o objeto). O catálogo forte pode
