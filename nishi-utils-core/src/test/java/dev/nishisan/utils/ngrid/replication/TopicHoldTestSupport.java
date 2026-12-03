@@ -157,8 +157,15 @@ final class TopicHoldTestSupport {
             return List.copyOf(entries);
         }
 
+        /** Chamado no início de cada {@code resetState}, antes de limpar o estado. */
+        volatile Runnable beforeReset;
+
         @Override
         public void resetState() {
+            Runnable hook = beforeReset;
+            if (hook != null) {
+                hook.run();
+            }
             resets.incrementAndGet();
             entries.clear();
         }

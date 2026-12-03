@@ -225,6 +225,63 @@ class TopicLineageAcceptTest {
         }
     }
 
+    /**
+     * A revogação nunca chega antes do {@code resetState} de uma instalação autorizada que já passou pela guarda de
+     * rótulo 0: o handler da fila não tem restauração transacional. O gancho de teste dispara a troca de líder logo
+     * antes do reset e espera até 1 s pela revogação.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void revogacaoNaoPassaNaFrenteDoResetDeUmaInstalacaoAutorizada() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean revokedBeforeReset = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean resetSeen = new java.util.concurrent.atomic.AtomicBoolean();
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.handler.beforeReset = () -> {
+                resetSeen.set(true);
+                revokedBeforeReset.set(log.countAny("NGRID_TOPIC_LINEAGE_REVOKED") > 0);
+            };
+            n.applyAndHold();
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+            ReplicationManager.BEFORE_SNAPSHOT_RESET_FOR_TEST = () -> {
+                if (!fired.compareAndSet(false, true)) {
+                    return;
+                }
+                Thread switcher = new Thread(() -> {
+                    long deadline = System.currentTimeMillis() + 5_000L;
+                    while (System.currentTimeMillis() < deadline
+                            && !LEADER2.equals(n.coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null))) {
+                        n.transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", LEADER2, null,
+                                HeartbeatPayload.now(8L, LEADER_EPOCH + 10L, true, Map.of(TOPIC, 8L))));
+                        try {
+                            Thread.sleep(20);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                }, "leader-switch");
+                switcher.start();
+                long deadline = System.currentTimeMillis() + 1_000L;
+                while (System.currentTimeMillis() < deadline && log.countAny("NGRID_TOPIC_LINEAGE_REVOKED") == 0) {
+                    try {
+                        Thread.sleep(20);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            };
+            try {
+                serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
+                awaitCondition(resetSeen::get, 10_000, "a instalação autorizada chega ao resetState");
+                awaitCondition(() -> log.countAny("NGRID_TOPIC_LINEAGE_REVOKED") > 0, 10_000, "a troca de líder revoga");
+            } finally {
+                ReplicationManager.BEFORE_SNAPSHOT_RESET_FOR_TEST = null;
+            }
+            assertFalse(revokedBeforeReset.get(),
+                    "a revogação passou na frente do resetState de uma instalação que ela deveria barrar");
+        }
+    }
+
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void trocaDeLiderRevogaAAutorizacaoEMantemOLocal() throws Exception {

@@ -203,12 +203,22 @@ public class ReplicationManager
      * production. Package-visible for tests.
      */
     static volatile Runnable BEFORE_RELAY_INGEST_LOCK_FOR_TEST;
+    /**
+     * Test hook (8.16.0): runs right before {@code resetState} of a snapshot install (chunk 0), inside the window an
+     * operator authorization is checked for. {@code null} in production. Package-visible for tests.
+     */
+    static volatile Runnable BEFORE_SNAPSHOT_RESET_FOR_TEST;
     /** 8.16.0: hold reason of an idle batch with {@code leaderHighWatermark == 0} (logged once, in WARNING). */
     private static final String REASON_IDLE_LEADER = "idleLeader";
     /** 8.16.0: minimum spacing of two {@code NGRID_HANDBACK_BLOCKED} lines per leader. */
     private static final long HANDBACK_BLOCKED_LOG_INTERVAL_MS = 60_000L;
     /** 8.16.0: operator authorizations to take a leader's lineage for a topic ({@link #acceptLeaderLineage}). */
     private final Map<String, OperatorDiscard> operatorDiscardByTopic = new ConcurrentHashMap<>();
+    /**
+     * 8.16.0: orders the revocation of an authorization against an authorized label-0 install, held by the install
+     * through {@code resetState}, so a revoked authorization never resets the local state.
+     */
+    private final ReentrantLock operatorDiscardLock = new ReentrantLock();
     /** 8.16.0: last {@code NGRID_HANDBACK_BLOCKED} line per leader (rate limit). */
     private final Map<NodeId, Long> lastHandbackBlockedLogMs = new ConcurrentHashMap<>();
     /**
@@ -1626,20 +1636,42 @@ public class ReplicationManager
                     }
                     if (payload.chunkIndex() == 0) {
                         labelZeroStreakByTopic.remove(topic);
-                        SnapshotInstall previous = physicalSnapshotInstalls.get(topic);
-                        if (previous != null && previous != install) restoreSnapshotInstallation(topic, previous);
-                        snapshotLifecycleLock.lock();
-                        try {
-                            if (!isCurrentSnapshotInstall(topic, install)) return;
-                            physicalSnapshotInstalls.put(topic, install);
-                            install.started = true;
-                        } finally {
-                            snapshotLifecycleLock.unlock();
+                        // 8.16.0 (r3.4): a label 0 over a held topic only got here by the operator authorization. It
+                        // is re-checked under operatorDiscardLock, held through resetState, so a revocation that
+                        // raced the guard above never lets the local state be reset (a queue handler has no
+                        // transactional rollback).
+                        boolean byAuthorization = payload.sequence() == 0L && localHasTopic(topic);
+                        if (byAuthorization) {
+                            operatorDiscardLock.lock();
                         }
-                        LOGGER.info(() -> "Starting sync for " + topic + " at sequence " + payload.sequence());
-                        failedSnapshotInstalls.add(topic);
-                        armBootstrap(topic, BootstrapReason.INSTALL_STARTED);
-                        handler.resetState();
+                        try {
+                            if (byAuthorization && !operatorDiscardAuthorized(topic, source)) {
+                                refuseLabelZeroSnapshot(topic, source, install);
+                                return;
+                            }
+                            SnapshotInstall previous = physicalSnapshotInstalls.get(topic);
+                            if (previous != null && previous != install) restoreSnapshotInstallation(topic, previous);
+                            snapshotLifecycleLock.lock();
+                            try {
+                                if (!isCurrentSnapshotInstall(topic, install)) return;
+                                physicalSnapshotInstalls.put(topic, install);
+                                install.started = true;
+                            } finally {
+                                snapshotLifecycleLock.unlock();
+                            }
+                            LOGGER.info(() -> "Starting sync for " + topic + " at sequence " + payload.sequence());
+                            failedSnapshotInstalls.add(topic);
+                            armBootstrap(topic, BootstrapReason.INSTALL_STARTED);
+                            Runnable beforeReset = BEFORE_SNAPSHOT_RESET_FOR_TEST;
+                            if (beforeReset != null) {
+                                beforeReset.run();
+                            }
+                            handler.resetState();
+                        } finally {
+                            if (byAuthorization) {
+                                operatorDiscardLock.unlock();
+                            }
+                        }
                     }
                     handler.installSnapshot(payload.data());
                     if (payload.hasMore()) {
@@ -2038,10 +2070,22 @@ public class ReplicationManager
                 continue;
             }
             String topic = entry.getKey();
-            if (operatorDiscardByTopic.remove(topic, entry.getValue())) {
-                // Disarmed right here, so no snapshot of the new leader installs without an authorization; the
-                // leadership recompute runs off this callback.
-                boolean disarmed = disarmBootstrapIfReasonQuietly(topic, BootstrapReason.OPERATOR_DISCARD);
+            boolean removed;
+            boolean disarmed = false;
+            // Under operatorDiscardLock: an authorized label-0 install either reset the state before this (it was
+            // authorized then) or sees the authorization gone and never resets it.
+            operatorDiscardLock.lock();
+            try {
+                removed = operatorDiscardByTopic.remove(topic, entry.getValue());
+                if (removed) {
+                    // Disarmed right here, so no snapshot of the new leader installs without an authorization.
+                    disarmed = disarmBootstrapIfReasonQuietly(topic, BootstrapReason.OPERATOR_DISCARD);
+                }
+            } finally {
+                operatorDiscardLock.unlock();
+            }
+            if (removed) {
+                boolean revokedDisarmed = disarmed;
                 if (disarmed) {
                     try {
                         executor.execute(coordinator::reevaluateLeadership);
@@ -2050,7 +2094,7 @@ public class ReplicationManager
                     }
                 }
                 LOGGER.warning(() -> "NGRID_TOPIC_LINEAGE_REVOKED topic=" + topic + " leader="
-                        + entry.getValue().leader() + " newLeader=" + newLeader + " disarmed=" + disarmed);
+                        + entry.getValue().leader() + " newLeader=" + newLeader + " disarmed=" + revokedDisarmed);
             }
         }
     }
@@ -4242,7 +4286,12 @@ public class ReplicationManager
         relayPendingBootstrap.clear();
         labelZeroStreakByTopic.clear();
         emptyLeaderHoldByTopic.clear();
-        operatorDiscardByTopic.clear(); // a leader has nobody to take a lineage from
+        operatorDiscardLock.lock();
+        try {
+            operatorDiscardByTopic.clear(); // a leader has nobody to take a lineage from
+        } finally {
+            operatorDiscardLock.unlock();
+        }
         // A promotion supersedes any in-flight dual-leader yield (issue tems#9, D10c): the rival
         // died mid-yield and this node is the only lineage left — nothing to resync from.
         dualLeaderYielding = false;
