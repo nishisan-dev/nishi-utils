@@ -411,13 +411,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /** Avisos {@code NGRRD_WRITER_UNFENCED} suprimidos por nó desde o último emitido. */
     private final ConcurrentMap<String, LongAdder> suppressedUnfencedWarns = new ConcurrentHashMap<>();
     /**
-     * Validade da conferência de {@code write.fencing} por nó: um líder lento custa no máximo uma espera por nó nessa
-     * janela (e não uma por série redirecionada na mesma drenagem).
+     * Validade da conferência de {@code write.fencing} por nó que não recusou (capacidade presente ou status
+     * desconhecido): um líder lento custa no máximo uma espera por nó nessa janela (e não uma por série redirecionada
+     * na mesma drenagem). Uma recusa nunca é memorizada.
      */
     static final long FENCING_CHECK_TTL_MS = 2_000L;
-    /** Última conferência de {@code write.fencing} por nó (recusa ou {@code null}) e quando ela terminou. */
-    private record FencingCheck(NgrrdClusterException refusal, long atNanos) { }
-    private final ConcurrentMap<String, FencingCheck> fencingChecks = new ConcurrentHashMap<>();
+    /** Quando terminou a última conferência de {@code write.fencing} de cada nó que não recusou ({@code nanoTime}). */
+    private final ConcurrentMap<String, Long> fencingChecks = new ConcurrentHashMap<>();
 
     /**
      * Política da cerca por escritor no cliente (8.16.0): {@code requireFencing} ({@code client.requireFencing}, D40)
@@ -437,9 +437,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (route.writerEpoch <= 0 || newOwner == null || newOwner.equals(currentOwner)) {
             return null;
         }
-        FencingCheck cached = fencingChecks.get(newOwner);
-        if (cached != null && System.nanoTime() - cached.atNanos() < TimeUnit.MILLISECONDS.toNanos(FENCING_CHECK_TTL_MS)) {
-            return cached.refusal();
+        Long checkedAt = fencingChecks.get(newOwner);
+        if (checkedAt != null && System.nanoTime() - checkedAt < TimeUnit.MILLISECONDS.toNanos(FENCING_CHECK_TTL_MS)) {
+            return null;
         }
         NgrrdClusterException refusal;
         try {
@@ -449,7 +449,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             LOGGER.log(Level.FINE, e, () -> "Falha ao conferir write.fencing em " + newOwner + " para " + route.key);
             refusal = null;
         }
-        fencingChecks.put(newOwner, new FencingCheck(refusal, System.nanoTime()));
+        if (refusal == null) {
+            // Só "sem recusa" (capacidade presente ou status desconhecido) é memorizado: uma recusa é conferida de novo
+            // a cada redirecionamento, porque um nó que acaba de anunciar write.fencing (rolling upgrade) não pode
+            // tornar uma rota terminal por uma resposta de até 2 s atrás.
+            fencingChecks.put(newOwner, System.nanoTime());
+        } else {
+            fencingChecks.remove(newOwner);
+        }
         return refusal;
     }
 

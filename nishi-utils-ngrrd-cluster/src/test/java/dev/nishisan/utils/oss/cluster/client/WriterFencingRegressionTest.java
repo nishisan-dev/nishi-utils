@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.client;
 
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.Ngrrd;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.api.WriteMarkResult;
@@ -208,6 +209,28 @@ class WriterFencingRegressionTest {
         handle.write("in", new dev.nishisan.utils.oss.api.Sample(3L, 3d));
         handle.flush();
         assertEquals(Map.of(3L, 7L), nodes.acceptedEpochs(K));
+    }
+
+    // ------------------------------------------------------------------ F5 (recusa não memorizada)
+
+    @Test
+    void recusaDaCapacidadeNaoEMemorizadaENoQueAcabaDeAnunciarRecebeORedirecionamento() {
+        newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        AtomicInteger checks = new AtomicInteger();
+        dispatcher.fencingPolicy(false, node -> checks.incrementAndGet() == 1
+                ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, node + " não anuncia write.fencing")
+                : null);
+        nodes.wrongOwner.put(A, B);
+        dispatcher.beginGeneration("k1", GEN, A, holder, 5L);
+        dispatcher.enqueue(A, new SeriesWrite("k1", "in", 1L, 1d, GEN));
+        Await.untilTrue("k1 recusada (B ainda sem write.fencing)", AWAIT, () -> dispatcher.samplesFailed() == 1L);
+        // B passa a anunciar write.fencing logo em seguida (rolling upgrade), dentro da validade da memória.
+        dispatcher.beginGeneration("k2", GEN, A, holder, 5L);
+        dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN));
+        Await.untilTrue("k2 entregue em B", AWAIT, () -> nodes.acceptedEpochs("k2").size() == 1);
+        assertEquals(2, checks.get(), "a recusa de k1 não foi reaproveitada para k2");
+        assertEquals(Map.of(1L, 5L), nodes.acceptedEpochs("k2"));
+        assertEquals(1L, dispatcher.samplesFailed());
     }
 
     // ------------------------------------------------------------------ apoio
