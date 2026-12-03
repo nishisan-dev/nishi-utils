@@ -327,6 +327,45 @@ class CustodyRetainedCopyGuardTest {
         assertTrue(timed.stream().allMatch(call -> call.timeout().equals(inspect)), "prazo de inspeção: " + timed);
     }
 
+    @Test
+    void provaComPrazoEstouradoRetemACopiaUnica() throws Exception {
+        SeriesPlacement onB = uncustodiedToA("s12", "b");
+        cededCommitLost("s12");
+        h.catalog.put("s12", onB);
+        h.rpc.interceptor = (target, command, body) -> {
+            if (Commands.SERIES_CUSTODY.equals(command) && "b".equals(target.value()))
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "prazo de inspeção");
+        };
+        LocalReconciler reconciler = h.side("a").reconciler(Duration.ZERO);
+        reconciler.custodyProofTimeout(Duration.ofMillis(50));
+        assertEquals(0, reconcileTwice(reconciler));
+        assertTrue(h.side("a").hasObject("s12"), "prazo estourado na prova é ausência de prova: a única cópia fica");
+        assertEquals(1L, retained(reconciler));
+        assertTrue(warnings.stream().anyMatch(message -> message.startsWith("NGRRD_CUSTODY_COPY_RETAINED ")
+                && message.contains("motivo=custódiaInalcançável")));
+        h.rpc.interceptor = (target, command, body) -> { };
+        assertEquals(0, reconciler.reconcileOnce().orphansDeleted(), "com resposta, B segue sem a reivindicação de X");
+        assertTrue(h.side("a").hasObject("s12"));
+    }
+
+    @Test
+    void provaComPrazoEstouradoSoAdiaACopiaRedundante() throws Exception {
+        deliveredFinishLost("s13");
+        AtomicBoolean slow = new AtomicBoolean(true);
+        h.rpc.interceptor = (target, command, body) -> {
+            if (slow.get() && Commands.SERIES_CUSTODY.equals(command) && "b".equals(target.value()))
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "prazo de inspeção");
+        };
+        LocalReconciler reconciler = h.side("a").reconciler(Duration.ZERO);
+        assertEquals(0, reconcileTwice(reconciler));
+        assertTrue(h.side("a").hasObject("s13"), "sem resposta, nem a cópia redundante sai");
+        assertEquals(1L, retained(reconciler));
+        slow.set(false);
+        assertEquals(1, reconciler.reconcileOnce().orphansDeleted(), "o ciclo seguinte, com a prova, apaga");
+        assertFalse(h.side("a").hasObject("s13"));
+        assertEquals(0L, retained(reconciler));
+    }
+
     // ------------------------------------------------------------------ alerta por idade
 
     @Test
