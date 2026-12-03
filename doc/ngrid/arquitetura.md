@@ -439,6 +439,14 @@ Na 8.16.0 o seguidor que tem o tópico se protege:
 - o tópico fica divergente até o operador agir, e as escritas novas nele ficam só no líder;
 - a regra também vale para a cauda pequena de um tópico recém-criado que só alguns nós receberam antes de o líder cair.
 
+**Hold ambíguo.** Um lote ocioso com fronteira 0 também é o que responde uma líder que **não serve** o tópico, por exemplo um mapa que só este nó abre. O hold que vem só desse sinal é **ambíguo**:
+
+- aparece uma vez, em WARNING (`reason=idleLeader`);
+- fica em `getTopicHoldStatuses()` com `ambiguous=true`;
+- não conta nos campos do snapshot, nos alertas nem nos gauges.
+
+Ele deixa de ser ambíguo quando chega uma prova mais forte: um `needSnapshot` com fronteira 0, uma divergência ou o GRANT da líder.
+
 **Sinais para monitoração:**
 
 - `ReplicationManager.getTopicHoldStatuses()` e `isHandbackBlocked()`;
@@ -450,6 +458,8 @@ Na 8.16.0 o seguidor que tem o tópico se protege:
 
 - **Ficar com a linhagem do líder**, descartando o tópico local: no seguidor, `NGridNode.acceptLeaderLineage(topic, expectedLeader, expectedLocalPosition, requestedBy)`.
   - O comando confere o líder esperado e a posição local esperada (o `local=` do marcador) e recusa sem efeito se algo não bate.
+  - Sobre um hold ambíguo, devolve `AMBIGUOUS_HOLD` e não faz nada: a líder pode nem servir o tópico, e o pedido de snapshot nunca seria respondido.
+  - Aceito, o tópico aparece em `getTopicHoldStatuses()` como `ACCEPT_PENDING` e conta em `topicsHeldAgainstLeader` até a instalação. Nesse intervalo o nó fica inelegível.
   - Vale uma vez e é revogado se o líder mudar antes da instalação.
   - Gera as linhas de auditoria `NGRID_TOPIC_LINEAGE_ACCEPTED` e `NGRID_TOPIC_LINEAGE_INSTALLED`.
   - Vale por nó: rode em cada seguidor que deve descartar.
