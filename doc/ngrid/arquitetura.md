@@ -447,13 +447,28 @@ Na 8.16.0 o seguidor que tem o tópico se protege:
 
 Ele deixa de ser ambíguo quando chega uma prova mais forte: um `needSnapshot` com fronteira 0, uma divergência ou o GRANT da líder.
 
-**Bootstrap pendente por motivo não confiável.** Um tópico armado para bootstrap porque o estado local não é confiável deixa o nó inelegível até uma líder que tenha o tópico servir o snapshot, e isso pode não acontecer nunca. Os motivos são três:
+**Bootstrap parado.** Todo tópico armado para bootstrap deixa o nó inelegível até a instalação do snapshot. Isso vale para qualquer motivo: restart sujo, handler sem estado, instalação interrompida, yield, handback ou seguidor à frente. Na maioria dos casos a instalação acontece em segundos.
 
-- restart sujo (`UNCLEAN`);
-- handler sem estado (`MISSING_STATE`);
-- instalação interrompida (`INSTALL_STARTED`).
+O tópico só aparece em `getTopicHoldStatuses()` no estado `BOOTSTRAP_PENDING` quando o bootstrap está **parado**. São duas condições ao mesmo tempo:
 
-O tópico aparece em `getTopicHoldStatuses()` no estado `BOOTSTRAP_PENDING`, com o motivo em `bootstrapReason`, e conta em `topicsHeldAgainstLeader`. Um rótulo 0 é recusado; se a líder estiver de fato vazia, o operador pode aceitar a linhagem dela com o mesmo comando. Bootstraps de motivo confiável (yield, handback, seguidor à frente) resolvem sozinhos e não entram.
+- está armado há mais que **G**;
+- não houve progresso de instalação nos últimos **G**.
+
+**G** é o prazo do vigia de sync parado, `ReplicationManager.SYNC_STUCK_TIMEOUT_MS`: 15 s, sem chave de configuração.
+
+**Progresso** é receber um chunk de snapshot além do maior já recebido desde o arme. Por isso uma instalação que recomeça do zero em laço não avança e aparece depois de G, mesmo recebendo chunks. Já uma instalação rotineira que progride nunca aparece.
+
+Uma troca de líder no meio da instalação recomeça a transferência do chunk 0. Até passar do maior chunk já recebido, isso não conta como progresso, e o tópico pode aparecer por um tempo: a direção é segura.
+
+O que aparece depois de G:
+
+- a cadeia abandonada por uma revogação tardia;
+- o pedido de snapshot que a líder descarta (por exemplo, uma líder sem handler para o tópico);
+- a instalação que trava no meio.
+
+O status traz o motivo em `bootstrapReason`, e o tópico conta em `topicsHeldAgainstLeader` (gauge e alerta `TOPIC_HELD_AGAINST_LEADER`). Para motivo não confiável, um rótulo 0 é recusado; se a líder estiver de fato vazia, o operador pode aceitar a linhagem dela com o mesmo comando.
+
+**Revogação num mapa antes do arme da instalação.** Há uma janela entre o fim da conferência da autorização e o arme `INSTALL_STARTED` do chunk 0. Se a revogação cair nela, o bootstrap é desarmado e o arme seguinte o rearma como `INSTALL_STARTED`. O mapa é restaurado pelo rollback transacional e fica íntegro. O nó fica armado e inelegível até instalar o snapshot da líder corrente, e aparece como `BOOTSTRAP_PENDING` se parar. A direção é segura.
 
 **Sinais para monitoração:**
 
