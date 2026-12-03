@@ -31,6 +31,30 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Nó em manutenção** não recebe séries novas, não entra no rebalanceamento e recusa `drain` até o
   `maintenance <nó> --off`.
 - Pré-requisito de versão: todos os storage nodes e clientes na 8.15.x antes de atualizar para a 8.16.
+- **Durabilidade da escrita do NGrid (correção de documentação, sem mudança de comportamento):** em `RELAY_STREAM`,
+  único modo de ingestão, a escrita é confirmada depois de aplicada no op-log durável do líder e a replicação para os
+  seguidores é assíncrona. Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor
+  recebê-la, e um líder novo pode assumir atrasado. `quorum` e `strictConsistency` não alteram a confirmação. A
+  documentação anterior afirmava confirmação por quórum.
+
+#### Mudanças de API visíveis ao usuário
+- `open` com `WriterOptions` e `createIfMissing=false` passa a lançar `IllegalArgumentException` (a cerca exige
+  handle gravável).
+- `client.requireFencing`: com ele ligado, um dono que não confirma a cerca torna a rota terminal com o erro
+  `UNSUPPORTED_BY_NODE`.
+- `NGridNode.acceptLeaderLineage(...)` (resultado `ReplicationManager.LineageAcceptResult`): saída manual do hold de
+  tópico, com pré-condições explícitas (líder esperado e posição local esperada) e registro de quem pediu.
+
+#### Alertas, estados e sinais novos para o operador
+- Alertas do NGrid: `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL); `TOPIC_HELD_AGAINST_LEADER` (WARNING), que
+  inclui o `BOOTSTRAP_PENDING` — tópico armado para bootstrap e parado, exposto depois de G = 15 s sem progresso de
+  instalação (o sinal pode levar até ~25 s para aparecer no `NGRRD_NODE_STATUS`).
+- `NGRRD_CUSTODY_COPY_RETAINED_STALE`: cópia marcada retida há mais de 1 h (no máximo um aviso a cada 10 min por nó).
+- `NGRRD_NODE_STATUS` ganha `ngridHeld=`, `ngridHoldDiverged=`, `ngridHandbackBlocked=`, `ngridAcceptPending=` e
+  `ngridBootstrapPending=`.
+- Comandos de administração novos: `ngrid-accept-leader-lineage <nó> --topic ... --expect-leader ... --expect-local
+  ... [--requested-by <quem>] [--confirm]` (sem `--confirm` só mostra a prévia) e
+  `custody <nó> --release <série> [--force]`.
 
 ### nishi-utils-ngrrd-cluster
 
@@ -127,6 +151,13 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
 - Releitura antes do corte da migração sem métrica própria (prazo `placementInspectTimeout`, 2 s).
 - Sem comando para "vale a cópia do seguidor" no hold de tópico: a saída é trocar o líder.
+- Séries sem marca de custódia continuam expostas à regressão do catálogo depois de uma troca de líder (a marca só
+  é gravada no corte de uma migração — rebalanceamento ou drenagem — entre nós 8.16 com custódia; séries que não
+  migraram desde o upgrade, ou migraram para um par sem custódia, não a têm).
+- Resíduo da cadeia A→B→C: se o `MIGRATE_FINISH` se perdeu em A e A reiniciou, a cópia de A fica retida para sempre
+  (`NGRRD_CUSTODY_COPY_RETAINED`, depois `_STALE`); a saída é conferir a cadeia e rodar `custody A --release <série>`
+  antes de qualquer `reconcile --adopt`/`--purge-orphans`.
+- O perfil `PRODUCTION` exige `strictConsistency=true`, que hoje não altera a confirmação da escrita.
 
 ---
 
