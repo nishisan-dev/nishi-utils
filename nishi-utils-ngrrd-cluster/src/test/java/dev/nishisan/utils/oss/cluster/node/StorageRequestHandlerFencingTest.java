@@ -427,6 +427,21 @@ class StorageRequestHandlerFencingTest {
                 "sem epoch, nada a adotar");
     }
 
+    @Test
+    void escritaDeGeracaoMortaSemEntradaNoJournalNaoCriaNemSemeiaAEntrada() {
+        // D7: a geração nova começa em epoch 0. Uma escrita com epoch de uma geração morta, numa série ainda sem
+        // entrada no journal, é recusada antes de receipts(), sem criar a entrada da geração atual nem semear nela.
+        String key = "s-geracao-morta";
+        place(key);
+        assertNull(node.journal.get(key));
+        WriteBatchResponse response = (WriteBatchResponse) node.handler.handle(Commands.WRITE_BATCH,
+                new WriteBatchRequest(List.of(new SeriesWrite(key, "in_octets", T0, 1d, "g-morta")),
+                        Map.of(key, 9L)), SOURCE);
+        assertEquals(SeriesStatus.SERIES_DELETED, response.statusBySeries().get(key));
+        assertNull(node.journal.get(key), "a escrita recusada não cria nem semeia a entrada");
+        assertEquals(0L, node.lifecycle.fencing().currentEpoch(key));
+    }
+
     /** Forma da resposta na 8.15, sem o eco. */
     record LegacyWriteBatchResponse(Map<String, SeriesStatus> statusBySeries, Map<String, String> ownerBySeries,
             Map<String, String> errorBySeries) {

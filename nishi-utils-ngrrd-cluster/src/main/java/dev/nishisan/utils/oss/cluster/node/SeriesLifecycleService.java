@@ -220,6 +220,24 @@ public final class SeriesLifecycleService {
         return null;
     }
 
+    /**
+     * Gate de geração de uma série ainda sem entrada no journal, contra o placement que {@link #receipts} usaria para
+     * criar a entrada inicial: uma escrita de outra geração (morta) recebe {@code SERIES_DELETED} antes de
+     * {@code receipts()}, sem criar a entrada nem semear nela o {@code writerEpoch} do lote (D7: a geração nova começa
+     * em 0). Com entrada, sem placement ou só com escritas sem geração, não decide nada ({@code null}).
+     */
+    public SeriesStatus gateWithoutEntry(String key, Collection<String> generations) {
+        if (journal.get(key) != null || generations.stream().allMatch(Objects::isNull)) {
+            return null;
+        }
+        var placement = catalog.placementStrong(key);
+        if (placement.isEmpty()) {
+            return null;
+        }
+        String current = placement.get().generationId();
+        return generations.stream().allMatch(g -> g == null || g.equals(current)) ? null : SeriesStatus.SERIES_DELETED;
+    }
+
     public String ownerHint(String key) {
         return catalog.placementStrong(key).map(SeriesPlacement::ownerNodeId).orElse(null);
     }

@@ -704,6 +704,12 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                     blocked = registry.lifecycle().gate(series.getKey(), write.generationId());
                     if (blocked != null) break;
                 }
+                if (blocked == null) {
+                    // Sem entrada no journal, receipts() criaria a da geração do placement atual (e adotaria o epoch
+                    // do lote nela): uma escrita de outra geração é recusada antes, sem criar nem semear a entrada.
+                    blocked = registry.lifecycle().gateWithoutEntry(series.getKey(), series.getValue().stream()
+                            .map(SeriesWrite::generationId).collect(Collectors.toSet()));
+                }
                 if (blocked != null) gates.put(series.getKey(), blocked);
             }
             // §3.3.1: gate de writerEpoch logo depois do gate de lifecycle, sob os stripes; a adoção de um epoch maior

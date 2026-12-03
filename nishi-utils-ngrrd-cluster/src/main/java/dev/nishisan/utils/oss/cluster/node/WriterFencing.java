@@ -173,7 +173,9 @@ public final class WriterFencing {
             // chega sem um OPEN que passe por beforeOpen, ex.: série aberta antes do journal de lifecycle). Nesse
             // caso receipts() cria a entrada inicial (SeriesLifecycleService.receipts, "entry == null"); com epoch, a
             // escrita adota-o nesse mesmo putAll, e o eco do lote (writerEpochsHonored) continua verdadeiro: sem isso
-            // a série ficaria com epoch 0 e um escritor de epoch menor seria aceito.
+            // a série ficaria com epoch 0 e um escritor de epoch menor seria aceito. Só chega aqui uma escrita da
+            // geração do placement atual: a de outra geração já foi recusada por gateWithoutEntry, sem semear a
+            // entrada da geração nova (D7).
             return epoch != null && epoch > 0 ? new WriteDecision(null, epoch, null) : WriteDecision.ACCEPT;
         }
         long stored = current(seriesKey, entry);
