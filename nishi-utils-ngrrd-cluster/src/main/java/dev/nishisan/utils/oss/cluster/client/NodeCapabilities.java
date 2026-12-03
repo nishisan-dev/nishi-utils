@@ -147,6 +147,46 @@ public final class NodeCapabilities {
      *         seguidos
      */
     void require(String nodeId, String capability, Duration maxWait, Duration refusingLeaderLimit) {
+        Evaluation evaluation = evaluate(nodeId, capability, maxWait, refusingLeaderLimit);
+        switch (evaluation.support()) {
+            case ADVERTISED -> { }
+            case REFUSED -> throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
+                    nodeId + " não anuncia " + capability);
+            case UNKNOWN -> {
+                if (evaluation.lastFailure() != null) {
+                    throw new NgrrdClusterException(ErrorCode.TIMEOUT, "não foi possível ler no líder o status de "
+                            + nodeId + " para conferir " + capability + " dentro do prazo", evaluation.lastFailure());
+                }
+                throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, "status de " + nodeId
+                        + " indisponível (nenhum status publicado dentro do prazo); não foi possível confirmar "
+                        + capability);
+            }
+        }
+    }
+
+    /** Resultado de uma conferência sem lançar: anunciada, recusada pelo status no líder, ou desconhecida. */
+    enum Support {
+        /** O status (local ou no líder) anuncia a capacidade. */
+        ADVERTISED,
+        /** O status no líder confirma que o nó não anuncia a capacidade. */
+        REFUSED,
+        /** Nenhum status nem no líder, ou a leitura forte só falhou, até o fim do prazo: nada confirmado. */
+        UNKNOWN
+    }
+
+    /**
+     * Como {@link #require(String, String, Duration)}, sem lançar pela falta de status: distingue a recusa confirmada
+     * ({@link Support#REFUSED}, status no líder sem a capacidade) do status indisponível ({@link Support#UNKNOWN}).
+     * Usado onde "desconhecido" não pode virar recusa (a cerca por escritor no redirecionamento e na reabertura em
+     * dono novo, §3.3.4 item 7).
+     */
+    Support probe(String nodeId, String capability, Duration maxWait) {
+        return evaluate(nodeId, capability, maxWait, null).support();
+    }
+
+    private record Evaluation(Support support, RuntimeException lastFailure) { }
+
+    private Evaluation evaluate(String nodeId, String capability, Duration maxWait, Duration refusingLeaderLimit) {
         if (refusingLeaderLimit != null && (refusingLeaderLimit.isNegative() || refusingLeaderLimit.isZero())) {
             throw new IllegalArgumentException("refusingLeaderLimit deve ser > 0");
         }
@@ -154,7 +194,7 @@ public final class NodeCapabilities {
         Objects.requireNonNull(capability, "capability");
         Objects.requireNonNull(maxWait, "maxWait");
         if (localStatus.apply(nodeId).map(status -> status.advertises(capability)).orElse(false)) {
-            return;
+            return new Evaluation(Support.ADVERTISED, null);
         }
         long deadline = clock.millis() + Math.max(0L, maxWait.toMillis());
         Duration backoff = INITIAL_BACKOFF;
@@ -180,11 +220,7 @@ public final class NodeCapabilities {
                 lastFailure = e;
             }
             if (strong != null) {
-                if (strong.advertises(capability)) {
-                    return;
-                }
-                throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
-                        nodeId + " não anuncia " + capability);
+                return new Evaluation(strong.advertises(capability) ? Support.ADVERTISED : Support.REFUSED, null);
             }
             if (refusingLeaderLimit != null && refusingSince != NOT_REFUSING
                     && clock.millis() - refusingSince >= refusingLeaderLimit.toMillis()) {
@@ -196,16 +232,10 @@ public final class NodeCapabilities {
             }
             long remainingMs = deadline - clock.millis();
             if (remainingMs <= 0) {
-                break;
+                return new Evaluation(Support.UNKNOWN, lastFailure);
             }
             sleeper.accept(backoff.toMillis() > remainingMs ? Duration.ofMillis(remainingMs) : backoff);
             backoff = backoff.multipliedBy(2).compareTo(MAX_BACKOFF) > 0 ? MAX_BACKOFF : backoff.multipliedBy(2);
         }
-        if (lastFailure != null) {
-            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "não foi possível ler no líder o status de " + nodeId
-                    + " para conferir " + capability + " dentro do prazo", lastFailure);
-        }
-        throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, "status de " + nodeId
-                + " indisponível (nenhum status publicado dentro do prazo); não foi possível confirmar " + capability);
     }
 }
