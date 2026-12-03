@@ -154,6 +154,10 @@ class NgridLineageAcceptClusterTest {
         // O líder mostra fronteira 0 no catálogo: hold, sem descartar nada.
         awaitTrue("catálogo de " + HELD_NODE + " segurado contra " + EMPTY_LEADER,
                 () -> holdState(held) != null);
+        ReplicationManager.TopicHoldStatus firstHold = holdStatus(held);
+        assertEquals(EMPTY_LEADER, firstHold.leaderId());
+        // O líder já produziu e responde needSnapshot com fronteira 0 à busca acima dela: prova forte, não ambígua.
+        assertFalse(firstHold.ambiguous(), "a marca não pode ser só de lote ocioso: " + firstHold);
         assertTrue(held.catalog().placementsLocal().keySet().containsAll(OLD_KEYS), "o hold não descarta nada");
 
         // O líder produz no catálogo: as linhagens divergem.
@@ -197,6 +201,10 @@ class NgridLineageAcceptClusterTest {
                 "teste-de-cluster"));
         assertEquals(0, accepted.exitCode, accepted.out + accepted.err);
         assertTrue(accepted.out.contains("ACEITO: " + HELD_NODE), accepted.out);
+        // Até a instalação, o tópico pode aparecer como ACCEPT_PENDING; nunca volta a HELD/DIVERGED.
+        ReplicationManager.TopicHoldState afterAccept = holdState(held);
+        assertTrue(afterAccept == null || afterAccept == ReplicationManager.TopicHoldState.ACCEPT_PENDING,
+                "depois do aceite: " + afterAccept);
 
         // O nó instala o catálogo do líder e passa a seguir as escritas dele.
         awaitTrue(HELD_NODE + " instala o catálogo do líder", () -> holdState(held) == null
@@ -211,9 +219,12 @@ class NgridLineageAcceptClusterTest {
                         .anyMatch(line -> line.endsWith(" ngridHeld=0 ngridHoldDiverged=0 ngridHandbackBlocked=0 ngridAcceptPending=0")));
     }
 
+    private static ReplicationManager.TopicHoldStatus holdStatus(NgrrdStorageNode node) {
+        return node.node().replicationManager().getTopicHoldStatuses().get(CATALOG_TOPIC);
+    }
+
     private static ReplicationManager.TopicHoldState holdState(NgrrdStorageNode node) {
-        ReplicationManager.TopicHoldStatus status = node.node().replicationManager().getTopicHoldStatuses()
-                .get(CATALOG_TOPIC);
+        ReplicationManager.TopicHoldStatus status = holdStatus(node);
         return status == null ? null : status.state();
     }
 
