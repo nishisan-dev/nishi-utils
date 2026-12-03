@@ -30,20 +30,30 @@ import java.util.Objects;
  * O que o storage node usa do hold de tópico do NGrid (8.16.0): os tópicos segurados contra um líder que mostrou não
  * ter nada deles, o handback bloqueado por eles e o comando que aceita a linhagem do líder. Repassa ao operador do
  * ngrrd os mesmos sinais do motor de alertas do core ({@code TOPIC_HELD_AGAINST_LEADER}, {@code TOPIC_HOLD_DIVERGED},
- * {@code HANDBACK_BLOCKED}): os três gauges de {@link #holdMetrics()} entram em
- * {@code NodeMetricsSnapshot.lifecycleMetrics()} e na linha {@code NGRRD_NODE_STATUS}.
+ * {@code HANDBACK_BLOCKED}): os gauges de {@link #holdMetrics()} entram em
+ * {@code NodeMetricsSnapshot.lifecycleMetrics()} e na linha {@code NGRRD_NODE_STATUS}. Os três sinais do core são
+ * contados como o snapshot operacional do core ({@code NGridNode.holdCounts}); o quarto, {@link #ACCEPT_PENDING_METRIC},
+ * é só deste módulo.
  *
  * <p>Interface para o teste do {@code AdminRequestHandler} sem um {@link NGridNode}; a implementação de produção é
  * {@link #of(NGridNode)}.</p>
  */
 public interface NgridLineagePort {
 
-    /** Gauge: tópicos segurados contra o líder em que ele ainda não produziu ({@code HELD}). */
+    /**
+     * Gauge: tópicos segurados contra o líder em que ele ainda não produziu ({@code HELD} não ambíguo) ou com o aceite
+     * do operador esperando a instalação ({@code ACCEPT_PENDING}), como no core.
+     */
     String HELD_METRIC = "ngrid.topicsHeldAgainstLeader";
     /** Gauge: tópicos segurados em que o líder já produziu ({@code DIVERGED}): o operador precisa decidir. */
     String DIVERGED_METRIC = "ngrid.topicsHoldDiverged";
     /** Gauge 0/1: o nó preferido não pede o handback porque a líder não tem um tópico que ele tem. */
     String HANDBACK_BLOCKED_METRIC = "ngrid.handbackBlocked";
+    /**
+     * Gauge: tópicos com o aceite do operador esperando a instalação ({@code ACCEPT_PENDING}): o nó não é elegível a
+     * líder até lá. Já contados em {@link #HELD_METRIC}; separados aqui para o operador ver o aceite em curso.
+     */
+    String ACCEPT_PENDING_METRIC = "ngrid.topicsAcceptPending";
 
     /** Retrato do tópico neste nó, sem nenhum efeito. */
     TopicView view(String topic);
@@ -55,7 +65,10 @@ public interface NgridLineagePort {
     ReplicationManager.LineageAcceptResult accept(String topic, NodeId expectedLeader, long expectedLocalPosition,
             String requestedBy);
 
-    /** Os três gauges do hold ({@link #HELD_METRIC}, {@link #DIVERGED_METRIC}, {@link #HANDBACK_BLOCKED_METRIC}). */
+    /**
+     * Os gauges do hold ({@link #HELD_METRIC}, {@link #DIVERGED_METRIC}, {@link #HANDBACK_BLOCKED_METRIC} e
+     * {@link #ACCEPT_PENDING_METRIC}).
+     */
     Map<String, Long> holdMetrics();
 
     /**
@@ -75,22 +88,29 @@ public interface NgridLineagePort {
 
     /**
      * Gauges do hold a partir dos tópicos segurados e do handback bloqueado, com a mesma contagem do snapshot
-     * operacional do core: {@code HELD} e {@code DIVERGED} separados.
+     * operacional do core ({@code NGridNode.holdCounts}): {@code DIVERGED} à parte; {@code HELD} não ambíguo e
+     * {@code ACCEPT_PENDING} como segurados; o hold ambíguo (só lotes ociosos com fronteira 0: o líder pode não servir o
+     * tópico) fica fora, como nos alertas do core.
      */
     static Map<String, Long> holdMetrics(Collection<ReplicationManager.TopicHoldStatus> holds, boolean handbackBlocked) {
         long held = 0L;
         long diverged = 0L;
+        long acceptPending = 0L;
         for (ReplicationManager.TopicHoldStatus hold : holds) {
             if (hold.state() == ReplicationManager.TopicHoldState.DIVERGED) {
                 diverged++;
-            } else {
+            } else if (!hold.ambiguous()) {
                 held++;
+                if (hold.state() == ReplicationManager.TopicHoldState.ACCEPT_PENDING) {
+                    acceptPending++;
+                }
             }
         }
         Map<String, Long> metrics = new LinkedHashMap<>();
         metrics.put(HELD_METRIC, held);
         metrics.put(DIVERGED_METRIC, diverged);
         metrics.put(HANDBACK_BLOCKED_METRIC, handbackBlocked ? 1L : 0L);
+        metrics.put(ACCEPT_PENDING_METRIC, acceptPending);
         return metrics;
     }
 

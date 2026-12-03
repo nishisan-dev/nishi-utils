@@ -1300,12 +1300,16 @@ líder adotado mostra não ter nada dele e o nó tem: o nó não descarta nem in
 (`action=hold-diverged`) e só o operador decide. Num storage node, o mesmo que o motor de alertas do core vê chega
 ao operador do ngrrd por três caminhos:
 
-- três gauges em `lifecycleMetrics` (e no `NgrrdClusterMetricsListener` e no `metrics <nodeId>` da CLI):
-  `ngrid.topicsHeldAgainstLeader` (segurados, o líder ainda não produziu), `ngrid.topicsHoldDiverged`
-  (divergentes: alerta crítico) e `ngrid.handbackBlocked` (0/1: o nó preferido não pede o handback porque a líder
-  não tem um tópico que ele tem);
-- os mesmos valores no fim da linha `NGRRD_NODE_STATUS`: `ngridHeld=`, `ngridHoldDiverged=` e
-  `ngridHandbackBlocked=`;
+- gauges em `lifecycleMetrics` (e no `NgrrdClusterMetricsListener` e no `metrics <nodeId>` da CLI), os três
+  primeiros contados exatamente como o snapshot operacional e os alertas do core:
+  `ngrid.topicsHeldAgainstLeader` (segurados: o líder ainda não produziu, ou o aceite do operador espera a
+  instalação), `ngrid.topicsHoldDiverged` (divergentes: alerta crítico) e `ngrid.handbackBlocked` (0/1: o nó
+  preferido não pede o handback porque a líder não tem um tópico que ele tem). O hold **ambíguo** (só lotes ociosos
+  com fronteira 0: o líder pode simplesmente não servir o tópico) não conta, como no core. O quarto,
+  `ngrid.topicsAcceptPending`, é só deste módulo: tópicos com o aceite do operador esperando a instalação do
+  snapshot (o nó não é elegível a líder até lá), já incluídos em `ngrid.topicsHeldAgainstLeader`;
+- os mesmos valores no fim da linha `NGRRD_NODE_STATUS`: `ngridHeld=`, `ngridHoldDiverged=`,
+  `ngridHandbackBlocked=` e `ngridAcceptPending=`;
 - o comando `ngrid-accept-leader-lineage` da CLI (seção 11), que mostra o tópico no nó e resolve o hold aceitando a
   linhagem do líder. Cada execução confirmada registra no nó `NGRRD_NGRID_LINEAGE nodeId= topic= expectedLeader=
   expectedLocal= result= requestedBy=` (`WARNING`); o aceite em si é auditado pelo core

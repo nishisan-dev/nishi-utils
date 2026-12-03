@@ -298,20 +298,22 @@ class NodeStatusReporterTest {
         NodeMetricsSnapshot unconfigured = reporter.metricsSnapshot();
         assertFalse(unconfigured.lifecycleMetrics().containsKey(NgridLineagePort.DIVERGED_METRIC));
         String plain = reporter.statusLine(unconfigured, 0.0);
-        assertTrue(plain.endsWith(" ngridHeld=0 ngridHoldDiverged=0 ngridHandbackBlocked=0"), plain);
+        assertTrue(plain.endsWith(" ngridHeld=0 ngridHoldDiverged=0 ngridHandbackBlocked=0 ngridAcceptPending=0"), plain);
 
         reporter.ngridHoldMetrics(() -> NgridLineagePort.holdMetrics(List.of(
                 hold("map:a", ReplicationManager.TopicHoldState.HELD),
                 hold("map:b", ReplicationManager.TopicHoldState.DIVERGED),
-                hold("map:c", ReplicationManager.TopicHoldState.DIVERGED)), true));
+                hold("map:c", ReplicationManager.TopicHoldState.DIVERGED),
+                hold("map:d", ReplicationManager.TopicHoldState.ACCEPT_PENDING)), true));
         NodeMetricsSnapshot snapshot = reporter.metricsSnapshot();
 
-        assertEquals(1L, snapshot.lifecycleMetrics().get(NgridLineagePort.HELD_METRIC));
+        assertEquals(2L, snapshot.lifecycleMetrics().get(NgridLineagePort.HELD_METRIC));
+        assertEquals(1L, snapshot.lifecycleMetrics().get(NgridLineagePort.ACCEPT_PENDING_METRIC));
         assertEquals(2L, snapshot.lifecycleMetrics().get(NgridLineagePort.DIVERGED_METRIC));
         assertEquals(1L, snapshot.lifecycleMetrics().get(NgridLineagePort.HANDBACK_BLOCKED_METRIC));
         String line = reporter.statusLine(snapshot, 0.0);
         assertTrue(line.startsWith("NGRRD_NODE_STATUS nodeId=storage-real "), line);
-        assertTrue(line.endsWith(" ngridHeld=1 ngridHoldDiverged=2 ngridHandbackBlocked=1"), line);
+        assertTrue(line.endsWith(" ngridHeld=2 ngridHoldDiverged=2 ngridHandbackBlocked=1 ngridAcceptPending=1"), line);
         assertTrue(line.indexOf("fillDeclared=") < line.indexOf("ngridHeld="), "os campos novos entram no fim: " + line);
     }
 

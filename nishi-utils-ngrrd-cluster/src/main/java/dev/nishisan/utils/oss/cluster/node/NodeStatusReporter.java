@@ -403,8 +403,8 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
 
     /**
      * A linha {@code NGRRD_NODE_STATUS} do snapshot. Campos novos entram só no fim (8.16.0: {@code ngridHeld=},
-     * {@code ngridHoldDiverged=} e {@code ngridHandbackBlocked=}, os gauges do hold de tópico do NGrid). Visível ao
-     * pacote para teste.
+     * {@code ngridHoldDiverged=}, {@code ngridHandbackBlocked=} e {@code ngridAcceptPending=}, os gauges do hold de
+     * tópico do NGrid). Visível ao pacote para teste.
      */
     String statusLine(NodeMetricsSnapshot snapshot, double samplesPerSecond) {
         return String.format(Locale.ROOT,
@@ -414,7 +414,7 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
                         + "redirectConfirmationFailures=%d redirectCacheHits=%d lcEnabled=%d lcDirty=%d lcCycles=%d "
                         + "lcLastCycleMs=%d lcLastCycleSeries=%d lcCheckpointed=%d lcSkippedBusy=%d lcFailures=%d "
                         + "lcOverruns=%d lcQwP99=%d lcForceP99=%d fillDeclared=%.3f ngridHeld=%d ngridHoldDiverged=%d "
-                        + "ngridHandbackBlocked=%d",
+                        + "ngridHandbackBlocked=%d ngridAcceptPending=%d",
                 snapshot.nodeId(), snapshot.leader(), snapshot.seriesCount(), snapshot.usedBytes(),
                 snapshot.openHandles(), samplesPerSecond, snapshot.writeBatchLatency().p99Micros(),
                 snapshot.checkpointLatency().p99Micros(), snapshot.readLatency().p99Micros(),
@@ -429,7 +429,8 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
                 localCheckpointMetric(snapshot, "forceMsP99"), snapshot.blobStats().fillOfDeclaredCapacity(),
                 lifecycleMetric(snapshot, NgridLineagePort.HELD_METRIC),
                 lifecycleMetric(snapshot, NgridLineagePort.DIVERGED_METRIC),
-                lifecycleMetric(snapshot, NgridLineagePort.HANDBACK_BLOCKED_METRIC));
+                lifecycleMetric(snapshot, NgridLineagePort.HANDBACK_BLOCKED_METRIC),
+                lifecycleMetric(snapshot, NgridLineagePort.ACCEPT_PENDING_METRIC));
     }
 
     /**
