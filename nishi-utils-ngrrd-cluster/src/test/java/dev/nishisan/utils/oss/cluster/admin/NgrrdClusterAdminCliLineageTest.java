@@ -199,6 +199,42 @@ class NgrrdClusterAdminCliLineageTest {
         assertTrue(capture.err.contains("não anuncia ngrid.lineage"), capture.err);
     }
 
+    @Test
+    void confirmSemRespostaDizQueOResultadoEDesconhecidoEMandaRodarAPrevia() {
+        for (ErrorCode code : List.of(ErrorCode.TIMEOUT, ErrorCode.REMOTE_ERROR)) {
+            LineageClient client = new LineageClient(request -> {
+                throw new NgrrdClusterException(code, "sem resposta do nó");
+            });
+
+            Capture capture = run(args("--confirm"), client);
+
+            assertEquals(1, capture.exitCode);
+            assertTrue(capture.err.contains("erro (" + code + "): sem resposta do nó"), capture.err);
+            assertTrue(capture.err.contains("RESULTADO DESCONHECIDO: o --confirm pode ter sido executado em storage-2"),
+                    capture.err);
+            assertTrue(capture.err.contains("Rode a prévia (sem --confirm)") && capture.err.contains("ACCEPT_PENDING"),
+                    capture.err);
+        }
+    }
+
+    @Test
+    void semConfirmOuComFalhaAntesDoEnvioNaoHaResultadoDesconhecido() {
+        LineageClient timeout = new LineageClient(request -> {
+            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "sem resposta do nó");
+        });
+        Capture preview = run(args(), timeout);
+        assertEquals(1, preview.exitCode);
+        assertFalse(preview.err.contains("RESULTADO DESCONHECIDO"), preview.err);
+
+        LineageClient noLeader = new LineageClient(request -> {
+            throw new NgrrdClusterException(ErrorCode.NO_LEADER, "nenhum líder eleito");
+        });
+        Capture confirm = run(args("--confirm"), noLeader);
+        assertEquals(1, confirm.exitCode);
+        assertTrue(confirm.err.contains("erro (NO_LEADER)"), confirm.err);
+        assertFalse(confirm.err.contains("RESULTADO DESCONHECIDO"), confirm.err);
+    }
+
     private void assertArgumentError(String expected, String... arguments) {
         Capture capture = cliRun(arguments, config -> {
             throw new AssertionError("argumento inválido não pode conectar");

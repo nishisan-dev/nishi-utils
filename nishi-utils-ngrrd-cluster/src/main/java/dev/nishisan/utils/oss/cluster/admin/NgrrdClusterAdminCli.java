@@ -185,7 +185,21 @@ public final class NgrrdClusterAdminCli {
                 case LINEAGE_COMMAND -> {
                     AdminLineageRequest request = new AdminLineageRequest(parsed.nodeId, parsed.topic,
                             parsed.expectLeader, parsed.expectLocal, parsed.requestedBy, parsed.confirm, false);
-                    return printLineage(parsed, client.ngridLeaderLineage(request), out, err);
+                    AdminLineageResponse response;
+                    try {
+                        response = client.ngridLeaderLineage(request);
+                    } catch (NgrrdClusterException e) {
+                        if (parsed.confirm && (e.code() == ErrorCode.TIMEOUT || e.code() == ErrorCode.REMOTE_ERROR)) {
+                            // O pedido pode ter chegado ao nó e o aceite pode ter sido dado: não dá para afirmar nada.
+                            err.println("erro (" + e.code() + "): " + e.getMessage());
+                            err.println("RESULTADO DESCONHECIDO: o --confirm pode ter sido executado em " + parsed.nodeId
+                                    + ". Rode a prévia (sem --confirm) antes de repetir: ACCEPT_PENDING ou o tópico"
+                                    + " sem marca na posição do líder indicam que o aceite foi dado.");
+                            return 1;
+                        }
+                        throw e;
+                    }
+                    return printLineage(parsed, response, out, err);
                 }
                 default -> {
                     err.println("erro: comando desconhecido: " + parsed.command);
