@@ -317,6 +317,8 @@ class EmptyLeaderHoldTest {
             assertEquals(0, log.countAny("NGRID_FOLLOWER_AHEAD_OF_LEADER"));
             assertEquals(0, ineligible, "o nó segue elegível");
             assertEquals(8L, f.manager.getAdvertisedHighWatermark(), "e anunciando a própria fronteira");
+            assertTrue(f.manager.getTopicHoldStatuses().get(TOPIC).ambiguous(),
+                    "o hold só de lote ocioso fica exposto como ambíguo");
         }
     }
 

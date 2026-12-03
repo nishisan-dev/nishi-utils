@@ -62,6 +62,6 @@ class TopicHoldSnapshotTest {
     }
 
     private static ReplicationManager.TopicHoldStatus status(String topic, ReplicationManager.TopicHoldState state) {
-        return new ReplicationManager.TopicHoldStatus(topic, "leader", state, 8L, 8L, 0L, 1L, false);
+        return new ReplicationManager.TopicHoldStatus(topic, "leader", state, 8L, 8L, 0L, 1L, false, false);
     }
 }

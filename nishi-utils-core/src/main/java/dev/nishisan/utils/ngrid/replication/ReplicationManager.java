@@ -1778,16 +1778,29 @@ public class ReplicationManager
      * {@code lastLeaderHwm} the last leader watermark seen.
      */
     private record EmptyLeaderHold(NodeId leader, long localAtMark, long markedAtMs, EmptyLeaderHoldOrigin origin,
-                                   long divergedSinceMs, long lastLeaderHwm) {
+                                   long divergedSinceMs, long lastLeaderHwm, boolean ambiguous) {
 
         EmptyLeaderHold(NodeId leader, long localAtMark, long markedAtMs, EmptyLeaderHoldOrigin origin) {
-            this(leader, localAtMark, markedAtMs, origin, 0L, 0L);
+            this(leader, localAtMark, markedAtMs, origin, 0L, 0L, false);
         }
 
         /** This mark after the leader showed production at {@code leaderHwm}; the divergence start is kept. */
         EmptyLeaderHold diverged(long nowMs, long leaderHwm) {
             return new EmptyLeaderHold(leader, localAtMark, markedAtMs, origin,
-                    divergedSinceMs == 0L ? nowMs : divergedSinceMs, Math.max(lastLeaderHwm, leaderHwm));
+                    divergedSinceMs == 0L ? nowMs : divergedSinceMs, Math.max(lastLeaderHwm, leaderHwm), ambiguous);
+        }
+
+        /** This mark confirmed by a stronger proof (a {@code needSnapshot} with frontier 0): no longer ambiguous. */
+        EmptyLeaderHold confirmed() {
+            return new EmptyLeaderHold(leader, localAtMark, markedAtMs, origin, divergedSinceMs, lastLeaderHwm, false);
+        }
+
+        /**
+         * Whether the only proof is an idle batch with {@code leaderHighWatermark == 0} (8.16.0, r3.4): the leader may
+         * not serve the topic at all. A divergence or a {@code needSnapshot} with frontier 0 settles it.
+         */
+        boolean onlyIdleProof() {
+            return ambiguous && divergedSinceMs == 0L && origin == EmptyLeaderHoldOrigin.STREAM;
         }
     }
 
@@ -1796,7 +1809,12 @@ public class ReplicationManager
         /** The leader showed it has none of the topic; nothing of it is ingested. */
         HELD,
         /** The leader then produced in the topic: the two lineages diverged and the operator must decide. */
-        DIVERGED
+        DIVERGED,
+        /**
+         * The operator accepted the leader's lineage ({@code acceptLeaderLineage}): the topic is armed to bootstrap
+         * from the leader and the node is not eligible until the snapshot installs.
+         */
+        ACCEPT_PENDING
     }
 
     /**
@@ -1808,11 +1826,16 @@ public class ReplicationManager
      * @param localPosition       the local position of the topic now (highest of applied frontier and relay cursor)
      * @param localAtMark         the local position when the hold started
      * @param leaderHighWatermark the last leader watermark seen for the topic ({@code 0} while only held)
-     * @param sinceMs             epoch millis of the hold start ({@code HELD}) or of the divergence ({@code DIVERGED})
+     * @param sinceMs             epoch millis of the hold start ({@code HELD}), of the divergence ({@code DIVERGED})
+     *                            or of the operator command ({@code ACCEPT_PENDING})
      * @param blocksHandback      whether the hold came from the leader's handback GRANT and blocks the handback
+     * @param ambiguous           {@code HELD} only from an idle batch with frontier 0: the leader may simply not serve
+     *                            the topic (a map only this node opens). Not counted in the snapshot, the alerts or
+     *                            the gauges, and {@code acceptLeaderLineage} refuses it ({@code AMBIGUOUS_HOLD})
      */
     public record TopicHoldStatus(String topic, String leaderId, TopicHoldState state, long localPosition,
-                                  long localAtMark, long leaderHighWatermark, long sinceMs, boolean blocksHandback) {
+                                  long localAtMark, long leaderHighWatermark, long sinceMs, boolean blocksHandback,
+                                  boolean ambiguous) {
     }
 
     /** The topic's empty-leader mark for {@code leader}, or {@code null}. */
@@ -1852,8 +1875,13 @@ public class ReplicationManager
             out.put(topic, new TopicHoldStatus(topic, hold.leader().value(),
                     diverged ? TopicHoldState.DIVERGED : TopicHoldState.HELD, localTopicPosition(topic),
                     hold.localAtMark(), hold.lastLeaderHwm(), diverged ? hold.divergedSinceMs() : hold.markedAtMs(),
-                    hold.origin() == EmptyLeaderHoldOrigin.GRANT));
+                    hold.origin() == EmptyLeaderHoldOrigin.GRANT, hold.onlyIdleProof()));
         });
+        // 8.16.0 (r3.4): a topic armed by the operator command stays visible until its snapshot installs, so a node
+        // that is not eligible meanwhile does not vanish from the alerts and the gauges.
+        operatorDiscardByTopic.forEach((topic, discard) -> out.put(topic, new TopicHoldStatus(topic,
+                discard.leader().value(), TopicHoldState.ACCEPT_PENDING, localTopicPosition(topic),
+                discard.localDiscarded(), discard.leaderHwm(), discard.atMs(), false, false)));
         return Collections.unmodifiableMap(out);
     }
 
@@ -1888,11 +1916,18 @@ public class ReplicationManager
         /** An authorization for the topic is already waiting for its install. */
         ALREADY_PENDING,
         /** An affinity handback is in progress on this node. */
-        HANDBACK_IN_PROGRESS
+        HANDBACK_IN_PROGRESS,
+        /**
+         * The topic is held only because the leader answered idle batches with frontier 0 (8.16.0, r3.4). That is
+         * also what a leader answers for a topic it does not serve at all (a map only this node opens): there may be
+         * no lineage to accept, and the snapshot request would never be answered. Accepted only once the hold is
+         * confirmed: a {@code needSnapshot} with frontier 0, a divergence, or the leader's GRANT.
+         */
+        AMBIGUOUS_HOLD
     }
 
     /** Operator authorization to discard the local state of a topic for a leader's lineage (8.16.0). */
-    private record OperatorDiscard(NodeId leader, String requestedBy, long atMs) {
+    private record OperatorDiscard(NodeId leader, String requestedBy, long atMs, long localDiscarded, long leaderHwm) {
     }
 
     /** Whether the operator authorized replacing the topic by the snapshot of {@code source} (8.16.0). */
@@ -1960,15 +1995,21 @@ public class ReplicationManager
                     return LineageAcceptResult.ALREADY_PENDING;
                 }
                 EmptyLeaderHold mark = emptyLeaderHoldFor(topic, leader);
-                if (mark == null && !heldByRefusedLabelZero(topic, leader)) {
+                boolean refusedLabelZero = heldByRefusedLabelZero(topic, leader);
+                if (mark == null && !refusedLabelZero) {
                     return LineageAcceptResult.NOT_HELD;
+                }
+                if (!refusedLabelZero && mark.onlyIdleProof()) {
+                    // 8.16.0 (r3.4): the leader may not serve the topic at all; its SYNC_REQUEST would never be
+                    // answered and the node would stay armed and not eligible. Nothing to accept.
+                    return LineageAcceptResult.AMBIGUOUS_HOLD;
                 }
                 if (local != expectedLocalPosition) {
                     return LineageAcceptResult.LOCAL_POSITION_MISMATCH;
                 }
                 leaderHwm = mark != null ? mark.lastLeaderHwm() : leaderHwmByTopic.getOrDefault(topic, 0L);
                 operatorDiscardByTopic.put(topic, new OperatorDiscard(leader, String.valueOf(requestedBy),
-                        System.currentTimeMillis()));
+                        System.currentTimeMillis(), local, leaderHwm));
                 emptyLeaderHoldByTopic.remove(topic);
                 labelZeroStreakByTopic.remove(topic); // ask the leader again now, not after the refusal cooldown
                 armBootstrap(topic, BootstrapReason.OPERATOR_DISCARD);
@@ -2912,8 +2953,12 @@ public class ReplicationManager
         try {
             EmptyLeaderHold current = emptyLeaderHoldByTopic.get(topic);
             created = current == null || !current.leader().equals(leader);
+            boolean idle = REASON_IDLE_LEADER.equals(reason);
             if (created) {
-                emptyLeaderHoldByTopic.put(topic, new EmptyLeaderHold(leader, local, now, EmptyLeaderHoldOrigin.STREAM));
+                emptyLeaderHoldByTopic.put(topic, new EmptyLeaderHold(leader, local, now, EmptyLeaderHoldOrigin.STREAM,
+                        0L, 0L, idle));
+            } else if (!idle && current.ambiguous()) {
+                emptyLeaderHoldByTopic.put(topic, current.confirmed());
             }
         } finally {
             ingest.unlock();

@@ -175,11 +175,53 @@ class TopicLineageAcceptTest {
     void noLiderRecusaSemEfeito() throws Exception {
         writeSequenceState(tempDir, Map.of(TOPIC, 8L));
         try (LogCapture log = LogCapture.attach();
-             Node n = new Node(ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60),
+             Node n = new Node(List.of(new NodeInfo(LEADER, "127.0.0.1", 2), new NodeInfo(LEADER2, "127.0.0.1", 3,
+                     Set.of(), 10)), ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60),
                      Duration.ofSeconds(60), 1, null))) {
             awaitCondition(n.coordinator::isLeader, 10_000, "o nó assume sozinho");
             assertEquals(LineageAcceptResult.NOT_A_FOLLOWER, n.manager.acceptLeaderLineage(TOPIC, LOCAL, 8L, "ops"));
             assertFalse(log.contains(Level.SEVERE, ACCEPTED_LINE));
+        }
+    }
+
+    /**
+     * Sonda Q4 do Refuter: a marca vinda só de lotes ociosos com fronteira 0 é ambígua (a líder pode nem servir o
+     * mapa). O comando é recusado sem efeito, o nó segue elegível e o hold continua visível como ambíguo.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void comandoSobreHoldAmbiguoERecusadoSemDeixarONoInelegivel() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.adoptAndApply();
+            n.deliver(LEADER, 9L, List.of(), 0L, false); // lote ocioso: hwm 0, sem needSnapshot
+            awaitCondition(() -> n.manager.hasEmptyLeaderHold(TOPIC), 10_000, "hold ambíguo");
+            assertTrue(n.manager.getTopicHoldStatuses().get(TOPIC).ambiguous(), "exposto como ambíguo");
+
+            assertEquals(LineageAcceptResult.AMBIGUOUS_HOLD, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            n.assertNothingDone(log, true);
+            assertTrue(n.manager.isLeadershipEligible(), "o nó segue elegível");
+
+            // Um needSnapshot com fronteira 0 confirma que a líder serve o tópico vazio: o comando passa a valer.
+            n.deliver(LEADER, 9L, List.of(), 0L, true);
+            awaitCondition(() -> !n.manager.getTopicHoldStatuses().get(TOPIC).ambiguous(), 10_000, "hold confirmado");
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void comandoAceitoFicaVisivelAteInstalar() throws Exception {
+        try (Node n = new Node()) {
+            n.applyAndHold();
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            ReplicationManager.TopicHoldStatus pending = n.manager.getTopicHoldStatuses().get(TOPIC);
+            assertEquals(ReplicationManager.TopicHoldState.ACCEPT_PENDING, pending.state(),
+                    "armado e inelegível, o tópico segue visível");
+            assertEquals(8L, pending.localAtMark());
+            assertEquals(LEADER.value(), pending.leaderId());
+            serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "instala");
+            assertTrue(n.manager.getTopicHoldStatuses().isEmpty(), "instalado, nada mais a expor");
         }
     }
 
@@ -259,13 +301,13 @@ class TopicLineageAcceptTest {
         final ListHandler handler = new ListHandler();
 
         Node() {
-            this(ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60), Duration.ofSeconds(60), 2,
-                    null));
+            this(List.of(new NodeInfo(LEADER, "127.0.0.1", 2), new NodeInfo(LEADER2, "127.0.0.1", 3, Set.of(), 10)),
+                    ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60), Duration.ofSeconds(60),
+                            2, null));
         }
 
-        Node(ClusterCoordinatorConfig coordinatorConfig) {
-            transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1),
-                    List.of(new NodeInfo(LEADER, "127.0.0.1", 2), new NodeInfo(LEADER2, "127.0.0.1", 3, Set.of(), 10)));
+        Node(List<NodeInfo> peers, ClusterCoordinatorConfig coordinatorConfig) {
+            transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1), peers);
             coordinator = new ClusterCoordinator(transport, coordinatorConfig, scheduler);
             manager = new ReplicationManager(transport, coordinator, ReplicationConfig.builder(1)
                     .strictConsistency(false)
