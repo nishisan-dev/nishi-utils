@@ -208,6 +208,20 @@ class TopicLineageAcceptTest {
         }
     }
 
+    /** A autorização vale só para a líder nomeada no comando: um snapshot de outra origem não a usa. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void autorizacaoValeSoParaALiderNomeada() throws Exception {
+        try (Node n = new Node()) {
+            n.applyAndHold();
+            assertFalse(n.manager.operatorDiscardAuthorized(TOPIC, LEADER), "sem comando, nada autorizado");
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            assertTrue(n.manager.operatorDiscardAuthorized(TOPIC, LEADER));
+            assertFalse(n.manager.operatorDiscardAuthorized(TOPIC, LEADER2), "outra origem não usa a autorização");
+            assertFalse(n.manager.operatorDiscardAuthorized("map:other", LEADER), "outro tópico também não");
+        }
+    }
+
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void comandoAceitoFicaVisivelAteInstalar() throws Exception {

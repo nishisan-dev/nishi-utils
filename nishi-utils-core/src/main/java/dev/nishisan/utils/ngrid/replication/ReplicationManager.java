@@ -1967,8 +1967,11 @@ public class ReplicationManager
     private record OperatorDiscard(NodeId leader, String requestedBy, long atMs, long localDiscarded, long leaderHwm) {
     }
 
-    /** Whether the operator authorized replacing the topic by the snapshot of {@code source} (8.16.0). */
-    private boolean operatorDiscardAuthorized(String topic, NodeId source) {
+    /**
+     * Whether the operator authorized replacing the topic by the snapshot of {@code source} (8.16.0): only the leader
+     * named in the command, never another source. Package-visible for tests.
+     */
+    boolean operatorDiscardAuthorized(String topic, NodeId source) {
         OperatorDiscard discard = operatorDiscardByTopic.get(topic);
         return discard != null && discard.leader().equals(source);
     }
