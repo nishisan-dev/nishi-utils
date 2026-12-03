@@ -175,8 +175,8 @@ class TopicLineageAcceptTest {
     void noLiderRecusaSemEfeito() throws Exception {
         writeSequenceState(tempDir, Map.of(TOPIC, 8L));
         try (LogCapture log = LogCapture.attach();
-             Node n = new Node(List.of(new NodeInfo(LEADER, "127.0.0.1", 2), new NodeInfo(LEADER2, "127.0.0.1", 3,
-                     Set.of(), 10)), ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60),
+             // Sem pares configurados: com votantes conhecidos e inativos o nó nunca teria quórum para se eleger.
+             Node n = new Node(List.of(), ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(60),
                      Duration.ofSeconds(60), 1, null))) {
             awaitCondition(n.coordinator::isLeader, 10_000, "o nó assume sozinho");
             assertEquals(LineageAcceptResult.NOT_A_FOLLOWER, n.manager.acceptLeaderLineage(TOPIC, LOCAL, 8L, "ops"));

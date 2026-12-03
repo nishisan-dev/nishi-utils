@@ -379,7 +379,9 @@ class EmptyLeaderHoldTest {
             // Um bootstrap armado por outro caminho instala o snapshot do líder (rótulo 4).
             f.manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.FOLLOWER_AHEAD);
             TopicHoldTestSupport.serveSyncRequest(f.transport, LEADER, TOPIC, 1, 4L, payloads(1, 4, "d-"));
-            awaitCondition(() -> !status(f.manager, TOPIC).relayPendingBootstrap(), 10_000, "o snapshot instala");
+            // A cadeia de sync só termina depois de tirar o tópico do bootstrap: espera as duas coisas.
+            awaitCondition(() -> !status(f.manager, TOPIC).relayPendingBootstrap() && !status(f.manager, TOPIC).syncing(),
+                    10_000, "o snapshot instala e a cadeia de sync termina");
             assertFalse(f.manager.hasEmptyLeaderHold(TOPIC), "o cutover tira a marca do tópico instalado");
             f.deliver(LEADER, 5L, frames(TOPIC, LEADER_EPOCH, LEADER, 5, 6, "d-"), 6L, false);
             awaitCondition(() -> frontier(f.manager, TOPIC) == 6L, 10_000, "o stream do líder volta a entrar");
