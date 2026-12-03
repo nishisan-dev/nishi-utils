@@ -199,6 +199,16 @@ indica carriers presas (no JDK 21, virtual threads esperando a entrada num monit
 segurando um), CPU saturada ou pausa longa do GC; todas as virtual threads do JVM, batimentos inclusive,
 ficam paradas enquanto durar.
 
+Para achar a causa de um aviso, no JDK 21 e durante o travamento:
+
+- dump de threads com as virtual threads e o que cada carrier segura:
+  `jcmd <pid> Thread.dump_to_file -format=json <arquivo>.json`, dois ou três com alguns segundos de intervalo;
+- JFR com o evento de pinning: `jcmd <pid> JFR.start name=vt settings=profile duration=5m filename=<arquivo>.jfr`
+  e, depois, `jfr print --events jdk.VirtualThreadPinned <arquivo>.jfr`.
+
+Reproduza e valide em JDK 21: versões posteriores deixaram de prender a carrier em `synchronized` e podem esconder
+o problema.
+
 #### Configuração via YAML
 
 Você também pode carregar a configuração a partir de um arquivo YAML, com suporte a variáveis de ambiente.
