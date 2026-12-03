@@ -72,8 +72,17 @@ final class SeriesHandleCache {
 
     private final ConcurrentMap<String, RemoteSeriesHandle> handles = new ConcurrentHashMap<>();
     void fail(String key, String generation, dev.nishisan.utils.oss.cluster.api.NgrrdClusterException failure) {
+        fail(key, generation, failure, 0L);
+    }
+
+    /**
+     * Terminal da geração {@code generation} de {@code key} para o handle principal; com {@code fencedEpoch > 0} (cerca),
+     * o handle só fecha se ainda estiver nesse epoch ou abaixo (um handle que já subiu, ou que substituiu o cercado,
+     * fica aberto).
+     */
+    void fail(String key, String generation, NgrrdClusterException failure, long fencedEpoch) {
         RemoteSeriesHandle handle = handles.get(key);
-        if (handle != null) handle.failGeneration(generation, failure);
+        if (handle != null) handle.failGeneration(generation, failure, fencedEpoch);
     }
 
     private final ConcurrentMap<String, OpenLock> openLocks = new ConcurrentHashMap<>();

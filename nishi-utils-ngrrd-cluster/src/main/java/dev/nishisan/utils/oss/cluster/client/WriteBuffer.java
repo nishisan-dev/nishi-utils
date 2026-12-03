@@ -63,11 +63,11 @@ public interface WriteBuffer {
     }
 
     /**
-     * Torna terminal pela cerca ({@code FENCED} ou {@code UNSUPPORTED_BY_NODE}) a rota da geração
-     * {@code generation} de {@code key}: admissões novas lançam {@code code}, e as amostras pendentes do epoch dela
-     * falham sem envio.
+     * Torna terminal pela cerca ({@code FENCED} ou {@code UNSUPPORTED_BY_NODE}), decidida sob {@code epoch}, a rota da
+     * geração {@code generation} de {@code key}: admissões novas lançam {@code code}, e as amostras pendentes do epoch
+     * dela falham sem envio. Um {@code epoch} menor que o da rota (reabertura velha) não muda nada.
      */
-    default void fenceRoute(String key, String generation, ErrorCode code, String message) { }
+    default void fenceRoute(String key, String generation, ErrorCode code, String message, long epoch) { }
 
     /**
      * O dono {@code owner} respondeu {@code OK} sem confirmar a cerca da série com epoch {@code writerEpoch} (D40):

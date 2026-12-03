@@ -27,8 +27,6 @@ import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.api.WriteMarkResult;
 import dev.nishisan.utils.oss.cluster.api.WriterOptions;
-import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
-import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.OpenRequest;
@@ -295,11 +293,21 @@ class WriterFencingClientTest {
                 ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, B + " não anuncia write.fencing") : null);
         nodes.wrongOwner.put(A, B);
         dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration("k3", GEN, A, holder, 5L);
         dispatcher.beginGeneration("k2", GEN, A, holder);
-        write(1, 2);
-        dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN));
-
-        Await.untilTrue("amostras da rota com epoch falhadas", AWAIT, () -> dispatcher.samplesFailed() == 2L);
+        WriteDispatcherSpillTest.CapturedLog log = WriteDispatcherSpillTest.CapturedLog.on(WriteDispatcher.class);
+        try {
+            write(1, 2);
+            dispatcher.enqueue(A, new SeriesWrite("k3", "in", 1L, 1d, GEN));
+            dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN));
+            Await.untilTrue("amostras das rotas com epoch falhadas", AWAIT, () -> dispatcher.samplesFailed() == 3L);
+            // F7: um WARN por nó no intervalo, no formato fixado, pelo mesmo limitador.
+            assertEquals(1L, log.count("NGRRD_WRITER_UNFENCED"), "duas séries recusadas, um WARN por nó");
+            assertEquals(1L, log.count("NGRRD_WRITER_UNFENCED nó=" + B + " série="));
+            assertTrue(log.count("via=REDIRECT requireFencing=false suprimidos=0") == 1L);
+        } finally {
+            log.close();
+        }
         Await.untilTrue("rota sem epoch seguiu o redirecionamento", AWAIT,
                 () -> nodes.acceptedEpochs("k2").size() == 1);
         assertTrue(nodes.batchesTo(B).stream().noneMatch(batch -> batch.request().writes().stream()
@@ -553,27 +561,98 @@ class WriterFencingClientTest {
     }
 
     @Test
-    void vaiEVemDePosseNoCacheFechaOHandleCercadoEAbreUmNovoSemPromoverAmostras() {
+    void vaiEVemDePosseComOAvisoTerminalAntesDoOpenFechaOHandleCercadoEAbreUmNovo() throws Exception {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.MARKS);
         SeriesHandleCache cache = new SeriesHandleCache();
-        dispatcher.terminalListener((write, failure) -> {
+        dispatcher.terminalListenerWithEpoch((write, failure, fencedEpoch) -> {
             terminals.add(failure);
-            cache.fail(write.seriesKey(), write.generationId(), failure);
+            cache.fail(write.seriesKey(), write.generationId(), failure, fencedEpoch);
         });
         NgrrdHandle a5 = cache.open(K, true, 5L, opener(cache, K, true, 5L));
         a5.write("in", new Sample(1L, 1d));
         a5.write("in", new Sample(2L, 2d));
         // B assume a série com 6, sem A saber.
         nodes.stored.put(K, 6L);
+        // O OPEN com 7 só chega ao dono depois que o aviso terminal do lote cercado fechou o handle.
+        CountDownLatch openGate = new CountDownLatch(1);
+        nodes.openHold = openGate;
+        CompletableFuture<NgrrdHandle> raised = CompletableFuture.supplyAsync(
+                () -> cache.open(K, true, 7L, opener(cache, K, true, 7L)));
+        Await.untilTrue("aviso terminal fechou o handle sob 5", AWAIT, () -> !((RemoteSeriesHandle) a5).isOpen());
+        assertTrue(nodes.openHeld.await(20, TimeUnit.SECONDS));
+        openGate.countDown();
+        NgrrdHandle a7 = raised.get(20, TimeUnit.SECONDS);
 
-        NgrrdHandle a7 = cache.open(K, true, 7L, opener(cache, K, true, 7L));
-
-        assertFalse(((RemoteSeriesHandle) a5).isOpen(), "a drenagem cercou o epoch 5: o handle ficou terminal");
-        assertTrue(a7 != a5 && ((RemoteSeriesHandle) a7).isOpen());
+        assertTrue(a7 != a5 && ((RemoteSeriesHandle) a7).isOpen(), "o cache abriu um handle novo com 7");
+        assertEquals(7L, ((RemoteSeriesHandle) a7).writerEpoch());
         a7.write("in", new Sample(3L, 3d));
         dispatcher.flushSeriesSync(K, A, AWAIT);
         assertEquals(Map.of(3L, 7L), nodes.acceptedEpochs(K), "nenhuma amostra de A sob 5 aceita");
         assertEquals(2L, dispatcher.fenced());
+    }
+
+    @Test
+    void vaiEVemDePosseComOAvisoTerminalDepoisDoOpenMantemOHandleQueSubiu() throws Exception {
+        newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.MARKS);
+        SeriesHandleCache cache = new SeriesHandleCache();
+        CountDownLatch listenerGate = new CountDownLatch(1);
+        dispatcher.terminalListenerWithEpoch((write, failure, fencedEpoch) -> {
+            try {
+                // O aviso do lote cercado sob 5 só segue depois que o open(7) terminou.
+                assertTrue(listenerGate.await(20, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            terminals.add(failure);
+            cache.fail(write.seriesKey(), write.generationId(), failure, fencedEpoch);
+        });
+        NgrrdHandle a5 = cache.open(K, true, 5L, opener(cache, K, true, 5L));
+        a5.write("in", new Sample(1L, 1d));
+        a5.write("in", new Sample(2L, 2d));
+        nodes.stored.put(K, 6L);
+
+        NgrrdHandle a7 = cache.open(K, true, 7L, opener(cache, K, true, 7L));
+        listenerGate.countDown();
+        assertSame(a5, a7, "a drenagem terminou e o mesmo handle subiu para 7");
+        assertEquals(7L, ((RemoteSeriesHandle) a7).writerEpoch());
+        Await.untilTrue("aviso terminal entregue", AWAIT, () -> dispatcher.fenced() == 2L);
+        a7.write("in", new Sample(3L, 3d));
+        dispatcher.flushSeriesSync(K, A, AWAIT);
+        assertTrue(((RemoteSeriesHandle) a7).isOpen(), "o aviso atrasado do epoch 5 não fecha o handle já em 7");
+        assertEquals(Map.of(3L, 7L), nodes.acceptedEpochs(K), "nenhuma amostra de A sob 5 aceita, a de 7 sim");
+    }
+
+    @Test
+    void terminalDaCercaSoFechaOHandleNoEpochEmQueFoiDecidido() {
+        newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        RemoteSeriesHandle handle = newHandle(K, true, 7L);
+        handle.open();
+        NgrrdClusterException fenced = new NgrrdClusterException(ErrorCode.FENCED, "FENCED série=" + K);
+        handle.failGeneration(GEN, fenced, 5L);
+        handle.failGeneration("outra", fenced, 9L);
+        assertTrue(handle.isOpen(), "aviso de epoch anterior, ou de outra geração, não fecha");
+        handle.failGeneration(GEN, fenced, 7L);
+        assertFalse(handle.isOpen(), "aviso no epoch do handle fecha");
+    }
+
+    @Test
+    void statusIndisponivelNaoERecusaConfirmadaNoRedirecionamento() {
+        newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        NodeCapabilities unknown = new NodeCapabilities(node -> Optional.empty(), node -> Optional.empty());
+        assertEquals(NodeCapabilities.Support.UNKNOWN,
+                unknown.probe(B, StorageCapabilities.WRITE_FENCING, Duration.ofMillis(50)));
+        assertEquals(NodeCapabilities.Support.REFUSED, CapabilityFixtures.advertising(WITHOUT_FENCING)
+                .probe(B, StorageCapabilities.WRITE_FENCING, Duration.ofMillis(50)));
+        dispatcher.fencingPolicy(false, DefaultNgrrdClusterClient.fencingSupport(unknown, Duration.ofMillis(200)));
+        nodes.wrongOwner.put(A, B);
+        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        write(1, 2);
+
+        dispatcher.flushGenerationSync(K, GEN, A, AWAIT);
+        assertEquals(Map.of(1L, 5L, 2L, 5L), nodes.acceptedEpochs(K), "status desconhecido segue o redirecionamento");
+        assertTrue(terminals.isEmpty(), "a rota não vira terminal sem recusa confirmada");
+        write(3);
+        dispatcher.flushGenerationSync(K, GEN, A, AWAIT);
     }
 
     // ------------------------------------------------------------------ apoio
@@ -582,7 +661,7 @@ class WriterFencingClientTest {
         RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         rpc.respondByTarget(nodes::respond);
         nodes.rpc = rpc;
-        placements = new FixedPlacementLookup(A);
+        placements = new FixedPlacementLookup(A, GEN);
         dispatcher = new WriteDispatcher(rpc, placements, RETRY, batch, batchMaxDelay, 10_000,
                 NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> false, (key, owner) -> { },
                 Clock.systemUTC(), null, null, reporting);
@@ -593,7 +672,7 @@ class WriterFencingClientTest {
         RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         rpc.respondByTarget(nodes::respond);
         nodes.rpc = rpc;
-        placements = new FixedPlacementLookup(A);
+        placements = new FixedPlacementLookup(A, GEN);
         WriteDispatcher.SpillSettings settings = new WriteDispatcher.SpillSettings(tempDir.resolve("spill"),
                 64L << 20, 1L << 30, Duration.ofMinutes(15), new LargeDisk());
         dispatcher = new WriteDispatcher(rpc, placements, RETRY, batch, Duration.ofMillis(10),
@@ -652,196 +731,6 @@ class WriterFencingClientTest {
         Set<String> capabilities = new HashSet<>(StorageCapabilities.ALL);
         capabilities.remove(StorageCapabilities.WRITE_FENCING);
         return Set.copyOf(capabilities);
-    }
-
-    /**
-     * Storage nodes falsos com a cerca de §3.3.1 por série ({@link #stored}): OPEN e {@code WRITE_BATCH} com epoch
-     * menor recebem {@code FENCED}; maior adota. Um nó em {@link #legacy} imita a 8.15 (ignora o epoch e não ecoa);
-     * {@link #down} falha o transporte; {@link #wrongOwner} redireciona todo lote do nó.
-     */
-    static final class FencingNodes {
-        record Batch(String node, WriteBatchRequest request, WriteBatchResponse response) {
-            List<Long> timestamps() {
-                return request.writes().stream().map(SeriesWrite::tsEpochMs).toList();
-            }
-        }
-
-        record Accepted(String node, String key, long ts, long epoch) { }
-
-        final Map<String, Long> stored = new ConcurrentHashMap<>();
-        final Set<String> legacy = ConcurrentHashMap.newKeySet();
-        final Set<String> down = ConcurrentHashMap.newKeySet();
-        final Map<String, String> wrongOwner = new ConcurrentHashMap<>();
-        final List<OpenRequest> opens = new CopyOnWriteArrayList<>();
-        final List<Batch> batches = new CopyOnWriteArrayList<>();
-        final List<Accepted> accepted = new CopyOnWriteArrayList<>();
-        volatile RecordingClusterRpc rpc;
-        private volatile CountDownLatch gate;
-        private volatile CountDownLatch gateEntered;
-        private final List<CountDownLatch> gates = new CopyOnWriteArrayList<>();
-
-        /** Segura o próximo {@code WRITE_BATCH} até o latch devolvido abrir. */
-        CountDownLatch holdNextBatch() {
-            CountDownLatch latch = new CountDownLatch(1);
-            gateEntered = new CountDownLatch(1);
-            gates.add(latch);
-            gate = latch;
-            return latch;
-        }
-
-        void awaitHeld() {
-            try {
-                assertTrue(gateEntered.await(20, TimeUnit.SECONDS), "lote segurado não chegou");
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new AssertionError(e);
-            }
-        }
-
-        void releaseAll() {
-            gates.forEach(CountDownLatch::countDown);
-        }
-
-        int calls() {
-            return rpc.calls().size();
-        }
-
-        List<Batch> batchesTo(String node) {
-            return batches.stream().filter(batch -> batch.node().equals(node)).toList();
-        }
-
-        List<OpenRequest> opensOf(String key) {
-            return opens.stream().filter(open -> open.seriesKey().equals(key)).toList();
-        }
-
-        /** Epoch de cada amostra aceita da série, por timestamp. */
-        Map<Long, Long> acceptedEpochs(String key) {
-            Map<Long, Long> out = new LinkedHashMap<>();
-            for (Accepted sample : accepted) {
-                if (sample.key().equals(key)) {
-                    out.put(sample.ts(), sample.epoch());
-                }
-            }
-            return out;
-        }
-
-        Object respond(NodeId target, String command, Object body) {
-            String node = target.value();
-            if (down.contains(node)) {
-                throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "nó fora do ar: " + node);
-            }
-            return switch (command) {
-                case Commands.OPEN -> open(node, (OpenRequest) body);
-                case Commands.WRITE_BATCH -> writeBatch(node, (WriteBatchRequest) body);
-                default -> new SeriesStatusResponse(SeriesStatus.OK, node, null);
-            };
-        }
-
-        private SeriesStatusResponse open(String node, OpenRequest request) {
-            opens.add(request);
-            Boolean readOnlyHonored = Boolean.FALSE.equals(request.createIfMissing()) ? Boolean.TRUE : null;
-            Long epoch = request.writerEpoch();
-            if (legacy.contains(node) || epoch == null || epoch <= 0) {
-                return new SeriesStatusResponse(SeriesStatus.OK, node, null, readOnlyHonored);
-            }
-            long current = stored.getOrDefault(request.seriesKey(), 0L);
-            if (epoch < current) {
-                return new SeriesStatusResponse(SeriesStatus.FENCED, node, "FENCED série=" + request.seriesKey()
-                        + " epoch=" + epoch + " atual=" + current, null, null, current);
-            }
-            stored.merge(request.seriesKey(), epoch, Math::max);
-            return new SeriesStatusResponse(SeriesStatus.OK, node, null, readOnlyHonored, Boolean.TRUE, epoch);
-        }
-
-        private WriteBatchResponse writeBatch(String node, WriteBatchRequest request) {
-            CountDownLatch held = gate;
-            if (held != null) {
-                gate = null;
-                gateEntered.countDown();
-                try {
-                    held.await(30, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-            Map<String, SeriesStatus> status = new LinkedHashMap<>();
-            Map<String, String> owners = new LinkedHashMap<>();
-            Map<String, String> errors = new LinkedHashMap<>();
-            String hint = wrongOwner.get(node);
-            boolean old = legacy.contains(node);
-            Map<String, Long> epochs = request.writerEpochs();
-            Map<String, List<SeriesWrite>> bySeries = new LinkedHashMap<>();
-            request.writes().forEach(w -> bySeries.computeIfAbsent(w.seriesKey(), k -> new ArrayList<>()).add(w));
-            for (Map.Entry<String, List<SeriesWrite>> entry : bySeries.entrySet()) {
-                String key = entry.getKey();
-                if (hint != null) {
-                    status.put(key, SeriesStatus.WRONG_OWNER);
-                    owners.put(key, hint);
-                    continue;
-                }
-                long epoch = epochs == null ? 0L : epochs.getOrDefault(key, 0L);
-                long current = stored.getOrDefault(key, 0L);
-                if (!old && epoch < current) {
-                    status.put(key, SeriesStatus.FENCED);
-                    errors.put(key, "FENCED série=" + key + " epoch=" + epoch + " atual=" + current);
-                    continue;
-                }
-                if (!old) {
-                    stored.merge(key, epoch, Math::max);
-                }
-                for (SeriesWrite write : entry.getValue()) {
-                    accepted.add(new Accepted(node, key, write.tsEpochMs(), epoch));
-                }
-                status.put(key, SeriesStatus.OK);
-            }
-            WriteBatchResponse response = new WriteBatchResponse(status, owners, errors,
-                    !old && epochs != null ? Boolean.TRUE : null);
-            batches.add(new Batch(node, request, response));
-            return response;
-        }
-    }
-
-    /** Placement fixo da série na geração {@link #GEN}, com o dono ajustável. */
-    private static final class FixedPlacementLookup implements PlacementLookup {
-        volatile String owner;
-
-        FixedPlacementLookup(String owner) {
-            this.owner = owner;
-        }
-
-        private SeriesPlacement placement() {
-            return new SeriesPlacement(owner, null, PlacementState.ACTIVE, null, 0L, 0L, null, false, null, GEN,
-                    null);
-        }
-
-        @Override
-        public SeriesPlacement resolve(String seriesKey, String definitionHashHex) {
-            return placement();
-        }
-
-        @Override
-        public SeriesPlacement resolveExisting(String seriesKey, Duration maxWait) {
-            return placement();
-        }
-
-        @Override
-        public SeriesPlacement resolveExistingAtLeader(String seriesKey, Duration maxWait) {
-            return placement();
-        }
-
-        @Override
-        public Optional<SeriesPlacement> placementCached(String seriesKey) {
-            return Optional.of(placement());
-        }
-
-        @Override
-        public void invalidate(String seriesKey) {
-        }
-
-        @Override
-        public void noteOwner(String seriesKey, String ownerNodeId) {
-            this.owner = ownerNodeId;
-        }
     }
 
     /** Disco com espaço de sobra, medido de verdade. */

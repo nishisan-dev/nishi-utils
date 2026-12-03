@@ -158,21 +158,15 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         this.maintenance = maintenance;
         dispatcher.maintenanceView(maintenance.view());
         // 8.16 (D9/D40): conferência de write.fencing no redirecionamento e a política requireFencing.
-        dispatcher.fencingPolicy(config.requireFencing(), nodeId -> {
-            try {
-                capabilities.require(nodeId, StorageCapabilities.WRITE_FENCING, config.requestTimeout());
-                return null;
-            } catch (NgrrdClusterException e) {
-                return e;
-            }
-        });
+        dispatcher.fencingPolicy(config.requireFencing(), fencingSupport(capabilities, config.requestTimeout()));
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
         dispatcher.maintenanceSweep(() -> maintenance.sweep(Clock.systemUTC().millis(),
                 (key, holder) -> handles.get(key) == holder));
         this.releaser = new SeriesReleaser(handles, dispatcher, resolver, config.closeTimeout(), () -> closed);
-        dispatcher.terminalListener((write, failure) -> {
+        dispatcher.terminalListenerWithEpoch((write, failure, fencedEpoch) -> {
             if (failure.code() == ErrorCode.SERIES_DELETED) resolver.noteDeleted(write.seriesKey(), write.generationId());
-            handles.fail(write.seriesKey(), write.generationId(), failure);
+            // O handle confere de novo o epoch da cerca: um aviso atrasado não fecha o handle que já subiu.
+            handles.fail(write.seriesKey(), write.generationId(), failure, fencedEpoch);
         });
         dispatcher.generationOwnerListener(hint -> {
             var handle = handles.get(hint.seriesKey());
@@ -383,6 +377,19 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         long writerEpoch = writer == null ? 0L : writer.writerEpoch();
         return handles.open(seriesKey, effective.createIfMissing(), writerEpoch,
                 () -> openNewHandle(seriesKey, definition, tags, effective, writerEpoch));
+    }
+
+    /**
+     * Conferência de {@code write.fencing} usada no redirecionamento (D9): só a recusa confirmada pelo status no líder
+     * recusa; status indisponível (nenhum publicado, ou leitura forte falhando até {@code maxWait}) é desconhecido e
+     * não torna a rota terminal (§3.3.4 item 7: o eco do próximo lote decide).
+     */
+    static WriteDispatcher.FencingSupport fencingSupport(NodeCapabilities capabilities, Duration maxWait) {
+        return nodeId -> capabilities.probe(nodeId, StorageCapabilities.WRITE_FENCING, maxWait)
+                == NodeCapabilities.Support.REFUSED
+                ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
+                        nodeId + " não anuncia " + StorageCapabilities.WRITE_FENCING)
+                : null;
     }
 
     /**
