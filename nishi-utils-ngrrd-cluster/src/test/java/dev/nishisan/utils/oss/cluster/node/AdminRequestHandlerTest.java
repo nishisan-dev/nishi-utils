@@ -1081,6 +1081,21 @@ class AdminRequestHandlerTest {
     }
 
     @Test
+    void lineageEncaminhadoParaOutroNoERecusadoSemAceitar() {
+        LineagePortFake port = new LineagePortFake();
+        handler.ngridLineage(port);
+
+        AdminLineageResponse response = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest("storage-other", true, true), NodeId.of("storage-lead"));
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(response.message().contains("storage-other") && response.message().contains(SELF.value()),
+                response.message());
+        assertTrue(port.accepted.isEmpty(), "um nó nunca aceita a linhagem pedida para outro");
+        assertTrue(rpc.calls.isEmpty(), "nem encaminha de novo");
+    }
+
+    @Test
     void lineageNoNoAlvoSoAceitaComConfirmEDevolveORetratoDeAntes() {
         LineagePortFake port = new LineagePortFake();
         handler.ngridLineage(port);

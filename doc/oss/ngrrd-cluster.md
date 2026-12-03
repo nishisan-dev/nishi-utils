@@ -1312,7 +1312,8 @@ ao operador do ngrrd por três caminhos:
   `ngridHandbackBlocked=` e `ngridAcceptPending=`;
 - o comando `ngrid-accept-leader-lineage` da CLI (seção 11), que mostra o tópico no nó e resolve o hold aceitando a
   linhagem do líder. Cada execução confirmada registra no nó `NGRRD_NGRID_LINEAGE nodeId= topic= expectedLeader=
-  expectedLocal= result= requestedBy=` (`WARNING`); o aceite em si é auditado pelo core
+  expectedLocal= result= requestedBy= source=` (`WARNING`; `source=` é o nó de onde o pedido chegou). Um pedido
+  encaminhado que chega a um nó que não é o alvo é recusado sem efeito. O aceite em si é auditado pelo core
   (`NGRID_TOPIC_LINEAGE_ACCEPTED` e, na instalação, `NGRID_TOPIC_LINEAGE_INSTALLED`, em `SEVERE`).
 
 Os campos não entram no `StorageNodeStatus` replicado em `ngrrd.nodes` (cujo formato fica igual ao da 8.15): o

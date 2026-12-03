@@ -111,8 +111,9 @@ import java.util.stream.Collectors;
  * <p>{@code ADMIN_NGRID_LINEAGE} (8.16.0): sem {@link AdminLineageRequest#forwarded()}, só o líder responde; ele
  * completa o solicitante com o nó de origem, encaminha o pedido ao nó alvo (que tem de anunciar
  * {@link StorageCapabilities#NGRID_LINEAGE} no catálogo) e acrescenta a fronteira do tópico no próprio líder. Com
- * {@code forwarded}, o nó alvo devolve o retrato do tópico e, só com {@code confirm}, chama
- * {@code acceptLeaderLineage}, registrando {@code NGRRD_NGRID_LINEAGE} em WARNING. Sem a porta do NGrid
+ * {@code forwarded}, só o nó alvo responde (outro nó recusa com {@code ERROR}): devolve o retrato do tópico e, só
+ * com {@code confirm}, chama {@code acceptLeaderLineage}, registrando {@code NGRRD_NGRID_LINEAGE} em WARNING com a
+ * origem do pedido. Sem a porta do NGrid
  * ({@link #ngridLineage}), responde {@code ERROR}.</p>
  */
 public final class AdminRequestHandler extends RequestHandlerSupport {
@@ -536,7 +537,12 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             return AdminLineageResponse.error(self.value(), request, "porta do NGrid não configurada em " + self.value());
         }
         if (request.forwarded()) {
-            return lineageOnThisNode(port, request);
+            if (!self.value().equals(request.nodeId())) {
+                // Um encaminhamento só vale no nó alvo: este nó nunca aceita a linhagem pedida para outro.
+                return AdminLineageResponse.error(self.value(), request, "pedido encaminhado para "
+                        + request.nodeId() + " chegou a " + self.value() + "; nada foi feito");
+            }
+            return lineageOnThisNode(port, request, source);
         }
         if (!leaderView.isLeader()) {
             return AdminLineageResponse.notLeader(leaderView.leaderId().orElse(null), request);
@@ -546,7 +552,7 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         AdminLineageRequest forward = request.forwardedAs(requester + " via " + source.value());
         long leaderFrontier = port.frontier(request.topic());
         if (self.value().equals(request.nodeId())) {
-            return lineageOnThisNode(port, forward).coordinatedBy(self.value(), leaderFrontier);
+            return lineageOnThisNode(port, forward, source).coordinatedBy(self.value(), leaderFrontier);
         }
         Optional<StorageNodeStatus> target = catalog.nodeStatusLocal(request.nodeId());
         if (target.isEmpty()) {
@@ -561,8 +567,11 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         return response.coordinatedBy(self.value(), leaderFrontier);
     }
 
-    /** Retrato do tópico neste nó, tirado antes de qualquer efeito, e a aceitação só com {@code confirm}. */
-    private AdminLineageResponse lineageOnThisNode(NgridLineagePort port, AdminLineageRequest request) {
+    /**
+     * Retrato do tópico neste nó, tirado antes de qualquer efeito, e a aceitação só com {@code confirm}; {@code source}
+     * é o nó de onde o pedido chegou (o líder, ou o cliente quando o alvo é o próprio líder), para a auditoria.
+     */
+    private AdminLineageResponse lineageOnThisNode(NgridLineagePort port, AdminLineageRequest request, NodeId source) {
         NgridLineagePort.TopicView view = port.view(request.topic());
         String result = null;
         if (request.confirm()) {
@@ -572,7 +581,8 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             String outcome = result;
             LOGGER.warning(() -> "NGRRD_NGRID_LINEAGE nodeId=" + self.value() + " topic=" + request.topic()
                     + " expectedLeader=" + request.expectedLeader() + " expectedLocal="
-                    + request.expectedLocalPosition() + " result=" + outcome + " requestedBy=" + request.requestedBy());
+                    + request.expectedLocalPosition() + " result=" + outcome + " requestedBy=" + request.requestedBy()
+                    + " source=" + source.value());
         }
         var hold = view.hold();
         return new AdminLineageResponse(SeriesStatus.OK, null, null, self.value(), request.topic(), view.leader(),
