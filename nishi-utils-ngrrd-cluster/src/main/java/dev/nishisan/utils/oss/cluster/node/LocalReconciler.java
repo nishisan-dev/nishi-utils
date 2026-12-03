@@ -26,6 +26,8 @@ import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.CustodyReconcileRequest;
 import dev.nishisan.utils.oss.cluster.protocol.CustodyReconcileResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyRequest;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyResponse;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesExistsRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesExistsResponse;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
@@ -34,6 +36,7 @@ import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 import java.io.Closeable;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,6 +69,19 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     private static final Duration STABLE_AWAIT_TIMEOUT = Duration.ofSeconds(30L);
     /** MÉDIO-7: chave sintética usada só para confirmar que uma leitura FORTE ao líder é possível. */
     private static final String STABLE_PROBE_KEY = "__ngrrd_reconciler_probe__";
+    /**
+     * Idade a partir da qual uma cópia marcada retida pela guarda de entrega (§5.8, A4.1) entra no alerta periódico
+     * {@code NGRRD_CUSTODY_COPY_RETAINED_STALE}.
+     */
+    public static final Duration RETAINED_STALE_AFTER = Duration.ofHours(1);
+    /** Intervalo mínimo entre dois alertas {@code NGRRD_CUSTODY_COPY_RETAINED_STALE} do nó. */
+    public static final Duration RETAINED_STALE_LOG_INTERVAL = Duration.ofMinutes(10);
+    /** Quantas séries de exemplo o alerta periódico cita. */
+    private static final int RETAINED_STALE_SAMPLES = 5;
+
+    /** Cópia marcada retida pela guarda de entrega: a marca que a reteve e desde quando. */
+    private record RetainedCopy(long cededTag, long sinceMs) {
+    }
 
     /** Resultado de um ciclo de reconciliação — ver Javadoc da classe. */
     public record ReconcileReport(int adopted, int orphansDeleted, int unplaced, int missing, long durationMs,
@@ -102,6 +118,10 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     private volatile boolean closed = false;
     /** Trabalho da custódia (8.16.0): resolvedor da marca e limpeza de cópias com reivindicação; pode ser nulo. */
     private volatile CustodyWorker custodyWorker;
+    /** Cópias marcadas que a guarda de entrega (§5.8) reteve; gauge {@code custody.retainedMarkedCopies}. */
+    private final Map<String, RetainedCopy> retainedMarked = new ConcurrentHashMap<>();
+    /** Último alerta {@code NGRRD_CUSTODY_COPY_RETAINED_STALE}; {@code -1} = nenhum ainda. */
+    private volatile long retainedStaleLoggedAtMs = -1L;
 
     /** Liga o trabalho da custódia (8.16.0). */
     public void custodyWorker(CustodyWorker worker) {
@@ -278,9 +298,20 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
             if (!confirmExistsAtOwner(strong.ownerNodeId(), seriesKey)) {
                 continue;
             }
-            if (!deleteOrphanUnderStripe(seriesKey, strong)) {
+            // A4.1 (§5.8): com marca, só apaga com a prova de entrega no dono forte, que tem de ser o cededTo. O
+            // catálogo forte pode ter regredido (líder novo atrasado), e a cópia marcada pode ser a única atual.
+            long markTag = custodyEntry != null && custodyEntry.marked() ? custodyEntry.custody().cededTag() : 0L;
+            if (markTag != 0L) {
+                String missingProof = missingDeliveryProof(strong, seriesKey, custodyEntry);
+                if (missingProof != null) {
+                    retainMarkedCopy(seriesKey, strong, custodyEntry.custody(), missingProof);
+                    continue;
+                }
+            }
+            if (!deleteOrphanUnderStripe(seriesKey, strong, markTag)) {
                 continue;
             }
+            retainedMarked.remove(seriesKey);
             orphansDeleted++;
             LOGGER.log(Level.INFO, "NGRRD_RECONCILE_ORPHAN_DELETED série=" + seriesKey + " dono=" + strong.ownerNodeId());
         }
@@ -308,6 +339,9 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
                 .filter(placement -> !placement.isOwnedBy(self))
                 .isPresent());
 
+        pruneRetainedMarked();
+        alertStaleRetainedMarked();
+
         firstCycleDone = true;
         long durationMs = clock.millis() - startedAt;
         ReconcileReport report = new ReconcileReport(adopted, orphansDeleted, unplaced, missing, durationMs,
@@ -323,11 +357,23 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
      * E4 (8.16.0, §5.8): o delete da cópia órfã roda sob o stripe da chave. Sob o stripe, reconfere o placement forte
      * (leitura do mapa do líder, que não toma stripe), a custódia (com marca, só com {@code ACTIVE(outro)}; com
      * reivindicação sem marca, nunca), {@code isOpen} e {@code isMigrating}, e sobe o {@code writeCount} da chave, o
-     * que restaura a premissa da I7 para o resolvedor.
+     * que restaura a premissa da I7 para o resolvedor. Equivale a {@link #deleteOrphanUnderStripe(String,
+     * SeriesPlacement, long)} sem marca esperada.
      *
      * @return {@code true} se apagou
      */
     boolean deleteOrphanUnderStripe(String seriesKey, SeriesPlacement expected) {
+        return deleteOrphanUnderStripe(seriesKey, expected, 0L);
+    }
+
+    /**
+     * Como {@link #deleteOrphanUnderStripe(String, SeriesPlacement)}, e reconfere sob o stripe que a marca local é a
+     * mesma da prova de entrega feita fora dele ({@code expectedMark}; {@code 0} = sem marca). Marca trocada, liberada
+     * ou criada depois da prova não apaga: o próximo ciclo decide sobre o estado novo.
+     *
+     * @return {@code true} se apagou
+     */
+    boolean deleteOrphanUnderStripe(String seriesKey, SeriesPlacement expected, long expectedMark) {
         try (var guard = CoordinationLocks.acquire(registry.operationLock(seriesKey))) {
             Optional<SeriesPlacement> strong = safePlacementStrong(seriesKey);
             if (strong.isEmpty() || strong.get().state() != PlacementState.ACTIVE || strong.get().isOwnedBy(self)
@@ -343,10 +389,121 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
             if (holdsClaim(entry)) {
                 return false;
             }
+            long markNow = entry != null && entry.marked() ? entry.custody().cededTag() : 0L;
+            if (markNow != expectedMark) {
+                return false;
+            }
             volume.storage().delete(objectKey(seriesKey));
             registry.recordObjectWrite(seriesKey);
             return true;
         }
+    }
+
+    /**
+     * Prova de entrega da cópia marcada (A4.1, §5.8), fora do stripe: o dono forte é o {@code cededTo} da marca e
+     * responde {@code SERIES_CUSTODY} (consulta, {@code fenceTag = 0}) com custódia válida na mesma geração, com o
+     * objeto presente e com a reivindicação da marca ({@code inTag == cededTag}) ou com ela no nível anterior e outra
+     * reivindicação por cima ({@code prevInTag == cededTag} e {@code inTag != 0}). Falha de RPC nunca prova nada.
+     *
+     * @return {@code null} com a prova completa; senão o motivo da falta, para o log
+     */
+    private String missingDeliveryProof(SeriesPlacement strong, String seriesKey, SeriesLifecycleJournal.Entry entry) {
+        SeriesLifecycleJournal.Custody mark = entry.custody();
+        if (!strong.ownerNodeId().equals(mark.cededTo())) {
+            return "donoDiferenteDoCededTo";
+        }
+        SeriesCustodyResponse response;
+        try {
+            response = rpc.call(NodeId.of(strong.ownerNodeId()), Commands.SERIES_CUSTODY,
+                    new SeriesCustodyRequest(seriesKey, entry.generationId(), 0L), SeriesCustodyResponse.class);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, "SERIES_CUSTODY falhou para " + seriesKey + " em " + strong.ownerNodeId()
+                    + " — cópia marcada mantida", e);
+            return "custódiaInalcançável";
+        }
+        if (response == null || !response.custodyValid()) {
+            return "custódiaInválida";
+        }
+        if (!Objects.equals(entry.generationId(), response.generationId())) {
+            return "geraçãoDiferente";
+        }
+        if (!response.objectPresent()) {
+            return "semObjeto";
+        }
+        boolean claimed = response.inTag() == mark.cededTag()
+                || (response.prevInTag() == mark.cededTag() && response.inTag() != 0L);
+        return claimed ? null : "semReivindicaçãoDaMarca";
+    }
+
+    /** Registra a cópia marcada retida; loga {@code NGRRD_CUSTODY_COPY_RETAINED} só na entrada (ou com marca nova). */
+    private void retainMarkedCopy(String seriesKey, SeriesPlacement strong, SeriesLifecycleJournal.Custody mark,
+            String reason) {
+        RetainedCopy previous = retainedMarked.get(seriesKey);
+        if (previous != null && previous.cededTag() == mark.cededTag()) {
+            LOGGER.log(Level.FINE, () -> "Cópia marcada de " + seriesKey + " segue retida: " + reason);
+            return;
+        }
+        retainedMarked.put(seriesKey, new RetainedCopy(mark.cededTag(), clock.millis()));
+        LOGGER.warning("NGRRD_CUSTODY_COPY_RETAINED série=" + seriesKey + " nó=" + self + " dono="
+                + strong.ownerNodeId() + " tag=" + mark.cededTag() + " cededTo=" + mark.cededTo() + " motivo=" + reason
+                + " ação='cópia marcada mantida sem prova de entrega no dono forte'");
+    }
+
+    /**
+     * Tira do gauge as cópias que já não estão retidas pela guarda: objeto fora do volume, marca liberada ou trocada, ou
+     * série de volta a este nó (aí é o resolvedor que decide, e {@code custody.stuck} conta).
+     */
+    private void pruneRetainedMarked() {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        for (Map.Entry<String, RetainedCopy> retained : retainedMarked.entrySet()) {
+            String seriesKey = retained.getKey();
+            SeriesLifecycleJournal.Entry entry = lifecycle == null ? null : lifecycle.journal().get(seriesKey);
+            boolean sameMark = entry != null && entry.marked()
+                    && entry.custody().cededTag() == retained.getValue().cededTag();
+            boolean ownedHere = catalog.placementLocal(seriesKey).filter(p -> p.isOwnedBy(self)).isPresent();
+            if (!sameMark || ownedHere || !volume.storage().exists(objectKey(seriesKey))) {
+                retainedMarked.remove(seriesKey, retained.getValue());
+            }
+        }
+    }
+
+    /**
+     * Alerta periódico e limitado por taxa (um por {@link #RETAINED_STALE_LOG_INTERVAL} no nó) das cópias marcadas
+     * retidas há mais de {@link #RETAINED_STALE_AFTER}. A saída é o {@code ngrrd-admin custody <nó> --release
+     * <série>}, antes de qualquer {@code reconcile --adopt}/{@code --purge-orphans}.
+     */
+    private void alertStaleRetainedMarked() {
+        long now = clock.millis();
+        long last = retainedStaleLoggedAtMs;
+        if (last >= 0L && now - last < RETAINED_STALE_LOG_INTERVAL.toMillis()) {
+            return;
+        }
+        int stale = 0;
+        long oldestMs = 0L;
+        List<String> samples = new ArrayList<>();
+        for (Map.Entry<String, RetainedCopy> retained : retainedMarked.entrySet()) {
+            long ageMs = now - retained.getValue().sinceMs();
+            if (ageMs <= RETAINED_STALE_AFTER.toMillis()) {
+                continue;
+            }
+            stale++;
+            oldestMs = Math.max(oldestMs, ageMs);
+            if (samples.size() < RETAINED_STALE_SAMPLES) {
+                samples.add(retained.getKey());
+            }
+        }
+        if (stale == 0) {
+            return;
+        }
+        retainedStaleLoggedAtMs = now;
+        LOGGER.warning("NGRRD_CUSTODY_COPY_RETAINED_STALE nó=" + self + " séries=" + stale + " idadeMaxMs=" + oldestMs
+                + " exemplos=" + samples + " ação='conferir a cadeia e liberar com ngrrd-admin custody " + self
+                + " --release <série> antes de reconcile --adopt/--purge-orphans'");
+    }
+
+    /** Métricas de custódia do reconciliador: {@code custody.retainedMarkedCopies}. */
+    public Map<String, Long> custodyMetrics() {
+        return Map.of("custody.retainedMarkedCopies", (long) retainedMarked.size());
     }
 
     /** Reivindicação de holder sem marca: a cópia só sai com prova positiva (N4). */

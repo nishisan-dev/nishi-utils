@@ -325,8 +325,13 @@ final class CustodyHarness implements AutoCloseable {
         }
 
         LocalReconciler reconciler(Duration orphanGrace) {
+            return reconciler(orphanGrace, Clock.systemUTC());
+        }
+
+        /** Reconciliador com relógio próprio (idade das cópias marcadas retidas). */
+        LocalReconciler reconciler(Duration orphanGrace, Clock clock) {
             LocalReconciler reconciler = new LocalReconciler(volume, catalog, rpc, registry, id, "series", orphanGrace,
-                    Duration.ofHours(1), () -> false, Clock.systemUTC());
+                    Duration.ofHours(1), () -> false, clock);
             reconciler.custodyWorker(worker);
             return reconciler;
         }

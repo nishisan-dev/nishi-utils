@@ -482,6 +482,7 @@ public final class NgrrdStorageNode implements Closeable {
                     custody.putAll(migrationCoordinator.custodyMetrics());
                     custody.put("drain.blockedByCustody", rebalancer.drainBlockedByCustody());
                     custody.putAll(seriesKeyAudit.metrics());
+                    custody.putAll(localReconciler.custodyMetrics());
                     return custody;
                 });
                 statusReporter.writerEpochCeiling(writerEpochHandler::reportedCeiling);

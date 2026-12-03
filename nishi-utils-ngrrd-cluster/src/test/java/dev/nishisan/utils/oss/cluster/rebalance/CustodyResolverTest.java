@@ -352,25 +352,31 @@ class CustodyResolverTest {
 
     @Test
     void deleteDoReconciliadorConcorrenteComOResolvedorAbortaATerceiraEtapaE4() throws Exception {
-        cededButNotCommitted("k", "x");
+        // B recebe X por um commit-in real (inTag X e o objeto); a origem nunca soube, e o coordenador abortou só nela.
+        cededCommitHeld("k", "x");
+        assertEquals(MigrateStatus.COMMITTED, deliverLostCommit().status(), "B instala X");
+        abortOnlyAtSource("k", "x");
         var a = h.side("a");
         var reconciler = a.reconciler(Duration.ZERO);
         reconciler.reconcileOnce(); // o primeiro ciclo nunca apaga
         SeriesPlacement onA = h.catalog.placementStrong("k").orElseThrow();
-        // B tem uma cópia viva (outra série com a mesma chave não vem ao caso): o forte aponta B na janela.
-        h.side("b").volume.storage().put(objectKey("k"), image(6_000, 8));
         long writesBefore = a.registry.objectWriteCount("k");
+        int[] deleted = {0};
         a.worker.hooks(new CustodyWorker.Hooks() {
             @Override public void afterStep1(String seriesKey) {
+                // Na janela entre E1 e E3, o forte aponta B (o cededTo, que prova a entrega de X) e o reconciliador
+                // apaga a cópia marcada sob o stripe; depois o forte volta a ACTIVE(A).
                 h.catalog.put("k", SeriesPlacement.reassigned(onA, "b", 1L));
-                reconciler.reconcileOnce();
+                deleted[0] = reconciler.reconcileOnce().orphansDeleted();
                 h.catalog.put("k", onA);
             }
         });
-        assertNotEquals(CustodyWorker.Outcome.RELEASED, a.worker.resolveOnce("k"));
+        assertEquals(CustodyWorker.Outcome.RETRY, a.worker.resolveOnce("k"), "E3 vê a mudança e aborta");
+        assertEquals(1, deleted[0], "com a prova de entrega no cededTo, o reconciliador apaga");
         assertFalse(a.hasObject("k"), "o reconciliador apagou a cópia marcada com ACTIVE(outro)");
         assertTrue(a.registry.objectWriteCount("k") > writesBefore, "o delete sobe o writeCount");
         assertTrue(a.entry("k").marked(), "a marca fica sem objeto");
+        assertTrue(h.side("b").hasObject("k"), "B guarda X");
     }
 
     // ------------------------------------------------------------------ quedas (§7.4)
