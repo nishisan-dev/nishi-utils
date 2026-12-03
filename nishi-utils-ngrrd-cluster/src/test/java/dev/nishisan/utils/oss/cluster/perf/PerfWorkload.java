@@ -20,6 +20,7 @@ package dev.nishisan.utils.oss.cluster.perf;
 import dev.nishisan.utils.oss.NgrrdHandle;
 import dev.nishisan.utils.oss.api.Sample;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterClient;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 
 import java.io.IOException;
@@ -51,6 +52,8 @@ final class PerfWorkload implements AutoCloseable {
     }
 
     private static final long BASE_STEP_MS = 300_000L;
+    /** Tentativas de cada OPEN da preparação (criação das séries) antes de desistir. */
+    private static final int SETUP_OPEN_ATTEMPTS = 5;
     private static final long T0 = 1_700_000_000_000L - (1_700_000_000_000L % BASE_STEP_MS);
 
     private final NgrrdClusterClient client;
@@ -102,7 +105,9 @@ final class PerfWorkload implements AutoCloseable {
 
     /**
      * Abre {@code count} séries com {@code parallelism} threads. {@code latenciesNanos}, se não for nulo, recebe a
-     * latência de cada OPEN (índice = série).
+     * latência de cada OPEN (índice = série) e a falha é final. Sem ele (preparação do cenário), uma falha de
+     * cluster é repetida até {@link #SETUP_OPEN_ATTEMPTS} vezes: a criação em massa pode encontrar a criação de série
+     * nova suspensa por um participante atrasado, e isso não é o que o cenário mede.
      */
     static List<NgrrdHandle> openAll(NgrrdClusterClient client, String yaml, String prefix, int count,
             int parallelism, boolean fenced, long[] latenciesNanos) throws Exception {
@@ -116,11 +121,12 @@ final class PerfWorkload implements AutoCloseable {
             for (int i = 0; i < count; i++) {
                 final int index = i;
                 futures.add(openers.submit(() -> {
+                    if (latenciesNanos == null) {
+                        return openForSetup(client, yaml, tags(prefix, index), fenced);
+                    }
                     long start = System.nanoTime();
                     NgrrdHandle handle = PerfVersionAdapter.open(client, yaml, tags(prefix, index), fenced);
-                    if (latenciesNanos != null) {
-                        latenciesNanos[index] = System.nanoTime() - start;
-                    }
+                    latenciesNanos[index] = System.nanoTime() - start;
                     return handle;
                 }));
             }
@@ -131,6 +137,20 @@ final class PerfWorkload implements AutoCloseable {
             return handles;
         } finally {
             openers.shutdownNow();
+        }
+    }
+
+    private static NgrrdHandle openForSetup(NgrrdClusterClient client, String yaml, Map<String, String> tags,
+            boolean fenced) throws InterruptedException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return PerfVersionAdapter.open(client, yaml, tags, fenced);
+            } catch (NgrrdClusterException e) {
+                if (attempt >= SETUP_OPEN_ATTEMPTS) {
+                    throw e;
+                }
+                Thread.sleep(1000L * attempt);
+            }
         }
     }
 

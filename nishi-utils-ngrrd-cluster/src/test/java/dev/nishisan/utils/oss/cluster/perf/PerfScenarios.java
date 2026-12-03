@@ -27,6 +27,7 @@ import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -154,18 +155,22 @@ final class PerfScenarios {
     }
 
     /**
-     * Item 3 em escala: o mesmo restart com um nó dono de centenas de milhares de séries, para comparar com a
-     * referência de campo (reabertura de ~860 mil séries pelo cliente na 8.15). O nó 1 (não líder) recebe peso
+     * Item 3 em escala: o mesmo restart com um nó dono de dezenas de milhares de séries, para comparar com a
+     * referência de campo (reabertura de ~860 mil séries pelo cliente na 8.15). O limite é a criação das séries no
+     * cluster in-process (dezenas por segundo, com fsync), e não a memória: o padrão de 40 mil séries (32 mil no nó
+     * reiniciado) cria em ~8 min por execução, e o resultado é extrapolado por série. O nó 1 (não líder) recebe peso
      * {@code scaleWeight} na distribuição {@code WEIGHT} e fica com a maior parte das séries; o teto de handles
-     * abertos de cada nó sobe acima do total, para que o LRU de handles não interfira; a geometria é a variante
+     * abertos de cada nó sobe acima do total, para que o LRU de handles não interfira; o prazo da inspeção da
+     * criação sobe para a criação em massa concorrente (só afeta a preparação); a geometria é a variante
      * reduzida de {@link PerfWorkload#scaledYaml} (o disco de ~346 KB por série não caberia no host).
      */
     void restartScale() throws Exception {
-        int series = integer("scaleSeries", 300_000);
+        int series = integer("scaleSeries", 40_000);
         int weight = integer("scaleWeight", 8);
         String yaml = PerfWorkload.scaledYaml(PerfWorkload.loadYaml(), integer("scaleRows5m", 288),
                 integer("scaleRows1h", 168));
-        PerfCluster.Options options = new PerfCluster.Options(1, weight, series + series / 5);
+        PerfCluster.Options options = new PerfCluster.Options(1, weight, series + series / 5,
+                Duration.ofSeconds(integer("scaleInspectTimeoutSec", 8)));
         restart(new RestartSpec("restart-scale", "restart-scale", series, yaml, options, 1,
                 integer("scaleBaselineSec", 30), integer("scaleAfterSec", 30),
                 integer("scaleRecoveryTimeoutSec", 1800), integer("scaleOpenParallelism", 32)));

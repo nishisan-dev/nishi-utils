@@ -64,10 +64,12 @@ final class PerfCluster implements Closeable {
 
     /**
      * Opções de escala do cluster: {@code weightedNode} (índice, ou -1) recebe {@code weight} e os demais peso 1, em
-     * {@link DistributionMode#WEIGHT}; {@code maxOpenHandles} é o teto de handles abertos de cada nó.
+     * {@link DistributionMode#WEIGHT}; {@code maxOpenHandles} é o teto de handles abertos de cada nó;
+     * {@code placementInspectTimeout} é o prazo da inspeção dos participantes na criação de série nova (nulo = o
+     * padrão, 2 s, que não comporta a criação em massa concorrente concentrada num nó só).
      */
-    record Options(int weightedNode, double weight, int maxOpenHandles) {
-        static final Options DEFAULT = new Options(-1, 1.0, 0);
+    record Options(int weightedNode, double weight, int maxOpenHandles, Duration placementInspectTimeout) {
+        static final Options DEFAULT = new Options(-1, 1.0, 0, null);
     }
 
     static PerfCluster start(Path base, int nodeCount, boolean rebalance) throws IOException {
@@ -99,6 +101,9 @@ final class PerfCluster implements Closeable {
             }
             if (options.maxOpenHandles() > 0) {
                 builder.maxOpenHandles(options.maxOpenHandles());
+            }
+            if (options.placementInspectTimeout() != null) {
+                builder.placementInspectTimeout(options.placementInspectTimeout());
             }
             StorageNodeConfig config = builder.build();
             cluster.configs.add(config);
