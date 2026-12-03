@@ -1,5 +1,7 @@
 # Op-log HA — Endurecimento sob volume real (4.1.3)
 
+> **Documento histórico (4.1.3); a semântica atual de replicação está em [arquitetura do NGrid](arquitetura.md).**
+
 Este documento descreve o endurecimento do op-log de replicação (`ReplicationManager`) para que o HA
 active/standby da Cardinal convirja e se mantenha estável sob a volumetria real do Kafka
 (~milhares de ops/s, estado de dezenas de MB). As correções foram diagnosticadas a partir de logs e
