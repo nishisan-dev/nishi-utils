@@ -34,7 +34,7 @@ import java.util.stream.Stream;
  * <ul>
  *   <li>{@code scenario}: {@code write}, {@code open-burst}, {@code restart}, {@code leader} ou {@code all};</li>
  *   <li>{@code label}: rótulo da versão medida (vai em toda linha de resultado);</li>
- *   <li>{@code fencing}: {@code off} (padrão) ou {@code on} (exige a API da T7, ver {@link PerfVersionAdapter});</li>
+ *   <li>{@code fencing}: {@code off} (padrão) ou {@code on} (só na 8.16: cerca por escritor da T7, ver {@link PerfVersionAdapter});</li>
  *   <li>{@code dir}: diretório de trabalho (padrão: temporário, apagado no fim).</li>
  * </ul>
  */
@@ -53,7 +53,7 @@ public final class PerfMain {
         if (fenced && !PerfVersionAdapter.fencingSupported()) {
             for (String name : wanted) {
                 Map<String, Object> skipped = PerfSupport.result(resultName(name), new LinkedHashMap<>());
-                skipped.put("status", "SKIPPED_FENCING_API_PENDING");
+                skipped.put("status", "SKIPPED_FENCING_UNSUPPORTED");
                 PerfSupport.emit(skipped);
             }
             return;

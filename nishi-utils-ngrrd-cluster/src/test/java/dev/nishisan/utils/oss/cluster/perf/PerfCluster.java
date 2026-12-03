@@ -86,13 +86,14 @@ final class PerfCluster implements Closeable {
         return cluster;
     }
 
-    NgrrdClusterClient connectClient() {
+    /** Conecta um cliente novo; com {@code fenced}, no modo com cerca ({@link PerfVersionAdapter#configure}). */
+    NgrrdClusterClient connectClient(boolean fenced) {
         awaitStable();
         List<String> peers = new ArrayList<>();
         for (StorageNodeConfig config : configs) {
             peers.add(config.host() + ":" + config.port());
         }
-        NgrrdClusterClient client = NgrrdCluster.connect(NgrrdClusterConfig.builder()
+        NgrrdClusterConfig.Builder builder = NgrrdClusterConfig.builder()
                 .peers(peers.toArray(new String[0]))
                 .dataDir(base.resolve("client-" + clients.size() + "/data"))
                 .requestTimeout(Duration.ofSeconds(PerfSupport.integer("requestTimeoutSec", 10)))
@@ -101,8 +102,8 @@ final class PerfCluster implements Closeable {
                 // SPILL desligado nos dois lados (gate item 5): BLOCK é o padrão, explícito aqui para não depender dele.
                 .bufferFullPolicy(NgrrdClusterConfig.BufferFullPolicy.BLOCK)
                 // MARKS: a falha de escrita durante a queda do nó não pode envenenar toda barreira seguinte.
-                .writeFailureReporting(NgrrdClusterConfig.WriteFailureReporting.MARKS)
-                .build());
+                .writeFailureReporting(NgrrdClusterConfig.WriteFailureReporting.MARKS);
+        NgrrdClusterClient client = NgrrdCluster.connect(PerfVersionAdapter.configure(builder, fenced).build());
         clients.add(client);
         awaitStable();
         return client;

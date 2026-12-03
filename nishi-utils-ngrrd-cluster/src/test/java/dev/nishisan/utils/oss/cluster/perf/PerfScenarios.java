@@ -62,7 +62,7 @@ final class PerfScenarios {
         String yaml = PerfWorkload.loadYaml();
         try (PerfCluster cluster = PerfCluster.start(base.resolve("write"), NODES, rebalance)) {
             cluster.awaitStable();
-            NgrrdClusterClient client = cluster.connectClient();
+            NgrrdClusterClient client = cluster.connectClient(fenced);
             List<NgrrdHandle> handles = PerfWorkload.openAll(client, yaml, "w", series,
                     integer("openParallelism", 16), fenced, null);
             try (PerfWorkload workload = new PerfWorkload(client, handles, writers)) {
@@ -106,16 +106,16 @@ final class PerfScenarios {
         String yaml = PerfWorkload.loadYaml();
         try (PerfCluster cluster = PerfCluster.start(base.resolve("burst"), NODES, rebalance)) {
             cluster.awaitStable();
-            NgrrdClusterClient creator = cluster.connectClient();
+            NgrrdClusterClient creator = cluster.connectClient(fenced);
             List<NgrrdHandle> handles = PerfWorkload.openAll(creator, yaml, "b", openCount,
                     integer("openParallelism", 16), fenced, null);
             try (PerfWorkload workload = new PerfWorkload(creator, handles, writers)) {
                 workload.iterate();
                 cluster.awaitPlacements(openCount);
             }
-            boolean epochAdvanced = PerfVersionAdapter.advanceEpoch(creator);
+            boolean epochAdvanced = PerfVersionAdapter.advanceEpoch(fenced);
 
-            NgrrdClusterClient burstClient = cluster.connectClient();
+            NgrrdClusterClient burstClient = cluster.connectClient(fenced);
             long[] latencies = new long[openCount];
             long start = System.nanoTime();
             PerfWorkload.openAll(burstClient, yaml, "b", openCount, parallelism, fenced, latencies);
@@ -145,7 +145,7 @@ final class PerfScenarios {
         String yaml = PerfWorkload.loadYaml();
         try (PerfCluster cluster = PerfCluster.start(base.resolve("restart"), NODES, rebalance)) {
             cluster.awaitStable();
-            NgrrdClusterClient client = cluster.connectClient();
+            NgrrdClusterClient client = cluster.connectClient(fenced);
             List<NgrrdHandle> handles = PerfWorkload.openAll(client, yaml, "r", series,
                     integer("openParallelism", 16), fenced, null);
             try (PerfWorkload workload = new PerfWorkload(client, handles, writers)) {
@@ -210,7 +210,7 @@ final class PerfScenarios {
         String yaml = PerfWorkload.loadYaml();
         try (PerfCluster cluster = PerfCluster.start(base.resolve("leader"), NODES, rebalance)) {
             cluster.awaitStable();
-            NgrrdClusterClient client = cluster.connectClient();
+            NgrrdClusterClient client = cluster.connectClient(fenced);
             List<NgrrdHandle> handles = PerfWorkload.openAll(client, yaml, "l", series,
                     integer("openParallelism", 16), fenced, null);
             try (PerfWorkload creation = new PerfWorkload(client, handles, writers)) {
