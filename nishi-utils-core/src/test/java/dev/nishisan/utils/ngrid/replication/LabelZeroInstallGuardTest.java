@@ -301,6 +301,10 @@ class LabelZeroInstallGuardTest {
                     + " local=10 action=hold reason=" + reason + " labelZeroAnswers=1"));
             assertFalse(log.contains(Level.SEVERE, "action=keep-local"), "estado não confiável nunca é mantido");
             assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "quatro rótulos 0 não desarmam");
+            ReplicationManager.TopicHoldStatus pending = n.manager.getTopicHoldStatuses().get(TOPIC);
+            assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING, pending.state(),
+                    "o nó inelegível pelo bootstrap não confiável fica visível no status");
+            assertEquals(reason, pending.bootstrapReason());
             assertFalse(n.manager.isLeadershipEligible(), "armado, o nó continua inelegível");
             assertEquals(resetsBefore, handler.resets.get(), "nenhum rótulo 0 chega ao resetState");
             assertEquals(10L, frontier(n.manager, TOPIC), "a fronteira local fica");
@@ -310,6 +314,7 @@ class LabelZeroInstallGuardTest {
             awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
                     "o rótulo positivo instala e desarma");
             assertEquals(7L, frontier(n.manager, TOPIC));
+            assertFalse(n.manager.getTopicHoldStatuses().containsKey(TOPIC), "instalado, sai do status");
             assertEquals(payloads(1, 7, "new-"), handler.entries);
         }
     }

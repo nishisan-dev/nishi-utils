@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * 8.16.0: o snapshot operacional e os três gauges do {@code NGridNode} refletem os tópicos segurados contra o
@@ -38,7 +39,7 @@ class TopicHoldSnapshotTest {
     @Test
     void contagemSeparaSeguradosDeDivergentes() {
         NGridNode.HoldCounts counts = NGridNode.holdCounts(mixedHolds().values());
-        assertEquals(2, counts.held(), "HELD confirmado e ACCEPT_PENDING contam; o ambíguo não");
+        assertEquals(3, counts.held(), "HELD confirmado, ACCEPT_PENDING e BOOTSTRAP_PENDING contam; o ambíguo não");
         assertEquals(2, counts.diverged());
         assertEquals(new NGridNode.HoldCounts(0, 0), NGridNode.holdCounts(List.of()));
     }
@@ -51,10 +52,46 @@ class TopicHoldSnapshotTest {
             NGridNode node = cluster.node(0);
             node.topicHoldStatusSourceForTest = TopicHoldSnapshotTest::mixedHolds;
             NGridOperationalSnapshot snapshot = node.operationalSnapshot();
-            assertEquals(2, snapshot.topicsHeldAgainstLeader());
+            assertEquals(3, snapshot.topicsHeldAgainstLeader());
             assertEquals(2, snapshot.topicsHoldDiverged());
             assertEquals(2L, node.stats().getCurrentValueOrNull(NGridMetrics.TOPICS_HOLD_DIVERGED));
-            assertEquals(2L, node.stats().getCurrentValueOrNull(NGridMetrics.TOPICS_HELD_AGAINST_LEADER));
+            assertEquals(3L, node.stats().getCurrentValueOrNull(NGridMetrics.TOPICS_HELD_AGAINST_LEADER));
+        }
+    }
+
+    /** Um bootstrap pendente por motivo não confiável chega ao snapshot e ao alerta TOPIC_HELD_AGAINST_LEADER. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void bootstrapPendenteChegaAoAlertaDeTopicoSegurado() throws Exception {
+        java.util.concurrent.ScheduledExecutorService scheduler = java.util.concurrent.Executors.newScheduledThreadPool(1);
+        try (NGridCluster cluster = NGrid.local(1).map("hold-gauges").start()) {
+            NGridNode node = cluster.node(0);
+            node.topicHoldStatusSourceForTest = () -> Map.of("map:queue",
+                    new ReplicationManager.TopicHoldStatus("map:queue", "leader", ReplicationManager.TopicHoldState
+                            .BOOTSTRAP_PENDING, 8L, 8L, 0L, 1L, false, false, "INSTALL_STARTED"));
+            assertEquals(1, node.operationalSnapshot().topicsHeldAgainstLeader());
+            java.util.List<dev.nishisan.utils.ngrid.metrics.NGridAlert> alerts =
+                    new java.util.concurrent.CopyOnWriteArrayList<>();
+            dev.nishisan.utils.ngrid.metrics.NGridAlertEngine engine = dev.nishisan.utils.ngrid.metrics.NGridAlertEngine
+                    .builder(node::operationalSnapshot, scheduler)
+                    .evaluationInterval(java.time.Duration.ofMillis(500))
+                    .build();
+            engine.addListener(alerts::add);
+            engine.start();
+            try {
+                long deadline = System.currentTimeMillis() + 10_000L;
+                while (System.currentTimeMillis() < deadline && alerts.stream().noneMatch(
+                        a -> a.alertType().equals(dev.nishisan.utils.ngrid.metrics.NGridAlertEngine.TOPIC_HELD_AGAINST_LEADER))) {
+                    Thread.sleep(100);
+                }
+                assertTrue(alerts.stream().anyMatch(a -> a.alertType().equals(
+                        dev.nishisan.utils.ngrid.metrics.NGridAlertEngine.TOPIC_HELD_AGAINST_LEADER)),
+                        "o bootstrap pendente dispara o alerta de tópico segurado");
+            } finally {
+                engine.close();
+            }
+        } finally {
+            scheduler.shutdownNow();
         }
     }
 
@@ -80,11 +117,12 @@ class TopicHoldSnapshotTest {
                 "map:only-local", status("map:only-local", ReplicationManager.TopicHoldState.HELD, true),
                 "map:b", status("map:b", ReplicationManager.TopicHoldState.DIVERGED, false),
                 "map:c", status("map:c", ReplicationManager.TopicHoldState.DIVERGED, false),
-                "map:d", status("map:d", ReplicationManager.TopicHoldState.ACCEPT_PENDING, false));
+                "map:d", status("map:d", ReplicationManager.TopicHoldState.ACCEPT_PENDING, false),
+                "map:e", status("map:e", ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING, false));
     }
 
     private static ReplicationManager.TopicHoldStatus status(String topic, ReplicationManager.TopicHoldState state,
                                                              boolean ambiguous) {
-        return new ReplicationManager.TopicHoldStatus(topic, "leader", state, 8L, 8L, 0L, 1L, false, ambiguous);
+        return new ReplicationManager.TopicHoldStatus(topic, "leader", state, 8L, 8L, 0L, 1L, false, ambiguous, null);
     }
 }

@@ -64,7 +64,9 @@ import java.util.Map;
  *                                   equals {@code lastAppliedSequence}
  * @param topicsHeldAgainstLeader    topics this node holds while its leader showed it has none of them
  *                                   (8.16.0), still only held: nothing of them is ingested from that leader. Also
- *                                   counts a topic armed by {@code acceptLeaderLineage} until its snapshot installs.
+ *                                   counts a topic armed by {@code acceptLeaderLineage} until its snapshot installs,
+ *                                   and a topic armed to bootstrap for an untrusted reason (unclean restart, missing
+ *                                   handler state, interrupted install), which keeps the node not eligible.
  *                                   Does not count a hold proven only by idle batches with frontier 0, which is
  *                                   also what a leader answers for a topic it does not serve
  * @param topicsHoldDiverged         held topics in which that leader then produced (8.16.0): the two lineages

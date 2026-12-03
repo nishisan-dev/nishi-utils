@@ -373,6 +373,47 @@ class TopicLineageAcceptTest {
             assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "segue armado, como instalação interrompida");
             assertFalse(n.manager.isLeadershipEligible(), "e inelegível, anunciando -1");
             assertEquals(1, n.handler.resets.get());
+            ReplicationManager.TopicHoldStatus pending = n.manager.getTopicHoldStatuses().get(TOPIC);
+            assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING, pending.state(),
+                    "a fila inelegível aparece no status, e não só no log");
+            assertEquals("INSTALL_STARTED", pending.bootstrapReason());
+            assertEquals(LEADER2.value(), pending.leaderId());
+        }
+    }
+
+    /** A fila armada pela revogação tardia sai do status quando o snapshot da líder nova instala. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void filaArmadaPelaRevogacaoSaiDoStatusAoInstalarDaLiderNova() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.resetQueueThenRevoke(log);
+            n.serveFromLeader2(5L, payloads(1, 5, "x-"));
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 30_000,
+                    "o rótulo 5 da líder nova instala");
+            assertEquals(payloads(1, 5, "x-"), n.handler.entries);
+            assertFalse(n.manager.getTopicHoldStatuses().containsKey(TOPIC), "instalado, sai do status");
+            awaitCondition(n.manager::isLeadershipEligible, 10_000, "e volta a ser elegível");
+        }
+    }
+
+    /** Se a líder nova também está vazia, o rótulo 0 é recusado e o operador pode aceitar de novo. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void filaArmadaPelaRevogacaoPodeSerAceitaDeNovo() throws Exception {
+        try (LogCapture log = LogCapture.attach(); Node n = new Node()) {
+            n.resetQueueThenRevoke(log);
+            n.serveFromLeader2(0L, List.of());
+            awaitCondition(() -> n.syncRequestsTo(LEADER2) >= 2, 30_000, "o rótulo 0 é recusado e o nó pede de novo");
+            assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING,
+                    n.manager.getTopicHoldStatuses().get(TOPIC).state());
+            long local = n.manager.getTopicHoldStatuses().get(TOPIC).localPosition();
+            assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER2, local, "ops-2"));
+            assertEquals(ReplicationManager.TopicHoldState.ACCEPT_PENDING,
+                    n.manager.getTopicHoldStatuses().get(TOPIC).state());
+            n.serveFromLeader2(0L, List.of());
+            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
+                    "com a autorização nova o rótulo 0 instala");
+            assertTrue(n.manager.getTopicHoldStatuses().isEmpty(), "instalado, sai do status");
         }
     }
 
@@ -434,13 +475,19 @@ class TopicLineageAcceptTest {
             serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
             awaitCondition(() -> log.contains(Level.SEVERE, "action=hold reason=UNCLEAN labelZeroAnswers=1"), 10_000,
                     "o rótulo 0 é recusado (hold não confiável)");
+            assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING,
+                    n.manager.getTopicHoldStatuses().get(TOPIC).state(), "o restart sujo em hold aparece no status");
+            assertEquals("UNCLEAN", n.manager.getTopicHoldStatuses().get(TOPIC).bootstrapReason());
             assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 10L, "ops"));
+            assertEquals(ReplicationManager.TopicHoldState.ACCEPT_PENDING,
+                    n.manager.getTopicHoldStatuses().get(TOPIC).state());
             int before = syncRequests(n.transport, TOPIC);
             serveSyncRequest(n.transport, LEADER, TOPIC, before + 1, 0L, List.of());
             awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
                     "com a autorização o rótulo 0 instala");
             assertEquals(0L, frontier(n.manager, TOPIC));
             assertTrue(log.contains(Level.SEVERE, INSTALLED_LINE + " topic=" + TOPIC));
+            assertTrue(n.manager.getTopicHoldStatuses().isEmpty(), "instalado, sai do status");
         }
     }
 
@@ -509,6 +556,36 @@ class TopicLineageAcceptTest {
                     .map(m -> m.payload(dev.nishisan.utils.ngrid.common.SyncRequestPayload.class))
                     .filter(p -> p.topic().equals(TOPIC) && p.chunkIndex() == chunk).count();
         }
+
+        /** Aceita, instala o chunk 0 (reseta a fila) e troca a líder antes do chunk 1: a revogação chega tarde. */
+        void resetQueueThenRevoke(LogCapture log) throws InterruptedException {
+            applyAndHold();
+            assertEquals(LineageAcceptResult.ACCEPTED, manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
+            serveChunk(0, 0L, true, List.of());
+            awaitCondition(() -> chunkRequests(1) >= 1, 10_000, "o chunk 0 instala e o chunk 1 é pedido");
+            adoptLeader2();
+            awaitCondition(() -> log.countAny("NGRID_TOPIC_LINEAGE_REVOKED") > 0, 10_000, "a troca de líder revoga");
+        }
+
+        /** {@code SYNC_REQUEST} chunk 0 do tópico enviados para {@code leader}. */
+        int syncRequestsTo(NodeId leader) {
+            return (int) transport.sentOfType(MessageType.SYNC_REQUEST).stream()
+                    .filter(m -> leader.equals(m.destination()))
+                    .map(m -> m.payload(dev.nishisan.utils.ngrid.common.SyncRequestPayload.class))
+                    .filter(p -> p.topic().equals(TOPIC) && p.chunkIndex() == 0).count();
+        }
+
+        /** Espera um novo {@code SYNC_REQUEST} chunk 0 para {@link #LEADER2} e o responde com o rótulo dado. */
+        void serveFromLeader2(long label, Object data) throws InterruptedException {
+            int served = servedToLeader2;
+            // O pedido em voo para a líder antiga só é liberado pelo vigia de sync parado (15 s).
+            awaitCondition(() -> syncRequestsTo(LEADER2) > served, 25_000, "o nó pede o snapshot à líder nova");
+            servedToLeader2 = syncRequestsTo(LEADER2);
+            transport.deliver(ScriptedTransport.syncResponse(transport.sentOfType(MessageType.SYNC_REQUEST), LEADER2,
+                    new dev.nishisan.utils.ngrid.common.SyncResponsePayload(TOPIC, label, data)));
+        }
+
+        private volatile int servedToLeader2;
 
         /** O nó adota {@link #LEADER2}, de época maior. */
         void adoptLeader2() throws InterruptedException {

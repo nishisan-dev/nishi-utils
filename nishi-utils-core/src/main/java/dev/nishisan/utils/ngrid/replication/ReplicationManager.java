@@ -191,6 +191,8 @@ public class ReplicationManager
     private static final long LEADER_MISSING_TOPIC_LOG_INTERVAL_MS = 10_000L;
     /** 8.16.0: why each topic of {@link #relayPendingBootstrap} was armed (guarded by {@link #bootstrapArmLock}). */
     private final Map<String, BootstrapReason> bootstrapReasonByTopic = new ConcurrentHashMap<>();
+    /** 8.16.0: when each topic of {@link #relayPendingBootstrap} was armed anew (monitoring only). */
+    private final Map<String, Long> bootstrapArmedAtMsByTopic = new ConcurrentHashMap<>();
     /** 8.16.0: serializes arming a bootstrap with recording its reason. */
     private final ReentrantLock bootstrapArmLock = new ReentrantLock();
     /** 8.16.0: label-0 snapshot answers refused over a topic this node holds, per topic. */
@@ -1869,7 +1871,14 @@ public class ReplicationManager
          * The operator accepted the leader's lineage ({@code acceptLeaderLineage}): the topic is armed to bootstrap
          * from the leader and the node is not eligible until the snapshot installs.
          */
-        ACCEPT_PENDING
+        ACCEPT_PENDING,
+        /**
+         * The topic is armed to bootstrap for an untrusted reason ({@code bootstrapReason}: {@code UNCLEAN},
+         * {@code MISSING_STATE} or {@code INSTALL_STARTED}): its local state cannot be trusted, so the node is not
+         * eligible until a leader that holds the topic serves its snapshot. A label-0 answer is refused and the node
+         * keeps waiting; {@code acceptLeaderLineage} can then accept that leader's (empty) lineage.
+         */
+        BOOTSTRAP_PENDING
     }
 
     /**
@@ -1887,10 +1896,15 @@ public class ReplicationManager
      * @param ambiguous           {@code HELD} only from an idle batch with frontier 0: the leader may simply not serve
      *                            the topic (a map only this node opens). Not counted in the snapshot, the alerts or
      *                            the gauges, and {@code acceptLeaderLineage} refuses it ({@code AMBIGUOUS_HOLD})
+     * @param bootstrapReason     why the topic's bootstrap is armed ({@code UNCLEAN}, {@code MISSING_STATE},
+     *                            {@code INSTALL_STARTED}, {@code OPERATOR_DISCARD}, ...), or {@code null} when it is
+     *                            not armed. For {@code BOOTSTRAP_PENDING}, {@code leaderId} is the current leader (or
+     *                            {@code null}), {@code localAtMark} equals {@code localPosition} and {@code sinceMs} is
+     *                            when the bootstrap was armed
      */
     public record TopicHoldStatus(String topic, String leaderId, TopicHoldState state, long localPosition,
                                   long localAtMark, long leaderHighWatermark, long sinceMs, boolean blocksHandback,
-                                  boolean ambiguous) {
+                                  boolean ambiguous, String bootstrapReason) {
     }
 
     /** The topic's empty-leader mark for {@code leader}, or {@code null}. */
@@ -1930,14 +1944,38 @@ public class ReplicationManager
             out.put(topic, new TopicHoldStatus(topic, hold.leader().value(),
                     diverged ? TopicHoldState.DIVERGED : TopicHoldState.HELD, localTopicPosition(topic),
                     hold.localAtMark(), hold.lastLeaderHwm(), diverged ? hold.divergedSinceMs() : hold.markedAtMs(),
-                    hold.origin() == EmptyLeaderHoldOrigin.GRANT, hold.onlyIdleProof()));
+                    hold.origin() == EmptyLeaderHoldOrigin.GRANT, hold.onlyIdleProof(), bootstrapReasonName(topic)));
         });
         // 8.16.0 (r3.4): a topic armed by the operator command stays visible until its snapshot installs, so a node
         // that is not eligible meanwhile does not vanish from the alerts and the gauges.
         operatorDiscardByTopic.forEach((topic, discard) -> out.put(topic, new TopicHoldStatus(topic,
                 discard.leader().value(), TopicHoldState.ACCEPT_PENDING, localTopicPosition(topic),
-                discard.localDiscarded(), discard.leaderHwm(), discard.atMs(), false, false)));
+                discard.localDiscarded(), discard.leaderHwm(), discard.atMs(), false, false,
+                bootstrapReasonName(topic))));
+        // 8.16.0 (r4): a bootstrap armed for an untrusted reason (unclean restart, missing handler state, interrupted
+        // install) keeps the node not eligible until a leader that holds the topic serves it: it may last
+        // indefinitely, so it is exposed too. Trusted reasons (yield, handback, follower ahead) resolve by themselves.
+        String leaderId = coordinator.leaderInfo().map(info -> info.nodeId().value()).orElse(null);
+        for (String topic : relayPendingBootstrap) {
+            if (out.containsKey(topic)) {
+                continue;
+            }
+            BootstrapReason reason = armedBootstrapReason(topic);
+            if (reason == null || reason.trusted()) {
+                continue;
+            }
+            long local = localTopicPosition(topic);
+            out.put(topic, new TopicHoldStatus(topic, leaderId, TopicHoldState.BOOTSTRAP_PENDING, local, local,
+                    leaderHwmByTopic.getOrDefault(topic, 0L), bootstrapArmedAtMsByTopic.getOrDefault(topic, 0L), false,
+                    false, reason.name()));
+        }
         return Collections.unmodifiableMap(out);
+    }
+
+    /** Name of the reason the topic's bootstrap is armed for, or {@code null} when it is not armed (8.16.0). */
+    private String bootstrapReasonName(String topic) {
+        BootstrapReason reason = armedBootstrapReason(topic);
+        return reason == null ? null : reason.name();
     }
 
     /**
@@ -2173,6 +2211,7 @@ public class ReplicationManager
             boolean armed = relayPendingBootstrap.add(topic);
             if (armed) {
                 bootstrapReasonByTopic.put(topic, reason);
+                bootstrapArmedAtMsByTopic.put(topic, System.currentTimeMillis());
                 labelZeroStreakByTopic.remove(topic);
             } else {
                 bootstrapReasonByTopic.merge(topic, reason, (current, next) -> current.trusted() ? next : current);

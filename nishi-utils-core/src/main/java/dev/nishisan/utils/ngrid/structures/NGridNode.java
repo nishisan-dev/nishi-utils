@@ -919,9 +919,10 @@ public final class NGridNode implements Closeable {
     }
 
     /**
-     * Counts the topics held against the leader by state (8.16.0). {@code ACCEPT_PENDING} counts as held (the node is
-     * armed and not eligible until the install); an ambiguous hold (only idle batches with frontier 0: the leader may
-     * not serve the topic) is not counted. Package-visible for tests.
+     * Counts the topics held against the leader by state (8.16.0). {@code DIVERGED} counts as diverged. {@code HELD},
+     * {@code ACCEPT_PENDING} and {@code BOOTSTRAP_PENDING} count as held (for the last two the node is armed and not
+     * eligible until an install); an ambiguous hold (only idle batches with frontier 0: the leader may not serve the
+     * topic) is not counted. Package-visible for tests.
      */
     static HoldCounts holdCounts(java.util.Collection<ReplicationManager.TopicHoldStatus> holds) {
         int held = 0;

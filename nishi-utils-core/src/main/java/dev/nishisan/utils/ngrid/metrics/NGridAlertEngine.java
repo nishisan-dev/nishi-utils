@@ -57,7 +57,9 @@ import java.util.logging.Logger;
  * affinity handback because the leader's GRANT froze at 0 a topic it holds
  * (CRITICAL, 8.16.0)</li>
  * <li>{@code TOPIC_HELD_AGAINST_LEADER} — a topic held against a leader that
- * showed it has none of it (WARNING, 8.16.0)</li>
+ * showed it has none of it, or waiting for a bootstrap that keeps the node not
+ * eligible (operator command pending, unclean restart, missing handler state,
+ * interrupted install) (WARNING, 8.16.0)</li>
  * </ul>
  *
  * <p>
@@ -309,7 +311,8 @@ public final class NGridAlertEngine implements Closeable {
                     TOPIC_HELD_AGAINST_LEADER,
                     AlertSeverity.WARNING,
                     snapshot.topicsHeldAgainstLeader() + " topic(s) held against leader " + leader
-                            + ", which has none of them",
+                            + " or waiting for a bootstrap from it: nothing of them is applied from the stream"
+                            + " meanwhile, and a pending bootstrap keeps this node not eligible",
                     Map.of("topicCount", String.valueOf(snapshot.topicsHeldAgainstLeader()),
                             "leader", leader)));
         }
