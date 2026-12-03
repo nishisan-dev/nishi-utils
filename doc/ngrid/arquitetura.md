@@ -447,6 +447,14 @@ Na 8.16.0 o seguidor que tem o tópico se protege:
 
 Ele deixa de ser ambíguo quando chega uma prova mais forte: um `needSnapshot` com fronteira 0, uma divergência ou o GRANT da líder.
 
+**Bootstrap pendente por motivo não confiável.** Um tópico armado para bootstrap porque o estado local não é confiável deixa o nó inelegível até uma líder que tenha o tópico servir o snapshot, e isso pode não acontecer nunca. Os motivos são três:
+
+- restart sujo (`UNCLEAN`);
+- handler sem estado (`MISSING_STATE`);
+- instalação interrompida (`INSTALL_STARTED`).
+
+O tópico aparece em `getTopicHoldStatuses()` no estado `BOOTSTRAP_PENDING`, com o motivo em `bootstrapReason`, e conta em `topicsHeldAgainstLeader`. Um rótulo 0 é recusado; se a líder estiver de fato vazia, o operador pode aceitar a linhagem dela com o mesmo comando. Bootstraps de motivo confiável (yield, handback, seguidor à frente) resolvem sozinhos e não entram.
+
 **Sinais para monitoração:**
 
 - `ReplicationManager.getTopicHoldStatuses()` e `isHandbackBlocked()`;
@@ -460,7 +468,11 @@ Ele deixa de ser ambíguo quando chega uma prova mais forte: um `needSnapshot` c
   - O comando confere o líder esperado e a posição local esperada (o `local=` do marcador) e recusa sem efeito se algo não bate.
   - Sobre um hold ambíguo, devolve `AMBIGUOUS_HOLD` e não faz nada: a líder pode nem servir o tópico, e o pedido de snapshot nunca seria respondido.
   - Aceito, o tópico aparece em `getTopicHoldStatuses()` como `ACCEPT_PENDING` e conta em `topicsHeldAgainstLeader` até a instalação. Nesse intervalo o nó fica inelegível.
-  - Vale uma vez e é revogado se o líder mudar antes da instalação.
+  - Vale uma vez e é revogado se o líder mudar antes da instalação. O efeito da revogação depende do momento:
+    - Antes de o snapshot começar a ser instalado, o estado local fica intacto, o bootstrap é desarmado e o nó volta a ser elegível.
+    - Depois do início da instalação, num **mapa** a instalação é transacional: o bootstrap é desarmado e o rollback devolve o estado local.
+    - Depois do início da instalação, numa **fila** não há rollback: o estado local já foi descartado. O nó fica armado e inelegível, como numa instalação interrompida (`BOOTSTRAP_PENDING`, motivo `INSTALL_STARTED`).
+    - Essa fila sai do estado quando a líder nova serve um snapshot com dados, ou quando o operador aceita de novo a linhagem dela (se ela também estiver vazia).
   - Gera as linhas de auditoria `NGRID_TOPIC_LINEAGE_ACCEPTED` e `NGRID_TOPIC_LINEAGE_INSTALLED`.
   - Vale por nó: rode em cada seguidor que deve descartar.
 - **Ficar com a cópia dos seguidores**, quando o líder é que está sem o tópico: não há comando. Pare o líder de forma graciosa; a eleição escolhe um nó que tem o tópico.
