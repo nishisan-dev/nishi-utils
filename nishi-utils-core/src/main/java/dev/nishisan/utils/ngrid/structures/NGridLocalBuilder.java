@@ -101,6 +101,11 @@ public final class NGridLocalBuilder {
     /**
      * Sets the replication factor. Defaults to the number of nodes.
      *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     * The value still derives the default {@code minClusterSize} for leadership when none is set.
+     *
      * @param factor the replication factor (must be ≥ 1)
      * @return this builder
      */
@@ -125,11 +130,13 @@ public final class NGridLocalBuilder {
     }
 
     /**
-     * Sets the consistency mode.
-     * <p>
-     * Defaults to {@code false} (AP mode) for local clusters.
+     * Sets strict consistency. Defaults to {@code false} for local clusters.
      *
-     * @param strict {@code true} for CP mode, {@code false} for AP mode
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     *
+     * @param strict the configured value
      * @return this builder
      */
     public NGridLocalBuilder strictConsistency(boolean strict) {

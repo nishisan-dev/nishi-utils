@@ -101,7 +101,8 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
      * @param replicationManager the replication manager
      * @param options            the queue options
      * @param replicationFactor  the desired replication factor, or {@code null} for
-     *                           default
+     *                           default; passed as the quorum override, which does not change write
+     *                           confirmation in {@code RELAY_STREAM} (asynchronous replication)
      * @param offsetStore        the offset store, or {@code null} for local-only
      */
     public QueueClusterService(Path baseDir, String queueName, ReplicationManager replicationManager,

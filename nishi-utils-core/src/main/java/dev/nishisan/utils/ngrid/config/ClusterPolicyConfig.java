@@ -223,6 +223,11 @@ public class ClusterPolicyConfig  {
         /**
          * Returns the replication factor.
          *
+         * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+         * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+         * asynchronous.
+         * The value still derives the default {@code minClusterSize} for leadership when none is set.
+         *
          * @return the factor
          */
         public int getFactor() {
@@ -231,6 +236,11 @@ public class ClusterPolicyConfig  {
 
         /**
          * Sets the replication factor.
+         *
+         * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+         * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+         * asynchronous.
+         * The value still derives the default {@code minClusterSize} for leadership when none is set.
          *
          * @param factor the factor
          */
@@ -241,6 +251,10 @@ public class ClusterPolicyConfig  {
         /**
          * Returns whether strict replication is enabled.
          *
+         * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+         * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+         * asynchronous.
+         *
          * @return {@code true} if strict
          */
         public boolean isStrict() {
@@ -249,6 +263,10 @@ public class ClusterPolicyConfig  {
 
         /**
          * Sets whether strict replication is enabled.
+         *
+         * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+         * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+         * asynchronous.
          *
          * @param strict {@code true} to enable strict mode
          */

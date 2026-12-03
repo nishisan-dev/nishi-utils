@@ -1134,6 +1134,18 @@ public class ReplicationManager
         return replicate(topic, payload, null);
     }
 
+    /**
+     * Replicates an operation with an optional quorum override.
+     *
+     * <p>{@code quorumOverride} is accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only
+     * follower ingest mode, a write is confirmed once applied to the leader's durable op-log, and replication to
+     * followers is asynchronous.
+     *
+     * @param topic          the replication topic
+     * @param payload        the payload applied locally and shipped to followers
+     * @param quorumOverride the requested quorum, or {@code null} for the configured one
+     * @return a future completed when the operation commits on the leader
+     */
     public CompletableFuture<ReplicationResult> replicate(String topic, Object payload, Integer quorumOverride) {
         return replicate(topic, payload, payload, quorumOverride);
     }
@@ -1153,6 +1165,10 @@ public class ReplicationManager
      *
      * <p>When {@code wirePayload == localApplyPayload} this behaves exactly like the
      * single-payload overload.
+     *
+     * <p>{@code quorumOverride} is accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only
+     * follower ingest mode, a write is confirmed once applied to the leader's durable op-log, and replication to
+     * followers is asynchronous.
      */
     public CompletableFuture<ReplicationResult> replicate(String topic, Object wirePayload,
             Object localApplyPayload, Integer quorumOverride) {

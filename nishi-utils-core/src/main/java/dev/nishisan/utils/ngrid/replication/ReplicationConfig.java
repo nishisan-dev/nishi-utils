@@ -131,20 +131,60 @@ public final class ReplicationConfig {
         this.priorityTopics = priorityTopics == null ? java.util.List.of() : java.util.List.copyOf(priorityTopics);
     }
 
+    /**
+     * Creates a configuration with the given replication quorum and the defaults.
+     *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     *
+     * @param quorum the replication quorum (must be &gt;= 1)
+     * @return the configuration
+     */
     public static ReplicationConfig of(int quorum) {
         return builder(quorum).build();
     }
 
+    /**
+     * Creates a configuration with the given replication quorum and operation timeout.
+     *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     *
+     * @param quorum           the replication quorum (must be &gt;= 1)
+     * @param operationTimeout the replication operation timeout
+     * @return the configuration
+     */
     public static ReplicationConfig of(int quorum, Duration operationTimeout) {
         return builder(quorum)
                 .operationTimeout(operationTimeout)
                 .build();
     }
 
+    /**
+     * Starts a builder with the given replication quorum.
+     *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     *
+     * @param quorum the replication quorum (must be &gt;= 1)
+     * @return the builder
+     */
     public static Builder builder(int quorum) {
         return new Builder(quorum);
     }
 
+    /**
+     * Returns the configured replication quorum.
+     *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     *
+     * @return the configured quorum
+     */
     public int quorum() {
         return quorum;
     }
@@ -157,6 +197,15 @@ public final class ReplicationConfig {
         return retryInterval;
     }
 
+    /**
+     * Returns whether strict consistency is configured.
+     *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     *
+     * @return {@code true} if strict consistency is configured
+     */
     public boolean strictConsistency() {
         return strictConsistency;
     }
@@ -648,6 +697,16 @@ public final class ReplicationConfig {
             return this;
         }
 
+        /**
+         * Sets strict consistency (default {@code true}).
+         *
+         * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+         * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+         * asynchronous.
+         *
+         * @param strict the configured value
+         * @return this builder
+         */
         public Builder strictConsistency(boolean strict) {
             this.strictConsistency = strict;
             return this;

@@ -211,6 +211,11 @@ public final class NGridNodeBuilder {
     /**
      * Sets the replication factor. Defaults to 2.
      *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     * The value still derives the default {@code minClusterSize} for leadership when none is set.
+     *
      * @param factor the replication factor (must be ≥ 1)
      * @return this builder
      */
@@ -234,10 +239,13 @@ public final class NGridNodeBuilder {
     }
 
     /**
-     * Sets the consistency mode. Defaults to {@code true} (CP mode)
-     * for production nodes.
+     * Sets strict consistency. Defaults to {@code true} for production nodes.
      *
-     * @param strict {@code true} for CP mode, {@code false} for AP mode
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     *
+     * @param strict the configured value
      * @return this builder
      */
     public NGridNodeBuilder strictConsistency(boolean strict) {

@@ -205,13 +205,28 @@ public final class NGridConfig {
         return peers;
     }
 
+    /**
+     * Returns the replication quorum (same value as {@link #replicationFactor()}).
+     *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     * The value still derives the default {@code minClusterSize} for leadership when none is set.
+     *
+     * @return the replication quorum
+     */
     public int replicationQuorum() {
         return replicationQuorum;
     }
 
     /**
      * Returns the replication factor.
-     * 
+     *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     * The value still derives the default {@code minClusterSize} for leadership when none is set.
+     *
      * @return the factor
      */
     public int replicationFactor() {
@@ -560,6 +575,15 @@ public final class NGridConfig {
         return bootDiscoveryWindow;
     }
 
+    /**
+     * Returns whether strict consistency is configured.
+     *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     *
+     * @return {@code true} if strict consistency is configured
+     */
     public boolean strictConsistency() {
         return strictConsistency;
     }
@@ -888,6 +912,16 @@ public final class NGridConfig {
             return this;
         }
 
+        /**
+         * Sets strict consistency (default {@code true}; the {@code PRODUCTION} profile requires {@code true}).
+         *
+         * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+         * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+         * asynchronous.
+         *
+         * @param strict the configured value
+         * @return this builder
+         */
         public Builder strictConsistency(boolean strict) {
             this.strictConsistency = strict;
             return this;
@@ -931,6 +965,17 @@ public final class NGridConfig {
             return this;
         }
 
+        /**
+         * Sets the replication quorum (legacy; {@link #replicationFactor(int)} takes precedence).
+         *
+         * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+         * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+         * asynchronous.
+         * The value still derives the default {@code minClusterSize} for leadership when none is set.
+         *
+         * @param quorum the replication quorum (must be &gt;= 1)
+         * @return this builder
+         */
         public Builder replicationQuorum(int quorum) {
             if (quorum < 1) {
                 throw new IllegalArgumentException("Quorum must be >= 1");
@@ -939,6 +984,17 @@ public final class NGridConfig {
             return this;
         }
 
+        /**
+         * Sets the replication factor, used as the replication quorum.
+         *
+         * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+         * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+         * asynchronous.
+         * The value still derives the default {@code minClusterSize} for leadership when none is set.
+         *
+         * @param factor the replication factor (must be &gt;= 1)
+         * @return this builder
+         */
         public Builder replicationFactor(int factor) {
             if (factor < 1) {
                 throw new IllegalArgumentException("Replication factor must be >= 1");

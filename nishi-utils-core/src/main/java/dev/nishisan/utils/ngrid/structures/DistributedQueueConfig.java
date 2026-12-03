@@ -57,6 +57,10 @@ public final class DistributedQueueConfig {
     /**
      * Returns the replication factor, or {@code null} to use the cluster default.
      *
+     * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+     * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+     * asynchronous.
+     *
      * @return the replication factor
      */
     public Integer replicationFactor() {
@@ -85,7 +89,11 @@ public final class DistributedQueueConfig {
         }
 
         /**
-         * Sets the replication factor.
+         * Sets the replication factor of this queue.
+         *
+         * <p>Accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only follower ingest
+         * mode, a write is confirmed once applied to the leader's durable op-log, and replication to followers is
+         * asynchronous.
          *
          * @param factor the replication factor (must be &gt;= 1)
          * @return this builder
