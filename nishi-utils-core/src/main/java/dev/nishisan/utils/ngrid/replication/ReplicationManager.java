@@ -95,7 +95,12 @@ public class ReplicationManager
     // it from killing a healthy in-flight transfer mid-way (which would resetState the follower and
     // never converge).
     private final Map<String, Long> lastSyncActivityByTopic = new ConcurrentHashMap<>();
-    private static final long SYNC_STUCK_TIMEOUT_MS = 15_000L;
+    /**
+     * How long a snapshot sync may go without a chunk before the janitor releases it (15 s). Also the grace G after
+     * which a pending bootstrap that makes no install progress is exposed as {@code BOOTSTRAP_PENDING} (8.16.0).
+     * Package-visible for tests.
+     */
+    static volatile long SYNC_STUCK_TIMEOUT_MS = 15_000L;
     // Watermark captured at chunk 0 of an in-flight snapshot, reused for all chunks of that snapshot
     // so a multi-chunk (byte-sliced) snapshot lands a consistent nextExpected on the follower.
     // Keyed by "<followerNodeId>::<topic>".
@@ -193,6 +198,8 @@ public class ReplicationManager
     private final Map<String, BootstrapReason> bootstrapReasonByTopic = new ConcurrentHashMap<>();
     /** 8.16.0: when each topic of {@link #relayPendingBootstrap} was armed anew (monitoring only). */
     private final Map<String, Long> bootstrapArmedAtMsByTopic = new ConcurrentHashMap<>();
+    /** 8.16.0: install progress per topic for its current bootstrap arming (monitoring only). */
+    private final Map<String, InstallProgress> installProgressByTopic = new ConcurrentHashMap<>();
     /** 8.16.0: serializes arming a bootstrap with recording its reason. */
     private final ReentrantLock bootstrapArmLock = new ReentrantLock();
     /** 8.16.0: label-0 snapshot answers refused over a topic this node holds, per topic. */
@@ -1629,6 +1636,7 @@ public class ReplicationManager
                         snapshotLifecycleLock.unlock();
                     }
                     lastSyncActivityByTopic.put(topic, System.currentTimeMillis());
+                    noteInstallProgress(topic, payload.chunkIndex());
                     long currentApplied = Math.max(0L, currentNextExpected(topic) - 1L);
                     if (!relayPendingBootstrap.contains(topic) && payload.sequence() < currentApplied) {
                         snapshotLifecycleLock.lock();
@@ -1692,6 +1700,7 @@ public class ReplicationManager
                         LOGGER.info(() -> "Starting sync for " + topic + " at sequence " + payload.sequence());
                         failedSnapshotInstalls.add(topic);
                         armBootstrap(topic, BootstrapReason.INSTALL_STARTED);
+                        noteInstallProgress(topic, 0); // an arming made by this very chunk starts with its progress
                         Runnable beforeReset = BEFORE_SNAPSHOT_RESET_FOR_TEST;
                         if (beforeReset != null) {
                             beforeReset.run();
@@ -1873,10 +1882,11 @@ public class ReplicationManager
          */
         ACCEPT_PENDING,
         /**
-         * The topic is armed to bootstrap for an untrusted reason ({@code bootstrapReason}: {@code UNCLEAN},
-         * {@code MISSING_STATE} or {@code INSTALL_STARTED}): its local state cannot be trusted, so the node is not
-         * eligible until a leader that holds the topic serves its snapshot. A label-0 answer is refused and the node
-         * keeps waiting; {@code acceptLeaderLineage} can then accept that leader's (empty) lineage.
+         * The topic is armed to bootstrap (any {@code bootstrapReason}) and the bootstrap is stalled: armed for longer
+         * than the sync stall timeout G and with no install progress (a snapshot chunk beyond the highest received since
+         * the arming) in the last G. The node is not eligible meanwhile. A routine install that keeps progressing never
+         * shows. For an untrusted reason a label-0 answer is refused and {@code acceptLeaderLineage} can accept that
+         * leader's (empty) lineage.
          */
         BOOTSTRAP_PENDING
     }
@@ -1952,17 +1962,25 @@ public class ReplicationManager
                 discard.leader().value(), TopicHoldState.ACCEPT_PENDING, localTopicPosition(topic),
                 discard.localDiscarded(), discard.leaderHwm(), discard.atMs(), false, false,
                 bootstrapReasonName(topic))));
-        // 8.16.0 (r4): a bootstrap armed for an untrusted reason (unclean restart, missing handler state, interrupted
-        // install) keeps the node not eligible until a leader that holds the topic serves it: it may last
-        // indefinitely, so it is exposed too. Trusted reasons (yield, handback, follower ahead) resolve by themselves.
+        // 8.16.0 (r5): a pending bootstrap, for any reason, keeps the node not eligible. It is exposed once it is
+        // stalled: armed for longer than G and with no install progress in the last G (G = SYNC_STUCK_TIMEOUT_MS). A
+        // routine install that keeps progressing never shows; an abandoned chain, an unanswered SYNC_REQUEST or an
+        // install that restarts from scratch in a loop does.
         String leaderId = coordinator.leaderInfo().map(info -> info.nodeId().value()).orElse(null);
+        long now = System.currentTimeMillis();
+        long grace = SYNC_STUCK_TIMEOUT_MS;
         for (String topic : relayPendingBootstrap) {
             if (out.containsKey(topic)) {
                 continue;
             }
             BootstrapReason reason = armedBootstrapReason(topic);
-            if (reason == null || reason.trusted()) {
+            if (reason == null) {
                 continue;
+            }
+            InstallProgress progress = installProgressByTopic.get(topic);
+            long lastProgressMs = progress == null ? 0L : progress.atMs();
+            if (now - bootstrapArmedAtMsByTopic.getOrDefault(topic, 0L) <= grace || now - lastProgressMs <= grace) {
+                continue; // not stalled: armed recently, or the install advanced recently
             }
             long local = localTopicPosition(topic);
             out.put(topic, new TopicHoldStatus(topic, leaderId, TopicHoldState.BOOTSTRAP_PENDING, local, local,
@@ -1970,6 +1988,20 @@ public class ReplicationManager
                     false, reason.name()));
         }
         return Collections.unmodifiableMap(out);
+    }
+
+    /** Highest snapshot chunk received for the current arming of a topic's bootstrap, and when it was first reached. */
+    private record InstallProgress(int maxChunk, long atMs) {
+    }
+
+    /**
+     * Records install progress for the topic's current bootstrap arming (8.16.0): only a chunk beyond the highest one
+     * already received since the arming counts, so an install that restarts from chunk 0 in a loop makes no progress.
+     */
+    private void noteInstallProgress(String topic, int chunkIndex) {
+        long now = System.currentTimeMillis();
+        installProgressByTopic.compute(topic, (key, current) -> current == null || chunkIndex > current.maxChunk()
+                ? new InstallProgress(chunkIndex, now) : current);
     }
 
     /** Name of the reason the topic's bootstrap is armed for, or {@code null} when it is not armed (8.16.0). */
@@ -2212,6 +2244,7 @@ public class ReplicationManager
             if (armed) {
                 bootstrapReasonByTopic.put(topic, reason);
                 bootstrapArmedAtMsByTopic.put(topic, System.currentTimeMillis());
+                installProgressByTopic.remove(topic); // progress is counted per arming
                 labelZeroStreakByTopic.remove(topic);
             } else {
                 bootstrapReasonByTopic.merge(topic, reason, (current, next) -> current.trusted() ? next : current);

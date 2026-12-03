@@ -75,18 +75,23 @@ class TopicLineageAcceptTest {
     private Path tempDir;
     private ScheduledExecutorService scheduler;
     private long savedCooldown;
+    private long savedStuck;
 
     @BeforeEach
     void setUp() throws Exception {
         tempDir = Files.createTempDirectory("topic-lineage-accept");
         scheduler = Executors.newScheduledThreadPool(3);
         savedCooldown = ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS;
+        savedStuck = ReplicationManager.SYNC_STUCK_TIMEOUT_MS;
+        // G (vigia de sync parado) curto: o bootstrap parado aparece no status depois de G.
+        ReplicationManager.SYNC_STUCK_TIMEOUT_MS = 1_500L;
         ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = 200L;
     }
 
     @AfterEach
     void tearDown() {
         ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = savedCooldown;
+        ReplicationManager.SYNC_STUCK_TIMEOUT_MS = savedStuck;
         scheduler.shutdownNow();
     }
 
@@ -373,9 +378,11 @@ class TopicLineageAcceptTest {
             assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "segue armado, como instalação interrompida");
             assertFalse(n.manager.isLeadershipEligible(), "e inelegível, anunciando -1");
             assertEquals(1, n.handler.resets.get());
+            assertFalse(n.manager.getTopicHoldStatuses().containsKey(TOPIC), "antes de G (progresso recente) não aparece");
+            awaitCondition(() -> n.manager.getTopicHoldStatuses().containsKey(TOPIC), 10_000,
+                    "depois de G, parada, a fila inelegível aparece no status, e não só no log");
             ReplicationManager.TopicHoldStatus pending = n.manager.getTopicHoldStatuses().get(TOPIC);
-            assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING, pending.state(),
-                    "a fila inelegível aparece no status, e não só no log");
+            assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING, pending.state());
             assertEquals("INSTALL_STARTED", pending.bootstrapReason());
             assertEquals(LEADER2.value(), pending.leaderId());
         }
@@ -404,6 +411,7 @@ class TopicLineageAcceptTest {
             n.resetQueueThenRevoke(log);
             n.serveFromLeader2(0L, List.of());
             awaitCondition(() -> n.syncRequestsTo(LEADER2) >= 2, 30_000, "o rótulo 0 é recusado e o nó pede de novo");
+            awaitCondition(() -> n.manager.getTopicHoldStatuses().containsKey(TOPIC), 10_000, "parado, aparece depois de G");
             assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING,
                     n.manager.getTopicHoldStatuses().get(TOPIC).state());
             long local = n.manager.getTopicHoldStatuses().get(TOPIC).localPosition();
@@ -475,8 +483,10 @@ class TopicLineageAcceptTest {
             serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
             awaitCondition(() -> log.contains(Level.SEVERE, "action=hold reason=UNCLEAN labelZeroAnswers=1"), 10_000,
                     "o rótulo 0 é recusado (hold não confiável)");
+            awaitCondition(() -> n.manager.getTopicHoldStatuses().containsKey(TOPIC), 10_000,
+                    "o restart sujo em hold, parado, aparece no status depois de G");
             assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING,
-                    n.manager.getTopicHoldStatuses().get(TOPIC).state(), "o restart sujo em hold aparece no status");
+                    n.manager.getTopicHoldStatuses().get(TOPIC).state());
             assertEquals("UNCLEAN", n.manager.getTopicHoldStatuses().get(TOPIC).bootstrapReason());
             assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 10L, "ops"));
             assertEquals(ReplicationManager.TopicHoldState.ACCEPT_PENDING,

@@ -78,6 +78,7 @@ class LabelZeroInstallGuardTest {
     private Path tempDir;
     private ScheduledExecutorService scheduler;
     private long savedCooldown;
+    private long savedStuck;
     private int savedDeadLetter;
 
     @BeforeEach
@@ -85,6 +86,9 @@ class LabelZeroInstallGuardTest {
         tempDir = Files.createTempDirectory("label-zero-guard");
         scheduler = Executors.newScheduledThreadPool(3);
         savedCooldown = ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS;
+        savedStuck = ReplicationManager.SYNC_STUCK_TIMEOUT_MS;
+        // G (vigia de sync parado) curto: o bootstrap parado aparece no status depois de G.
+        ReplicationManager.SYNC_STUCK_TIMEOUT_MS = 1_500L;
         savedDeadLetter = ReplicationManager.RELAY_DEAD_LETTER_THRESHOLD;
         ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = COOLDOWN_MS;
     }
@@ -92,6 +96,7 @@ class LabelZeroInstallGuardTest {
     @AfterEach
     void tearDown() {
         ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = savedCooldown;
+        ReplicationManager.SYNC_STUCK_TIMEOUT_MS = savedStuck;
         ReplicationManager.RELAY_DEAD_LETTER_THRESHOLD = savedDeadLetter;
         scheduler.shutdownNow();
     }
@@ -301,6 +306,8 @@ class LabelZeroInstallGuardTest {
                     + " local=10 action=hold reason=" + reason + " labelZeroAnswers=1"));
             assertFalse(log.contains(Level.SEVERE, "action=keep-local"), "estado não confiável nunca é mantido");
             assertTrue(status(n.manager, TOPIC).relayPendingBootstrap(), "quatro rótulos 0 não desarmam");
+            awaitCondition(() -> n.manager.getTopicHoldStatuses().containsKey(TOPIC), 10_000,
+                    "sem progresso desde a primeira recusa, aparece depois de G");
             ReplicationManager.TopicHoldStatus pending = n.manager.getTopicHoldStatuses().get(TOPIC);
             assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING, pending.state(),
                     "o nó inelegível pelo bootstrap não confiável fica visível no status");
