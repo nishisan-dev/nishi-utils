@@ -511,9 +511,10 @@ simultâneos somam seus tetos.
   use `timeout` **menor** que o prazo do grupo (`max.poll.interval.ms` ou equivalente), com folga.
 - **Reescrita depois do offset.** B reprocessa a partir do offset confirmado. Amostras que A já tinha
   gravado depois desse offset são reescritas; com o mesmo timestamp, vale a `lateSamplePolicy` da série.
-- **Limite: entrega sem cerca até a 8.16.** Se A estourar o prazo e o grupo reatribuir P, A e B podem
-  escrever ao mesmo tempo, e vale o último escritor. Esta versão não tem cerca contra esse "zumbi"
-  (seção 13.1).
+- **Limite: entrega sem cerca na 8.15.** Se A estourar o prazo e o grupo reatribuir P, A e B podem
+  escrever ao mesmo tempo, e vale o último escritor. Desde a 8.16.0, B fecha essa janela abrindo as séries com
+  `WriterOptions.epoch(client.acquireWriterEpoch(scope))`: o dono passa a responder `FENCED` às escritas de A
+  (seção 13.1 e [guia de operação](ngrrd-cluster-operacao.md#cerca-por-escritor-writeroptions-fenced)).
 - **Sem `release`**, o comportamento é o de sempre: funcional, mas sem garantia de fronteira.
 
 ![Sequência de liberação e entrega de séries](https://uml.nishisan.dev/proxy?src=https://raw.githubusercontent.com/nishisan-dev/nishi-utils/main/doc/oss/diagrams/ngrrd_cluster_sequence_release.puml)
@@ -1294,6 +1295,33 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
 - `NGRRD_CHECKPOINT_FORCE_POOL ... dropped=N` (`WARNING`): forces em voo não terminaram no shutdown
   do pool (seção 6.7).
 
+**Outros marcadores da 8.16.0** (procedimentos no [guia de operação](ngrrd-cluster-operacao.md#atualização-para-8160)):
+
+- **Registrador de época (no líder e no nó):** `NGRRD_WRITER_EPOCH_INIT`/`_INIT_FAILED` (`etapa=cerca|accept`)/
+  `_INIT_FLOOR_ONLY` (`SEVERE`: nenhum teto anterior preservado), `_CONFIG`, `_ADMITTED`, `_ADMIT_FENCED` (`acao=`
+  traz a saída exata), `_MEMBER_REINCARNATED` (`acao="writer-epoch-admit X"`), `_FOREIGN`, `_LINEAGE_TIE`
+  (`SEVERE`), `_FORGET_ASSUMED_UNINITIALIZED` (`WARNING`; métrica `writerEpoch.forgetAssumedUninitialized`),
+  `_RESET`/`_RESET_DONE` e, sobre o `writer-epoch.state`, `_STATE_CORRUPT`/`_STATE_MIGRATED`/`_STATE_WRITE_FAILED`.
+  `NGRRD_WRITER_EPOCH_ACQUIRE`/`_ACQUIRED` saem só em `FINE`. Métricas `writerEpoch.*` em `lifecycleMetrics`
+  (não na linha `NGRRD_NODE_STATUS`).
+- **Definição persistida e reabertura:** `NGRRD_DEFINITION_STORE_OPENED`, `NGRRD_DEFINITIONS_FULL`/`_FULL_CLEARED`
+  (`definitions.full`), `NGRRD_DEFINITION_TOO_LARGE`, `NGRRD_DEFINITION_BIND_FAILED` (no máximo um a cada 10 min;
+  `definitions.bindFailed.*`), `NGRRD_DEFINITION_CORRUPT`, `NGRRD_DEFINITION_READ_FAILED`,
+  `NGRRD_DEFINITION_DURABILITY_UNKNOWN`, `NGRRD_DEFINITION_GC`/`_GC_FAILED`/`_GC_STOP_TIMEOUT`,
+  `NGRRD_BINDING_COMMIT_FAILED`/`NGRRD_BINDING_COMMITTER_STOP_TIMEOUT` e `NGRRD_REOPEN_OWNER_UNCONFIRMED` (`FINE`:
+  sem líder para confirmar o dono, a reabertura responde `NOT_OPEN`; `reopen.ownerRefused`).
+- **Líder:** `NGRRD_NODES_CATCHUP_PENDING recusados= lider=` (`WARNING`, no máximo um por minuto: `drain`,
+  `activate`, `maintenance` e o relatório de status dos nós recusados enquanto o líder recém-eleito ainda sincroniza
+  `ngrrd.nodes`) e `NGRRD_MAINTENANCE_LOST nó= motivo=` (`WARNING`).
+- **Chave de série:** `NGRRD_SERIES_KEY_SLASH série= comando=OPEN|PLACE motivo=leading|trailing|emptySegment`
+  (`WARNING`, no máximo um por minuto; `seriesKey.slashEdge`): só detecção, a 9.0 vai recusar a chave.
+- **Cliente:** `NGRRD_WRITER_UNFENCED nó= série= epoch= via=OPEN|WRITE_BATCH|REDIRECT requireFencing= suprimidos=`
+  (`WARNING`, no máximo um por nó a cada 60 s: o dono não confirmou a cerca por escritor),
+  `NGRRD_CLIENT_NODE_MAINTENANCE`/`_END` (`INFO`), e do spill `NGRRD_CLIENT_SPILL_FULL` e
+  `NGRRD_CLIENT_SPILL_UNDERSIZED` (`WARNING`), `NGRRD_CLIENT_SPILL_FAILURE`, `NGRRD_CLIENT_SPILL_LOST`,
+  `NGRRD_CLIENT_SPILL_RESERVE_VIOLATION` e `NGRRD_CLIENT_SPILL_ORDER_VIOLATION` (`SEVERE`; os dois últimos indicam
+  defeito).
+
 **Hold de tópico do NGrid (8.16.0).** O core segura um tópico replicado (por exemplo `map:ngrrd.catalog`) quando o
 líder adotado mostra não ter nada dele e o nó tem: o nó não descarta nem ingere nada do tópico e registra
 `NGRID_LEADER_MISSING_TOPIC ... action=hold`. Se o líder depois produz no tópico, as duas linhagens divergiram
@@ -1327,9 +1355,28 @@ hold é um estado local e transitório de cada nó, lido no próprio nó.
 
 ```
 java -cp ... dev.nishisan.utils.oss.cluster.admin.NgrrdClusterAdminCli \
-  --seed host:port [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>|forget-node <nodeId>|rebalance
+  --seed host:port [--client-id x] <status|metrics <nodeId>|drain <nodeId>|activate <nodeId>
+  |maintenance <nodeId> [--reason "<texto>"|--off]|forget-node <nodeId> [--assume-uninitialized]
+  |writer-epoch-init --expect <n1,n2,..> [--absent <x,y>]|writer-epoch-admit <nodeId> [--force]
+  |writer-epoch-reset --expect <n1,n2,..>|rebalance|series-delete <seriesKey> [--last-write-before <epoch-ms>]
+  |reconcile <nodeId> [--adopt|--purge-orphans] [--series <seriesKey>]|custody <nodeId> --release <seriesKey> [--force]
   |ngrid-accept-leader-lineage <nodeId> --topic <t> --expect-leader <l> --expect-local <p> [--requested-by <quem>] [--confirm]>
 ```
+
+Comandos da 8.16.0, com procedimento no [guia de operação](ngrrd-cluster-operacao.md#atualização-para-8160):
+
+- `maintenance <nodeId> [--reason "<texto>"]` / `maintenance <nodeId> --off`: marca e desmarca o nó em manutenção
+  (o líder exige a capacidade `node.maintenance`). O `status` mostra `<STATE> (MAINTENANCE)`; o `state` não muda.
+  `drain` num nó em manutenção é recusado até o `--off`.
+- `writer-epoch-init`, `writer-epoch-admit` e `writer-epoch-reset`: formam e mudam a configuração de votantes do
+  registrador de época do escritor (base de `acquireWriterEpoch`). Saída `<comando> OK: <ação> pelo líder <id>`
+  com `LINHAGEM`/`MV`/`VOTANTES`; um aviso sai em `stderr` com código `0`. O `status` mostra
+  `EPOCA PENDENTE DE ADMIT: <nós>` quando um membro voltou com o arquivo recriado.
+- `forget-node <nodeId> --assume-uninitialized`: o mesmo `forget-node`, com a afirmação do operador de que o
+  cluster **nunca** rodou `writer-epoch-init`. Sem ela, num cluster assim o líder recusa esquecer um nó parado (a
+  leitura do registrador nele nunca responde) e explica as duas saídas.
+- `custody <nodeId> --release <seriesKey> [--force]`: libera a marca "cedida" de uma cópia retida ou ambígua
+  (código `0` só com `RELEASED`).
 
 Entra na malha como cliente transparente (mesmo papel `client`+`leader-ineligible` de
 `NgrrdClusterClient`), executa um único comando e sai — sem dependência de biblioteca de CLI,
@@ -1346,7 +1393,9 @@ não reiniciado após uma mudança). `rebalance` lista também os destinos exclu
 `forget-node <nodeId>` (8.8.0) esquece um storage substituído ou desativado em todo o cluster
 (seção 9): código `0` quando todos os storages confirmaram, `1` com a lista `NAO confirmado em:` em
 `stderr` quando algum estava caído (repita nele) ou quando o líder recusou (nó ainda alcançável ou
-com séries no catálogo).
+com séries no catálogo). Desde a 8.16.0 ele passa antes pelo registrador de época: se o nó é votante, sai da
+configuração por uma decisão da maioria dela; se a leitura do registrador fica sem resposta, o líder recusa e
+**não** remove o nó do catálogo (`teto de época não propagado: ...`, com a saída no texto).
 
 `status` traz, desde a 8.7.0, a coluna `CAT_LAG` — forma curta do `CatalogReplicaStatus` do nó
 (seção 3): `lider`, o lag numérico, `sync` (sincronizando por snapshot), `boot` (bootstrap do relay
@@ -1401,6 +1450,9 @@ ngrid-accept-leader-lineage storage-2 --topic map:ngrrd.catalog --expect-leader 
     Diante de um líder sem o tópico, o nó mantém o estado local sozinho depois de 3 respostas de rótulo 0; parado
     aqui indica SYNC sem resposta ou instalação que não avança: confira o líder e as linhas `NGRID_*` no log do nó,
     ou troque o líder.
+- **Handback bloqueado (`ngridHandbackBlocked=1`).** O nó preferido tem um tópico que a líder não tem e não pede o
+  handback a ela, por tempo indefinido: a saída é manual. Se vale a cópia do nó, pare a líder de forma graciosa; se
+  vale a linhagem da líder, rode este comando no nó preferido, e o handback volta depois da instalação.
 - **Troca de líder entre o reset e o cutover de um aceite.** Se o nó adota outro líder depois que a instalação do
   snapshot aceito começou (o estado local já foi zerado) e antes do cutover, o aceite é revogado, mas o tópico segue
   armado com o motivo `INSTALL_STARTED`. Se o líder novo tem o tópico, o nó instala dele sozinho. Se não tem, o
@@ -1492,16 +1544,33 @@ faz o cliente convergir para o líder real: a convergência é da eleição do N
   comportamento é **pré-existente no core** (não introduzido por este módulo) e já está
   documentado como tal desde o M4.
 
-- **Entrega entre clientes sem cerca (zumbi), até a 8.16.** O `release` (seção 5.3) garante a
-  fronteira de quem entrega, mas não impede que um cliente que estourou o prazo do grupo continue
-  escrevendo depois que outro assumiu a partição. Nessa janela vale o último escritor. A cerca por época
-  de escritor (`FENCED`) está prevista para a 8.16.
+- **Cerca por escritor vale enquanto o dono não regride (8.16.0).** O `release` (seção 5.3) garante a
+  fronteira de quem entrega; a cerca por época (`WriterOptions`, `FENCED`) impede que um cliente que estourou o
+  prazo do grupo continue escrevendo depois que outro assumiu a partição. O epoch fica só no nó dono, por
+  geração: se o catálogo forte regride depois de uma troca de líder e um placement antigo leva a escrita a um nó
+  que não viu o epoch maior, ela é aceita. Sem `WriterOptions`, vale o último escritor, como na 8.15. Detalhes no
+  [guia de operação](ngrrd-cluster-operacao.md#cerca-por-escritor-writeroptions-fenced).
+- **Replicação assíncrona do NGrid.** No modo `RELAY_STREAM` (o único desde a 5.0.0) o líder confirma a escrita
+  no próprio op-log com quórum efetivo 1, e os seguidores puxam depois. Uma escrita confirmada no catálogo pode se
+  perder numa queda abrupta do líder, e um líder novo pode assumir com a réplica atrasada. A marca "cedida" da
+  migração (8.16.0) protege as séries migradas; as séries **sem** marca seguem expostas a essa regressão na coleta
+  de órfãs, como antes da 8.16. O registrador de época não depende do catálogo.
 - **Durabilidade do `release` sem checkpoint.** `RELEASED` sem `checkpoint: true` é ACK do dono, sem
   fsync (seção 5.3): uma queda abrupta do nó logo depois pode perder as últimas amostras.
 
 ### 13.2. Vermelho conhecido deste módulo
 
-Nenhum desde a 8.8.0. `LeaderFailoverDuringMigrationClusterTest` falhava intermitentemente
+Intermitentes conhecidos do perfil `-Pngrrd-cluster`, todos presentes também na base anterior à 8.16.0 (compare
+com a `main` antes de tratar uma falha deles como regressão):
+
+- `ForgetNodeClusterTest`, asserção de líder único (issue #217): a eleição por afinidade admite uma sobreposição
+  curta de dois líderes enquanto o cluster forma, e a asserção pega essa janela. Só com a suíte completa.
+- `ReleaseHandoverClusterTest.releaseComCloseOnNodeCustaUmNotOpenAoClienteQueJaAbriu` (issue #218): uma amostra a
+  menos na leitura; sem causa conhecida.
+- `ContinuousIngestionRebalanceClusterTest`: o p99 do ack de `CHECKPOINT` durante a migração passa do teto com
+  poucas amostras; a cauda está no `CHECKPOINT` do nó.
+
+Até a 8.8.0, `LeaderFailoverDuringMigrationClusterTest` falhava intermitentemente
 (~1 em 4 execuções) por duas causas do core, ambas corrigidas na 8.8.0 (issue #178 e revisão do
 NGrid; ver `doc/CHANGELOG.md`): a rota PROXY para o líder morto que nunca voltava a DIRECT e
 ganhava graça de evicção indevida, e o `op-log append failed … write not durable` no líder
