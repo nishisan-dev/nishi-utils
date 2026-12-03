@@ -32,7 +32,8 @@ import java.util.stream.Stream;
  * {@code scripts/perf/README.md}; propriedades {@code -Dngrrd.perf.*}:
  *
  * <ul>
- *   <li>{@code scenario}: {@code write}, {@code open-burst}, {@code restart}, {@code leader} ou {@code all};</li>
+ *   <li>{@code scenario}: {@code write}, {@code open-burst}, {@code restart}, {@code leader}, {@code all} (esses
+ *       quatro) ou {@code restart-scale} (o restart em escala, só quando pedido: precisa de heap maior);</li>
  *   <li>{@code label}: rótulo da versão medida (vai em toda linha de resultado);</li>
  *   <li>{@code fencing}: {@code off} (padrão) ou {@code on} (só na 8.16: cerca por escritor da T7, ver {@link PerfVersionAdapter});</li>
  *   <li>{@code dir}: diretório de trabalho (padrão: temporário, apagado no fim).</li>
@@ -71,6 +72,7 @@ public final class PerfMain {
                         case "write" -> scenarios.sustainedWrite();
                         case "open-burst" -> scenarios.openBurst();
                         case "restart" -> scenarios.restartRecovery();
+                        case "restart-scale" -> scenarios.restartScale();
                         case "leader" -> scenarios.leaderSwitchAndHandback();
                         default -> throw new IllegalArgumentException("cenário desconhecido: " + name);
                     }

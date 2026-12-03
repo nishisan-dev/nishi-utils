@@ -23,8 +23,10 @@ import dev.nishisan.utils.oss.cluster.api.NgrrdClusterClient;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.node.NgrrdStorageNode;
 import dev.nishisan.utils.oss.cluster.node.StorageNodeConfig;
+import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -60,7 +62,19 @@ final class PerfCluster implements Closeable {
         this.base = base;
     }
 
+    /**
+     * Opções de escala do cluster: {@code weightedNode} (índice, ou -1) recebe {@code weight} e os demais peso 1, em
+     * {@link DistributionMode#WEIGHT}; {@code maxOpenHandles} é o teto de handles abertos de cada nó.
+     */
+    record Options(int weightedNode, double weight, int maxOpenHandles) {
+        static final Options DEFAULT = new Options(-1, 1.0, 0);
+    }
+
     static PerfCluster start(Path base, int nodeCount, boolean rebalance) throws IOException {
+        return start(base, nodeCount, rebalance, Options.DEFAULT);
+    }
+
+    static PerfCluster start(Path base, int nodeCount, boolean rebalance, Options options) throws IOException {
         PerfCluster cluster = new PerfCluster(base);
         int[] ports = freePorts(nodeCount);
         List<String> addresses = new ArrayList<>();
@@ -70,7 +84,7 @@ final class PerfCluster implements Closeable {
         for (int i = 0; i < nodeCount; i++) {
             List<String> peers = new ArrayList<>(addresses);
             peers.remove(i);
-            StorageNodeConfig config = StorageNodeConfig.builder()
+            StorageNodeConfig.Builder builder = StorageNodeConfig.builder()
                     .nodeId("storage-" + i)
                     .port(ports[i])
                     .peers(peers.toArray(new String[0]))
@@ -78,8 +92,15 @@ final class PerfCluster implements Closeable {
                     .volumeDir(base.resolve("storage-" + i + "/volume"))
                     .priority(nodeCount - i)
                     .rebalanceEnabled(rebalance)
-                    .statusReportInterval(Duration.ofSeconds(2))
-                    .build();
+                    .statusReportInterval(Duration.ofSeconds(2));
+            if (options.weightedNode() >= 0) {
+                builder.distributionMode(DistributionMode.WEIGHT)
+                        .weight(i == options.weightedNode() ? options.weight() : 1.0);
+            }
+            if (options.maxOpenHandles() > 0) {
+                builder.maxOpenHandles(options.maxOpenHandles());
+            }
+            StorageNodeConfig config = builder.build();
             cluster.configs.add(config);
             cluster.nodes.add(NgrrdStorageNode.start(config));
         }
@@ -153,6 +174,23 @@ final class PerfCluster implements Closeable {
             Map<String, SeriesPlacement> placements = nodes.get(leader).catalog().placementsLocal();
             return placements.size() >= expected
                     && placements.values().stream().allMatch(p -> p.state() == PlacementState.ACTIVE);
+        });
+    }
+
+    /** Espera o líder ver o status de todos os nós com o modo de distribuição {@code mode}. */
+    void awaitDistribution(DistributionMode mode) {
+        await("status dos nós com distribuição " + mode, () -> {
+            int leader = leaderIndex();
+            if (leader < 0) {
+                return false;
+            }
+            for (StorageNodeConfig config : configs) {
+                Optional<StorageNodeStatus> status = nodes.get(leader).catalog().nodeStatusLocal(config.nodeId());
+                if (status.isEmpty() || status.get().distributionMode() != mode) {
+                    return false;
+                }
+            }
+            return true;
         });
     }
 

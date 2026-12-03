@@ -79,6 +79,22 @@ final class PerfWorkload implements AutoCloseable {
         }
     }
 
+    /**
+     * Variante do {@code iface-traffic-blob} para o restart em escala: mesma estrutura (2 DS COUNTER, 2 RRAs, 3
+     * séries de arquivo), com menos linhas ({@code 8640 → rows5m}, {@code 4320 → rows1h}) e outro nome. Reduz a
+     * imagem da série em disco (de ~346 KB para ~12 KB com 288/168) para caber centenas de milhares de séries num
+     * host só. O efeito do tamanho da imagem na reabertura fica fora desta variante (ver o README).
+     */
+    static String scaledYaml(String yaml, int rows5m, int rows1h) {
+        String scaled = yaml.replace("name: iface-traffic-blob", "name: iface-traffic-perf-scale")
+                .replace("rows: 8640", "rows: " + rows5m)
+                .replace("rows: 4320", "rows: " + rows1h);
+        if (scaled.equals(yaml) || !scaled.contains("rows: " + rows5m) || !scaled.contains("rows: " + rows1h)) {
+            throw new IllegalStateException("iface-traffic-blob.yaml mudou: a variante de escala não se aplica");
+        }
+        return scaled;
+    }
+
     static Map<String, String> tags(String prefix, int index) {
         return Map.of("deviceId", prefix + index, "interfaceId", "eth0", "region", "br-sp", "vendor", "x",
                 "role", "core");

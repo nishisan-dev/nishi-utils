@@ -23,6 +23,7 @@ import dev.nishisan.utils.oss.cluster.api.NgrrdClusterClient;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.metrics.LatencySnapshot;
 import dev.nishisan.utils.oss.cluster.node.NgrrdStorageNode;
+import dev.nishisan.utils.oss.cluster.placement.DistributionMode;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 
 import java.nio.file.Path;
@@ -147,34 +148,77 @@ final class PerfScenarios {
      * reabre as séries por OPEN depois de NOT_OPEN; na 8.16 o nó as reabre pelo journal.
      */
     void restartRecovery() throws Exception {
-        int series = integer("series", 2000);
-        int baselineSec = integer("baselineSec", 15);
-        int afterSec = integer("afterSec", 30);
-        String yaml = PerfWorkload.loadYaml();
-        try (PerfCluster cluster = PerfCluster.start(base.resolve("restart"), NODES, rebalance)) {
+        restart(new RestartSpec("restart-recovery", "restart", integer("series", 2000), PerfWorkload.loadYaml(),
+                PerfCluster.Options.DEFAULT, -1, integer("baselineSec", 15), integer("afterSec", 30),
+                integer("recoveryTimeoutSec", 180), integer("openParallelism", 16)));
+    }
+
+    /**
+     * Item 3 em escala: o mesmo restart com um nó dono de centenas de milhares de séries, para comparar com a
+     * referência de campo (reabertura de ~860 mil séries pelo cliente na 8.15). O nó 1 (não líder) recebe peso
+     * {@code scaleWeight} na distribuição {@code WEIGHT} e fica com a maior parte das séries; o teto de handles
+     * abertos de cada nó sobe acima do total, para que o LRU de handles não interfira; a geometria é a variante
+     * reduzida de {@link PerfWorkload#scaledYaml} (o disco de ~346 KB por série não caberia no host).
+     */
+    void restartScale() throws Exception {
+        int series = integer("scaleSeries", 300_000);
+        int weight = integer("scaleWeight", 8);
+        String yaml = PerfWorkload.scaledYaml(PerfWorkload.loadYaml(), integer("scaleRows5m", 288),
+                integer("scaleRows1h", 168));
+        PerfCluster.Options options = new PerfCluster.Options(1, weight, series + series / 5);
+        restart(new RestartSpec("restart-scale", "restart-scale", series, yaml, options, 1,
+                integer("scaleBaselineSec", 30), integer("scaleAfterSec", 30),
+                integer("scaleRecoveryTimeoutSec", 1800), integer("scaleOpenParallelism", 32)));
+    }
+
+    /**
+     * Um restart medido: {@code victim} é o índice do nó derrubado (-1 = o primeiro não líder dono de séries);
+     * {@code options} são as do cluster (peso e teto de handles no restart em escala).
+     */
+    private record RestartSpec(String scenario, String dir, int series, String yaml, PerfCluster.Options options,
+            int victim, int baselineSec, int afterSec, int recoveryTimeoutSec, int openParallelism) {
+    }
+
+    private void restart(RestartSpec spec) throws Exception {
+        int series = spec.series();
+        try (PerfCluster cluster = PerfCluster.start(base.resolve(spec.dir()), NODES, rebalance, spec.options())) {
             cluster.awaitStable();
+            if (spec.options().weightedNode() >= 0) {
+                // Sem o status com o peso no líder, as primeiras séries seriam distribuídas por contagem.
+                cluster.awaitDistribution(DistributionMode.WEIGHT);
+            }
             NgrrdClusterClient client = cluster.connectClient(fenced);
-            List<NgrrdHandle> handles = PerfWorkload.openAll(client, yaml, "r", series,
-                    integer("openParallelism", 16), fenced, null);
+            long createStart = System.nanoTime();
+            List<NgrrdHandle> handles = PerfWorkload.openAll(client, spec.yaml(), "r", series,
+                    spec.openParallelism(), fenced, null);
+            long createNanos = System.nanoTime() - createStart;
             try (PerfWorkload workload = new PerfWorkload(client, handles, writers)) {
                 workload.iterate();
                 cluster.awaitPlacements(series);
                 runFor(workload, integer("warmupSec", 5));
 
-                int victim = pickNonLeaderOwner(cluster, series);
+                int victim = spec.victim() >= 0 ? spec.victim() : pickNonLeaderOwner(cluster, series);
+                if (victim == cluster.leaderIndex()) {
+                    throw new IllegalStateException("o nó a reiniciar (storage-" + victim + ") é o líder");
+                }
                 String victimId = cluster.node(victim).nodeId();
+                long victimSeries = cluster.node(cluster.leaderIndex()).catalog().placementsLocal().values().stream()
+                        .filter(p -> p.isOwnedBy(victimId)).count();
+                long heapUsedMb = heapUsedMb();
                 PerfCheckpointProbe probe = new PerfCheckpointProbe(probes(cluster, handles), probeIntervalMs);
                 PerfWorkload.Runner runner = workload.startRunner();
-                Thread.sleep(baselineSec * 1000L);
+                Thread.sleep(spec.baselineSec() * 1000L);
+                long opensBefore = openCount(client);
                 long closeAt = System.nanoTime();
                 cluster.stopNode(victim);
+                long stoppedAt = System.nanoTime();
                 NgrrdStorageNode restarted = cluster.startNode(victim);
                 long startedAt = System.nanoTime();
                 cluster.awaitStable();
                 cluster.awaitLocalCatalog(victim, series);
                 long readyAt = System.nanoTime();
                 // Espera a recuperação (ou o teto) em vez de um tempo fixo: o resultado é justamente esse tempo.
-                long deadline = System.nanoTime() + integer("recoveryTimeoutSec", 180) * 1_000_000_000L;
+                long deadline = System.nanoTime() + spec.recoveryTimeoutSec() * 1_000_000_000L;
                 long baselineMedian = percentile(durations(runner.snapshot().stream()
                         .filter(it -> it.endNanos() < closeAt).toList()), 50);
                 // Limiar de "regime": 3x a mediana de antes (mínimo 200 ms) e sem NOT_OPEN do cliente na iteração.
@@ -184,20 +228,30 @@ final class PerfScenarios {
                     Thread.sleep(500L);
                     recoveredAt = recoveryInstant(runner.snapshot(), startedAt, threshold);
                 }
-                Thread.sleep(afterSec * 1000L);
+                Thread.sleep(spec.afterSec() * 1000L);
                 List<PerfWorkload.Iteration> iterations = runner.stop();
                 probe.close();
+                long opensAfter = openCount(client);
 
-                Map<String, Object> result = PerfSupport.result("restart-recovery", params(series));
+                Map<String, Object> result = PerfSupport.result(spec.scenario(), params(series));
+                result.put("victimSeries", victimSeries);
+                result.put("createMs", micros(createNanos));
+                result.put("createOpensPerSec", Math.round(series / (createNanos / 1e9)));
+                result.put("heapUsedMbAfterCreate", heapUsedMb);
                 result.put("baselineIterationP50Ms", micros(baselineMedian));
                 result.put("regimeThresholdMs", micros(threshold));
+                result.put("stopMs", micros(stoppedAt - closeAt));
+                result.put("startMs", micros(startedAt - stoppedAt));
                 result.put("restartMs", micros(startedAt - closeAt));
                 result.put("meshAndCatalogReadyMs", micros(readyAt - startedAt));
                 result.put("recoveryAfterStartMs", recoveredAt < 0 ? -1.0 : micros(recoveredAt - startedAt));
                 result.put("recoveryAfterCloseMs", recoveredAt < 0 ? -1.0 : micros(recoveredAt - closeAt));
                 result.put("recovered", recoveredAt >= 0);
                 result.put("failedIterations", iterations.stream().filter(PerfWorkload.Iteration::failed).count());
-                result.put("clientNotOpenRetries", iterations.stream().mapToLong(PerfWorkload.Iteration::notOpenRetries).sum());
+                result.put("clientNotOpenRetries",
+                        iterations.stream().mapToLong(PerfWorkload.Iteration::notOpenRetries).sum());
+                // OPENs enviados pelo cliente da queda até o fim: a tempestade de reabertura na 8.15.0.
+                result.put("clientOpensDuringRecovery", opensAfter - opensBefore);
                 result.put("samplesFailed", client.metrics().samplesFailed());
                 // Ack de CHECKPOINT: antes da queda; de todas as séries sondadas da queda em diante; das séries dos
                 // outros nós no mesmo período; e das séries do nó reiniciado só depois do start (a reabertura delas).
@@ -207,14 +261,34 @@ final class PerfScenarios {
                         .and(call -> !victimId.equals(call.ownerNodeId())));
                 probe.putStats(result, "checkpointVictim",
                         call -> victimId.equals(call.ownerNodeId()) && call.startNanos() >= startedAt);
-                // Só existe na 8.16 (journal): fica ausente na 8.15.0.
+                // Contadores de reabertura do nó reiniciado: reopen.* só existem na 8.16 (journal).
                 Map<String, Long> lifecycle = restarted.metricsSnapshot().lifecycleMetrics();
-                if (lifecycle != null && lifecycle.containsKey("reopen.fromJournal")) {
-                    result.put("reopenFromJournal", lifecycle.get("reopen.fromJournal"));
+                if (lifecycle != null) {
+                    lifecycle.forEach((key, value) -> {
+                        if (key.startsWith("reopen.") || key.startsWith("notOpen.")) {
+                            result.put("node." + key, value);
+                        }
+                    });
+                    if (lifecycle.containsKey("reopen.fromJournal")) {
+                        result.put("reopenFromJournal", lifecycle.get("reopen.fromJournal"));
+                    }
                 }
                 PerfSupport.emit(result);
             }
         }
+    }
+
+    /** OPENs enviados por este cliente desde a conexão (contagem do histograma de RPC). */
+    private static long openCount(NgrrdClusterClient client) {
+        LatencySnapshot open = client.metrics().rpcLatencyByCommand().get(Commands.OPEN);
+        return open == null ? 0L : open.count();
+    }
+
+    /** Heap ocupado depois de um GC, em MiB (diagnóstico da escala; o processo tem cluster e cliente juntos). */
+    private static long heapUsedMb() {
+        System.gc();
+        Runtime runtime = Runtime.getRuntime();
+        return (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024);
     }
 
     /**
