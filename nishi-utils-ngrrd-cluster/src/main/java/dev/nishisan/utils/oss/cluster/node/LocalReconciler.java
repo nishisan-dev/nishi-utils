@@ -122,10 +122,23 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     private final Map<String, RetainedCopy> retainedMarked = new ConcurrentHashMap<>();
     /** Último alerta {@code NGRRD_CUSTODY_COPY_RETAINED_STALE}; {@code -1} = nenhum ainda. */
     private volatile long retainedStaleLoggedAtMs = -1L;
+    /** Prazo de cada prova de entrega ({@code SERIES_CUSTODY}) da guarda: {@code placementInspectTimeout} do nó. */
+    private volatile Duration custodyProofTimeout = Duration.ofSeconds(2);
 
     /** Liga o trabalho da custódia (8.16.0). */
     public void custodyWorker(CustodyWorker worker) {
         this.custodyWorker = worker;
+    }
+
+    /**
+     * Prazo de cada prova de entrega da guarda ({@code placementInspectTimeout}, como as demais inspeções): a prova
+     * roda num laço sequencial sobre as séries do volume, e um dono lento não pode segurar o ciclo pelo
+     * {@code requestTimeout} inteiro a cada cópia marcada.
+     */
+    public void custodyProofTimeout(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("timeout deve ser > 0");
+        this.custodyProofTimeout = timeout;
     }
 
     public LocalReconciler(BlobVolume volume, CatalogView catalog, ClusterRpc rpc, SeriesHandleRegistry registry,
@@ -415,7 +428,8 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
         SeriesCustodyResponse response;
         try {
             response = rpc.call(NodeId.of(strong.ownerNodeId()), Commands.SERIES_CUSTODY,
-                    new SeriesCustodyRequest(seriesKey, entry.generationId(), 0L), SeriesCustodyResponse.class);
+                    new SeriesCustodyRequest(seriesKey, entry.generationId(), 0L), SeriesCustodyResponse.class,
+                    custodyProofTimeout);
         } catch (RuntimeException e) {
             LOGGER.log(Level.FINE, "SERIES_CUSTODY falhou para " + seriesKey + " em " + strong.ownerNodeId()
                     + " — cópia marcada mantida", e);

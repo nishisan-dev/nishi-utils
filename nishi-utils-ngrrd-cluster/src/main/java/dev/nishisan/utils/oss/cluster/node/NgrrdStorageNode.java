@@ -451,6 +451,7 @@ public final class NgrrdStorageNode implements Closeable {
                         cfg.seriesObjectPrefix(), cfg.orphanGrace(), cfg.reconcileInterval(),
                         node.coordinator()::isLeader, Clock.systemUTC());
                 localReconciler.custodyWorker(custodyWorker);
+                localReconciler.custodyProofTimeout(cfg.placementInspectTimeout());
                 var custodyReconciler = new dev.nishisan.utils.oss.cluster.rebalance.CustodyReconciler(node.transport(),
                         catalog, rpc, leaderView, Clock.systemUTC(), cfg.requestTimeout());
                 startupCustodyReconciler = custodyReconciler;

@@ -398,6 +398,10 @@ final class CustodyHarness implements AutoCloseable {
     record Call(NodeId target, String command, Object body, String thread) {
     }
 
+    /** Chamada feita pela sobrecarga com prazo explícito. */
+    record TimedCall(String command, Duration timeout, String thread) {
+    }
+
     /** Intercepção de uma chamada: pode atrasar, falhar ou observar; devolve normalmente para seguir. */
     interface Interceptor {
         void before(NodeId target, String command, Object body) throws Exception;
@@ -412,6 +416,8 @@ final class CustodyHarness implements AutoCloseable {
     final class HookRpc implements ClusterRpc {
         private final Map<NodeId, MigrationExecutor> executors = new ConcurrentHashMap<>();
         final List<Call> calls = new CopyOnWriteArrayList<>();
+        /** Chamadas com prazo explícito (a sobrecarga com {@code timeout}), para conferir qual prazo cada uma usou. */
+        final List<TimedCall> timedCalls = new CopyOnWriteArrayList<>();
         volatile Interceptor interceptor = (target, command, body) -> { };
         /** Responde no lugar do nó alvo, sem despachar ({@code null} = despacha normalmente). */
         volatile Stub stub = (target, command, body) -> null;
@@ -476,6 +482,7 @@ final class CustodyHarness implements AutoCloseable {
 
         @Override
         public <R> R call(NodeId target, String command, Object body, Class<R> responseType, Duration timeout) {
+            timedCalls.add(new TimedCall(command, timeout, Thread.currentThread().getName()));
             return call(target, command, body, responseType);
         }
 

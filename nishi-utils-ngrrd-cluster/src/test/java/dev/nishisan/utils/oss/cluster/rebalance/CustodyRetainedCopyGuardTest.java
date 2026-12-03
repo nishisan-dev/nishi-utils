@@ -311,6 +311,22 @@ class CustodyRetainedCopyGuardTest {
         assertEquals(1L, retained(reconciler));
     }
 
+    @Test
+    void provaDeEntregaUsaOPrazoDeInspecaoEmCadaChamada() throws Exception {
+        deliveredFinishLost("s11");
+        Duration inspect = Duration.ofMillis(1_234);
+        LocalReconciler reconciler = h.side("a").reconciler(Duration.ZERO);
+        reconciler.custodyProofTimeout(inspect);
+        String thread = Thread.currentThread().getName();
+        assertEquals(1, reconcileTwice(reconciler));
+        long proofs = h.rpc.calls(Commands.SERIES_CUSTODY).stream().filter(call -> call.thread().equals(thread)).count();
+        List<CustodyHarness.TimedCall> timed = h.rpc.timedCalls.stream()
+                .filter(call -> call.command().equals(Commands.SERIES_CUSTODY) && call.thread().equals(thread)).toList();
+        assertTrue(proofs >= 1, "a guarda consultou a custódia do dono forte");
+        assertEquals(proofs, timed.size(), "toda prova sai pela sobrecarga com prazo");
+        assertTrue(timed.stream().allMatch(call -> call.timeout().equals(inspect)), "prazo de inspeção: " + timed);
+    }
+
     // ------------------------------------------------------------------ alerta por idade
 
     @Test
