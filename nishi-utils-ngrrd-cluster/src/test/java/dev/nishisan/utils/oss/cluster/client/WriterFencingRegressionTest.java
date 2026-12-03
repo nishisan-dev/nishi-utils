@@ -183,6 +183,33 @@ class WriterFencingRegressionTest {
         assertNotNull(nodes.batchesTo(B).getFirst());
     }
 
+    // ------------------------------------------------------------------ F2 (janela da subida)
+
+    @Test
+    void falhaDaRotaCercadaNoEpochAnteriorNaJanelaDaSubidaNaoFechaOHandleSubido() {
+        newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        RemoteSeriesHandle handle = newHandle();
+        handle.initialWriterEpoch(5L);
+        handle.open();
+        nodes.stored.put(K, 6L);
+        write(1);
+        Await.untilTrue("FENCED da seq 1", AWAIT, () -> dispatcher.fenced() == 1L);
+        // Subida aceita pelo dono: o handle já está em 7 (passo 1 de RemoteSeriesHandle.open) e a rota ainda está
+        // cercada em 5 (o beginGeneration do passo 2 não rodou). Escrita, flush e checkpoint nessa janela recebem a
+        // falha da rota, mas não fecham o handle subido.
+        nodes.stored.put(K, 7L);
+        handle.initialWriterEpoch(7L);
+        assertThrows(NgrrdClusterException.class,
+                () -> handle.write("in", new dev.nishisan.utils.oss.api.Sample(2L, 2d)));
+        assertThrows(NgrrdClusterException.class, handle::flush);
+        assertThrows(NgrrdClusterException.class, handle::checkpoint);
+        assertTrue(handle.isOpen(), "a falha da rota cercada em 5 fechou o handle já em 7");
+        dispatcher.beginGeneration(K, GEN, A, handle, 7L);
+        handle.write("in", new dev.nishisan.utils.oss.api.Sample(3L, 3d));
+        handle.flush();
+        assertEquals(Map.of(3L, 7L), nodes.acceptedEpochs(K));
+    }
+
     // ------------------------------------------------------------------ apoio
 
     private void newDispatcher(int batch, Duration batchMaxDelay, NgrrdClusterConfig.WriteFailureReporting reporting) {

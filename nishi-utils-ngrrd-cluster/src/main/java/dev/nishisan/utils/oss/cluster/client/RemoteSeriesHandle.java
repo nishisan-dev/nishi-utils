@@ -638,6 +638,15 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         }
     }
 
+    /**
+     * Epoch em que a rota foi cercada, quando a falha diz ({@link RouteFencedException}); senão {@code fallback} (o epoch
+     * do handle lido antes da operação). Fecha a janela em que o handle já subiu o epoch e a rota ainda não foi limpa:
+     * a falha da rota cercada no epoch anterior não fecha o handle novo.
+     */
+    private static long fencedEpochOf(NgrrdClusterException failure, long fallback) {
+        return failure instanceof RouteFencedException fenced ? fenced.fencedEpoch() : fallback;
+    }
+
     private static boolean isFenceFailure(RuntimeException cause) {
         return cause instanceof NgrrdClusterException n
                 && (n.code() == ErrorCode.FENCED || n.code() == ErrorCode.UNSUPPORTED_BY_NODE);
@@ -689,7 +698,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         try {
             dispatcher.checkGeneration(seriesKey, generation);
             dispatcher.enqueue(owner, new SeriesWrite(seriesKey, dsName, sample.tsEpochMs(), sample.value(), generation));
-        } catch (NgrrdClusterException e) { markFenced(e, seenEpoch); throw e; }
+        } catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
     }
 
     /**
@@ -712,7 +721,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         OperationRetry retry = new OperationRetry(Commands.FLUSH, true);
         long seenEpoch = writerEpoch();
         try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline.barrier()); }
-        catch (NgrrdClusterException e) { markFenced(e, seenEpoch); throw e; }
+        catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
         executeSeriesCommand(Commands.FLUSH, retry);
     }
 
@@ -722,7 +731,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         OperationRetry retry = new OperationRetry(Commands.CHECKPOINT, true);
         long seenEpoch = writerEpoch();
         try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline.barrier()); }
-        catch (NgrrdClusterException e) { markFenced(e, seenEpoch); throw e; }
+        catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
         executeSeriesCommand(Commands.CHECKPOINT, retry);
     }
 

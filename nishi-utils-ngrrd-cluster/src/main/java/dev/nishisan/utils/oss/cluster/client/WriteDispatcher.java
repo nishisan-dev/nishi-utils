@@ -915,7 +915,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             if (route.failureCode == ErrorCode.SERIES_DELETED || route.failureCode == ErrorCode.QUARANTINED)
                 throw new NgrrdClusterException(route.failureCode, route.failureMessage);
             if (route.fenceCode != null)
-                throw new NgrrdClusterException(route.fenceCode, route.fenceMessage);
+                throw fencedRoute(route);
         } finally { route.lock.unlock(); }
     }
 
@@ -1174,7 +1174,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 if (route.failureCode == ErrorCode.SERIES_DELETED || route.failureCode == ErrorCode.QUARANTINED)
                     throw new NgrrdClusterException(route.failureCode, route.failureMessage);
                 if (route.fenceCode != null)
-                    throw new NgrrdClusterException(route.fenceCode, route.fenceMessage);
+                    throw fencedRoute(route);
                 // D31: o epoch vigente na admissão fica com a amostra (memória ou spill) até o desfecho dela.
                 long epoch = route.writerEpoch;
                 // The caller may have read RemoteSeriesHandle.owner before a concurrent redirect.
@@ -1736,12 +1736,24 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 throw new NgrrdClusterException(route.failureCode, route.failureMessage);
             }
             if (perSeries && route.fenceCode != null) {
-                throw new NgrrdClusterException(route.fenceCode, route.fenceMessage);
+                throw fencedRoute(route);
             }
         } else if (route.firstFailedSequence <= boundary) {
+            if (route.failureCode == ErrorCode.FENCED || route.failureCode == ErrorCode.UNSUPPORTED_BY_NODE) {
+                // Só a cerca grava esses códigos na rota: o epoch dela vai com a falha.
+                throw new RouteFencedException(route.failureCode, route.failureMessage, route.fenceEpoch);
+            }
             throw new NgrrdClusterException(route.failureCode, route.failureMessage);
         }
         return route.completed >= boundary;
+    }
+
+    /**
+     * Falha da rota terminal pela cerca, com o epoch em que ela foi cercada: o handle que já subiu o epoch (com a rota
+     * ainda não limpa) recebe a falha mas não fecha. Sob {@code route.lock}.
+     */
+    private static RouteFencedException fencedRoute(SeriesRoute route) {
+        return new RouteFencedException(route.fenceCode, route.fenceMessage, route.fenceEpoch);
     }
 
     @Override
