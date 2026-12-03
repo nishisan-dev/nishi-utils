@@ -1366,13 +1366,18 @@ ngrid-accept-leader-lineage storage-2 --topic map:ngrrd.catalog --expect-leader 
 - **Sem `--confirm` é só a prévia**: mostra o que seria descartado (o tópico, a posição local, o líder adotado pelo
   nó, o hwm do líder no tópico e o estado do hold) e confere as três pré-condições contra o que o nó vê. Código `0`
   quando elas conferem; `1` com o motivo em `stderr` (`LEADER_MISMATCH`, `LOCAL_POSITION_MISMATCH` etc.) quando não.
+  Também sai com `1` um hold **ambíguo** (`HELD` só de lotes ociosos com fronteira 0: o líder pode não servir o
+  tópico, `AMBIGUOUS_HOLD`) e um tópico em `ACCEPT_PENDING` (aceite já dado, esperando a instalação,
+  `ALREADY_PENDING`).
   Copie `--expect-local` da `POSICAO LOCAL` da prévia ou do `local=` do `NGRID_LEADER_MISSING_TOPIC`.
 - **Com `--confirm`** o nó confere de novo as pré-condições e executa só se todas batem; não há como forçar. O
   solicitante (`--requested-by`, padrão o usuário do sistema) vai para a auditoria, junto do id do cliente.
   Resultados: `ACEITO` (código `0`; até a instalação o nó anuncia `-1` e não é elegível a líder) ou `RECUSADO
   (<motivo>)` (código `1`, nada feito): `NOT_A_FOLLOWER` (o nó é o líder), `LEADER_MISMATCH`, `NOT_HELD` (o tópico
   não está segurado contra esse líder), `LOCAL_POSITION_MISMATCH` (visão velha: rode a prévia de novo),
-  `UNKNOWN_TOPIC`, `ALREADY_PENDING` (já há um aceite esperando a instalação) e `HANDBACK_IN_PROGRESS`.
+  `UNKNOWN_TOPIC`, `ALREADY_PENDING` (já há um aceite esperando a instalação), `HANDBACK_IN_PROGRESS` e
+  `AMBIGUOUS_HOLD` (a marca veio só de lotes ociosos com fronteira 0: o líder pode não servir o tópico, então não há
+  linhagem a aceitar; se ele serve, a marca vira `DIVERGED` quando ele produzir, e aí o comando vale).
 - O aceite vale uma vez e é revogado se o nó adotar outro líder antes da instalação (o estado local fica); repita
   contra o líder novo, se ainda for o caso. Vale por nó: quem quer descartar o tópico em dois nós roda nos dois.
 

@@ -54,7 +54,8 @@ class NgridLineageClientTest {
 
     private static AdminLineageResponse ok(String leader) {
         return new AdminLineageResponse(SeriesStatus.OK, leader, null, "storage-2", "map:ngrrd.catalog", false, leader,
-                true, "DIVERGED", leader, 12L, 12L, 3L, 1L, false, false, 3L, "ACCEPTED");
+                true, "DIVERGED", leader, 12L, 12L, 3L, 1L, false, false, 3L, "ACCEPTED",
+                false);
     }
 
     private static AdminLineageResponse call(RecordingClusterRpc rpc, NodeCapabilities capabilities) {

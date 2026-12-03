@@ -54,7 +54,8 @@ class NgrrdClusterAdminCliLineageTest {
     /** Retrato de um tópico divergente em storage-2, segurado contra storage-0, com posição local 12. */
     private static AdminLineageResponse diverged(String result) {
         return new AdminLineageResponse(SeriesStatus.OK, "storage-0", null, "storage-2", TOPIC, false, "storage-0",
-                true, "DIVERGED", "storage-0", 12L, 10L, 3L, 1_700_000_000_000L, false, false, 4L, result);
+                true, "DIVERGED", "storage-0", 12L, 10L, 3L, 1_700_000_000_000L, false, false, 4L, result,
+                false);
     }
 
     private static String[] args(String... extra) {
@@ -94,7 +95,7 @@ class NgrrdClusterAdminCliLineageTest {
     void previaComPreCondicaoQueNaoBateRetornaUmEDizOMotivo() {
         LineageClient client = new LineageClient(request -> new AdminLineageResponse(SeriesStatus.OK, "storage-0",
                 null, "storage-2", TOPIC, false, "storage-1", true, null, null, 15L, -1L, 3L, 0L, false, false, 4L,
-                null));
+                null, false));
 
         Capture capture = run(args(), client);
 
@@ -103,6 +104,34 @@ class NgrrdClusterAdminCliLineageTest {
         assertTrue(capture.err.contains("a posição local é 15, não 12 (LOCAL_POSITION_MISMATCH)"), capture.err);
         assertTrue(capture.err.contains("o nó recusaria o comando sem efeito"), capture.err);
         assertTrue(capture.out.contains("ESTADO DO TOPICO: sem marca de hold"), capture.out);
+    }
+
+    @Test
+    void previaDeHoldAmbiguoRetornaUmComAmbiguousHold() {
+        LineageClient client = new LineageClient(request -> new AdminLineageResponse(SeriesStatus.OK, "storage-0",
+                null, "storage-2", TOPIC, false, "storage-0", true, "HELD", "storage-0", 12L, 12L, 0L, 1L, false, false,
+                0L, null, true));
+
+        Capture capture = run(args(), client);
+
+        assertEquals(1, capture.exitCode, capture.out);
+        assertTrue(capture.out.contains("ESTADO DO TOPICO: HELD contra storage-0 desde 1 (ambíguo"), capture.out);
+        assertTrue(capture.err.contains("(AMBIGUOUS_HOLD)"), capture.err);
+        assertTrue(capture.err.contains("o nó recusaria o comando sem efeito"), capture.err);
+    }
+
+    @Test
+    void previaComAceitePendenteRetornaUmComAlreadyPending() {
+        LineageClient client = new LineageClient(request -> new AdminLineageResponse(SeriesStatus.OK, "storage-0",
+                null, "storage-2", TOPIC, false, "storage-0", true, "ACCEPT_PENDING", "storage-0", 12L, 12L, 4L, 1L,
+                false, false, 4L, null, false));
+
+        Capture capture = run(args(), client);
+
+        assertEquals(1, capture.exitCode, capture.out);
+        assertTrue(capture.out.contains("ESTADO DO TOPICO: ACCEPT_PENDING contra storage-0"), capture.out);
+        assertTrue(capture.out.contains("esperando a instalação do snapshot"), capture.out);
+        assertTrue(capture.err.contains("(ALREADY_PENDING)"), capture.err);
     }
 
     @Test

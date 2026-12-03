@@ -401,6 +401,12 @@ public final class NgrrdClusterAdminCli {
             mismatches.add("o líder adotado pelo nó é " + orDash(response.adoptedLeaderId()) + ", não "
                     + parsed.expectLeader + " (LEADER_MISMATCH)");
         }
+        if ("ACCEPT_PENDING".equals(response.holdState())) {
+            mismatches.add("o aceite de " + response.topic() + " já foi dado e espera a instalação (ALREADY_PENDING)");
+        } else if (response.holdAmbiguous()) {
+            mismatches.add("a marca vem só de lotes ociosos com fronteira 0: o líder pode não servir o tópico, não há "
+                    + "linhagem a aceitar (AMBIGUOUS_HOLD)");
+        }
         if (response.holdState() != null && !parsed.expectLeader.equals(response.holdLeaderId())) {
             mismatches.add("o tópico está segurado contra " + response.holdLeaderId() + ", não " + parsed.expectLeader
                     + " (NOT_HELD)");
@@ -420,9 +426,13 @@ public final class NgrrdClusterAdminCli {
         if (response.holdState() == null) {
             return "sem marca de hold";
         }
-        String meaning = "DIVERGED".equals(response.holdState())
-                ? "o líder já produziu no tópico: as duas linhagens divergiram"
-                : "o líder mostrou não ter nada do tópico";
+        String meaning = switch (response.holdState()) {
+            case "DIVERGED" -> "o líder já produziu no tópico: as duas linhagens divergiram";
+            case "ACCEPT_PENDING" -> "aceite já dado, esperando a instalação do snapshot; o nó não é elegível a líder";
+            default -> response.holdAmbiguous()
+                    ? "ambíguo: só lotes ociosos com fronteira 0; o líder pode não servir o tópico"
+                    : "o líder mostrou não ter nada do tópico";
+        };
         return response.holdState() + " contra " + response.holdLeaderId() + " desde " + response.holdSinceMs()
                 + " (" + meaning + "; posição na marca " + formatPosition(response.localAtMark())
                 + (response.holdBlocksHandback() ? "; bloqueia o handback" : "") + ")";

@@ -1038,7 +1038,7 @@ class AdminRequestHandlerTest {
                 DistributionMode.COUNT, 1, 0, StorageCapabilities.ALL));
         AdminLineageResponse fromTarget = new AdminLineageResponse(SeriesStatus.OK, null, null, "storage-b", TOPIC,
                 false, "storage-lead", true, "DIVERGED", "storage-lead", 12L, 10L, 3L, 1_000L, false, false, -1L,
-                "ACCEPTED");
+                "ACCEPTED", false);
         rpc.responseFor("storage-b", fromTarget);
 
         AdminLineageResponse response = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
@@ -1097,6 +1097,7 @@ class AdminRequestHandlerTest {
         assertEquals(10L, preview.localAtMark());
         assertEquals(3L, preview.leaderHwmSeenByNode());
         assertTrue(preview.holdBlocksHandback());
+        assertFalse(preview.holdAmbiguous());
 
         port.result = ReplicationManager.LineageAcceptResult.LOCAL_POSITION_MISMATCH;
         AdminLineageResponse refused = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
