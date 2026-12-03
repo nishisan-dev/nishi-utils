@@ -44,6 +44,9 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -57,6 +60,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -483,6 +487,42 @@ class WriterFencingClientTest {
         assertFalse(handle.isOpen());
         assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, assertThrows(NgrrdClusterException.class,
                 () -> handle.write("in", new Sample(1L, 1d))).code());
+    }
+
+    @Test
+    void reaberturaEmDonoNovoComStatusIndisponivelNaoERecusaConfirmada() {
+        newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        // B sem status publicado (nem local nem no líder): a conferência é desconhecida, não uma recusa (§3.3.4 item 7).
+        // A espera da releitura corre num relógio próprio que avança a cada pausa, para não gastar o prazo real da
+        // reabertura (o custo de esperar pelo status, aceito, não é o que este teste mede).
+        AtomicLong probeMillis = new AtomicLong();
+        Clock probeClock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return Instant.ofEpochMilli(probeMillis.get()); }
+        };
+        capabilities = new NodeCapabilities(
+                node -> A.equals(node) ? Optional.of(CapabilityFixtures.status(A, StorageCapabilities.ALL))
+                        : Optional.empty(),
+                node -> A.equals(node) ? Optional.of(CapabilityFixtures.status(A, StorageCapabilities.ALL))
+                        : Optional.empty(),
+                probeClock, pause -> probeMillis.addAndGet(Math.max(1L, pause.toMillis())));
+        assertEquals(NodeCapabilities.Support.UNKNOWN,
+                capabilities.probe(B, StorageCapabilities.WRITE_FENCING, Duration.ofSeconds(1)));
+        assertEquals(NodeCapabilities.Support.ADVERTISED,
+                capabilities.probe(A, StorageCapabilities.WRITE_FENCING, Duration.ofSeconds(1)));
+        RemoteSeriesHandle handle = newHandle(K, true, 5L);
+        handle.open();
+        placements.owner = B;
+
+        assertTrue(handle.reopen(), "status desconhecido segue a reabertura; o eco do OPEN confirma a cerca");
+        assertTrue(handle.isOpen());
+        assertEquals(B, handle.owner());
+        assertEquals(5L, nodes.opensOf(K).getLast().writerEpoch());
+        assertEquals(0, dispatcher.unfencedSeries(), "B ecoou a cerca");
+        handle.write("in", new Sample(1L, 1d));
+        dispatcher.flushGenerationSync(K, GEN, B, AWAIT);
+        assertEquals(Map.of(1L, 5L), nodes.acceptedEpochs(K));
     }
 
     @Test
