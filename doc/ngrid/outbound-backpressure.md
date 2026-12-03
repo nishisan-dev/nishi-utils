@@ -4,9 +4,9 @@
 
 ## Contexto
 
-Sob `quorum=1` + `strictConsistency=false`, a escrita do líder é **best-effort**:
-o `put` completa após o *ack* local, **sem esperar RTT** dos followers. Esse é o
-modo de HA active-standby (RPO best-effort).
+No `RELAY_STREAM` (único modo de ingestão desde a 5.0.0) a escrita do líder é sempre **best-effort**
+(quórum efetivo 1, qualquer que seja `replicationFactor`/`strictConsistency`): o `put` completa após o
+*ack* local no op-log durável do líder, **sem esperar RTT** dos followers (RPO best-effort).
 
 Nesse modo, os followers não exercem contrapressão sobre o líder. A fila de saída
 (*outbound*) **por conexão** do `TcpTransport` era ilimitada
@@ -69,7 +69,7 @@ cluster:
 
 ```java
 NGridConfig config = NGridConfig.builder(local)
-        .replicationFactor(1)          // quorum=1 → best-effort
+        .replicationFactor(1)          // a escrita é best-effort em qualquer configuração (RELAY_STREAM)
         .strictConsistency(false)
         .outboundQueueCapacity(10_000) // 0 = ilimitada (default)
         .build();

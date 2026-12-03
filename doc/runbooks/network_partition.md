@@ -14,7 +14,7 @@ que impede a comunicação entre nós do cluster NGrid.
 | `reachableNodesCount` | == `totalNodesCount` | < maioria (N/2 + 1) |
 | RTT failures | 0 | Crescente |
 | `hasValidLease` (líder) | `true` | `false` |
-| Writes no líder | OK | Timeout / falha de quorum |
+| Writes no líder | OK | Timeout / `Lost leadership` (lease expirado) |
 
 ---
 
@@ -74,7 +74,7 @@ cluster:
 ### Cenário B: Partição total (split-brain)
 
 1. **Identificar partições**: cada lado pode eleger líderes diferentes se tiver maioria.
-2. Se nenhum lado tem maioria, writes ficam bloqueados (comportamento correto com `strictConsistency=true`).
+2. Se nenhum lado tem maioria, não há líder (lease e `minClusterSize`) e os writes falham. Escritas confirmadas pelo líder antigo que nenhum seguidor recebeu podem se perder: a replicação é assíncrona.
 3. **Restaurar rede**: a prioridade é reestabelecer comunicação.
 4. **Após restauração**: o líder de maior epoch será aceito. Followers de epoch menor farão fencing e sincronizam via resend ou snapshot.
 

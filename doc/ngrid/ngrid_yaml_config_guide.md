@@ -206,7 +206,7 @@ NGridNode producerNode = new NGridNode(
         .dataDirectory(Path.of("/var/ngrid/producer-data"))
         .addQueue(QueueConfig.builder("orders").build())
         .addQueue(QueueConfig.builder("events").build())
-        .replicationQuorum(1)                        // Quorum = factor/2 + 1
+        .replicationQuorum(1)                        // não altera a confirmação da escrita (RELAY_STREAM)
         .transportWorkerThreads(4)
         .outboundQueueCapacity(10_000)               // backpressure: 0 = ilimitada (default)
         .strictConsistency(false)

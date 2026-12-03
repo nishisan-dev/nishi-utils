@@ -23,7 +23,7 @@ Na parte de **fila distribuida** do NGrid:
 
 Em outras palavras:
 
-- A logica distribuida (cluster, lider, quorum, replicacao) fica por conta do NGrid.
+- A logica distribuida (cluster, lider, replicacao) fica por conta do NGrid.
 - A logica de armazenamento local em disco ja esta resolvida pela `NQueue`.
 
 ---
@@ -34,7 +34,7 @@ Em outras palavras:
 2. **Nao duplicar a logica de persistencia de fila que ja existe.**
 3. Utilizar `NQueue` apenas como:
    - Fila de armazenamento local (por no),
-   - Onde os itens ja foram aprovados pela logica de lider/quorum.
+   - Onde os itens ja foram aceitos pelo lider (op-log duravel do lider; os followers recebem pelo stream).
 
 ---
 
@@ -61,9 +61,9 @@ Implementacao atual (resumo):
 1. Cliente chama `offer` em qualquer no (`DistributedQueue.offer`).
 2. Se o no for follower, ele envia `CLIENT_REQUEST(queue.offer:{queue})` ao lider e aguarda `CLIENT_RESPONSE`.
 3. No lider, `QueueClusterService.offer` dispara `ReplicationManager.replicate("queue:{queue}", OFFER(value))`.
-4. O `ReplicationManager` envia `REPLICATION_REQUEST` aos followers.
-5. Followers aplicam e respondem `REPLICATION_ACK`.
-6. Quando `acks >= quorum`, o lider aplica localmente e confirma ao cliente.
+4. O `ReplicationManager` grava a operacao no op-log duravel do lider; o lider aplica localmente e confirma ao cliente (`RELAY_STREAM`, quorum efetivo 1: nao espera follower).
+5. Os followers puxam o stream (`RELAY_STREAM_FETCH`) no proprio ritmo, persistem e aplicam.
+6. Uma escrita confirmada pode se perder numa queda abrupta do lider antes de algum follower recebe-la, e um lider novo pode assumir atrasado.
 
 ```mermaid
 sequenceDiagram
@@ -82,12 +82,12 @@ DQ->>L: CLIENT_REQUEST("queue.offer:orders", value)
 L->>DQ: onMessage(CLIENT_REQUEST)
 DQ->>QS: offer(value)
 QS->>RM: replicate("queue:orders", OFFER(value))
-RM-->>F1: REPLICATION_REQUEST(opId, OFFER)
-F1->>NQ: offer(value)
-F1-->>RM: REPLICATION_ACK(opId)
-RM->>NQ: offer(value) (leader apply)
+RM->>NQ: offer(value) (leader apply, op-log duravel)
 RM-->>DQ: commit ok
 DQ-->>Client: ok
+F1->>RM: RELAY_STREAM_FETCH (assincrono, depois)
+RM-->>F1: lote com OFFER
+F1->>F1: offer(value) na NQueue local
 ```
 
 ### `poll()`

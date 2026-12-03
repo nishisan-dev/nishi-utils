@@ -1,6 +1,6 @@
 # NGrid – Arquitetura e Visão Técnica
 
-Este documento descreve a arquitetura do **NGrid**, detalhando suas camadas, mecanismos internos (cluster TCP, eleição de líder, replicação com quorum) e a implementação das estruturas distribuídas.
+Este documento descreve a arquitetura do **NGrid**, detalhando suas camadas, mecanismos internos (cluster TCP, eleição de líder, replicação assíncrona pelo op-log do líder) e a implementação das estruturas distribuídas.
 
 ## Visão Geral
 
@@ -54,39 +54,26 @@ Gerencia o estado do cluster e a liderança.
   - Todos os nós convergem para o mesmo líder assim que a lista de membros é sincronizada.
   - Expõe APIs para verificar liderança (`isLeader()`) e obter informações do líder atual (`leaderInfo()`).
 
-### 3. Camada de Replicação e Quorum
+### 3. Camada de Replicação
 **Implementação:** `dev.nishisan.utils.ngrid.replication.ReplicationManager`
 
-Garante a consistência dos dados através da replicação de operações.
-
-> **Modo `RELAY_STREAM` (o único modo de ingestão desde a 5.0.0): a replicação é assíncrona.** Nele,
-> `requiredQuorum` devolve 1 (`ReplicationManager.requiredQuorum`): o líder confirma a escrita no próprio
-> op-log durável e os seguidores puxam depois (`RELAY_STREAM_FETCH`), sem que o líder espere nenhum
-> `REPLICATION_ACK`. Uma escrita confirmada ao cliente pode se perder numa queda abrupta do líder, e um
-> líder novo pode assumir com a réplica atrasada (a eleição é por afinidade, sem exigir o seguidor mais
-> adiantado). O fluxo com `Acks >= Quorum` descrito abaixo e em "Replicação de Operações" é o do modo de
-> replicação por requisição, anterior ao `RELAY_STREAM`. Quem precisa de quórum de verdade para um
-> metadado o mantém no nível da aplicação (o registrador de época do ngrrd cluster é um exemplo).
+Replica as operações do líder para os seguidores. O modo de ingestão é o `RELAY_STREAM`, único desde a 5.0.0
+(`FollowerIngestMode`).
 
 - **Centralização no Líder:** Apenas o líder pode iniciar replicações (`replicate(...)`).
-- **Integridade:**
-  - O envio de `REPLICATION_ACK` só ocorre após a operação ser efetivamente processada com sucesso no nó seguidor, evitando falsos positivos de confirmação.
+- **Confirmação da escrita:** a escrita é confirmada ao cliente depois de aplicada no **op-log durável do líder**.
+  `requiredQuorum` devolve 1 no `RELAY_STREAM`: o líder não espera nenhum seguidor. `replicationFactor`/`quorum`,
+  `strictConsistency` e o `quorumOverride` de `replicate(...)` não mudam essa confirmação.
+- **Replicação assíncrona:** os seguidores puxam o stream do líder (`RELAY_STREAM_FETCH`) no próprio ritmo,
+  persistem em ordem e aplicam.
+- **Consequências:** uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor
+  recebê-la, e um líder novo pode assumir atrasado (a eleição é por afinidade, sem exigir o seguidor mais adiantado).
+  Quem precisa de confirmação por maioria para um dado a mantém no nível da aplicação (o registrador de época do
+  ngrrd cluster é um exemplo).
 - **Sequenciamento por tópico:** filas e mapas possuem sequências independentes, evitando bloqueios entre estruturas diferentes.
 - **Persistência de sequência:** o estado de sequência é salvo em disco (`{dataDirectory}/replication/sequence-state.dat`) para recuperação após restart.
-- **Fluxo de Replicação (Consistente):**
-  1. O líder recebe a operação e a registra como `PENDING`.
-  2. O líder envia `REPLICATION_REQUEST` para todos os followers.
-  3. Followers aplicam a operação localmente e respondem `REPLICATION_ACK`.
-  4. O líder aguarda os ACKs. Quando `Acks >= Quorum`, o líder **aplica a operação no seu próprio estado** e marca como `COMMITTED`.
-  5. O sucesso é retornado ao cliente.
-- **Fail-Fast:** Se o nó perder a liderança enquanto aguarda o quórum, todas as operações pendentes são canceladas imediatamente com erro "Lost leadership".
-- **Consistência Configurável (`strictConsistency`):**
-  - **Disponibilidade (Padrão):** O quorum efetivo se adapta ao tamanho do cluster ativo. Útil para clusters dinâmicos onde a disponibilidade é prioridade.
-    \( \text{quorumEfetivo} = \max(1, \min(\text{config.quorum}, |\text{membrosAtivos}|)) \)
-  - **Consistência Estrita (CP):** Se habilitada, o quorum é fixo e baseado na configuração inicial (`replicationFactor`). Se o número de nós ativos for menor que o quorum exigido, as escritas falham para garantir consistência e evitar *split-brain*. No modo estrito, o líder nunca aplica a mudança localmente sem confirmação da maioria.
-- **Timeout e quorum inalcançável:**
-  - Se a operação exceder o `operationTimeout` (padrão: 30s), ela pode falhar por timeout.
-  - Se peers desconectarem e o cluster não tiver membros alcançáveis suficientes para satisfazer o quorum, a operação falha como “quorum inalcançável”.
+- **Fail-Fast:** se o nó perder a liderança com operações pendentes, elas são canceladas com erro "Lost leadership".
+- **Timeout:** se a operação exceder o `operationTimeout` (padrão: 30s), ela pode falhar por timeout.
 - **Resiliência (gaps e catch-up):**
   - Se um follower detectar gaps curtos, ele solicita **reenvio de sequência** ao líder.
   - Se o atraso for grande, o follower aciona **sync por snapshot em chunks** (mapas e filas).
@@ -357,7 +344,7 @@ agregado. Detalhes e testes em `doc/ngrid/oplog-ha-hardening.md`, seção 15.
 
 ### Replicação de Operações (Escrita)
 
-Toda operação que altera estado (`offer`, `put`, `remove`, `poll`) segue este fluxo para garantir consistência:
+Toda operação que altera estado (`offer`, `put`, `remove`, `poll`) segue este fluxo:
 
 ```mermaid
 sequenceDiagram
@@ -367,15 +354,19 @@ participant F1 as Follower1
 participant F2 as Follower2
 
 Client->>Leader: offer/put/remove
-Note over Leader: Registra PENDING
-Leader->>F1: REPLICATION_REQUEST(opId, payload)
-Leader->>F2: REPLICATION_REQUEST(opId, payload)
-F1-->>Leader: REPLICATION_ACK(opId)
-F2-->>Leader: REPLICATION_ACK(opId)
-Note over Leader: Acks >= Quorum?
-Leader->>Leader: Aplica Localmente (Commit)
+Leader->>Leader: grava no op-log durável e aplica
 Leader-->>Client: Sucesso
+F1->>Leader: RELAY_STREAM_FETCH (a partir do cursor)
+Leader-->>F1: lote do stream
+F1->>F1: persiste e aplica
+F2->>Leader: RELAY_STREAM_FETCH
+Leader-->>F2: lote do stream
+F2->>F2: persiste e aplica
+Note over Leader,F2: assíncrono: o líder não espera seguidor para confirmar
 ```
+
+Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor puxá-la, e um líder novo
+pode assumir atrasado.
 
 ---
 
@@ -388,7 +379,7 @@ Leader-->>Client: Sucesso
 - Cada nó possui sua própria instância de `NQueue` em um diretório configurado.
 
 **Operações:**
-- **`offer(item)`**: O líder grava na sua `NQueue` local e replica o item para as `NQueue` dos followers. Confirmado apenas após quorum.
+- **`offer(item)`**: O líder grava na sua `NQueue` local e confirma; os followers recebem o item de forma assíncrona, puxando o stream.
 - **`poll()`**: Coordenado pelo líder. O líder determina qual é o próximo item (via `peek` local), e replica um comando de `POLL` para garantir que todos os nós desenfileirem o mesmo item.
 - **`peek()`**: O líder consulta sua fila local e retorna o item sem removê-lo.
 
@@ -400,7 +391,7 @@ Leader-->>Client: Sucesso
   - **Recuperação Robusta:** O mecanismo de carga (`load()`) detecta e recupera automaticamente situações de falha durante a rotação de logs (presença de `wal.log.old`), garantindo que nenhuma operação confirmada seja perdida em caso de crash.
 
 **Operações:**
-- **`put(key, value)`**: Enviado ao líder, aplicado, replicado e confirmado. Sobrescreve valores anteriores.
+- **`put(key, value)`**: Enviado ao líder, aplicado e confirmado no líder; replicado depois aos followers. Sobrescreve valores anteriores.
 - **`remove(key)`**: Enviado ao líder, replicado com comando `REMOVE` e aplicado em todos os nós (remoção direta da chave).
 - **`get(key)`**: Servido pelo líder na fachada `DistributedMap` (modelo simples de consistência forte).
 
@@ -414,7 +405,7 @@ Leader-->>Client: Sucesso
 
 ### Replicação (líder)
 - **Timeout:** a operação pode falhar se exceder o `operationTimeout` configurado no `ReplicationManager` (padrão ~30s).
-- **Quorum inalcançável:** se peers desconectarem e o cluster não tiver membros alcançáveis suficientes para atingir o quorum efetivo, a operação falha como “quorum unreachable”.
+- **Sem espera por seguidores:** a escrita não espera confirmação de seguidores; o que a interrompe é a perda de liderança ("Lost leadership"; no mapa, também o lease expirado de um líder que perdeu os heartbeats da maioria) ou o timeout.
 
 ---
 

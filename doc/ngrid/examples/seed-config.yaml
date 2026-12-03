@@ -22,7 +22,7 @@ cluster:
   name: "production-cluster"
   replication:
     factor: 3             # Replicar dados em 3 nos
-    strict: true          # Exigir quorum estrito (CP)
+    strict: true          # exigido pelo perfil PRODUCTION; não altera a confirmação da escrita (RELAY_STREAM)
   transport:
     workers: 4            # Threads de IO
   seeds:                  # Lista de seeds para failover

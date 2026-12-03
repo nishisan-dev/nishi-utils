@@ -34,7 +34,9 @@ Também disponível diretamente no `ReplicationManager`
 
 > **Quando NÃO usar:** se você precisa de entrega garantida, ordenada ou durável (ex.: comandos que
 > não podem se perder), use uma **fila replicada** (`DistributedQueue`) — ela é leader-mediated,
-> replicada por quórum e persistida. O broadcast é deliberadamente o oposto: barato e descartável.
+> gravada no op-log durável do líder e replicada de forma assíncrona aos seguidores (uma escrita confirmada
+> pode se perder numa queda abrupta do líder antes de algum seguidor recebê-la). O broadcast é deliberadamente
+> o oposto: barato e descartável.
 
 ## Implementação
 
@@ -58,7 +60,7 @@ Por isso a escolha foi uma **API fina** sobre `transport.broadcast` (novo `Messa
 `BroadcastListener`), exposta tanto no `ReplicationManager` (objeto de coordenação que o usuário já
 detém) quanto no `NGridNode` (superfície pública). É o encaixe mínimo correto: reusa o primitivo de
 transporte existente e o idioma de listener do projeto (`CopyOnWriteArraySet` + `add/remove`), sem
-acoplar a mensageria de coordenação ao caminho de replicação (sequência/quórum), que não tem nada a ver
+acoplar a mensageria de coordenação ao caminho de replicação (sequência/op-log), que não tem nada a ver
 com isto.
 
 ## Diagrama

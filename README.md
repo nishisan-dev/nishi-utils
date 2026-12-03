@@ -4,7 +4,7 @@ Coleção de utilitários em Java, com foco em:
 
 - **NMap**: mapa **persistente** standalone (WAL + snapshot), com **offloading plugável** (in-memory, disco, híbrido com LRU, log-structured por segmentos).
 - **NQueue**: fila **persistente** (FIFO) baseada em arquivos, segura para múltiplas threads.
-- **NGrid**: infraestrutura **distribuída** via TCP com **fila** (stream/log distribuído) e **mapa** (KV distribuído) — replicação por líder + quorum, consumer lógico com cursor persistente e serialização type-safe de POJOs.
+- **NGrid**: infraestrutura **distribuída** via TCP com **fila** (stream/log distribuído) e **mapa** (KV distribuído) — escrita pelo líder com replicação assíncrona aos seguidores, consumer lógico com cursor persistente e serialização type-safe de POJOs.
 - **Stats**: utilitários para **métricas/estatísticas** simples (contadores, médias, valores, memória).
 - **ngrrd cluster** (`nishi-utils-ngrrd-cluster`): armazenamento **distribuído** para o formato ngrrd — um cluster de storage nodes (sobre o NGrid) guarda séries temporais, cada uma em exatamente um nó, com coordenador eleito, placement automático, rebalanceamento, drenagem e reconciliação. Ver `doc/oss/ngrrd-cluster.md`.
 
@@ -37,7 +37,7 @@ Coleção de utilitários em Java, com foco em:
 - **Roteamento por nome da fila** (comandos `queue.offer:{queue}` etc.) e init eager no líder
 - **Roteamento Inteligente (Sticky Proxy)** com otimização por RTT para alcançar nós inacessíveis diretamente
 - **Eleição determinística de líder** (por ID) e reeleição opcional guiada por taxa de escrita
-- **Replicação com quorum** configurável (modos: disponibilidade ou consistência estrita)
+- **Replicação assíncrona pelo líder** (`RELAY_STREAM`): a escrita é confirmada depois de aplicada no op-log durável do líder, e os seguidores puxam o stream
 - API cliente transparente: qualquer nó pode encaminhar a operação ao líder
 - **Log Distribuído & Streaming**: retenção por tempo + consumo persistente por NodeId (offset)
 - **Consumer Lógico (3.6.5+)**: `openConsumer(groupId, consumerId)` com cursor independente, seek explícito e identidade desacoplada do NodeId físico
@@ -490,7 +490,7 @@ consumer.seek(0L);    // replay explícito do início
 
 - Operações são **roteadas ao líder** para consistência.
 - O mapa é mantido em memória (e replicado); persistência em disco é **durabilidade**, não expansão de capacidade.
-- O `replicationQuorum` define quantos nós (incluindo o líder) precisam confirmar para a operação ser considerada commitada.
+- A escrita é confirmada depois de aplicada no op-log durável do líder; os seguidores replicam de forma assíncrona, puxando o stream (`RELAY_STREAM`). Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor recebê-la, e um líder novo pode assumir atrasado. `replicationQuorum` não muda essa confirmação.
 - **Catch-up de filas e mapas** usa snapshot em chunks quando há atraso relevante.
 - Offsets de consumo: consumer lógico (`openConsumer`) persiste por `groupId:consumerId`; path legado persiste por `NodeId`. Se o retention expirar, o consumidor pode ser avançado para o item mais antigo disponível.
 - `queueDirectory` (legado) mantém semântica destrutiva; no NGrid moderno o padrão é `TIME_BASED`.
@@ -500,7 +500,7 @@ consumer.seek(0L);    // replay explícito do início
 
 - **Transporte/Cluster**: TCP, troca de mensagens, descoberta de peers
 - **Coordenação**: membros, heartbeats e eleição de líder
-- **Replicação**: operação com ID, replicação e ACK até atingir quorum
+- **Replicação**: operação com ID gravada no op-log durável do líder, confirmada ao cliente nesse ponto e puxada depois pelos seguidores (assíncrona)
 - **Estruturas**: `DistributedQueue` e `DistributedMap`
 
 ```mermaid

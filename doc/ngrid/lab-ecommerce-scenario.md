@@ -83,7 +83,7 @@ public class EcommerceLab {
             NGridConfig.Builder builder = NGridConfig.builder(info)
                     .dataDirectory(labDir.resolve(info.nodeId().value()))
                     .addQueue(QueueConfig.builder("orders").build())
-                    .replicationFactor(3) // Quorum de escrita = 2 (maioria de 3)
+                    .replicationFactor(3) // a escrita é confirmada pelo líder; replicação assíncrona
                     .heartbeatInterval(Duration.ofMillis(500))
                     .rttProbeInterval(Duration.ofSeconds(1)); // Para otimização de malha rápida
 

@@ -3,7 +3,7 @@
 Este documento reúne exemplos práticos para:
 
 - **NQueue**: fila persistente standalone (filesystem), thread-safe.
-- **NGrid**: cluster TCP com **fila distribuída** e **mapa distribuído** replicados via **líder + quorum**.
+- **NGrid**: cluster TCP com **fila distribuída** e **mapa distribuído** escritos pelo **líder** e replicados de forma **assíncrona** aos seguidores.
 
 > Dica: para visão técnica (fluxos e detalhes internos), veja `doc/ngrid/arquitetura.md`. Para um guia “passo a passo” mais longo, veja `doc/ngrid/guia-utilizacao.md`.
 
@@ -101,8 +101,8 @@ public class QuickStartNGrid {
 | :--- | :--- | :--- | :--- | :--- |
 | `local` | `NodeInfo` | Obrigatório | Sempre | Identidade do nó local (ID, host, porta). |
 | `peers` / `addPeer(...)` | `Set<NodeInfo>` | Vazio | Opcional | Peers iniciais para bootstrap do cluster (pode usar `node.join(...)` após o start). |
-| `replicationFactor` | `int` | `2` | `2` (dev), `2..N` (prod) | Fator de replicação default (número mínimo de confirmações, inclui o líder). |
-| `replicationQuorum` | `int` | `2` | Legado | Mantido por compatibilidade; use `replicationFactor`. |
+| `replicationFactor` | `int` | `2` | `2` (dev), `2..N` (prod) | Fator de replicação declarado. No `RELAY_STREAM` (único modo de ingestão) não altera a confirmação da escrita: a escrita é confirmada depois de aplicada no op-log durável do líder, e os seguidores replicam de forma assíncrona, puxando o stream (`RELAY_STREAM`). |
+| `replicationQuorum` | `int` | `2` | Legado | Mantido por compatibilidade; não altera a confirmação da escrita. |
 | `dataDirectory` | `Path` | Obrigatório | Diretório persistente | Raiz única para filas, mapas e estado de replicação. |
 | `queues` | `List<QueueConfig>` | Vazio | `1..N` filas | Filas configuradas (multi-queue). |
 | `queueDirectory` | `Path` | Legado | Compatibilidade | Base de dados da fila distribuída (modo antigo). |
@@ -111,7 +111,7 @@ public class QuickStartNGrid {
 | `mapDirectory` | `Path` | `dataDirectory/maps` | Persistente se usar WAL/snapshot | Diretório base da persistência local do mapa. |
 | `mapName` | `String` | `"default-map"` | Um nome por cluster | Nome do mapa padrão (usado por `node.map(...)`). |
 | `mapPersistenceMode` | `MapPersistenceMode` | `DISABLED` | `DISABLED` (padrão), `ASYNC_WITH_FSYNC` se quiser durabilidade local | Modo de persistência do mapa: `DISABLED`, `ASYNC_NO_FSYNC`, `ASYNC_WITH_FSYNC`. |
-| `strictConsistency` | `boolean` | `false` | `true` (produção CP) | Se `true`, líder espera quorum fixo antes de aplicar localmente. Protege contra split-brain. |
+| `strictConsistency` | `boolean` | `true` | Obrigatório `true` no perfil `PRODUCTION` | No `RELAY_STREAM` não altera a confirmação da escrita (o líder confirma sem esperar seguidores). Contra split-brain, use `minClusterSize`. |
 | `transportWorkerThreads` | `int` | `2` | Aumentar em alta carga | Número de threads para I/O e handshakes. Útil aumentar em clusters grandes (>5 nós). |
 | `rttProbeInterval` | `Duration` | `2s` | `2s` (observabilidade) | Intervalo de ping RTT entre nós. Use `Duration.ZERO` para desativar. |
 | `leaderReelectionEnabled` | `boolean` | `false` | `true` (se quiser dinâmica) | Ativa reeleição baseada em carga de escrita (ingress). |
@@ -297,7 +297,7 @@ public class NQueueRestartExample {
 
 ## NGrid (Cluster distribuído)
 
-O NGrid funciona em um modelo **leader-based**: as fachadas `DistributedQueue` e `DistributedMap` roteam chamadas ao **líder**. Escritas são confirmadas após **quorum**.
+O NGrid funciona em um modelo **leader-based**: as fachadas `DistributedQueue` e `DistributedMap` roteam chamadas ao **líder**. A escrita é confirmada depois de aplicada no **op-log durável do líder**; os seguidores replicam de forma **assíncrona**, puxando o stream. Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor recebê-la, e um líder novo pode assumir atrasado.
 
 ### Como o roteamento funciona (visão rápida)
 
@@ -387,7 +387,7 @@ public class DistributedQueueExample {
       // long-poll com notificação (reduz storm quando a fila está vazia)
       // Optional<String> next = q.pollWhenAvailable(Duration.ofSeconds(5));
     } catch (IllegalStateException e) {
-      // Ex.: "No leader available", "Not the leader", falhas de quorum/timeout propagadas como erro
+      // Ex.: "No leader available", "Not the leader", timeout propagados como erro
       System.err.println("DistributedQueue operation failed: " + e.getMessage());
     }
   }
@@ -448,19 +448,25 @@ public class DistributedMapExample {
 
 ```mermaid
 sequenceDiagram
+participant Client as Cliente
 participant Leader as LeaderNode
 participant F1 as Follower1
 participant F2 as Follower2
 
-Leader->>F1: REPLICATION_REQUEST(op)
-Leader->>F2: REPLICATION_REQUEST(op)
-F1->>F1: apply(op)
-F2->>F2: apply(op)
-F1-->>Leader: REPLICATION_ACK
-F2-->>Leader: REPLICATION_ACK
-Leader->>Leader: applyLocally(op)
-Note over Leader: commit quando acks >= quorum
+Client->>Leader: offer/put
+Leader->>Leader: grava no op-log durável e aplica(op)
+Leader-->>Client: sucesso
+F1->>Leader: RELAY_STREAM_FETCH (a partir do cursor)
+Leader-->>F1: lote do stream
+F1->>F1: persiste e aplica(op)
+F2->>Leader: RELAY_STREAM_FETCH
+Leader-->>F2: lote do stream
+F2->>F2: persiste e aplica(op)
+Note over Leader,F2: replicação assíncrona: o líder não espera seguidor para confirmar
 ```
+
+Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor puxá-la, e um líder novo
+pode assumir atrasado.
 
 ### 4) Restart de nó e consistência (exemplo baseado em teste)
 
@@ -543,22 +549,19 @@ Quando um follower recebe uma sequencia futura (ex.: seq=10 e esperava seq=7), e
 
 ## Failover e Consistência
 
-### 1) Consistencia estrita (CP)
+### 1) Durabilidade da escrita e split-brain
 
-```java
-NGridNode node = new NGridNode(NGridConfig.builder(local)
-    .dataDirectory(Path.of("/var/ngrid/node-1"))
-    .addQueue(QueueConfig.builder("orders").build())
-    .replicationFactor(3)
-    .strictConsistency(true)
-    .build());
-```
+A escrita é confirmada depois de aplicada no op-log durável do líder; os seguidores replicam de forma assíncrona
+(`RELAY_STREAM`). `replicationFactor` e `strictConsistency` não mudam essa confirmação: o líder nunca espera um
+seguidor para responder. Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor
+recebê-la, e um líder novo pode assumir atrasado. Para evitar líderes concorrentes numa partição, use
+`minClusterSize` (ver "Proteção contra Split-Brain" abaixo). Dados que exigem confirmação por maioria precisam desse
+quórum no nível da aplicação.
 
-No modo estrito, o lider so confirma a operacao apos atingir o quorum fixo. Em caso de perda de membros, as escritas falham rapidamente (consistencia acima de disponibilidade).
+### 2) Failover
 
-### 2) Failover com quorum ajustavel (AP)
-
-Em `strictConsistency(false)`, o quorum se ajusta ao numero de membros alcancaveis. Isso permite continuar escrevendo durante falhas de rede ou restart parcial do cluster.
+Com membros caindo, o líder continua aceitando escrita enquanto tiver liderança; os seguidores que voltam retomam o
+stream do ponto em que pararam ou instalam um snapshot.
 
 ## Playbook de Resiliencia
 
@@ -770,9 +773,11 @@ public class AdvancedMapPersistenceConfigExample {
 }
 ```
 
-### 3) Configuração de Consistência Estrita (CP)
+### 3) Configuração com `strictConsistency`
 
-Use este modo se evitar *split-brain* for mais importante que disponibilidade. Se o número de nós ativos cair abaixo do `replicationFactor`, as escritas falharão.
+`strictConsistency(true)` continua aceito na configuração (e é exigido pelo perfil `PRODUCTION`), mas no
+`RELAY_STREAM` **não** faz o líder esperar seguidores: a escrita é confirmada no op-log durável do líder e replicada
+de forma assíncrona. Com nós caídos, `offer(...)` continua respondendo enquanto o nó for líder.
 
 ```java
 import dev.nishisan.utils.ngrid.common.NodeId;
@@ -785,15 +790,15 @@ public class StrictConsistencyExample {
     NodeInfo me = new NodeInfo(NodeId.of("node-1"), "127.0.0.1", 9011);
 
     NGridConfig cfg = NGridConfig.builder(me)
-        .replicationFactor(3) // Exige confirmação de 3 nós (incluindo líder)
-        .strictConsistency(true) // Ativa modo CP
+        .replicationFactor(3)
+        .strictConsistency(true) // não altera a confirmação da escrita no RELAY_STREAM
         .dataDirectory(java.nio.file.Path.of("./data"))
         .addQueue(QueueConfig.builder("queue").build())
         .build();
 
     try (NGridNode node = new NGridNode(cfg)) {
       node.start();
-      // Se houver apenas 2 nós vivos, node.queue(...).offer(...) lançará exceção.
+      // A escrita é confirmada pelo líder; os seguidores replicam de forma assíncrona.
     }
   }
 }
@@ -879,10 +884,10 @@ public class StatsUtilsExample {
 - Use **portas efêmeras** em testes (veja `NGridIntegrationTest`).
 - Em alguns ambientes existe janela de `TIME_WAIT` após fechar sockets; o teste possui uma estratégia de espera.
 
-### “Quorum unreachable” / timeouts
+### Timeouts de escrita
 
-- Verifique número de membros ativos (`node.coordinator().activeMembers()`).
-- Se o cluster tiver menos membros ativos do que `replicationFactor`, a operação pode falhar quando não consegue atingir confirmações suficientes.
+- Verifique se há líder e se o nó o alcança (`node.coordinator().activeMembers()`, `leader`).
+- A escrita não espera seguidores: um timeout indica líder ausente, inalcançável ou trocando, e não falta de confirmações.
 
 ### Permissões / diretórios de dados
 
@@ -905,7 +910,7 @@ O NGrid possui uma configuração de segurança (no `ClusterCoordinatorConfig`) 
   - `withFsync(false)`: bom para dev/benchmark (risco de perda em crash).
   - Ajuste `withCompactionWasteThreshold(...)` e `withCompactionInterval(...)` para reduzir uso de disco.
 - **NGrid**
-  - Quorum maior aumenta durabilidade/consistência, mas reduz disponibilidade/latência.
+  - A latência da escrita é a do líder (op-log durável); os seguidores replicam de forma assíncrona e não entram nela.
   - Persistência de mapa: `ASYNC_NO_FSYNC` tende a ser bem mais rápida que `ASYNC_WITH_FSYNC`.
 
 ---
@@ -925,7 +930,7 @@ O NGrid possui uma configuração de segurança (no `ClusterCoordinatorConfig`) 
 ### NQueue vs DistributedQueue
 
 - **NQueue**: local, simples, persistente, sem rede.
-- **DistributedQueue**: cluster, roteamento para líder, replicação por quorum; usa NQueue local por nó.
+- **DistributedQueue**: cluster, roteamento para líder, replicação assíncrona; usa NQueue local por nó.
 
 ### Persistência do mapa (modos)
 

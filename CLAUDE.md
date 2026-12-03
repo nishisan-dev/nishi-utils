@@ -70,7 +70,7 @@ Four main components in `dev.nishisan.utils` (the `core` module):
 
 2. **NQueue** (`queue/`) — File-backed persistent FIFO queue with automatic compaction and in-memory staging (`MemoryStager`) for burst absorption. Standalone.
 
-3. **NGrid** (`ngrid/`) — Distributed TCP cluster providing `DistributedQueue` and `DistributedMap`. Leader-based writes with quorum replication. Uses NQueue/NMap as local backends.
+3. **NGrid** (`ngrid/`) — Distributed TCP cluster providing `DistributedQueue` and `DistributedMap`. Leader-based writes with asynchronous replication (`RELAY_STREAM`). Uses NQueue/NMap as local backends.
 
 4. **Stats** (`stats/`) — Simple metrics utilities (counters, averages, gauges) via `StatsUtils`. Used by other components for observability.
 
@@ -79,11 +79,11 @@ Four main components in `dev.nishisan.utils` (the `core` module):
 `NGridNode` is the central integration point wiring together:
 - **Transport** (`cluster/transport/`) — TCP with handshake, gossip, RTT-based proxy routing
 - **ClusterCoordinator** (`cluster/coordination/`) — Membership, leader election, heartbeats
-- **ReplicationManager** (`replication/`) — Quorum-based replication with sequence tracking
+- **ReplicationManager** (`replication/`) — Leader op-log replication with sequence tracking; followers pull the stream asynchronously
 - **QueueClusterService** / **MapClusterService** (`queue/`, `map/`) — Per-structure distributed backends
 - **Codec** (`cluster/transport/codec/`) — `CompositeMessageCodec` dispatches between binary frames (HEARTBEAT/PING) and Jackson JSON. First byte determines path (`0x01`/`0x02` = binary, `0x00` = JSON with marker, `0x7B` = legacy JSON).
 
-**Write flow:** Client → any node → forwarded to leader via `CLIENT_REQUEST` → leader applies locally + replicates via `REPLICATION_REQUEST` → awaits quorum ACKs → returns result.
+**Write flow:** Client → any node → forwarded to leader via `CLIENT_REQUEST` → leader applies the write to its durable op-log and returns the result → followers replicate asynchronously by pulling the stream (`RELAY_STREAM_FETCH`). In `RELAY_STREAM` (the only ingest mode since 5.0.0) the effective quorum is 1: a confirmed write can be lost if the leader crashes abruptly before any follower receives it, and a new leader may take over behind. `quorum`/`strictConsistency` do not change write confirmation.
 
 **Facade:** `NGrid.local(n)` for in-memory test clusters, `NGrid.node(host, port)` for production. Prefer facade over raw `NGridConfig.Builder` in new code/tests.
 

@@ -45,9 +45,10 @@ falha de hardware, etc.) garantindo integridade de dados e reintegração ao clu
    cat <data-dir>/replication/sequence_state.txt
    ```
 
-3. **Avaliar se o cluster manteve quorum** durante o crash:
-   - Se quorum foi mantido: writes continuaram, nó será sincronizado.
-   - Se quorum foi perdido: writes foram bloqueados, sem divergência.
+3. **Avaliar se o cluster manteve maioria (líder)** durante o crash:
+   - Se a maioria foi mantida: writes continuaram, nó será sincronizado.
+   - Se a maioria foi perdida: sem líder, writes foram bloqueados.
+   - Se o nó que caiu era o líder: escritas confirmadas por ele que nenhum seguidor recebeu podem ter se perdido (replicação assíncrona), e o líder novo pode ter assumido atrasado.
 
 ### Fase 2 — Restart
 

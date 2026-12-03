@@ -21,7 +21,7 @@ Adicione a dependência do projeto (ajuste a versão conforme seu release):
 - **NQueue**: fila persistente local em disco (por diretório), com `offer/poll/peek`.
 - **NGridNode**: "processo" de um nó do cluster (inicia transporte TCP, coordenação, replicação e expõe fila/mapa).
 - **DistributedQueue / DistributedMap**: fachadas que roteiam chamadas ao **líder**.
-- **Quorum**: número mínimo de confirmações para "commit" de operações replicadas.
+- **Confirmação da escrita**: a escrita é confirmada depois de aplicada no op-log durável do líder; os seguidores replicam de forma assíncrona, puxando o stream (`RELAY_STREAM`).
 - **Data Directory**: raiz única (`node.dirs.base`) para filas, mapas e estado de replicação.
 - **Tópicos por fila/mapa**: cada estrutura replica com sequências independentes (evita bloqueios entre filas).
 - **DeploymentProfile**: perfil de deploy (`DEV`, `STAGING`, `PRODUCTION`) que ativa guardrails de segurança em produção.
@@ -165,12 +165,12 @@ Campos principais:
 
 - `local(NodeInfo)`: identidade do nó (host/porta para bind).
 - `addPeer(NodeInfo)`: peers iniciais para bootstrap (opcional).
-- `replicationFactor(int)`: fator de replicação para quorum de escrita (quorum efetivo é limitado pelo tamanho do cluster ativo).
+- `replicationFactor(int)`: fator de replicação declarado (o perfil `PRODUCTION` exige ≥ 2). Não altera a confirmação da escrita, que é feita pelo líder.
 - `dataDirectory(Path)`: diretório base para filas, mapas e estado de replicação (recomendado).
 - `addQueue(QueueConfig)`: adiciona uma fila distribuída (multi-queue).
 - `addMap(MapConfig)`: adiciona um mapa distribuído (multi-map).
 - `queueDirectory(Path)` e `queueName(String)`: modo legado de fila única (compatibilidade, **deprecated**).
-- **`strictConsistency(boolean)`**: Define o modelo de consistência. `true` (padrão) prioriza consistência (CP), exigindo quorum fixo (`replicationFactor`) mesmo que nós falhem. `false` prioriza disponibilidade (AP), ajustando o quorum aos nós ativos. **Nota:** No modo estrito, o líder aguarda o quórum antes de aplicar a mudança localmente.
+- **`strictConsistency(boolean)`**: padrão `true`; o perfil `PRODUCTION` exige `true`. No `RELAY_STREAM` (único modo de ingestão) não altera a confirmação da escrita: o líder não espera seguidores.
 - **`transportWorkerThreads(int)`**: Número de threads dedicadas ao processamento de IO e conexões (padrão: 2). Aumente em clusters com muitos nós ou alta latência de handshake.
 - **`deploymentProfile(DeploymentProfile)`**: Perfil de deploy que ativa guardrails de segurança (veja seção dedicada).
 
@@ -448,7 +448,7 @@ Quando habilitado, durante o `start()`:
 
 ### Ciclo de vida do nó (start/close) e boas práticas
 
-- **`start()`**: sobe transporte TCP, coordenação (heartbeat + eleição), replicação (quorum + timeout), e por fim as fachadas `DistributedQueue`/`DistributedMap`.
+- **`start()`**: sobe transporte TCP, coordenação (heartbeat + eleição), replicação (op-log do líder + timeout), e por fim as fachadas `DistributedQueue`/`DistributedMap`.
 - **`close()`**: encerra as fachadas e serviços, para o replicador, coordenação, scheduler e transporte (best-effort; se houver erro de IO, propaga o primeiro).
 - **Boas práticas**:
   - Sempre use `try-with-resources` com `NGridNode`.
@@ -879,10 +879,12 @@ public class StatsUtilsExample {
 - Cada nó precisa de uma porta TCP única (host/port em `NodeInfo`) para bind no `TcpTransport`.
 - Em testes automatizados, prefira portas efêmeras (exemplo: `NGridIntegrationTest`).
 
-### Quorum
+### Durabilidade da escrita
 
-- Ajuste `replicationFactor` para equilibrar disponibilidade e consistência.
-- Se o cluster tiver menos membros ativos do que o quorum configurado, o NGrid reduz para um quorum efetivo viável (se `strictConsistency=false`) ou falha a operação (se `strictConsistency=true`, que é o padrão).
+- A escrita é confirmada depois de aplicada no op-log durável do líder; os seguidores replicam de forma assíncrona,
+  puxando o stream. `replicationFactor` e `strictConsistency` não mudam isso.
+- Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor recebê-la, e um líder
+  novo pode assumir atrasado. Dados que exigem confirmação por maioria precisam desse quórum no nível da aplicação.
 
 ### Persistência (fila)
 

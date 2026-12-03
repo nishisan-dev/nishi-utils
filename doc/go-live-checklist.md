@@ -27,7 +27,7 @@
 | F12 | Persistência de queue após restart | `QueueRestartConsistencyTest` (3 cenários) | ☑ |
 | F13 | Re-eleição de líder por ingress rate | `LeaderReelectionIntegrationTest` | ☑ |
 | F14 | Leader lease: step-down do líder | `LeaderLeaseStepDownTest` | ☑ |
-| F15 | Quorum failure: escrita rejeitada sem quorum | `ReplicationQuorumFailureTest` + `ReplicationManagerQuorumFailureTest` | ☑ |
+| F15 | Escrita não trava sem seguidores alcançáveis (`RELAY_STREAM`: o líder confirma no próprio op-log) | `ReplicationQuorumFailureTest` | ☑ |
 | F16 | Map persistence e recovery | `MapPersistenceTest` + `MapPersistenceRecoveryTest` + `NGridMapPersistenceIntegrationTest` | ☑ |
 
 ---

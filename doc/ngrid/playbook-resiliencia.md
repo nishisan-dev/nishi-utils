@@ -7,7 +7,7 @@ Este playbook descreve como validar resiliencia do NGrid em cenarios reais: falh
 - Confirmar que o cluster se recupera de falhas sem perder consistencia.
 - Validar catch-up por snapshot para filas e mapas.
 - Validar reenvio de sequencias quando ha gaps curtos.
-- Verificar comportamento de quorum em modos AP (default) e CP (strict).
+- Verificar a escrita durante partição: o líder confirma no próprio op-log e a replicação é assíncrona.
 - Garantir que offsets em log mode (TIME_BASED) avancam corretamente por NodeId.
 
 ## Pre-requisitos
@@ -96,21 +96,21 @@ NGridNode consumerNode = new NGridNode(NGridConfig.builder(consumer)
 
 ---
 
-### 2) Particao de rede (AP vs CP)
+### 2) Particao de rede
 
-**Objetivo:** validar diferenca entre `strictConsistency(false)` e `strictConsistency(true)`.
+**Objetivo:** validar a escrita durante uma particao. No `RELAY_STREAM` a escrita e confirmada no op-log
+duravel do lider e replicada de forma assincrona; `strictConsistency` nao altera isso.
 
 **Passos**
 
-1. Configure o cluster em AP (default).
-2. Simule a desconexao entre producer e seed (ou pare um no).
-3. Tente escrever no producer.
-4. Repita o teste com `strictConsistency(true)`.
+1. Simule a desconexao entre producer e seed (ou pare um no).
+2. Tente escrever no producer.
 
 **Esperado**
 
-- AP: quorum efetivo se ajusta e as escritas continuam se houver membros alcancaveis.
-- CP: escritas falham se nao houver quorum fixo.
+- Do lado com lider, as escritas continuam (o lider nao espera followers).
+- Do lado sem maioria, nao ha lider (lease e `minClusterSize`) e as escritas falham.
+- Escritas confirmadas pelo lider que nao chegaram a nenhum follower podem se perder se o lider cair.
 
 ---
 
@@ -215,7 +215,7 @@ NGridNode consumerNode = new NGridNode(NGridConfig.builder(consumer)
 ## Checklist de aceite (rapido)
 
 - [ ] Lider troca sem travar o cluster.
-- [ ] AP escreve com quorum ajustado; CP falha corretamente.
+- [ ] Com líder, a escrita continua; sem maioria (sem líder), falha por ausência de líder.
 - [ ] Catch-up de fila e mapa funciona com lag alto.
 - [ ] Gaps curtos resolvidos via reenvio de sequencia.
 - [ ] Offsets em TIME_BASED sao persistentes e ajustados no retention.

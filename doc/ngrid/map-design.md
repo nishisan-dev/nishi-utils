@@ -20,7 +20,7 @@ Fornecer um mapa chave→valor replicado entre nós do cluster, com:
   trocar um `ConcurrentHashMap` por ele sem refatorar o código consumidor (inclusive regras
   Groovy: `map[key]`, `map.each`, `map.containsKey`, `map.clear`).
 - **Escritas serializadas por líder** com validação de lease
-- **Commit por quorum** (estrito ou dinâmico)
+- **Confirmação no op-log durável do líder**, com replicação assíncrona aos seguidores (`RELAY_STREAM`)
 - **Replicação de comandos** (`PUT`/`REMOVE`/`CLEAR`) para manter as réplicas alinhadas
 - **Persistência local opcional** (WAL + Snapshot) para acelerar restart e melhorar durabilidade local
 - **Leituras com 3 níveis de consistência** (STRONG, BOUNDED, EVENTUAL)
@@ -53,7 +53,7 @@ Fornecer um mapa chave→valor replicado entre nós do cluster, com:
 - Mantém o estado em memória em um `ConcurrentHashMap`.
 - Para `put/remove`:
   - dispara `ReplicationManager.replicate("map:<mapName>", MapReplicationCommand...)`
-  - aguarda commit (quorum) ou falha (timeout/quorum inalcançável)
+  - aguarda o commit no líder (op-log durável e apply local) ou falha (timeout, perda de liderança)
 - Para `get`:
   - lê do mapa local diretamente
 - Implementa `ReplicationHandler`:
@@ -64,12 +64,12 @@ Fornecer um mapa chave→valor replicado entre nós do cluster, com:
   - `resetState()` — limpa estado antes de snapshot install.
 - Expõe health check: `isHealthy()` e `persistenceFailureCount()`.
 
-### `ReplicationManager` (quorum + deduplicação)
+### `ReplicationManager` (op-log do líder + deduplicação)
 
 - Apenas o líder pode iniciar `replicate(...)`.
 - Valida **leader lease** antes de aceitar writes — rejeita com `LeaseExpiredException` se expirado.
-- Replica para followers e aguarda ACKs.
-- Considera **commitada** quando `acks >= quorumEfetivo`.
+- Considera **commitada** quando a operação está no op-log durável do líder (`requiredQuorum` = 1 no `RELAY_STREAM`); não espera ACK de follower.
+- Os followers puxam o stream (`RELAY_STREAM_FETCH`) de forma assíncrona.
 - Deduplica por `operationId` em memória (evita reaplicar a mesma operação).
 - Resend de sequências faltantes via `SEQUENCE_RESEND_REQUEST/RESPONSE`.
 - Catch-up de followers via snapshot chunked quando lag > threshold (500 ops).
@@ -134,19 +134,16 @@ Optional<V> value = map.getOptional("key", Consistency.bounded(10));
 
 ---
 
-## Modelo de Quorum
+## Durabilidade da escrita
 
-- **Escritas** (`put/remove`): passam pelo líder e só retornam sucesso após quorum.
-- **Quorum efetivo** (no líder):
-
-| Modo | Cálculo |
-|---|---|
-| `strictConsistency=true` | Quorum configurado (fixo) — falha se inalcançável |
-| `strictConsistency=false` | `max(1, min(quorumConfigurado, membrosAtivos))` — adapta dinamicamente |
+- **Escritas** (`put/remove`): passam pelo líder e retornam sucesso depois de aplicadas no op-log durável dele.
+- **Replicação:** assíncrona; os followers puxam o stream no próprio ritmo. `strictConsistency`, `quorum` e o
+  `quorumOverride` de `replicate(...)` não mudam a confirmação (`requiredQuorum` devolve 1 no `RELAY_STREAM`).
+- **Consequência:** uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum follower
+  recebê-la, e um líder novo pode assumir atrasado.
 
 ### Falhas típicas
 - **Timeout**: operação excede `operationTimeout` (default 30s).
-- **Quorum inalcançável**: peers desconectam e `strictConsistency=true` impede writes.
 - **Lease expirado**: líder isolado sem heartbeat de followers.
 
 ---
@@ -183,12 +180,11 @@ RM->>MS: apply(opId, PUT) (líder aplica local)
 opt persistencia_habilitada
   MS->>MP: appendAsync(PUT,k,v)
 end
-RM-->>LF: REPLICATION_REQUEST(opId, PUT)
-LF-->>RM: REPLICATION_ACK(opId)
-RM->>RM: acks >= quorumEfetivo?
+RM->>RM: commit no op-log durável do líder (quórum efetivo 1)
 RM-->>MS: commit ok
 MS-->>DM: Optional(prev)
 DM-->>Client: Optional(prev)
+LF->>RM: RELAY_STREAM_FETCH (assíncrono, depois)
 ```
 
 ### GET (`get(key, consistency)`)
@@ -230,10 +226,9 @@ RM->>MS: apply(opId, REMOVE) (líder aplica local)
 opt persistencia_habilitada
   MS->>MP: appendAsync(REMOVE,k,null)
 end
-RM-->>F1: REPLICATION_REQUEST(opId, REMOVE)
-F1-->>RM: REPLICATION_ACK(opId)
-RM->>RM: acks >= quorumEfetivo?
+RM->>RM: commit no op-log durável do líder (quórum efetivo 1)
 RM-->>Client: Optional(prev)
+F1->>RM: RELAY_STREAM_FETCH (assíncrono, depois)
 ```
 
 ---
@@ -446,8 +441,8 @@ que é decodado normalmente (`data.put(k, cópia)`). O `ReplicationManager` adic
 
 `put()` bloqueia em `waitForReplication(future.get())`, e a *future* só completa **após** o apply
 local (em `completeOperation`). Logo, **read-after-write já é garantido por design** — não é
-necessário um modo de apply síncrono adicional. Aplicar antes do quorum quebraria o invariante
-*commit-após-quorum*, e por isso **não** é feito.
+necessário um modo de apply síncrono adicional. O read-after-write vale para leitura no líder; num follower, a
+leitura local pode não ter a escrita ainda, porque a replicação é assíncrona.
 
 ### Configuração
 

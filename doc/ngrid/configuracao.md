@@ -62,13 +62,13 @@ cluster:
   replication:
     # Numero de copias dos dados (fator de replicacao)
     factor: 3
-    # Se true, exige quorum estrito para operacoes de escrita (CP).
-    # Se false, prioriza disponibilidade (AP).
+    # Exigido true pelo perfil PRODUCTION. No RELAY_STREAM (unico modo de ingestao) nao altera a
+    # confirmacao da escrita: ela e confirmada no op-log duravel do lider e replicada de forma assincrona.
     strict: false
   transport:
     workers: 4
     # Capacidade da fila outbound de replicacao por conexao (backpressure).
-    # 0 = ilimitada (default, compativel). Sob quorum=1 (escrita best-effort),
+    # 0 = ilimitada (default, compativel). Como a escrita e best-effort (RELAY_STREAM),
     # limita as mensagens de replicacao pendentes por conexao: ao encher,
     # descarta a replicacao excedente; o follower atrasado se recupera pelo
     # catch-up (gap/snapshot). Nao limita o trafego de controle (heartbeat).

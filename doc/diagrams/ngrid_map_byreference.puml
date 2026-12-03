@@ -23,15 +23,9 @@ end note
 
 MS -> RM : replicate(topic, **encoded** /*wire*/, **command** /*localApply*/)
 
-RM ->> F : REPLICATION_REQUEST(encoded)
-note right of F
-  apply(byte[]) → decode()
-  data.put(k, **cópia**)   (fidelidade de tipos)
-end note
-F -->> RM : REPLICATION_ACK
-
 note over RM
-  acks >= quorum → apply LOCAL do líder
+  RELAY_STREAM: commit no op-log durável do líder
+  (quórum efetivo 1, sem esperar follower) → apply LOCAL
   handler.apply(opId, **command vivo**)
 end note
 RM -> MS : apply(opId, command)
@@ -46,6 +40,13 @@ end note
 RM --> MS : commit (future completa após apply)
 MS --> DM : Optional(prev)
 DM --> App : Optional(prev)
+
+F ->> RM : RELAY_STREAM_FETCH (assíncrono, depois)
+RM -->> F : lote com encoded
+note right of F
+  apply(byte[]) → decode()
+  data.put(k, **cópia**)   (fidelidade de tipos)
+end note
 
 note over App, MS #FFF3CD
   No líder: get(k) == v (mesma instância).
