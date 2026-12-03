@@ -304,16 +304,18 @@ class NodeStatusReporterTest {
                 hold("map:a", ReplicationManager.TopicHoldState.HELD),
                 hold("map:b", ReplicationManager.TopicHoldState.DIVERGED),
                 hold("map:c", ReplicationManager.TopicHoldState.DIVERGED),
-                hold("map:d", ReplicationManager.TopicHoldState.ACCEPT_PENDING)), true));
+                hold("map:d", ReplicationManager.TopicHoldState.ACCEPT_PENDING),
+                hold("map:e", ReplicationManager.TopicHoldState.HELD)), true));
         NodeMetricsSnapshot snapshot = reporter.metricsSnapshot();
 
-        assertEquals(2L, snapshot.lifecycleMetrics().get(NgridLineagePort.HELD_METRIC));
+        // Segurados (3), divergentes (2) e pendentes (1) distintos: a troca de dois campos na linha não passa.
+        assertEquals(3L, snapshot.lifecycleMetrics().get(NgridLineagePort.HELD_METRIC));
         assertEquals(1L, snapshot.lifecycleMetrics().get(NgridLineagePort.ACCEPT_PENDING_METRIC));
         assertEquals(2L, snapshot.lifecycleMetrics().get(NgridLineagePort.DIVERGED_METRIC));
         assertEquals(1L, snapshot.lifecycleMetrics().get(NgridLineagePort.HANDBACK_BLOCKED_METRIC));
         String line = reporter.statusLine(snapshot, 0.0);
         assertTrue(line.startsWith("NGRRD_NODE_STATUS nodeId=storage-real "), line);
-        assertTrue(line.endsWith(" ngridHeld=2 ngridHoldDiverged=2 ngridHandbackBlocked=1 ngridAcceptPending=1"), line);
+        assertTrue(line.endsWith(" ngridHeld=3 ngridHoldDiverged=2 ngridHandbackBlocked=1 ngridAcceptPending=1"), line);
         assertTrue(line.indexOf("fillDeclared=") < line.indexOf("ngridHeld="), "os campos novos entram no fim: " + line);
     }
 

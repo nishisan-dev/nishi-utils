@@ -154,16 +154,17 @@ class NgridLineageAcceptClusterTest {
         // O líder mostra fronteira 0 no catálogo: hold, sem descartar nada.
         awaitTrue("catálogo de " + HELD_NODE + " segurado contra " + EMPTY_LEADER,
                 () -> holdState(held) != null);
-        ReplicationManager.TopicHoldStatus firstHold = holdStatus(held);
-        assertEquals(EMPTY_LEADER, firstHold.leaderId());
-        // O líder já produziu e responde needSnapshot com fronteira 0 à busca acima dela: prova forte, não ambígua.
-        assertFalse(firstHold.ambiguous(), "a marca não pode ser só de lote ocioso: " + firstHold);
         assertTrue(held.catalog().placementsLocal().keySet().containsAll(OLD_KEYS), "o hold não descarta nada");
 
         // O líder produz no catálogo: as linhagens divergem.
         leader.catalog().putPlacement("lineage-new-1", SeriesPlacement.active(EMPTY_LEADER, System.currentTimeMillis()));
-        awaitTrue("hold divergente em " + HELD_NODE,
-                () -> holdState(held) == ReplicationManager.TopicHoldState.DIVERGED);
+        // O líder já produziu e responde needSnapshot à busca acima da fronteira dele: a marca divergente tem de ser
+        // a da prova forte, não ambígua (polling até a condição, sem espera fixa).
+        awaitTrue("hold divergente e não ambíguo em " + HELD_NODE + " contra " + EMPTY_LEADER, () -> {
+            ReplicationManager.TopicHoldStatus status = holdStatus(held);
+            return status != null && status.state() == ReplicationManager.TopicHoldState.DIVERGED
+                    && !status.ambiguous() && EMPTY_LEADER.equals(status.leaderId());
+        });
         awaitTrue("NGRRD_NODE_STATUS de " + HELD_NODE + " com o hold divergente",
                 () -> statusLines.stream().anyMatch(line -> line.contains(" ngridHoldDiverged=1 ")));
         assertTrue(held.catalog().placementsLocal().keySet().containsAll(OLD_KEYS),

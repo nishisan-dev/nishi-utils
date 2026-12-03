@@ -978,12 +978,13 @@ class AdminRequestHandlerTest {
     private static final class LineagePortFake implements NgridLineagePort {
         private final List<String> accepted = new CopyOnWriteArrayList<>();
         private volatile ReplicationManager.LineageAcceptResult result = ReplicationManager.LineageAcceptResult.ACCEPTED;
+        private volatile boolean ambiguous;
 
         @Override
         public TopicView view(String topic) {
             return new TopicView(false, "storage-lead", true, 12L, 3L,
                     new ReplicationManager.TopicHoldStatus(topic, "storage-lead",
-                            ReplicationManager.TopicHoldState.DIVERGED, 12L, 10L, 3L, 1_000L, true, false, null), false);
+                            ReplicationManager.TopicHoldState.DIVERGED, 12L, 10L, 3L, 1_000L, true, ambiguous, null), false);
         }
 
         @Override
@@ -1093,6 +1094,19 @@ class AdminRequestHandlerTest {
                 response.message());
         assertTrue(port.accepted.isEmpty(), "um nó nunca aceita a linhagem pedida para outro");
         assertTrue(rpc.calls.isEmpty(), "nem encaminha de novo");
+    }
+
+    @Test
+    void lineageRetratoLevaAMarcaAmbigua() {
+        LineagePortFake port = new LineagePortFake();
+        port.ambiguous = true;
+        handler.ngridLineage(port);
+
+        AdminLineageResponse preview = (AdminLineageResponse) handler.handle(Commands.ADMIN_NGRID_LINEAGE,
+                lineageRequest(SELF.value(), false, true), NodeId.of("storage-lead"));
+
+        assertEquals(SeriesStatus.OK, preview.status());
+        assertTrue(preview.holdAmbiguous(), "o retrato repassa a marca ambígua do core");
     }
 
     @Test
