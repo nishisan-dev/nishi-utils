@@ -139,8 +139,36 @@ class NgrrdClusterAdminCliLineageTest {
 
     /** Retrato de um tópico com o bootstrap parado em storage-2 pelo motivo {@code reason}, posição local 12. */
     private static AdminLineageResponse bootstrapPending(String reason) {
+        return bootstrapPending(reason, "storage-0", 12L, 0L);
+    }
+
+    /** Como {@link #bootstrapPending(String)}, com o líder do retrato, a posição local e o hwm do líder escolhidos. */
+    private static AdminLineageResponse bootstrapPending(String reason, String currentLeader, long local,
+            long leaderFrontier) {
         return new AdminLineageResponse(SeriesStatus.OK, "storage-0", null, "storage-2", TOPIC, false, "storage-0",
-                true, "BOOTSTRAP_PENDING", "storage-0", 12L, 12L, 0L, 1L, false, false, 0L, null, false, reason);
+                true, "BOOTSTRAP_PENDING", currentLeader, local, local, 0L, 1L, false, false, leaderFrontier, null,
+                false, reason);
+    }
+
+    @Test
+    void previaDeBootstrapParadoComLiderQueTemOTopicoRetornaUmEDizOQueFazer() {
+        Capture capture = run(args(), new LineageClient(request -> bootstrapPending("UNCLEAN", "storage-0", 12L, 7L)));
+
+        assertEquals(1, capture.exitCode, capture.out + capture.err);
+        assertTrue(capture.err.contains("mas o líder tem o tópico (hwm 7)") && capture.err.contains("(NOT_HELD)")
+                && capture.err.contains("troque o líder"), capture.err);
+        assertFalse(capture.err.contains("aviso: bootstrap parado"), capture.err);
+    }
+
+    @Test
+    void previaDeBootstrapParadoSemNadaLocalRetornaUmPorqueORotuloZeroInstalaSozinho() {
+        AdminLineageResponse empty = bootstrapPending("MISSING_STATE", "storage-0", 0L, 0L);
+
+        Capture capture = run(args("--expect-local", "0"), new LineageClient(request -> empty));
+
+        assertEquals(1, capture.exitCode, capture.out + capture.err);
+        assertTrue(capture.err.contains("sem nada local do tópico (posição 0)")
+                && capture.err.contains("instala sozinho") && capture.err.contains("(NOT_HELD)"), capture.err);
     }
 
     @Test

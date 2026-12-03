@@ -438,6 +438,20 @@ public final class NgrrdClusterAdminCli {
                     + " se aplica (NOT_HELD). Diante de um líder sem o tópico, o nó mantém o estado local sozinho"
                     + " depois de 3 respostas de rótulo 0; parado aqui indica SYNC sem resposta ou instalação que não"
                     + " avança: confira o líder e as linhas NGRID_* no log do nó, ou troque o líder");
+        } else if (bootstrapPending && response.leaderTopicFrontier() > 0L) {
+            // O snapshot de um líder com dados no tópico vem com rótulo > 0 e nunca é recusado: o core não tem
+            // recusa de rótulo 0 para aceitar e responde NOT_HELD.
+            mismatches.add("bootstrap parado por motivo não confiável (" + orDash(response.bootstrapReason())
+                    + "), mas o líder tem o tópico (hwm " + response.leaderTopicFrontier() + "): o snapshot dele vem"
+                    + " com rótulo > 0 e nunca é recusado, então não há linhagem a aceitar (NOT_HELD). Parado aqui"
+                    + " indica SYNC sem resposta ou instalação que não avança: confira o líder e as linhas NGRID_* no"
+                    + " log do nó, ou troque o líder");
+        } else if (bootstrapPending && response.localPosition() <= 0L) {
+            // Sem nada local do tópico, o rótulo 0 do líder instala sem recusa: não há o que aceitar.
+            mismatches.add("bootstrap parado por motivo não confiável (" + orDash(response.bootstrapReason())
+                    + ") sem nada local do tópico (posição " + formatPosition(response.localPosition()) + "): o"
+                    + " snapshot de rótulo 0 do líder instala sozinho, sem recusa, então não há linhagem a aceitar"
+                    + " (NOT_HELD). Se continuar parado, confira o líder e as linhas NGRID_* no log do nó");
         } else if (response.holdAmbiguous()) {
             mismatches.add("a marca vem só de lotes ociosos com fronteira 0: o líder pode não servir o tópico, não há "
                     + "linhagem a aceitar (AMBIGUOUS_HOLD)");

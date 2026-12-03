@@ -1394,7 +1394,9 @@ ngrid-accept-leader-lineage storage-2 --topic map:ngrrd.catalog --expect-leader 
     responde o snapshot com rótulo 0 e o nó o recusa (`NGRID_LEADER_MISSING_TOPIC ... action=hold` no log do nó). Aí
     aceitar a linhagem do líder resolve: a prévia sai com `0` e o `--confirm` instala o tópico vazio do líder. Se o
     líder não está respondendo com rótulo 0, o nó recusa com `NOT_HELD` sem efeito: a causa é outra (SYNC sem
-    resposta ou instalação que não avança);
+    resposta ou instalação que não avança). A prévia já sai com `1` nos dois casos em que a recusa é certa: o
+    líder tem o tópico (`HWM DO LIDER` > 0: o snapshot dele vem com rótulo > 0 e nunca é recusado; confira o líder e
+    o log, ou troque o líder) e o nó não tem nada local do tópico (`POSICAO LOCAL` 0: o rótulo 0 instala sozinho);
   - motivo **confiável** (`YIELD`, `HANDBACK`, `FOLLOWER_AHEAD`): o comando não se aplica e a prévia sai com `1`.
     Diante de um líder sem o tópico, o nó mantém o estado local sozinho depois de 3 respostas de rótulo 0; parado
     aqui indica SYNC sem resposta ou instalação que não avança: confira o líder e as linhas `NGRID_*` no log do nó,
