@@ -27,6 +27,7 @@ import dev.nishisan.utils.oss.cluster.protocol.Commands;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +49,9 @@ final class PerfScenarios {
     private final boolean fenced;
     private final int writers = integer("writers", 4);
     private final boolean rebalance = Boolean.parseBoolean(PerfSupport.str("rebalance", "false"));
+    /** Séries sondadas por nó dono pela {@link PerfCheckpointProbe}, e o intervalo entre as chamadas de cada uma. */
+    private final int probesPerNode = integer("checkpointProbesPerNode", 2);
+    private final long probeIntervalMs = integer("checkpointIntervalMs", 100);
 
     PerfScenarios(Path base, boolean fenced) {
         this.base = base;
@@ -71,11 +75,14 @@ final class PerfScenarios {
                 cluster.awaitPlacements(series);
                 runFor(workload, warmupSec);
 
+                PerfCheckpointProbe probe = new PerfCheckpointProbe(probes(cluster, handles), probeIntervalMs);
                 ClientMetricsSnapshot before = client.metrics();
                 long start = System.nanoTime();
                 List<PerfWorkload.Iteration> iterations = runFor(workload, durationSec);
-                double elapsedSec = (System.nanoTime() - start) / 1e9;
+                long end = System.nanoTime();
+                double elapsedSec = (end - start) / 1e9;
                 ClientMetricsSnapshot after = client.metrics();
+                probe.close();
 
                 long[] durations = durations(iterations);
                 Map<String, Object> result = PerfSupport.result("sustained-write", params(series));
@@ -91,6 +98,7 @@ final class PerfScenarios {
                 result.put("batchesSent", after.batchesSent() - before.batchesSent());
                 // O histograma de RPC do cliente é cumulativo desde a conexão: o p99 inclui o aquecimento.
                 putLatency(result, "writeBatch", after.rpcLatencyByCommand().get(Commands.WRITE_BATCH));
+                probe.putStats(result, "checkpoint", PerfCheckpointProbe.overlapping(start, end));
                 PerfSupport.emit(result);
             }
         }
@@ -154,6 +162,8 @@ final class PerfScenarios {
                 runFor(workload, integer("warmupSec", 5));
 
                 int victim = pickNonLeaderOwner(cluster, series);
+                String victimId = cluster.node(victim).nodeId();
+                PerfCheckpointProbe probe = new PerfCheckpointProbe(probes(cluster, handles), probeIntervalMs);
                 PerfWorkload.Runner runner = workload.startRunner();
                 Thread.sleep(baselineSec * 1000L);
                 long closeAt = System.nanoTime();
@@ -176,6 +186,7 @@ final class PerfScenarios {
                 }
                 Thread.sleep(afterSec * 1000L);
                 List<PerfWorkload.Iteration> iterations = runner.stop();
+                probe.close();
 
                 Map<String, Object> result = PerfSupport.result("restart-recovery", params(series));
                 result.put("baselineIterationP50Ms", micros(baselineMedian));
@@ -188,6 +199,14 @@ final class PerfScenarios {
                 result.put("failedIterations", iterations.stream().filter(PerfWorkload.Iteration::failed).count());
                 result.put("clientNotOpenRetries", iterations.stream().mapToLong(PerfWorkload.Iteration::notOpenRetries).sum());
                 result.put("samplesFailed", client.metrics().samplesFailed());
+                // Ack de CHECKPOINT: antes da queda; de todas as séries sondadas da queda em diante; das séries dos
+                // outros nós no mesmo período; e das séries do nó reiniciado só depois do start (a reabertura delas).
+                probe.putStats(result, "baselineCheckpoint", PerfCheckpointProbe.endedBefore(closeAt));
+                probe.putStats(result, "checkpoint", PerfCheckpointProbe.overlapping(closeAt, Long.MAX_VALUE));
+                probe.putStats(result, "checkpointHealthy", PerfCheckpointProbe.overlapping(closeAt, Long.MAX_VALUE)
+                        .and(call -> !victimId.equals(call.ownerNodeId())));
+                probe.putStats(result, "checkpointVictim",
+                        call -> victimId.equals(call.ownerNodeId()) && call.startNanos() >= startedAt);
                 // Só existe na 8.16 (journal): fica ausente na 8.15.0.
                 Map<String, Long> lifecycle = restarted.metricsSnapshot().lifecycleMetrics();
                 if (lifecycle != null && lifecycle.containsKey("reopen.fromJournal")) {
@@ -234,6 +253,8 @@ final class PerfScenarios {
                 try (PerfWorkload workload = new PerfWorkload(client, notOwnedByLeader, writers)) {
                     runFor(workload, integer("warmupSec", 5));
 
+                    PerfCheckpointProbe probe = new PerfCheckpointProbe(probes(cluster, notOwnedByLeader),
+                            probeIntervalMs);
                     PerfWorkload.Runner runner = workload.startRunner();
                     Thread.sleep(baselineSec * 1000L);
 
@@ -266,6 +287,7 @@ final class PerfScenarios {
                     long settledAt = System.nanoTime();
                     Thread.sleep(tailSec * 1000L);
                     List<PerfWorkload.Iteration> iterations = runner.stop();
+                    probe.close();
 
                     long[] baseline = durations(iterations.stream().filter(it -> it.endNanos() < switchAt).toList());
                     Map<String, Object> common = params(series);
@@ -274,10 +296,13 @@ final class PerfScenarios {
                     common.put("newLeader", newLeader);
                     common.put("baselineIterationP50Ms", micros(percentile(baseline, 50)));
                     common.put("baselineIterationP99Ms", micros(percentile(baseline, 99)));
+                    probe.putStats(common, "baselineCheckpoint", PerfCheckpointProbe.endedBefore(switchAt));
 
                     Map<String, Object> sw = PerfSupport.result("leader-switch", common);
                     sw.put("newLeaderElectedMs", micros(newLeaderAt - switchAt));
                     windowStats(sw, iterations, switchAt, newLeaderAt + 5_000_000_000L);
+                    probe.putStats(sw, "checkpoint",
+                            PerfCheckpointProbe.overlapping(switchAt, newLeaderAt + 5_000_000_000L));
                     PerfSupport.emit(sw);
 
                     Map<String, Object> hb = PerfSupport.result("handback", common);
@@ -285,6 +310,8 @@ final class PerfScenarios {
                     hb.put("leaderReturned", leaderReturned);
                     hb.put("handbackMs", leaderReturned ? micros(handbackAt - returnAt) : -1.0);
                     windowStats(hb, iterations, returnAt, settledAt + 5_000_000_000L);
+                    probe.putStats(hb, "checkpoint",
+                            PerfCheckpointProbe.overlapping(returnAt, settledAt + 5_000_000_000L));
                     PerfSupport.emit(hb);
                 }
             }
@@ -329,6 +356,27 @@ final class PerfScenarios {
         result.put("windowP99Ms", micros(percentile(durations, 99)));
         result.put("stallMs", micros(max(durations)));
         result.put("failedIterations", window.stream().filter(PerfWorkload.Iteration::failed).count());
+    }
+
+    /**
+     * Séries da sonda de checkpoint: até {@link #probesPerNode} de cada nó dono, tiradas de {@code handles} (as que
+     * a carga escreve), com o dono lido do catálogo do líder.
+     */
+    private Map<NgrrdHandle, String> probes(PerfCluster cluster, List<NgrrdHandle> handles) {
+        Map<String, SeriesPlacement> placements = cluster.node(cluster.leaderIndex()).catalog().placementsLocal();
+        Map<String, Integer> perOwner = new HashMap<>();
+        Map<NgrrdHandle, String> probes = new LinkedHashMap<>();
+        for (NgrrdHandle handle : handles) {
+            SeriesPlacement placement = placements.get(handle.seriesKey());
+            if (placement == null) {
+                continue;
+            }
+            String owner = placement.ownerNodeId();
+            if (perOwner.merge(owner, 1, Integer::sum) <= probesPerNode) {
+                probes.put(handle, owner);
+            }
+        }
+        return probes;
     }
 
     private static int pickNonLeaderOwner(PerfCluster cluster, int series) {

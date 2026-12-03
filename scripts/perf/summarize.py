@@ -3,7 +3,8 @@
 
 Uso: summarize.py results.jsonl <rótulo-da-referência>
 A coluna "Δ vs ref" é a variação percentual da média em relação à referência; "ruído ref" é o desvio da
-referência em % da sua média (a regressão só conta acima disso).
+referência em % da sua média (a regressão só conta acima disso); "máx" é o maior valor entre as execuções
+(útil nas métricas de cauda, como o máximo do ack de checkpoint).
 """
 import json
 import statistics
@@ -13,12 +14,17 @@ from collections import defaultdict
 # (cenário, métrica, menor é melhor)
 METRICS = {
     "sustained-write": ["samplesPerSec", "iterationP99Ms", "writeBatchP50Ms", "writeBatchP99Ms",
-                        "iterationMaxMs", "failedIterations"],
+                        "iterationMaxMs", "failedIterations", "checkpointP99Ms", "checkpointMaxMs"],
     "open-burst": ["totalMs", "opensPerSec", "openP50Ms", "openP99Ms", "openMaxMs"],
     "restart-recovery": ["recoveryAfterStartMs", "recoveryAfterCloseMs", "restartMs", "meshAndCatalogReadyMs",
-                         "clientNotOpenRetries", "failedIterations"],
-    "leader-switch": ["newLeaderElectedMs", "stallMs", "windowP99Ms", "failedIterations"],
-    "handback": ["handbackMs", "meshStableMs", "stallMs", "windowP99Ms", "failedIterations"],
+                         "clientNotOpenRetries", "failedIterations",
+                         "baselineCheckpointP99Ms", "baselineCheckpointMaxMs", "checkpointP99Ms", "checkpointMaxMs",
+                         "checkpointHealthyP99Ms", "checkpointHealthyMaxMs",
+                         "checkpointVictimP99Ms", "checkpointVictimMaxMs"],
+    "leader-switch": ["newLeaderElectedMs", "stallMs", "windowP99Ms", "failedIterations",
+                      "baselineCheckpointP99Ms", "checkpointP99Ms", "checkpointMaxMs"],
+    "handback": ["handbackMs", "meshStableMs", "stallMs", "windowP99Ms", "failedIterations",
+                 "checkpointP99Ms", "checkpointMaxMs"],
 }
 
 
@@ -51,8 +57,8 @@ def main():
                 values[(row["scenario"], label_of(row), metric)].append(float(row[metric]))
 
     ref_prefix = f"{ref_label} ("
-    print("| cenário | métrica | lado | n | média | desvio | Δ vs ref | ruído ref |")
-    print("|---|---|---|---|---|---|---|---|")
+    print("| cenário | métrica | lado | n | média | desvio | máx | Δ vs ref | ruído ref |")
+    print("|---|---|---|---|---|---|---|---|---|")
     for scenario, metrics in METRICS.items():
         labels = sorted({k[1] for k in values if k[0] == scenario},
                         key=lambda l: (not l.startswith(ref_prefix), l))
@@ -71,7 +77,8 @@ def main():
                 if ref_mean and not label.startswith(ref_prefix):
                     delta = f"{(mean - ref_mean) / ref_mean * 100:+.1f}%"
                     noise = f"{ref_sd / ref_mean * 100:.1f}%"
-                print(f"| {scenario} | {metric} | {label} | {len(data)} | {mean:.3f} | {sd:.3f} | {delta} | {noise} |")
+                print(f"| {scenario} | {metric} | {label} | {len(data)} | {mean:.3f} | {sd:.3f} | {max(data):.3f} "
+                      f"| {delta} | {noise} |")
     for (scenario, label), statuses in sorted(problems.items()):
         print(f"\n* {scenario} / {label}: {len(statuses)} execução(ões) sem medição ({', '.join(sorted(set(statuses)))})")
     return 0
