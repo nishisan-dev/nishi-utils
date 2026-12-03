@@ -368,6 +368,35 @@ class EmptyLeaderHoldTest {
         }
     }
 
+    /**
+     * Mata o mutante X3 (sem o reteste da marca em followerAheadSignaledByLeader): um needSnapshot de seguidor à
+     * frente é classificado antes de a marca existir, e ela é posta antes de o sinal ser tratado.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void needSnapshotClassificadoAntesDaMarcaNaoArmaOBootstrap() throws Exception {
+        try (Follower f = new Follower()) {
+            f.adoptLeaderAndApply();
+            java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+            ReplicationManager.BEFORE_FOLLOWER_AHEAD_SIGNAL_FOR_TEST = () -> {
+                if (fired.compareAndSet(false, true)) {
+                    f.deliver(LEADER, 9L, List.of(), 0L, true); // põe a marca entre a classificação e o sinal
+                }
+            };
+            try {
+                f.deliver(LEADER, 9L, List.of(), 4L, true); // seguidor à frente: from - 1 = 8 > hwm 4
+            } finally {
+                ReplicationManager.BEFORE_FOLLOWER_AHEAD_SIGNAL_FOR_TEST = null;
+            }
+            assertTrue(fired.get(), "o gancho rodou");
+            assertTrue(f.manager.hasEmptyLeaderHold(TOPIC), "a marca foi posta no meio");
+            Thread.sleep(500);
+            assertFalse(status(f.manager, TOPIC).relayPendingBootstrap(), "o bootstrap do líder marcado não é armado");
+            assertEquals(0, syncRequests(f.transport, TOPIC), "nenhum snapshot é pedido ao líder marcado");
+            assertEquals(payloads(1, 8, "t-"), f.handler.entries);
+        }
+    }
+
     /** Mata o mutante N6 (o cutover não limpa a marca): instalado o snapshot do líder, o stream dele volta a entrar. */
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)

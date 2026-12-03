@@ -208,6 +208,11 @@ public class ReplicationManager
      * operator authorization is checked for. {@code null} in production. Package-visible for tests.
      */
     static volatile Runnable BEFORE_SNAPSHOT_RESET_FOR_TEST;
+    /**
+     * Test hook (8.16.0): runs in {@code handleRelayStreamBatch} after a {@code needSnapshot} batch is classified and
+     * before the follower-ahead signal is handled. {@code null} in production. Package-visible for tests.
+     */
+    static volatile Runnable BEFORE_FOLLOWER_AHEAD_SIGNAL_FOR_TEST;
     /** 8.16.0: hold reason of an idle batch with {@code leaderHighWatermark == 0} (logged once, in WARNING). */
     private static final String REASON_IDLE_LEADER = "idleLeader";
     /** 8.16.0: minimum spacing of two {@code NGRID_HANDBACK_BLOCKED} lines per leader. */
@@ -2859,6 +2864,10 @@ public class ReplicationManager
             noteEmptyLeaderHoldDiverged(topic, leader, leaderHwm);
             onEmptyLeaderHoldDiverged(topic, leader, mark, leaderHwm, answersFetch);
             return;
+        }
+        Runnable beforeFollowerAhead = BEFORE_FOLLOWER_AHEAD_SIGNAL_FOR_TEST;
+        if (batch.needSnapshot() && beforeFollowerAhead != null) {
+            beforeFollowerAhead.run();
         }
         if (batch.needSnapshot() && followerAheadSignaledByLeader(topic, message.source(), batch)) {
             return;
