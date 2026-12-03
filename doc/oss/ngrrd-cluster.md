@@ -1276,6 +1276,15 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
   participante pulado numa exclusão confirmada por não ter a geração em exclusão (seção 6.5);
 - (8.16.0) `NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=... nó=...` (`SEVERE`): exclusão parada
   por bytes de outra geração num participante (seção 6.5, "Exclusão em conflito");
+- (8.16.0) `NGRRD_CUSTODY_COPY_RETAINED série=... nó=... dono=... tag=... cededTo=... motivo=...` (`WARNING`, na
+  entrada): o reconciliador local manteve uma cópia com marca "cedida" porque o dono forte não provou a entrega
+  (não é o `cededTo`, ou não tem a reivindicação da marca na geração, ou está sem o objeto). O catálogo forte pode
+  regredir depois de uma troca de líder, e a cópia marcada pode ser a única atual. Gauge
+  `custody.retainedMarkedCopies`;
+- (8.16.0) `NGRRD_CUSTODY_COPY_RETAINED_STALE nó=... séries=... idadeMaxMs=... exemplos=[...]` (`WARNING`, no
+  máximo um a cada 10 minutos por nó): cópias marcadas retidas há mais de 1 hora. Confira a cadeia da migração e
+  libere a marca com `custody <nó> --release <série>` (com `--force` se o destino recebeu) **antes** de qualquer
+  `reconcile --adopt`/`--purge-orphans`; sem a marca, a coleta normal das órfãs volta a valer;
 - `NGRRD_WRITER_ABANDONED seriesKey=...` (`SEVERE`): writer abandonado com force preso (seção 6.3);
 - `NGRRD_CHECKPOINT_FORCE_POOL ... dropped=N` (`WARNING`): forces em voo não terminaram no shutdown
   do pool (seção 6.7).
