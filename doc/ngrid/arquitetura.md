@@ -58,6 +58,16 @@ Gerencia o estado do cluster e a liderança.
 **Implementação:** `dev.nishisan.utils.ngrid.replication.ReplicationManager`
 
 Garante a consistência dos dados através da replicação de operações.
+
+> **Modo `RELAY_STREAM` (o único modo de ingestão desde a 5.0.0): a replicação é assíncrona.** Nele,
+> `requiredQuorum` devolve 1 (`ReplicationManager.requiredQuorum`): o líder confirma a escrita no próprio
+> op-log durável e os seguidores puxam depois (`RELAY_STREAM_FETCH`), sem que o líder espere nenhum
+> `REPLICATION_ACK`. Uma escrita confirmada ao cliente pode se perder numa queda abrupta do líder, e um
+> líder novo pode assumir com a réplica atrasada (a eleição é por afinidade, sem exigir o seguidor mais
+> adiantado). O fluxo com `Acks >= Quorum` descrito abaixo e em "Replicação de Operações" é o do modo de
+> replicação por requisição, anterior ao `RELAY_STREAM`. Quem precisa de quórum de verdade para um
+> metadado o mantém no nível da aplicação (o registrador de época do ngrrd cluster é um exemplo).
+
 - **Centralização no Líder:** Apenas o líder pode iniciar replicações (`replicate(...)`).
 - **Integridade:**
   - O envio de `REPLICATION_ACK` só ocorre após a operação ser efetivamente processada com sucesso no nó seguidor, evitando falsos positivos de confirmação.
@@ -494,7 +504,12 @@ O status traz o motivo em `bootstrapReason`, e o tópico conta em `topicsHeldAga
   - Vale por nó: rode em cada seguidor que deve descartar.
 - **Ficar com a cópia dos seguidores**, quando o líder é que está sem o tópico: não há comando. Pare o líder de forma graciosa; a eleição escolhe um nó que tem o tópico.
 
-O runbook completo de rolling e de saída fica na documentação de operação da 8.16.0.
+O runbook completo de rolling e de saída fica na documentação de operação da 8.16.0
+([`ngrrd-cluster-operacao.md`](../oss/ngrrd-cluster-operacao.md#atualização-para-8160): ordem do rolling,
+"Hold de tópico do NGrid"). A proteção só existe nos nós já na 8.16.0: um nó 8.15 que tem o tópico ainda instala o
+snapshot vazio do líder. Por isso o rolling atualiza primeiro os nós de menor afinidade, o de maior afinidade depois
+dos demais seguidores e o líder por último, e exige, antes de começar, achar e reinstalar os nós sem o tópico (na
+8.16.0 um nó sem o tópico ainda pode ser eleito).
 
 ### Limitações Atuais (MVP)
 - **Escrita Centralizada:** Todas as escritas dependem do líder, o que simplifica a consistência mas pode ser um gargalo em clusters muito grandes.
