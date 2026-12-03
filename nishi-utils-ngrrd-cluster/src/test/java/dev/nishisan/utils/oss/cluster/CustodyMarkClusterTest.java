@@ -159,16 +159,33 @@ class CustodyMarkClusterTest {
                 }
             }
         });
-        String id = UUID.randomUUID().toString();
-        SeriesPlacement migrating = SeriesPlacement.migrating(placement(key), dst, id, System.currentTimeMillis());
-        put(key, migrating);
-        assertEquals(MigrateStatus.OK, call(src, Commands.MIGRATE_START, new MigrateStartRequest(key, id, dst)).status());
-        assertTrue(ceded.await(AWAIT_TIMEOUT.toSeconds(), TimeUnit.SECONDS), "marca gravada");
+        // A migração pode falhar antes do corte (por exemplo, a releitura da custódia do destino estoura o
+        // placementInspectTimeout num host carregado, E7): sem marca, o teste reverte e tenta de novo.
+        String id = null;
+        SeriesPlacement migrating = null;
+        for (int attempt = 0; attempt < 5 && ceded.getCount() > 0; attempt++) {
+            id = UUID.randomUUID().toString();
+            migrating = SeriesPlacement.migrating(placement(key), dst, id, System.currentTimeMillis());
+            put(key, migrating);
+            assertEquals(MigrateStatus.OK, call(src, Commands.MIGRATE_START, new MigrateStartRequest(key, id, dst)).status());
+            String current = id;
+            awaitTrue("corte ou falha antes dele", () -> ceded.getCount() == 0
+                    || statusOrNull(src, key, current) == MigrateStatus.ERROR);
+            if (ceded.getCount() > 0) {
+                assertFalse(journal(src).get(key).marked(), "falha antes do corte não deixa marca");
+                put(key, SeriesPlacement.aborted(migrating, System.currentTimeMillis()));
+                call(src, Commands.MIGRATE_ABORT, new MigrateControlRequest(key, current));
+                call(dst, Commands.MIGRATE_ABORT, new MigrateControlRequest(key, current));
+            }
+        }
+        assertEquals(0L, ceded.getCount(), "marca gravada");
+        String cutId = id;
+        SeriesPlacement cutMigrating = migrating;
         harness.stopStorageNode(dstIndex); // o destino cai antes de receber o commit
         release.countDown();
-        awaitTrue("a origem desiste do commit", () -> statusOrNull(src, key, id) == MigrateStatus.ERROR);
-        put(key, SeriesPlacement.aborted(migrating, System.currentTimeMillis()));
-        call(src, Commands.MIGRATE_ABORT, new MigrateControlRequest(key, id));
+        awaitTrue("a origem desiste do commit", () -> statusOrNull(src, key, cutId) == MigrateStatus.ERROR);
+        put(key, SeriesPlacement.aborted(cutMigrating, System.currentTimeMillis()));
+        call(src, Commands.MIGRATE_ABORT, new MigrateControlRequest(key, cutId));
         assertTrue(journal(src).get(key).marked(), "N2: com o destino fora, a origem fica marcada e recusa");
         SeriesStatusResponse refused = harness.leaderNode().rpc().call(NodeId.of(src), Commands.OPEN,
                 new OpenRequest(key, yaml(), tags(key), null, null, null, true), SeriesStatusResponse.class);
