@@ -60,6 +60,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -289,7 +290,8 @@ class NodeStatusReporterTest {
 
     /** Marca de hold de um tópico no estado {@code state} (8.16.0). */
     private static ReplicationManager.TopicHoldStatus hold(String topic, ReplicationManager.TopicHoldState state) {
-        return new ReplicationManager.TopicHoldStatus(topic, "storage-lead", state, 5L, 5L, 0L, 1_000L, false, false, null);
+        return new ReplicationManager.TopicHoldStatus(topic, "storage-lead", state, 5L, 5L, 0L, 1_000L, false, false,
+                null);
     }
 
     @Test
@@ -298,24 +300,34 @@ class NodeStatusReporterTest {
         NodeMetricsSnapshot unconfigured = reporter.metricsSnapshot();
         assertFalse(unconfigured.lifecycleMetrics().containsKey(NgridLineagePort.DIVERGED_METRIC));
         String plain = reporter.statusLine(unconfigured, 0.0);
-        assertTrue(plain.endsWith(" ngridHeld=0 ngridHoldDiverged=0 ngridHandbackBlocked=0 ngridAcceptPending=0"), plain);
+        assertTrue(plain.endsWith(" ngridHeld=0 ngridHoldDiverged=0 ngridHandbackBlocked=0 ngridAcceptPending=0"
+                + " ngridBootstrapPending=0"), plain);
 
-        reporter.ngridHoldMetrics(() -> NgridLineagePort.holdMetrics(List.of(
+        List<ReplicationManager.TopicHoldStatus> holds = new ArrayList<>(List.of(
                 hold("map:a", ReplicationManager.TopicHoldState.HELD),
                 hold("map:b", ReplicationManager.TopicHoldState.DIVERGED),
                 hold("map:c", ReplicationManager.TopicHoldState.DIVERGED),
-                hold("map:d", ReplicationManager.TopicHoldState.ACCEPT_PENDING),
-                hold("map:e", ReplicationManager.TopicHoldState.HELD)), true));
+                hold("map:e", ReplicationManager.TopicHoldState.HELD)));
+        for (int i = 0; i < 3; i++) {
+            holds.add(hold("map:accept-" + i, ReplicationManager.TopicHoldState.ACCEPT_PENDING));
+        }
+        for (int i = 0; i < 4; i++) {
+            holds.add(hold("map:boot-" + i, ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING));
+        }
+        reporter.ngridHoldMetrics(() -> NgridLineagePort.holdMetrics(holds, true));
         NodeMetricsSnapshot snapshot = reporter.metricsSnapshot();
 
-        // Segurados (3), divergentes (2) e pendentes (1) distintos: a troca de dois campos na linha não passa.
-        assertEquals(3L, snapshot.lifecycleMetrics().get(NgridLineagePort.HELD_METRIC));
-        assertEquals(1L, snapshot.lifecycleMetrics().get(NgridLineagePort.ACCEPT_PENDING_METRIC));
+        // Segurados (9), divergentes (2), bloqueio (1), aceites (3) e bootstraps (4) pendentes distintos: a troca de
+        // dois campos na linha não passa.
+        assertEquals(9L, snapshot.lifecycleMetrics().get(NgridLineagePort.HELD_METRIC));
+        assertEquals(3L, snapshot.lifecycleMetrics().get(NgridLineagePort.ACCEPT_PENDING_METRIC));
+        assertEquals(4L, snapshot.lifecycleMetrics().get(NgridLineagePort.BOOTSTRAP_PENDING_METRIC));
         assertEquals(2L, snapshot.lifecycleMetrics().get(NgridLineagePort.DIVERGED_METRIC));
         assertEquals(1L, snapshot.lifecycleMetrics().get(NgridLineagePort.HANDBACK_BLOCKED_METRIC));
         String line = reporter.statusLine(snapshot, 0.0);
         assertTrue(line.startsWith("NGRRD_NODE_STATUS nodeId=storage-real "), line);
-        assertTrue(line.endsWith(" ngridHeld=3 ngridHoldDiverged=2 ngridHandbackBlocked=1 ngridAcceptPending=1"), line);
+        assertTrue(line.endsWith(" ngridHeld=9 ngridHoldDiverged=2 ngridHandbackBlocked=1 ngridAcceptPending=3"
+                + " ngridBootstrapPending=4"), line);
         assertTrue(line.indexOf("fillDeclared=") < line.indexOf("ngridHeld="), "os campos novos entram no fim: " + line);
     }
 

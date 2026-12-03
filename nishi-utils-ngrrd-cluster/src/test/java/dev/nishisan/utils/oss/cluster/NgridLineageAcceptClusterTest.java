@@ -217,7 +217,8 @@ class NgridLineageAcceptClusterTest {
         int linesBefore = statusLines.size();
         awaitTrue("NGRRD_NODE_STATUS de " + HELD_NODE + " sem hold depois da resolução",
                 () -> statusLines.stream().skip(linesBefore)
-                        .anyMatch(line -> line.endsWith(" ngridHeld=0 ngridHoldDiverged=0 ngridHandbackBlocked=0 ngridAcceptPending=0")));
+                        .anyMatch(line -> line.endsWith(" ngridHeld=0 ngridHoldDiverged=0 ngridHandbackBlocked=0 ngridAcceptPending=0"
+                                + " ngridBootstrapPending=0")));
     }
 
     private static ReplicationManager.TopicHoldStatus holdStatus(NgrrdStorageNode node) {

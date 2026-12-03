@@ -51,9 +51,14 @@ class NgridLineagePortTest {
     }
 
     private static Map<String, Long> metrics(long held, long diverged, long blocked, long acceptPending) {
+        return metrics(held, diverged, blocked, acceptPending, 0L);
+    }
+
+    private static Map<String, Long> metrics(long held, long diverged, long blocked, long acceptPending,
+            long bootstrapPending) {
         return Map.of(NgridLineagePort.HELD_METRIC, held, NgridLineagePort.DIVERGED_METRIC, diverged,
                 NgridLineagePort.HANDBACK_BLOCKED_METRIC, blocked, NgridLineagePort.ACCEPT_PENDING_METRIC,
-                acceptPending);
+                acceptPending, NgridLineagePort.BOOTSTRAP_PENDING_METRIC, bootstrapPending);
     }
 
     @Test
@@ -69,6 +74,15 @@ class NgridLineagePortTest {
         assertEquals(metrics(1L, 0L, 0L, 1L), NgridLineagePort.holdMetrics(List.of(
                 hold(ReplicationManager.TopicHoldState.HELD, true, false),
                 hold(ReplicationManager.TopicHoldState.ACCEPT_PENDING)), false));
+    }
+
+    @Test
+    void bootstrapParadoContaComoSeguradoEMaisNoGaugeProprio() {
+        assertEquals(metrics(3L, 1L, 0L, 1L, 2L), NgridLineagePort.holdMetrics(List.of(
+                hold(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING),
+                hold(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING),
+                hold(ReplicationManager.TopicHoldState.ACCEPT_PENDING),
+                hold(ReplicationManager.TopicHoldState.DIVERGED)), false));
     }
 
     /**
@@ -117,7 +131,9 @@ class NgridLineagePortTest {
             assertEquals(((Number) divergedAccessor.invoke(counts)).longValue(),
                     ours.get(NgridLineagePort.DIVERGED_METRIC), "divergentes divergem do core para " + holds);
         }
-        assertEquals(1 + 12 + 12 * 12 + 12 * 12 * 12, combinations.size(), "todas as combinações percorridas");
+        int v = variants.size();
+        assertEquals(4 * ReplicationManager.TopicHoldState.values().length, v);
+        assertEquals(1 + v + v * v + v * v * v, combinations.size(), "todas as combinações percorridas");
     }
 
     @Test

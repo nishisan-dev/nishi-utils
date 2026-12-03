@@ -32,8 +32,8 @@ import java.util.Objects;
  * ngrrd os mesmos sinais do motor de alertas do core ({@code TOPIC_HELD_AGAINST_LEADER}, {@code TOPIC_HOLD_DIVERGED},
  * {@code HANDBACK_BLOCKED}): os gauges de {@link #holdMetrics()} entram em
  * {@code NodeMetricsSnapshot.lifecycleMetrics()} e na linha {@code NGRRD_NODE_STATUS}. Os três sinais do core são
- * contados como o snapshot operacional do core ({@code NGridNode.holdCounts}); o quarto, {@link #ACCEPT_PENDING_METRIC},
- * é só deste módulo.
+ * contados como o snapshot operacional do core ({@code NGridNode.holdCounts}); {@link #ACCEPT_PENDING_METRIC} e
+ * {@link #BOOTSTRAP_PENDING_METRIC} são só deste módulo.
  *
  * <p>Interface para o teste do {@code AdminRequestHandler} sem um {@link NGridNode}; a implementação de produção é
  * {@link #of(NGridNode)}.</p>
@@ -41,8 +41,9 @@ import java.util.Objects;
 public interface NgridLineagePort {
 
     /**
-     * Gauge: tópicos segurados contra o líder em que ele ainda não produziu ({@code HELD} não ambíguo) ou com o aceite
-     * do operador esperando a instalação ({@code ACCEPT_PENDING}), como no core.
+     * Gauge: tópicos segurados contra o líder em que ele ainda não produziu ({@code HELD} não ambíguo), com o aceite
+     * do operador esperando a instalação ({@code ACCEPT_PENDING}) ou com o bootstrap parado ({@code BOOTSTRAP_PENDING}),
+     * como no core.
      */
     String HELD_METRIC = "ngrid.topicsHeldAgainstLeader";
     /** Gauge: tópicos segurados em que o líder já produziu ({@code DIVERGED}): o operador precisa decidir. */
@@ -54,6 +55,12 @@ public interface NgridLineagePort {
      * líder até lá. Já contados em {@link #HELD_METRIC}; separados aqui para o operador ver o aceite em curso.
      */
     String ACCEPT_PENDING_METRIC = "ngrid.topicsAcceptPending";
+    /**
+     * Gauge: tópicos com o bootstrap armado e parado ({@code BOOTSTRAP_PENDING}: armado há mais de 15 s e sem progresso
+     * da instalação nos últimos 15 s, por qualquer motivo): o nó não é elegível a líder até a instalação. Já contados em
+     * {@link #HELD_METRIC}; separados aqui para o operador ver o bootstrap parado.
+     */
+    String BOOTSTRAP_PENDING_METRIC = "ngrid.topicsBootstrapPending";
 
     /** Retrato do tópico neste nó, sem nenhum efeito. */
     TopicView view(String topic);
@@ -66,8 +73,8 @@ public interface NgridLineagePort {
             String requestedBy);
 
     /**
-     * Os gauges do hold ({@link #HELD_METRIC}, {@link #DIVERGED_METRIC}, {@link #HANDBACK_BLOCKED_METRIC} e
-     * {@link #ACCEPT_PENDING_METRIC}).
+     * Os gauges do hold ({@link #HELD_METRIC}, {@link #DIVERGED_METRIC}, {@link #HANDBACK_BLOCKED_METRIC},
+     * {@link #ACCEPT_PENDING_METRIC} e {@link #BOOTSTRAP_PENDING_METRIC}).
      */
     Map<String, Long> holdMetrics();
 
@@ -88,14 +95,15 @@ public interface NgridLineagePort {
 
     /**
      * Gauges do hold a partir dos tópicos segurados e do handback bloqueado, com a mesma contagem do snapshot
-     * operacional do core ({@code NGridNode.holdCounts}): {@code DIVERGED} à parte; {@code HELD} não ambíguo e
-     * {@code ACCEPT_PENDING} como segurados; o hold ambíguo (só lotes ociosos com fronteira 0: o líder pode não servir o
+     * operacional do core ({@code NGridNode.holdCounts}): {@code DIVERGED} à parte; {@code HELD} não ambíguo,
+     * {@code ACCEPT_PENDING} e {@code BOOTSTRAP_PENDING} como segurados; o hold ambíguo (só lotes ociosos com fronteira 0: o líder pode não servir o
      * tópico) fica fora, como nos alertas do core.
      */
     static Map<String, Long> holdMetrics(Collection<ReplicationManager.TopicHoldStatus> holds, boolean handbackBlocked) {
         long held = 0L;
         long diverged = 0L;
         long acceptPending = 0L;
+        long bootstrapPending = 0L;
         for (ReplicationManager.TopicHoldStatus hold : holds) {
             if (hold.state() == ReplicationManager.TopicHoldState.DIVERGED) {
                 diverged++;
@@ -103,6 +111,8 @@ public interface NgridLineagePort {
                 held++;
                 if (hold.state() == ReplicationManager.TopicHoldState.ACCEPT_PENDING) {
                     acceptPending++;
+                } else if (hold.state() == ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING) {
+                    bootstrapPending++;
                 }
             }
         }
@@ -111,6 +121,7 @@ public interface NgridLineagePort {
         metrics.put(DIVERGED_METRIC, diverged);
         metrics.put(HANDBACK_BLOCKED_METRIC, handbackBlocked ? 1L : 0L);
         metrics.put(ACCEPT_PENDING_METRIC, acceptPending);
+        metrics.put(BOOTSTRAP_PENDING_METRIC, bootstrapPending);
         return metrics;
     }
 

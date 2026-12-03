@@ -1302,14 +1302,18 @@ ao operador do ngrrd por três caminhos:
 
 - gauges em `lifecycleMetrics` (e no `NgrrdClusterMetricsListener` e no `metrics <nodeId>` da CLI), os três
   primeiros contados exatamente como o snapshot operacional e os alertas do core:
-  `ngrid.topicsHeldAgainstLeader` (segurados: o líder ainda não produziu, ou o aceite do operador espera a
-  instalação), `ngrid.topicsHoldDiverged` (divergentes: alerta crítico) e `ngrid.handbackBlocked` (0/1: o nó
+  `ngrid.topicsHeldAgainstLeader` (segurados: o líder ainda não produziu, o aceite do operador espera a
+  instalação ou o bootstrap do tópico está parado), `ngrid.topicsHoldDiverged` (divergentes: alerta crítico) e `ngrid.handbackBlocked` (0/1: o nó
   preferido não pede o handback porque a líder não tem um tópico que ele tem). O hold **ambíguo** (só lotes ociosos
   com fronteira 0: o líder pode simplesmente não servir o tópico) não conta, como no core. O quarto,
   `ngrid.topicsAcceptPending`, é só deste módulo: tópicos com o aceite do operador esperando a instalação do
-  snapshot (o nó não é elegível a líder até lá), já incluídos em `ngrid.topicsHeldAgainstLeader`;
+  snapshot (o nó não é elegível a líder até lá), já incluídos em `ngrid.topicsHeldAgainstLeader`. O quinto,
+  `ngrid.topicsBootstrapPending`, também só deste módulo e também incluído nos segurados, conta os tópicos com o
+  bootstrap **parado** (`BOOTSTRAP_PENDING`): armado, por qualquer motivo, há mais de 15 s e sem progresso da
+  instalação nos últimos 15 s (o prazo `SYNC_STUCK_TIMEOUT_MS` do core, sem chave de configuração). Uma instalação
+  rotineira que avança nunca aparece; o nó não é elegível a líder enquanto o tópico não instala;
 - os mesmos valores no fim da linha `NGRRD_NODE_STATUS`: `ngridHeld=`, `ngridHoldDiverged=`,
-  `ngridHandbackBlocked=` e `ngridAcceptPending=`;
+  `ngridHandbackBlocked=`, `ngridAcceptPending=` e `ngridBootstrapPending=`;
 - o comando `ngrid-accept-leader-lineage` da CLI (seção 11), que mostra o tópico no nó e resolve o hold aceitando a
   linhagem do líder. Cada execução confirmada registra no nó `NGRRD_NGRID_LINEAGE nodeId= topic= expectedLeader=
   expectedLocal= result= requestedBy= source=` (`WARNING`; `source=` é o nó de onde o pedido chegou). Um pedido
