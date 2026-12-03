@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -36,14 +37,25 @@ class TopicHoldSnapshotTest {
 
     @Test
     void contagemSeparaSeguradosDeDivergentes() {
-        List<ReplicationManager.TopicHoldStatus> holds = List.of(
-                status("map:a", ReplicationManager.TopicHoldState.HELD),
-                status("map:b", ReplicationManager.TopicHoldState.DIVERGED),
-                status("map:c", ReplicationManager.TopicHoldState.DIVERGED));
-        NGridNode.HoldCounts counts = NGridNode.holdCounts(holds);
-        assertEquals(1, counts.held());
+        NGridNode.HoldCounts counts = NGridNode.holdCounts(mixedHolds().values());
+        assertEquals(2, counts.held(), "HELD confirmado e ACCEPT_PENDING contam; o ambíguo não");
         assertEquals(2, counts.diverged());
         assertEquals(new NGridNode.HoldCounts(0, 0), NGridNode.holdCounts(List.of()));
+    }
+
+    /** Mata o mutante Y10: o snapshot e os gauges de um nó real refletem holds diferentes de zero. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void noComHoldsPublicaAsContagensNoSnapshotENosGauges() throws Exception {
+        try (NGridCluster cluster = NGrid.local(1).map("hold-gauges").start()) {
+            NGridNode node = cluster.node(0);
+            node.topicHoldStatusSourceForTest = TopicHoldSnapshotTest::mixedHolds;
+            NGridOperationalSnapshot snapshot = node.operationalSnapshot();
+            assertEquals(2, snapshot.topicsHeldAgainstLeader());
+            assertEquals(2, snapshot.topicsHoldDiverged());
+            assertEquals(2L, node.stats().getCurrentValueOrNull(NGridMetrics.TOPICS_HOLD_DIVERGED));
+            assertEquals(2L, node.stats().getCurrentValueOrNull(NGridMetrics.TOPICS_HELD_AGAINST_LEADER));
+        }
     }
 
     @Test
@@ -61,7 +73,18 @@ class TopicHoldSnapshotTest {
         }
     }
 
-    private static ReplicationManager.TopicHoldStatus status(String topic, ReplicationManager.TopicHoldState state) {
-        return new ReplicationManager.TopicHoldStatus(topic, "leader", state, 8L, 8L, 0L, 1L, false, false);
+    /** Um HELD confirmado, um HELD ambíguo (só lote ocioso), dois DIVERGED e um ACCEPT_PENDING. */
+    private static Map<String, ReplicationManager.TopicHoldStatus> mixedHolds() {
+        return Map.of(
+                "map:a", status("map:a", ReplicationManager.TopicHoldState.HELD, false),
+                "map:only-local", status("map:only-local", ReplicationManager.TopicHoldState.HELD, true),
+                "map:b", status("map:b", ReplicationManager.TopicHoldState.DIVERGED, false),
+                "map:c", status("map:c", ReplicationManager.TopicHoldState.DIVERGED, false),
+                "map:d", status("map:d", ReplicationManager.TopicHoldState.ACCEPT_PENDING, false));
+    }
+
+    private static ReplicationManager.TopicHoldStatus status(String topic, ReplicationManager.TopicHoldState state,
+                                                             boolean ambiguous) {
+        return new ReplicationManager.TopicHoldStatus(topic, "leader", state, 8L, 8L, 0L, 1L, false, ambiguous);
     }
 }

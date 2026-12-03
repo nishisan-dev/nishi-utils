@@ -63,7 +63,10 @@ import java.util.Map;
  * @param appliedByTopic             the applied frontier per replication topic (issue #178); the sum
  *                                   equals {@code lastAppliedSequence}
  * @param topicsHeldAgainstLeader    topics this node holds while its leader showed it has none of them
- *                                   (8.16.0), still only held: nothing of them is ingested from that leader
+ *                                   (8.16.0), still only held: nothing of them is ingested from that leader. Also
+ *                                   counts a topic armed by {@code acceptLeaderLineage} until its snapshot installs.
+ *                                   Does not count a hold proven only by idle batches with frontier 0, which is
+ *                                   also what a leader answers for a topic it does not serve
  * @param topicsHoldDiverged         held topics in which that leader then produced (8.16.0): the two lineages
  *                                   diverged and the operator must decide ({@code acceptLeaderLineage} or
  *                                   replacing the leader)

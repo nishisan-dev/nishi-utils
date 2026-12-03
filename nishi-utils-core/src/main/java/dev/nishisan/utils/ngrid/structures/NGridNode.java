@@ -850,7 +850,10 @@ public final class NGridNode implements Closeable {
         Map<String, Long> outboundDroppedByNode = new HashMap<>();
         transport.outboundDropped().forEach((nodeId, count) -> outboundDroppedByNode.put(nodeId.value(), count));
 
-        HoldCounts holds = holdCounts(replicationManager.getTopicHoldStatuses().values());
+        java.util.function.Supplier<Map<String, ReplicationManager.TopicHoldStatus>> holdSource =
+                topicHoldStatusSourceForTest;
+        HoldCounts holds = holdCounts((holdSource != null ? holdSource.get()
+                : replicationManager.getTopicHoldStatuses()).values());
         int topicsHeld = holds.held();
         int topicsDiverged = holds.diverged();
         boolean handbackBlocked = replicationManager.isHandbackBlocked();
@@ -905,18 +908,28 @@ public final class NGridNode implements Closeable {
         return replicationManager.acceptLeaderLineage(topic, expectedLeader, expectedLocalPosition, requestedBy);
     }
 
+    /**
+     * Test seam (8.16.0): when set, {@link #operationalSnapshot()} reads the topic holds from it instead of the
+     * replication manager. {@code null} in production. Package-visible for tests.
+     */
+    volatile java.util.function.Supplier<Map<String, ReplicationManager.TopicHoldStatus>> topicHoldStatusSourceForTest;
+
     /** Held (not diverged) and diverged topic counts (8.16.0). */
     record HoldCounts(int held, int diverged) {
     }
 
-    /** Counts the topics held against the leader by state (8.16.0). Package-visible for tests. */
+    /**
+     * Counts the topics held against the leader by state (8.16.0). {@code ACCEPT_PENDING} counts as held (the node is
+     * armed and not eligible until the install); an ambiguous hold (only idle batches with frontier 0: the leader may
+     * not serve the topic) is not counted. Package-visible for tests.
+     */
     static HoldCounts holdCounts(java.util.Collection<ReplicationManager.TopicHoldStatus> holds) {
         int held = 0;
         int diverged = 0;
         for (ReplicationManager.TopicHoldStatus hold : holds) {
             if (hold.state() == ReplicationManager.TopicHoldState.DIVERGED) {
                 diverged++;
-            } else {
+            } else if (!hold.ambiguous()) {
                 held++;
             }
         }
