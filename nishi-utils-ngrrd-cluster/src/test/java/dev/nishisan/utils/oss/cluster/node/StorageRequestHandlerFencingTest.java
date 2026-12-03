@@ -60,6 +60,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -67,11 +68,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -97,6 +101,10 @@ class StorageRequestHandlerFencingTest {
         @Override public Instant instant() { return Instant.ofEpochMilli(now); }
     };
     private final Map<String, SeriesPlacement> leader = new ConcurrentHashMap<>();
+    /** Leituras fortes do placement por série, no catálogo do lifecycle. */
+    private final Map<String, AtomicInteger> strongReads = new ConcurrentHashMap<>();
+    /** Placement devolvido pelas leituras fortes depois da primeira (simula delete e recriação entre elas). */
+    private final Map<String, SeriesPlacement> afterFirstStrongRead = new ConcurrentHashMap<>();
     private final LookupFake lookup = new LookupFake();
     private final Duration commitInterval = Duration.ofHours(1);
     private WriterFencing.UnfencedWrites policy = WriterFencing.UnfencedWrites.REJECT;
@@ -442,6 +450,38 @@ class StorageRequestHandlerFencingTest {
         assertEquals(0L, node.lifecycle.fencing().currentEpoch(key));
     }
 
+    @Test
+    void entradaDeSerieSemJournalNasceComOPlacementLidoNoGateENaoComUmaSegundaLeitura() {
+        // Delete e recriação entre o gate de geração e a criação da entrada: a segunda leitura forte veria a geração
+        // seguinte. A entrada nasce com o placement do gate, e o epoch do lote nunca semeia a geração seguinte.
+        String key = "s-placement-do-gate";
+        place(key);
+        String gateGeneration = leader.get(key).generationId();
+        SeriesPlacement recreated = SeriesPlacement.active(SELF, now);
+        afterFirstStrongRead.put(key, recreated);
+        assertNull(node.journal.get(key));
+
+        node.handler.handle(Commands.WRITE_BATCH, new WriteBatchRequest(
+                List.of(new SeriesWrite(key, "in_octets", T0, 1d, gateGeneration)), Map.of(key, 9L)), SOURCE);
+
+        SeriesLifecycleJournal.Entry entry = node.journal.get(key);
+        assertNotNull(entry, "receipts() criou a entrada da série");
+        assertEquals(gateGeneration, entry.generationId(), "a entrada nasce na geração conferida pelo gate");
+        assertNotEquals(recreated.generationId(), entry.generationId(), "nada é semeado na geração seguinte");
+
+        // O mesmo contrato direto no serviço: receipts() usa o placement do gate, sem ler de novo.
+        String other = "s-placement-do-gate-2";
+        place(other);
+        SeriesLifecycleService.EntryGate gate = node.lifecycle.gateWithoutEntry(other,
+                Set.of(leader.get(other).generationId()));
+        assertNull(gate.status());
+        String expected = gate.placement().orElseThrow().generationId();
+        leader.put(other, SeriesPlacement.active(SELF, now));
+        node.lifecycle.receipts(List.of(other), Map.of(other, 4L), Map.of(other, gate.placement()));
+        assertEquals(expected, node.journal.get(other).generationId());
+        assertEquals(4L, node.journal.get(other).writerEpoch());
+    }
+
     /** Forma da resposta na 8.15, sem o eco. */
     record LegacyWriteBatchResponse(Map<String, SeriesStatus> statusBySeries, Map<String, String> ownerBySeries,
             Map<String, String> errorBySeries) {
@@ -488,7 +528,13 @@ class StorageRequestHandlerFencingTest {
     private CatalogView catalog() {
         return (CatalogView) Proxy.newProxyInstance(CatalogView.class.getClassLoader(), new Class<?>[]{CatalogView.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "placementStrong", "placementLocal" -> Optional.ofNullable(leader.get(args[0]));
+                    case "placementStrong" -> {
+                        // A partir da 2ª leitura forte, o placement de afterFirstStrongRead (delete e recriação no meio).
+                        int reads = strongReads.computeIfAbsent((String) args[0], k -> new AtomicInteger()).incrementAndGet();
+                        SeriesPlacement replaced = afterFirstStrongRead.get(args[0]);
+                        yield Optional.ofNullable(reads > 1 && replaced != null ? replaced : leader.get(args[0]));
+                    }
+                    case "placementLocal" -> Optional.ofNullable(leader.get(args[0]));
                     case "placementLock" -> leader;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });

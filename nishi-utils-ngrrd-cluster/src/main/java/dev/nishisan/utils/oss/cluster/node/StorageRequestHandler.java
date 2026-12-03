@@ -694,6 +694,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         Map<String, Ownership> barrierRefusals = new LinkedHashMap<>();
         Map<String, WriterFencing.WriteDecision> fenced = new LinkedHashMap<>();
         Map<String, Long> adoptEpochs = new HashMap<>();
+        Map<String, Optional<SeriesPlacement>> gatePlacements = new HashMap<>();
         WriterFencing fencing = fencing();
         // null = cliente 8.15 (recebe ERROR numa série cercada); vazio = cliente 8.16 (recebe FENCED).
         Map<String, Long> writerEpochs = request.writerEpochs();
@@ -705,10 +706,13 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                     if (blocked != null) break;
                 }
                 if (blocked == null) {
-                    // Sem entrada no journal, receipts() criaria a da geração do placement atual (e adotaria o epoch
-                    // do lote nela): uma escrita de outra geração é recusada antes, sem criar nem semear a entrada.
-                    blocked = registry.lifecycle().gateWithoutEntry(series.getKey(), series.getValue().stream()
-                            .map(SeriesWrite::generationId).collect(Collectors.toSet()));
+                    // Sem entrada no journal, receipts() cria a da geração do placement (e adota o epoch do lote nela):
+                    // uma escrita de outra geração é recusada antes, sem criar nem semear a entrada, e o placement lido
+                    // aqui é o mesmo com que receipts() cria a entrada (uma leitura só).
+                    SeriesLifecycleService.EntryGate entryGate = registry.lifecycle().gateWithoutEntry(series.getKey(),
+                            series.getValue().stream().map(SeriesWrite::generationId).collect(Collectors.toSet()));
+                    blocked = entryGate.status();
+                    if (entryGate.placement() != null) gatePlacements.put(series.getKey(), entryGate.placement());
                 }
                 if (blocked != null) gates.put(series.getKey(), blocked);
             }
@@ -731,7 +735,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             var admitted = candidates.stream().filter(key -> !barrierRefusals.containsKey(key)).toList();
             adoptEpochs.keySet().retainAll(admitted);
             try {
-                registry.lifecycle().receipts(admitted, adoptEpochs);
+                registry.lifecycle().receipts(admitted, adoptEpochs, gatePlacements);
                 if (fencing != null) fencing.recordAdopted(adoptEpochs.size());
                 // A legacy writer may have had no local journal yet. Check its tokens against
                 // the generation initialized by the authoritative placement before admitting samples.

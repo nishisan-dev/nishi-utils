@@ -221,21 +221,33 @@ public final class SeriesLifecycleService {
     }
 
     /**
-     * Gate de geração de uma série ainda sem entrada no journal, contra o placement que {@link #receipts} usaria para
-     * criar a entrada inicial: uma escrita de outra geração (morta) recebe {@code SERIES_DELETED} antes de
-     * {@code receipts()}, sem criar a entrada nem semear nela o {@code writerEpoch} do lote (D7: a geração nova começa
-     * em 0). Com entrada, sem placement ou só com escritas sem geração, não decide nada ({@code null}).
+     * Resultado de {@link #gateWithoutEntry}: {@code status} recusa a escrita ({@code null} = segue), e
+     * {@code placement} é o placement lido no gate ({@code null} = não foi lido; vazio = sem placement), que
+     * {@link #receipts(Collection, Map, Map)} usa para criar a entrada inicial sem uma segunda leitura.
      */
-    public SeriesStatus gateWithoutEntry(String key, Collection<String> generations) {
+    public record EntryGate(SeriesStatus status, Optional<SeriesPlacement> placement) {
+        static final EntryGate NOT_READ = new EntryGate(null, null);
+    }
+
+    /**
+     * Gate de geração de uma série ainda sem entrada no journal, contra o placement com que {@link #receipts} criará a
+     * entrada inicial: uma escrita de outra geração (morta) recebe {@code SERIES_DELETED} antes de {@code receipts()},
+     * sem criar a entrada nem semear nela o {@code writerEpoch} do lote (D7: a geração nova começa em 0). O placement
+     * lido aqui segue para {@code receipts()} ({@link EntryGate#placement()}): uma só leitura forte, de modo que um
+     * delete e uma recriação entre o gate e a criação da entrada não semeiam a geração seguinte. Com entrada, ou só com
+     * escritas sem geração, não lê nada.
+     */
+    public EntryGate gateWithoutEntry(String key, Collection<String> generations) {
         if (journal.get(key) != null || generations.stream().allMatch(Objects::isNull)) {
-            return null;
+            return EntryGate.NOT_READ;
         }
         var placement = catalog.placementStrong(key);
         if (placement.isEmpty()) {
-            return null;
+            return new EntryGate(null, placement);
         }
         String current = placement.get().generationId();
-        return generations.stream().allMatch(g -> g == null || g.equals(current)) ? null : SeriesStatus.SERIES_DELETED;
+        return new EntryGate(generations.stream().allMatch(g -> g == null || g.equals(current)) ? null
+                : SeriesStatus.SERIES_DELETED, placement);
     }
 
     public String ownerHint(String key) {
@@ -308,12 +320,24 @@ public final class SeriesLifecycleService {
      * journal guarda o máximo na mesma geração.
      */
     public void receipts(Collection<String> keys, Map<String, Long> adoptEpochs) {
+        receipts(keys, adoptEpochs, Map.of());
+    }
+
+    /**
+     * Como {@link #receipts(Collection, Map)}, criando a entrada inicial de uma série sem entrada com o placement já
+     * lido pelo gate ({@link #gateWithoutEntry}) em {@code gatePlacements}, em vez de ler de novo: a geração da entrada
+     * e o epoch adotado nela são os que o gate conferiu. Série sem placement no mapa é lida aqui, como antes.
+     */
+    public void receipts(Collection<String> keys, Map<String, Long> adoptEpochs,
+            Map<String, Optional<SeriesPlacement>> gatePlacements) {
         Map<String, SeriesLifecycleJournal.Entry> updates = new LinkedHashMap<>();
         long upper = SeriesLifecycleJournal.upperBound(clock.millis(), interval);
         for (String key : keys) {
             var entry = journal.get(key);
             if (entry == null) {
-                var placement = catalog.placementStrong(key).orElseThrow(() -> new IllegalStateException("no placement: " + key));
+                Optional<SeriesPlacement> known = gatePlacements.get(key);
+                var placement = (known != null ? known : catalog.placementStrong(key))
+                        .orElseThrow(() -> new IllegalStateException("no placement: " + key));
                 entry = initialEntry(key, placement);
             }
             if (entry.phase() != ACTIVE) throw new IllegalStateException("series not active: " + key);
