@@ -485,7 +485,12 @@ public final class NgrrdClusterAdminCli {
                     ? "ambíguo: só lotes ociosos com fronteira 0; o líder pode não servir o tópico"
                     : "o líder mostrou não ter nada do tópico";
         };
-        return response.holdState() + " contra " + response.holdLeaderId() + " desde " + response.holdSinceMs()
+        // No BOOTSTRAP_PENDING o líder do retrato é o líder atual do nó (ou nenhum), não um líder "contra" o qual o
+        // tópico está segurado.
+        String against = "BOOTSTRAP_PENDING".equals(response.holdState())
+                ? " (" + (response.holdLeaderId() == null ? "sem líder" : "líder atual: " + response.holdLeaderId()) + ")"
+                : " contra " + response.holdLeaderId();
+        return response.holdState() + against + " desde " + response.holdSinceMs()
                 + " (" + meaning + "; posição na marca " + formatPosition(response.localAtMark())
                 + (response.holdBlocksHandback() ? "; bloqueia o handback" : "")
                 + (response.bootstrapReason() != null ? "; motivo do bootstrap " + response.bootstrapReason() : "")

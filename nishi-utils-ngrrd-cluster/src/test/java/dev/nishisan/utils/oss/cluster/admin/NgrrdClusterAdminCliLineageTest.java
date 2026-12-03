@@ -172,12 +172,21 @@ class NgrrdClusterAdminCliLineageTest {
     }
 
     @Test
+    void previaDeBootstrapParadoSemLiderNaoDizContraNull() {
+        Capture capture = run(args(), new LineageClient(request -> bootstrapPending("UNCLEAN", null, 12L, 0L)));
+
+        assertTrue(capture.out.contains("ESTADO DO TOPICO: BOOTSTRAP_PENDING (sem líder) desde 1"), capture.out);
+        assertFalse(capture.out.contains("contra null"), capture.out);
+    }
+
+
+    @Test
     void previaDeBootstrapParadoNaoConfiavelMostraOMotivoEConfereAsPreCondicoes() {
         Capture capture = run(args(), new LineageClient(request -> bootstrapPending("INSTALL_STARTED")));
 
         assertEquals(0, capture.exitCode, capture.out + capture.err);
-        assertTrue(capture.out.contains("ESTADO DO TOPICO: BOOTSTRAP_PENDING contra storage-0 desde 1 (bootstrap"
-                + " armado há mais de 15 s"), capture.out);
+        assertTrue(capture.out.contains("ESTADO DO TOPICO: BOOTSTRAP_PENDING (líder atual: storage-0) desde 1"
+                + " (bootstrap armado há mais de 15 s"), capture.out);
         assertTrue(capture.out.contains("motivo do bootstrap INSTALL_STARTED"), capture.out);
         assertTrue(capture.err.contains("motivo não confiável (INSTALL_STARTED)")
                 && capture.err.contains("rótulo 0") && capture.err.contains("NOT_HELD"), capture.err);
