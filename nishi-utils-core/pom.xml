@@ -13,6 +13,9 @@
 
     <artifactId>nishi-utils-core</artifactId>
     <packaging>jar</packaging>
+    <name>nishi-utils-core</name>
+    <description>Java library for persistent and distributed data structures: NMap (persistent map), NQueue (persistent queue) and NGrid (distributed queue and map).</description>
+    <url>https://github.com/nishisan-dev/nishi-utils</url>
 
     <dependencies>
         <dependency>

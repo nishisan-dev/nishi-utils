@@ -8,6 +8,9 @@
     <artifactId>nishi-utils-parent</artifactId>
     <version>8.15.0</version>
     <packaging>pom</packaging>
+    <name>nishi-utils</name>
+    <description>Java library for persistent and distributed data structures: NMap (persistent map), NQueue (persistent queue) and NGrid (distributed queue and map).</description>
+    <url>https://github.com/nishisan-dev/nishi-utils</url>
     <modules>
         <module>nishi-utils-core</module>
         <module>nishi-utils-oss</module>
