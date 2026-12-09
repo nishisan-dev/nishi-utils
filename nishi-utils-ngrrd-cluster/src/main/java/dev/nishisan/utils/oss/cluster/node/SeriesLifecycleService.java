@@ -262,6 +262,17 @@ public final class SeriesLifecycleService {
 
     /** Explicit OPEN can bind a fresh generation, but may never adopt quarantined bytes. */
     public SeriesStatus beforeOpen(String key, String generation) {
+        return beforeOpen(key, generation, 0L);
+    }
+
+    /**
+     * Como {@link #beforeOpen(String, String)}, com o {@code writerEpoch} do OPEN (8.16). Quando este OPEN cria ou
+     * renasce a entrada, ela já nasce com o epoch no mesmo {@code put} (um {@code fsync}); com a entrada existente, o
+     * epoch não é tocado aqui: a subida passa pelo {@link WriterFencing#onOpen} e pelo commit durável (D27).
+     *
+     * @param writerEpoch epoch do OPEN; {@code <= 0} cria a entrada sem epoch (cliente sem cerca ou cerca desligada)
+     */
+    public SeriesStatus beforeOpen(String key, String generation, long writerEpoch) {
         var current = catalog.placementStrong(key);
         var entry = journal.get(key);
         // §5.1 (fecha a 4b): a marca é conferida antes de qualquer initialize ou criação. Outro dono forte leva a
@@ -291,11 +302,15 @@ public final class SeriesLifecycleService {
         if (entry != null && (entry.phase() == DELETED || entry.phase() == FINISHED) && placement.generationId().equals(entry.generationId()))
             return SeriesStatus.SERIES_DELETED;
         if (entry == null || !placement.generationId().equals(entry.generationId()) || (entry.phase() == DELETED || entry.phase() == FINISHED))
-            initialize(key, placement);
+            initialize(key, placement, Math.max(0L, writerEpoch));
         return null;
     }
 
     private SeriesLifecycleJournal.Entry initialEntry(String key, SeriesPlacement placement) {
+        return initialEntry(key, placement, 0L);
+    }
+
+    private SeriesLifecycleJournal.Entry initialEntry(String key, SeriesPlacement placement, long writerEpoch) {
         long timestamp = clock.millis();
         if (volume.storage().exists(objectKey(key))) {
             try (var channel = volume.storage().openSeries(objectKey(key))) {
@@ -306,10 +321,13 @@ public final class SeriesLifecycleService {
         var old = journal.get(key);
         long upper = SeriesLifecycleJournal.upperBound(timestamp, interval);
         if (old != null && old.phase() == QUARANTINED) upper = Math.max(upper, old.receivedThrough());
-        return new SeriesLifecycleJournal.Entry(placement.generationId(),
-                upper, ACTIVE, null);
+        return new SeriesLifecycleJournal.Entry(placement.generationId(), upper, ACTIVE, null, null, writerEpoch);
     }
     public void initialize(String key, SeriesPlacement placement) { journal.put(key, initialEntry(key, placement)); }
+
+    private void initialize(String key, SeriesPlacement placement, long writerEpoch) {
+        journal.put(key, initialEntry(key, placement, writerEpoch));
+    }
 
     /** Caller holds the sorted operation locks of all series in this batch. */
     public void receipts(Collection<String> keys) { receipts(keys, Map.of()); }

@@ -90,6 +90,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - `WriterOptions` em `open` somente leitura e `createIfMissing=false` junto da cerca são recusados.
 - Contrato `FENCED`: um escritor com época antiga é recusado **enquanto o dono não regride** (por exemplo, numa
   regressão do catálogo ou num rollback para a 8.15 a garantia não se mantém). Capacidade `write.fencing`.
+- Menos custo da cerca (formato no fio inalterado): o lote de escrita deixa de copiar o mapa de épocas, o cliente
+  pré-dimensiona esse mapa, o nó pula a consulta por série quando o lote não traz época, e criar uma série com cerca
+  grava a época na própria entrada do journal, numa única escrita (`fsync`) em vez de duas. A métrica
+  `fencing.epochRaises` passa a contar só subidas de época de série já existente.
 
 #### Manutenção de nó e modo degradado (T9)
 - `maintenance <nó> [--off]` na CLI e `NodeMaintenanceView` no cliente: escritas retidas sem `WARNING` e prazos

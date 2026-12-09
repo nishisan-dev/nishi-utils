@@ -2494,7 +2494,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         // D16/D31: um epoch por série no lote (takeBatch não mistura); o mapa vai sempre, mesmo vazio (cliente 8.16).
         List<SeriesWrite> writes = new ArrayList<>(batch.size());
-        Map<String, Long> writerEpochs = new HashMap<>();
+        // Pré-dimensionado pelo número de séries do lote (no máximo uma época por série), sem rehash.
+        Map<String, Long> writerEpochs = HashMap.newHashMap(bySeries.size());
         for (Pending pending : batch) {
             writes.add(pending.write());
             if (pending.epoch() > 0) {

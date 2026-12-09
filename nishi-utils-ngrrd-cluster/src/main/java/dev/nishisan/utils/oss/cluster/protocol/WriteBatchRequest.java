@@ -17,6 +17,7 @@
 
 package dev.nishisan.utils.oss.cluster.protocol;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -35,7 +36,9 @@ public record WriteBatchRequest(List<SeriesWrite> writes, Map<String, Long> writ
 
     public WriteBatchRequest {
         writes = List.copyOf(Objects.requireNonNullElse(writes, List.of()));
-        writerEpochs = writerEpochs == null ? null : Map.copyOf(writerEpochs);
+        // Visão somente leitura, sem copiar: o lote é construído a cada envio e a cópia (Map.copyOf) custava em
+        // cada lado do fio. Quem constrói o lote não altera o mapa depois de entregá-lo.
+        writerEpochs = writerEpochs == null ? null : Collections.unmodifiableMap(writerEpochs);
     }
 
     /** Lote sem {@code writerEpochs} (assinatura da 8.15; o dono o trata como cliente 8.15). */
