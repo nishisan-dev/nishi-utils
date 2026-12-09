@@ -94,6 +94,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   pré-dimensiona esse mapa, o nó pula a consulta por série quando o lote não traz época, e criar uma série com cerca
   grava a época na própria entrada do journal, numa única escrita (`fsync`) em vez de duas. A métrica
   `fencing.epochRaises` passa a contar só subidas de época de série já existente.
+- Menos CPU no caminho serial do lote, mesmo com a cerca desligada (sem mudança de contrato, de protocolo nem de
+  formato): o cliente pula a checagem de cerca local de cada série enquanto nenhuma rota está cercada, e o nó testa
+  primeiro os predicados baratos da barreira de dono e não monta o conjunto de gerações de uma série cuja entrada já
+  está no journal.
 
 #### Manutenção de nó e modo degradado (T9)
 - `maintenance <nó> [--off]` na CLI e `NodeMaintenanceView` no cliente: escritas retidas sem `WARNING` e prazos
