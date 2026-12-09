@@ -717,8 +717,12 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                     // Sem entrada no journal, receipts() cria a da geração do placement (e adota o epoch do lote nela):
                     // uma escrita de outra geração é recusada antes, sem criar nem semear a entrada, e o placement lido
                     // aqui é o mesmo com que receipts() cria a entrada (uma leitura só).
-                    SeriesLifecycleService.EntryGate entryGate = registry.lifecycle().gateWithoutEntry(series.getKey(),
-                            series.getValue().stream().map(SeriesWrite::generationId).collect(Collectors.toSet()));
+                    // Com a entrada já no journal (o caso comum) o gate não lê nada: o conjunto de gerações nem é montado.
+                    SeriesLifecycleService.EntryGate entryGate = registry.lifecycle().journal().get(series.getKey()) != null
+                            ? SeriesLifecycleService.EntryGate.NOT_READ
+                            : registry.lifecycle().gateWithoutEntry(series.getKey(),
+                                    series.getValue().stream().map(SeriesWrite::generationId)
+                                            .collect(Collectors.toSet()));
                     blocked = entryGate.status();
                     if (entryGate.placement() != null) gatePlacements.put(series.getKey(), entryGate.placement());
                 }
