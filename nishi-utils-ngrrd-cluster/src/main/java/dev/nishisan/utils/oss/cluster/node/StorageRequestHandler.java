@@ -483,7 +483,11 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             if (registry.lifecycle() != null) {
                 String generation = request.placementHint() == null ? null : request.placementHint().generationId();
                 // 8.16: com a cerca ligada, a entrada criada por este OPEN já nasce com o epoch (um fsync só).
-                long bornEpoch = fencing() != null && hasWriterEpoch(request) ? request.writerEpoch() : 0L;
+                // Série em migração responde MIGRATING sem tocar o epoch (MigrationExecutor.commitRequest): a entrada
+                // criada aqui nasce com epoch 0, como antes. A leitura é feita sob o mesmo stripe da checagem de
+                // MIGRATING logo abaixo, onde markMigrating e a cópia online também rodam.
+                long bornEpoch = fencing() != null && hasWriterEpoch(request) && !registry.isMigrating(request.seriesKey())
+                        ? request.writerEpoch() : 0L;
                 SeriesStatus blocked = registry.lifecycle().beforeOpen(request.seriesKey(), generation, bornEpoch);
                 if (blocked != null) {
                     recordError(blocked);

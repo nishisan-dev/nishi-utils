@@ -394,6 +394,24 @@ class StorageRequestHandlerFencingTest {
         assertEquals(SeriesStatus.OK, open(key, 7L).status());
     }
 
+    @Test
+    void openEmSerieEmMigracaoSemEntradaNaoGravaOEpochNaCriacao() {
+        String key = "s-birth-migrating";
+        place(key);
+        assertNull(node.journal.get(key));
+        node.registry.markMigrating(key);
+        SeriesStatusResponse migrating = open(key, 7L);
+        assertEquals(SeriesStatus.MIGRATING, migrating.status());
+        assertEquals(0L, node.journal.get(key).writerEpoch(),
+                "nenhum OPEN muda o epoch de uma série em migração, nem na criação da entrada");
+        assertEquals(0L, node.lifecycle.metrics().get("fencing.epochRaises"));
+
+        node.registry.clearMigrating(key);
+        assertEquals(SeriesStatus.OK, open(key, 6L).status(),
+                "o epoch 7 do OPEN recusado por MIGRATING não pode cercar o escritor de epoch 6");
+        assertEquals(6L, node.journal.get(key).writerEpoch());
+    }
+
     // ------------------------------------------------------------------ WRITE_BATCH
 
     @Test
