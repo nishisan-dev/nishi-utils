@@ -698,6 +698,8 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         WriterFencing fencing = fencing();
         // null = cliente 8.15 (recebe ERROR numa série cercada); vazio = cliente 8.16 (recebe FENCED).
         Map<String, Long> writerEpochs = request.writerEpochs();
+        // Lote sem nenhuma época (escritores sem cerca): nenhuma consulta por série ao mapa.
+        boolean hasEpochValues = writerEpochs != null && !writerEpochs.isEmpty();
         if (registry.lifecycle() != null) {
             for (var series : writesBySeries.entrySet()) {
                 SeriesStatus blocked = null;
@@ -721,8 +723,9 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             if (fencing != null) {
                 for (String key : writesBySeries.keySet()) {
                     if (gates.containsKey(key) || ownerships.get(key).status() != SeriesStatus.OK) continue;
-                    WriterFencing.WriteDecision decision = fencing.onWrite(key,
-                            writerEpochs == null ? null : writerEpochs.get(key), writerEpochs != null);
+                    // Uma leitura da época por série do lote (a chave do mapa vem do fio e não é a mesma String).
+                    Long batchEpoch = hasEpochValues ? writerEpochs.get(key) : null;
+                    WriterFencing.WriteDecision decision = fencing.onWrite(key, batchEpoch, writerEpochs != null);
                     if (decision.status() != null) fenced.put(key, decision);
                     else if (decision.adopt() > 0) adoptEpochs.put(key, decision.adopt());
                 }
