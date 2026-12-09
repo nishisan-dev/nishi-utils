@@ -132,6 +132,15 @@ public final class NGridNode implements Closeable {
      */
     private final Consumer<String> mapRegistrationBarrier;
 
+    /**
+     * Whether every configured queue and map has been registered ({@code markHandlersReady()}).
+     * It stays false from before {@code transport.start()} until that point. In this window the other nodes
+     * may already have adopted this node as leader and send map {@code CLIENT_REQUEST}s; the
+     * {@link UnknownMapRequestHandler} answers "Not the leader", which the caller retries, instead of
+     * leaving the request unanswered until the transport request timeout.
+     */
+    private volatile boolean clientHandlersReady;
+
     public NGridNode(NGridConfig config) {
         this(config, name -> { });
     }
@@ -350,6 +359,13 @@ public final class NGridNode implements Closeable {
             transport.addListener(new ConfigHandler());
         }
 
+        // Registered BEFORE the transport accepts connections: a node that already adopted this one as
+        // leader may send a map CLIENT_REQUEST while the maps below are still being registered. With nobody
+        // to answer, the request was silently dropped and the caller waited for the whole transport timeout
+        // (~35 s). Until clientHandlersReady the answer is "Not the leader", which is true (the readiness
+        // gate keeps this node from leading) and which DistributedMap.invokeLeader already retries.
+        transport.addListener(new UnknownMapRequestHandler());
+
         transport.start();
 
         coordinatorScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -518,10 +534,9 @@ public final class NGridNode implements Closeable {
         // 8.11.2: every configured queue and map is registered — release the readiness gate.
         replicationManager.markHandlersReady();
 
-        // Defensive handler: responds with error for CLIENT_REQUEST targeting
-        // maps that are not registered on this node, preventing followers from
-        // hanging indefinitely on CompletableFuture.join().
-        transport.addListener(new UnknownMapRequestHandler());
+        // From here on the UnknownMapRequestHandler (registered before transport.start()) answers
+        // "Map not found" for maps not registered on this node, so the caller does not hang on join().
+        clientHandlersReady = true;
 
         // ── Observability: Alert Engine + Dashboard Reporter ──
         alertEngine = NGridAlertEngine.builder(this::operationalSnapshot, metricsScheduler)
@@ -1248,6 +1263,16 @@ public final class NGridNode implements Closeable {
             // or the map has been locally destroyed (closed).
             DistributedMap<?, ?> existing = maps.get(targetMapName);
             if (existing != null && !existing.isClosed()) {
+                return;
+            }
+
+            if (!clientHandlersReady) {
+                // Still starting: the map may just not be registered yet. "Map not found" would make the
+                // caller's strong read fall back to its local replica; "Not the leader" makes it retry.
+                LOGGER.fine(() -> "Received CLIENT_REQUEST for map '" + targetMapName + "' from "
+                        + message.source() + " during startup. Responding with 'Not the leader'.");
+                transport.send(ClusterMessage.response(message, new ClientResponsePayload(
+                        payload.requestId(), false, null, "Not the leader")));
                 return;
             }
 
