@@ -135,6 +135,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   seguidor com prazo, sem reenvio.
 - `NQueue` pode ser fechada sem a compactação final.
 
+### Correções (`nishi-utils-core`, NGrid)
+- **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
+  leader" ao `CLIENT_REQUEST` de mapa em vez de descartá-lo em silêncio. O chamador repete o pedido, como já fazia,
+  e não espera mais o timeout do transporte (~35 s), que atrasava a subida do cluster.
+
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
   assíncrona (`RELAY_STREAM`, quórum efetivo 1). `quorum` e `strictConsistency` não alteram a confirmação. Uma
