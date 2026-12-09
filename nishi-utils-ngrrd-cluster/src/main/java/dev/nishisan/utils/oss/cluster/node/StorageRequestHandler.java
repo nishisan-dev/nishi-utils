@@ -482,7 +482,9 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         try (var guard = CoordinationLocks.acquire(registry.operationLock(request.seriesKey()))) {
             if (registry.lifecycle() != null) {
                 String generation = request.placementHint() == null ? null : request.placementHint().generationId();
-                SeriesStatus blocked = registry.lifecycle().beforeOpen(request.seriesKey(), generation);
+                // 8.16: com a cerca ligada, a entrada criada por este OPEN já nasce com o epoch (um fsync só).
+                long bornEpoch = fencing() != null && hasWriterEpoch(request) ? request.writerEpoch() : 0L;
+                SeriesStatus blocked = registry.lifecycle().beforeOpen(request.seriesKey(), generation, bornEpoch);
                 if (blocked != null) {
                     recordError(blocked);
                     String owner = blocked == SeriesStatus.WRONG_OWNER ? registry.lifecycle().ownerHint(request.seriesKey()) : self.value();

@@ -150,7 +150,8 @@ class StorageRequestHandlerFencingTest {
         assertEquals(6L, node.journal.get(key).writerEpoch());
         Map<String, Long> metrics = node.lifecycle.metrics();
         assertEquals(1L, metrics.get("fencing.rejectedOpens"));
-        assertEquals(2L, metrics.get("fencing.epochRaises"));
+        // O OPEN que cria a entrada já a grava com o epoch (5): só a subida para 6 passa pelo commit durável.
+        assertEquals(1L, metrics.get("fencing.epochRaises"));
     }
 
     @Test
@@ -316,6 +317,81 @@ class StorageRequestHandlerFencingTest {
         long fsyncs = node.journal.fsyncCount() - before;
         assertTrue(fsyncs < series, "commit em grupo: " + fsyncs + " fsyncs para " + series + " OPENs");
         for (int i = 0; i < series; i++) assertEquals(10L, node.journal.get("g" + i).writerEpoch());
+    }
+
+    @Test
+    void criacaoDeSerieComCercaGravaOEpochNoMesmoFsyncDaEntrada() {
+        place("s-plain-birth");
+        place("s-fenced-birth");
+        long fsyncs = node.journal.fsyncCount();
+        long committed = node.committer.committedCount();
+        assertEquals(SeriesStatus.OK, open("s-plain-birth", null).status());
+        long plainFsyncs = node.journal.fsyncCount() - fsyncs;
+        long plainCommits = node.committer.committedCount() - committed;
+
+        fsyncs = node.journal.fsyncCount();
+        committed = node.committer.committedCount();
+        SeriesStatusResponse created = open("s-fenced-birth", 7L);
+        assertEquals(SeriesStatus.OK, created.status());
+        assertEquals(Boolean.TRUE, created.writerEpochAccepted());
+        assertEquals(7L, created.writerEpoch());
+        assertEquals(7L, node.journal.get("s-fenced-birth").writerEpoch(), "durável antes do OK do OPEN");
+        assertEquals(plainFsyncs, node.journal.fsyncCount() - fsyncs,
+                "criar com cerca custa os mesmos fsyncs de criar sem cerca (a entrada já nasce com o epoch)");
+        assertEquals(plainCommits, node.committer.committedCount() - committed,
+                "nenhum commit extra do BindingCommitter para o epoch da criação");
+        assertEquals(0L, node.lifecycle.metrics().get("fencing.epochRaises"), "criação não é subida de epoch");
+        // A entrada nascida com o epoch cerca o escritor menor.
+        assertEquals(SeriesStatus.FENCED, open("s-fenced-birth", 6L).status());
+        assertEquals(SeriesStatus.FENCED, write("s-fenced-birth", Map.of("s-fenced-birth", 6L))
+                .statusBySeries().get("s-fenced-birth"));
+    }
+
+    @Test
+    void criacaoSemEpochOuComEpochZeroNascePorEpochZero() {
+        place("s-null-birth");
+        place("s-zero-birth");
+        assertEquals(SeriesStatus.OK, open("s-null-birth", null).status());
+        assertEquals(0L, node.journal.get("s-null-birth").writerEpoch());
+        assertEquals(SeriesStatus.OK, open("s-zero-birth", 0L).status());
+        assertEquals(0L, node.journal.get("s-zero-birth").writerEpoch());
+    }
+
+    @Test
+    void reabrirSerieExistenteComEpochMaiorContinuaPedindoCommitEEsperandoODuravel() throws Exception {
+        String key = "s-reopen-raise";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 5L).status());
+        long committed = node.committer.committedCount();
+        ReentrantLock commitLock = commitLock(node.committer);
+        commitLock.lock();
+        Future<SeriesStatusResponse> raising;
+        try {
+            raising = pool.submit(() -> open(key, 9L));
+            awaitPending(node.committer);
+            Thread.sleep(200);
+            assertFalse(raising.isDone(), "nenhum OK antes do fsync do epoch novo (D27)");
+            assertEquals(5L, node.journal.get(key).writerEpoch());
+        } finally {
+            commitLock.unlock();
+        }
+        assertEquals(SeriesStatus.OK, raising.get(10, TimeUnit.SECONDS).status());
+        assertEquals(9L, node.journal.get(key).writerEpoch());
+        assertEquals(1L, node.lifecycle.metrics().get("fencing.epochRaises"));
+        assertEquals(committed + 1, node.committer.committedCount());
+    }
+
+    @Test
+    void recuperacaoDoJournalDevolveOEpochGravadoNaCriacao() throws Exception {
+        String key = "s-birth-restart";
+        place(key);
+        assertEquals(SeriesStatus.OK, open(key, 7L).status());
+        restart();
+        assertEquals(7L, node.journal.get(key).writerEpoch(), "o epoch da criação sobrevive ao reinício");
+        SeriesStatusResponse zombie = open(key, 6L);
+        assertEquals(SeriesStatus.FENCED, zombie.status());
+        assertEquals(7L, zombie.writerEpoch());
+        assertEquals(SeriesStatus.OK, open(key, 7L).status());
     }
 
     // ------------------------------------------------------------------ WRITE_BATCH
