@@ -412,6 +412,30 @@ class StorageRequestHandlerFencingTest {
         assertEquals(6L, node.journal.get(key).writerEpoch());
     }
 
+    /**
+     * Falha de I/O no {@code force} do journal durante a criação da entrada com epoch: o OPEN não responde OK e o
+     * journal fica indisponível até o restart. O registro já havia sido anexado ao arquivo antes do {@code force}, então
+     * depois do restart a entrada volta com o epoch 7. Isso é aceitável: é o mesmo que acontece com um commit de epoch
+     * que falha no {@code force} (o epoch pode ficar gravado sem ter havido OK), e o efeito é só cercar mais (um
+     * escritor de epoch menor é recusado), nunca cercar menos. O escritor que recebeu o erro repete o OPEN com o mesmo
+     * epoch e é aceito.
+     */
+    @Test
+    void falhaDeIoNoForceDaCriacaoComEpochNaoDaOkEDepoisDoRestartSoCercaMais() throws Exception {
+        String key = "s-birth-io";
+        place(key);
+        node.journal.failNextForceForTests();
+        try {
+            assertNotEquals(SeriesStatus.OK, open(key, 7L).status(), "falha de I/O na criação: nenhum OK");
+        } catch (java.io.UncheckedIOException expected) {
+            // A falha pode subir como exceção em vez de resposta ERROR: em ambos os casos não há OK.
+        }
+        restart();
+        assertEquals(7L, node.journal.get(key).writerEpoch(), "o registro anexado antes do force sobrevive ao restart");
+        assertEquals(SeriesStatus.FENCED, open(key, 6L).status(), "só cerca mais");
+        assertEquals(SeriesStatus.OK, open(key, 7L).status(), "o retry com o mesmo epoch é aceito");
+    }
+
     // ------------------------------------------------------------------ WRITE_BATCH
 
     @Test
