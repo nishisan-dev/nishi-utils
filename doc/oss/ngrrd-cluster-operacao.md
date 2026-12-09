@@ -1662,7 +1662,18 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   seguir sem cerca. Um redirecionamento para um dono que confirmadamente não honra a cerca é recusado nos dois modos.
 - **Escrita sem epoch numa série cercada** segue `ngrrd.fencing.unfencedWrites` do nó (padrão `REJECT`: `FENCED`
   para cliente 8.16, `ERROR` para cliente 8.15; `ACCEPT` aceita).
-- **Métricas:** no nó, `fencing.rejectedWrites`, `.rejectedOpens`, `.epochRaises`, `.epochAdoptedOnWrite` e
+- **Custo do `OPEN` que sobe a época (desenho, não defeito).** O `OPEN` com época maior que a durável só recebe o OK
+  depois de um `fsync` do journal de lifecycle que torne a época durável: sem isso, uma queda logo após o OK
+  permitiria que o escritor anterior voltasse a ser aceito. Esse `fsync` é agrupado pelo commit em janelas do nó,
+  então vários `OPEN`s concorrentes dividem o mesmo `fsync`, mas cada `OPEN` espera pelo menos um. O custo é
+  proporcional à latência de `fsync` do volume do journal. Numa troca de posse em massa (milhares de séries subindo a
+  época de uma vez, por exemplo quando um novo escritor assume todas as suas séries), cada série paga essa espera uma
+  vez, agrupada em janelas, e o tempo total da rajada cresce com a latência de `fsync` do volume. A criação de uma
+  série nova com cerca não paga essa espera extra: a época já nasce gravada na entrada, num único `fsync`.
+  Recomendação: coloque o journal de lifecycle em volume com `fsync` rápido e conte com esse custo, e com a variação
+  dele entre volumes, ao planejar uma troca de posse em massa.
+- **Métricas:** no nó, `fencing.rejectedWrites`, `.rejectedOpens`, `.epochRaises` (subidas de época de série já
+  existente; a criação da série com época não conta), `.epochAdoptedOnWrite` e
   `.legacyRejected`; no cliente, `fenced`, `fencing.drainedOnReopen` e `writerEpoch.unfencedSeries`.
 
 ### Manutenção de nó
