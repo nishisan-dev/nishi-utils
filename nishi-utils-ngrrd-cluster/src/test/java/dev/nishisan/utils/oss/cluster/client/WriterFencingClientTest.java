@@ -695,6 +695,137 @@ class WriterFencingClientTest {
         dispatcher.flushGenerationSync(K, GEN, A, AWAIT);
     }
 
+    // ------------------------------------------------------------------ contador de rotas cercadas (fast path)
+
+    @Test
+    void contadorDeRotasCercadasEZeroNoModoPadraoEAcompanhaACercaELimpeza() {
+        newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        write(1);
+        dispatcher.flushGenerationSync(K, GEN, A, AWAIT);
+        assertEquals(0, dispatcher.fencedRoutesCount());
+
+        // recusa FENCED do dono: a rota passa a contar uma vez, e o lote seguinte da série falha localmente.
+        nodes.stored.put(K, 6L);
+        write(2);
+        assertThrows(NgrrdClusterException.class, () -> dispatcher.flushGenerationSync(K, GEN, A, AWAIT));
+        assertEquals(1, dispatcher.fencedRoutesCount());
+        assertEquals(1, dispatcher.liveFencedRoutes());
+        assertTrue(dispatcher.fenceRouteForTest(K, 5L));
+        assertEquals(1, dispatcher.fencedRoutesCount(), "recercar a mesma rota não conta duas vezes");
+
+        // open com epoch maior limpa a cerca.
+        nodes.stored.put(K, 7L);
+        dispatcher.beginGeneration(K, GEN, A, holder, 7L);
+        assertEquals(0, dispatcher.fencedRoutesCount());
+        assertFalse(dispatcher.fencedRoutesCounterBroken());
+    }
+
+    @Test
+    void loteComSerieCercadaFalhaLocalmenteSemEnvioQuandoOContadorEMaiorQueZero() {
+        newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        write(1, 2);
+        // a cerca chega com as amostras ainda no buffer (epoch 5 <= cerca): o envio as falha no cliente.
+        assertTrue(dispatcher.fenceRouteForTest(K, 5L));
+        assertEquals(1, dispatcher.fencedRoutesCount());
+
+        NgrrdClusterException barrier = assertThrows(NgrrdClusterException.class,
+                () -> dispatcher.flushGenerationSync(K, GEN, A, AWAIT));
+        assertEquals(ErrorCode.FENCED, barrier.code());
+        assertEquals(2L, dispatcher.fenced());
+        assertTrue(nodes.batchesTo(A).isEmpty(), "nenhum lote chegou ao dono: " + nodes.batchesTo(A));
+    }
+
+    @Test
+    void contadorVoltaAContarSoAsRotasVivasQuandoUmaRotaCercadaEDestacada() {
+        newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        String k2 = "device:r2/iface:eth0";
+        String k3 = "device:r3/iface:eth0";
+        for (String key : List.of(K, k2, k3)) {
+            dispatcher.beginGeneration(key, GEN, A, holder, 5L);
+            assertTrue(dispatcher.fenceRouteForTest(key, 5L));
+        }
+        assertEquals(3, dispatcher.fencedRoutesCount());
+
+        // geração substituída: a rota cercada antiga sai do mapa e a nova nasce sem cerca.
+        dispatcher.beginGeneration(K, "g2", A, holder, 5L);
+        assertEquals(2, dispatcher.fencedRoutesCount());
+        // geração removida sem holder (abertura somente leitura): a rota cercada some do mapa.
+        dispatcher.beginGeneration(k2, "g2", A, null, 0L);
+        assertEquals(1, dispatcher.fencedRoutesCount());
+        assertEquals(dispatcher.liveFencedRoutes(), dispatcher.fencedRoutesCount());
+        // cercar uma rota destacada (referência velha) não conta.
+        assertFalse(dispatcher.fenceRouteForTest(k2, 5L));
+        assertEquals(1, dispatcher.fencedRoutesCount());
+        assertFalse(dispatcher.fencedRoutesCounterBroken());
+    }
+
+    @Test
+    void contadorNuncaFicaNegativoNemZeroComRotaCercadaVivaSobConcorrencia() throws Exception {
+        newDispatcher(50, Duration.ofMillis(5), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        int keys = 8;
+        List<String> names = new ArrayList<>();
+        for (int i = 0; i < keys; i++) {
+            names.add("device:c" + i + "/iface:eth0");
+        }
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicInteger violations = new java.util.concurrent.atomic.AtomicInteger();
+        AtomicLong epochs = new AtomicLong(10);
+        List<Thread> threads = new ArrayList<>();
+        // cercadores/limpadores: cercam, limpam (epoch maior) e substituem a geração, em rodízio.
+        for (int t = 0; t < 4; t++) {
+            int seed = t;
+            threads.add(new Thread(() -> {
+                int n = seed;
+                while (!stop.get()) {
+                    String key = names.get(n++ % keys);
+                    long epoch = epochs.incrementAndGet();
+                    dispatcher.beginGeneration(key, GEN, A, holder, epoch);
+                    dispatcher.fenceRouteForTest(key, epoch);
+                    switch (n % 3) {
+                        case 0 -> dispatcher.beginGeneration(key, GEN, A, holder, epochs.incrementAndGet());
+                        case 1 -> dispatcher.beginGeneration(key, "g" + n, A, holder, 0L);
+                        default -> dispatcher.beginGeneration(key, "g" + n, A, null, 0L);
+                    }
+                }
+            }, "fencer-" + t));
+        }
+        // escritores: passam pelo caminho de envio enquanto as rotas mudam de estado.
+        for (int t = 0; t < 2; t++) {
+            int seed = t;
+            threads.add(new Thread(() -> {
+                long ts = 1;
+                int n = seed;
+                while (!stop.get()) {
+                    String key = names.get(n++ % keys);
+                    try {
+                        dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, GEN));
+                        ts++;
+                    } catch (NgrrdClusterException | IllegalStateException expected) {
+                        // rota cercada, fechada ou de outra geração: esperado neste cenário
+                    }
+                }
+            }, "writer-" + t));
+        }
+        threads.add(new Thread(() -> {
+            while (!stop.get()) {
+                if (dispatcher.fencedRoutesCounterBroken()) {
+                    violations.incrementAndGet();
+                }
+            }
+        }, "checker"));
+        threads.forEach(Thread::start);
+        Thread.sleep(2_000);
+        stop.set(true);
+        for (Thread thread : threads) {
+            thread.join(10_000);
+        }
+        assertEquals(0, violations.get(), "rota cercada viva com contador zero, ou contador negativo");
+        assertEquals(dispatcher.liveFencedRoutes(), dispatcher.fencedRoutesCount(),
+                "em repouso o contador é exatamente o número de rotas cercadas vivas");
+    }
+
     // ------------------------------------------------------------------ apoio
 
     private void newDispatcher(int batch, Duration batchMaxDelay, NgrrdClusterConfig.WriteFailureReporting reporting) {

@@ -192,6 +192,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     private final ConcurrentMap<String, NodeBuffer> buffers = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, SeriesRoute> routes = new ConcurrentHashMap<>();
+    /**
+     * Quantas rotas vivas (no mapa, não destacadas) estão terminais pela cerca ({@code fenceCode != null}). Cada rota
+     * entra na conta em {@link #fenceLocked} e sai em {@link #clearFenceLocked} ou ao ser destacada
+     * ({@link #detachLocked}), sempre sob o {@code route.lock} em que o campo muda. Com {@code 0}, o {@code sendBatch}
+     * pula a checagem de cerca local de cada série do lote.
+     */
+    private final AtomicInteger fencedRoutes = new AtomicInteger();
     // Only outstanding or permanently failed routes participate in global ACK barriers.
     // A linked set keeps snapshots proportional to pending work, even after a large burst.
     // Mutations hold route.lock first; snapshots release pendingLock BEFORE locking routes.
@@ -467,6 +474,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     private void fenceLocked(SeriesRoute route, ErrorCode code, String message, long epoch) {
         route.fenceCode = code;
+        if (!route.fenceCounted && !route.detached) {
+            // Incrementa antes de soltar o lock: quem lê o contador depois deste retorno vê a rota cercada.
+            route.fenceCounted = true;
+            fencedRoutes.incrementAndGet();
+        }
         route.fenceMessage = message;
         route.fenceEpoch = Math.max(route.fenceEpoch, Math.max(epoch, route.writerEpoch));
         // Série removida ou em quarentena tem precedência (o desfecho do release continua SERIES_DELETED), e uma falha
@@ -522,6 +534,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         route.fenceOwnsFirstFailure = false;
         route.fenceCode = null;
+        if (route.fenceCounted) {
+            route.fenceCounted = false;
+            fencedRoutes.decrementAndGet();
+        }
         route.fenceMessage = null;
         if (isIdle(route)) {
             synchronized (pendingLock) {
@@ -708,6 +724,66 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return count;
     }
 
+    /** Rotas vivas terminais pela cerca, como o {@code sendBatch} as vê — visível para testes. */
+    int fencedRoutesCount() {
+        return fencedRoutes.get();
+    }
+
+    /**
+     * Confere, sob o lock de cada rota, que nenhuma rota viva cercada convive com o contador em zero e que o contador
+     * não é negativo — visível para testes.
+     */
+    boolean fencedRoutesCounterBroken() {
+        if (fencedRoutes.get() < 0) {
+            return true;
+        }
+        for (SeriesRoute route : routes.values()) {
+            route.lock.lock();
+            try {
+                if (route.fenceCode != null && !route.detached && fencedRoutes.get() <= 0) {
+                    return true;
+                }
+            } finally {
+                route.lock.unlock();
+            }
+        }
+        return false;
+    }
+
+    /** Quantas rotas do mapa estão cercadas, contadas uma a uma sob o lock — visível para testes. */
+    int liveFencedRoutes() {
+        int count = 0;
+        for (SeriesRoute route : routes.values()) {
+            route.lock.lock();
+            try {
+                if (route.fenceCode != null && !route.detached) {
+                    count++;
+                }
+            } finally {
+                route.lock.unlock();
+            }
+        }
+        return count;
+    }
+
+    /** Torna a rota de {@code key} terminal pela cerca, como uma recusa do dono — visível para testes. */
+    boolean fenceRouteForTest(String key, long epoch) {
+        SeriesRoute route = routes.get(key);
+        if (route == null) {
+            return false;
+        }
+        route.lock.lock();
+        try {
+            if (route.detached) {
+                return false;
+            }
+            fenceLocked(route, ErrorCode.FENCED, "cercada no teste", epoch);
+            return true;
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
     /** Epoch do escritor da rota de {@code key} ({@code -1} sem rota) — visível para testes. */
     long routeWriterEpoch(String key) {
         SeriesRoute route = routes.get(key);
@@ -779,7 +855,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 // Explicit OPEN retires a removed generation, including buffered and in-flight writes.
                 // Destacada já aqui, sob previous.lock: o compute só publica a rota nova depois que este lambda
                 // solta o lock, e quem pegar o lock nessa janela ainda veria previous no mapa.
-                previous.detached = true;
+                detachLocked(previous);
                 // As amostras dela no spill ficam lá e são descartadas no reabastecimento (só decrementam o
                 // spilledPending dela); a geração nova não fica pausada por elas.
                 forgetSpillRedirect(previous);
@@ -864,6 +940,18 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
+     * Destaca a rota (ela saiu ou está saindo do mapa) e, se estava terminal pela cerca, tira-a de
+     * {@link #fencedRoutes}: só rota viva conta. Sob {@code route.lock}.
+     */
+    private void detachLocked(SeriesRoute route) {
+        route.detached = true;
+        if (route.fenceCounted) {
+            route.fenceCounted = false;
+            fencedRoutes.decrementAndGet();
+        }
+    }
+
+    /**
      * Fase 2 da remoção: tira {@code route} do mapa se ela ainda for a rota da chave e continuar
      * {@link #retirable}. Ordem de locks bin do mapa → {@code route.lock}, a mesma de {@link #beginGeneration};
      * por isso nunca roda sob um {@code route.lock} nem dentro de outro {@code compute} de {@link #routes}. Depois
@@ -882,7 +970,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     return current;
                 }
                 // Mesma janela do beginGeneration: o mapa só remove depois que o lambda solta o lock.
-                current.detached = true;
+                detachLocked(current);
                 removed[0] = true;
                 return null;
             } finally {
@@ -2481,8 +2569,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         for (Pending pending : taken) {
             bySeries.computeIfAbsent(pending.write().seriesKey(), ignored -> new ArrayList<>()).add(pending);
         }
-        // Rota terminal pela cerca: as amostras do epoch cercado falham aqui, sem envio.
-        bySeries.entrySet().removeIf(entry -> failFencedLocally(entry.getKey(), entry.getValue()));
+        // Rota terminal pela cerca: as amostras do epoch cercado falham aqui, sem envio. Sem nenhuma rota cercada
+        // (o caso comum) a checagem por série, com get e lock da rota, é dispensada.
+        if (fencedRoutes.get() > 0) {
+            bySeries.entrySet().removeIf(entry -> failFencedLocally(entry.getKey(), entry.getValue()));
+        }
         if (bySeries.isEmpty()) {
             return;
         }
@@ -3680,6 +3771,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
          * limpa. Sob {@link #lock}.
          */
         private ErrorCode fenceCode;
+        /** A rota está contada em {@link #fencedRoutes}. Só muda sob {@link #lock}, junto de {@link #fenceCode}. */
+        private boolean fenceCounted;
         private String fenceMessage;
         private long fenceEpoch;
         /** {@code BARRIER}: a primeira falha da rota ({@link #firstFailedSequence}) é da cerca; só então a limpeza a zera. */
