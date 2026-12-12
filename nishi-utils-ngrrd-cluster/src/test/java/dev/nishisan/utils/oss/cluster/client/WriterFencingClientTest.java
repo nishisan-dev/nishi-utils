@@ -738,6 +738,24 @@ class WriterFencingClientTest {
     }
 
     @Test
+    void contadorSaiDeUmQuandoAGeracaoTerminaSemPendentesComARotaCercada() {
+        newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        assertTrue(dispatcher.fenceRouteForTest(K, 5L));
+        assertEquals(1, dispatcher.fencedRoutesCount());
+
+        // último holder sai sem escritas pendentes: a rota ociosa sai do mapa (endGeneration -> tryRemove).
+        dispatcher.endGeneration(K, GEN, holder);
+
+        assertEquals(0, dispatcher.fencedRoutesCount(), "a rota removida não pode ficar contada");
+        assertEquals(0, dispatcher.liveFencedRoutes());
+        assertFalse(dispatcher.fencedRoutesCounterBroken());
+        // cercar a referência velha (rota já destacada) não volta a contar.
+        assertFalse(dispatcher.fenceRouteForTest(K, 5L));
+        assertEquals(0, dispatcher.fencedRoutesCount());
+    }
+
+    @Test
     void contadorVoltaAContarSoAsRotasVivasQuandoUmaRotaCercadaEDestacada() {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
         String k2 = "device:r2/iface:eth0";
