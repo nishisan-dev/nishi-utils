@@ -244,8 +244,8 @@ class WriteDispatcherSpillSizingTest {
         volatile long usable;
 
         @Override
-        public long directoryBytes(Path dir) throws IOException {
-            return SpillSizing.REAL_DISK.directoryBytes(dir);
+        public SpillSizing.Usage directoryUsage(Path dir) throws IOException {
+            return SpillSizing.REAL_DISK.directoryUsage(dir);
         }
 
         @Override

@@ -102,8 +102,6 @@ final class NodeSpill {
     static final long RECORD_OVERHEAD_BYTES = 128L;
     /** Folga do custo de cópia de um bloco na rotação sobre o tamanho dele (ver {@link #copyCost}). */
     static final double COPY_FACTOR = 1.1;
-    /** Arquivo temporário da compactação do NQueue. */
-    private static final String COMPACTING_FILE = "data.log.compacting";
 
     /** Desfecho de uma amostra entregue a {@link Sink#drain}. */
     enum Outcome {
@@ -174,6 +172,11 @@ final class NodeSpill {
     private volatile boolean failed;
     private volatile boolean full;
     private volatile long physicalBytes;
+    /**
+     * Parte de {@link #physicalBytes} em cópias de compactação do NQueue, vistas na mesma medição. Confinado à thread
+     * do spill.
+     */
+    private long compactingBytes;
     private volatile long liveBytes;
     private final AtomicLong liveSamples = new AtomicLong();
     private final AtomicLong fullEpisodes = new AtomicLong();
@@ -761,7 +764,8 @@ final class NodeSpill {
             return false;
         }
         byte[] bytes = SpillBlockCodec.encode(keptForming, inHandTsBase, inHand != null ? inHand : keptForming);
-        if (!SpillSizing.admits(physicalBytes, liveBytes, bytes.length + RECORD_OVERHEAD_BYTES, rotationCeiling)) {
+        if (!SpillSizing.admits(stablePhysicalBytes(), liveBytes, bytes.length + RECORD_OVERHEAD_BYTES,
+                rotationCeiling)) {
             reserveViolation("regravação de " + bytes.length + " B não coube");
         }
         try {
@@ -797,24 +801,31 @@ final class NodeSpill {
     }
 
     /**
-     * Confere o invariante da reserva ({@code físico + vivo + 2·L_antigo ≤ teto}) durante a rotação. Uma cópia de
-     * compactação do segmento antigo em curso (o arquivo {@code .compacting}) é transitória e coberta pelo próprio
-     * {@code 2·L_antigo}, então não conta como violação.
+     * Confere o invariante da reserva ({@code físico + vivo + 2·L_antigo ≤ teto}) durante a rotação, com o físico sem
+     * as cópias de compactação ({@link #stablePhysicalBytes}): a cópia do segmento antigo em curso é transitória e
+     * coberta pelo próprio {@code 2·L_antigo}.
      */
     private void checkReserve() {
         if (!rotating) {
             return;
         }
         reserveChecks.incrementAndGet();
-        if (physicalBytes + liveBytes + currentReserve() > rotationCeiling && !compactionInProgress()) {
-            reserveViolation("físico=" + physicalBytes + " vivo=" + liveBytes + " reserva=" + currentReserve()
-                    + " teto=" + rotationCeiling);
+        long stable = stablePhysicalBytes();
+        if (stable + liveBytes + currentReserve() > rotationCeiling) {
+            reserveViolation("físico=" + stable + " compactando=" + compactingBytes + " vivo=" + liveBytes
+                    + " reserva=" + currentReserve() + " teto=" + rotationCeiling);
         }
     }
 
-    private boolean compactionInProgress() {
-        return (current != null && Files.exists(current.dir.resolve(COMPACTING_FILE)))
-                || (rotationTarget != null && Files.exists(rotationTarget.dir.resolve(COMPACTING_FILE)));
+    /**
+     * Físico da última medição sem as cópias de compactação que ela mesma viu. A compactação do NQueue roda em outra
+     * thread e troca {@code data.log} pela cópia sob o lock da fila, então a cópia pode sumir entre a medição e uma
+     * conferência: a conta da reserva usa só o que a medição separou, nunca o estado do diretório lido depois. Com a
+     * troca no meio da varredura, o resultado é o físico de antes ou o de depois da compactação, e os dois respeitam o
+     * invariante.
+     */
+    private long stablePhysicalBytes() {
+        return physicalBytes - compactingBytes;
     }
 
     private void reserveViolation(String detail) {
@@ -1162,7 +1173,9 @@ final class NodeSpill {
 
     private void measurePhysical() {
         try {
-            physicalBytes = disk.directoryBytes(dir);
+            SpillSizing.Usage usage = disk.directoryUsage(dir);
+            physicalBytes = usage.bytes();
+            compactingBytes = usage.compactingBytes();
         } catch (IOException | UncheckedIOException e) {
             LOGGER.log(Level.FINE, "Falha ao medir o diretório do spill " + dir, e);
         }

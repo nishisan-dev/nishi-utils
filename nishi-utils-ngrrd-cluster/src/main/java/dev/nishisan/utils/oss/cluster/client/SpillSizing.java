@@ -150,10 +150,25 @@ final class SpillSizing {
         return seeded ? current + BYTES_PER_SAMPLE_ALPHA * (measured - current) : measured;
     }
 
+    /** Sufixo da cópia temporária da compactação do NQueue ({@code data.log.compacting}). */
+    static final String COMPACTING_SUFFIX = ".compacting";
+
+    /**
+     * Uso de um diretório medido numa só varredura.
+     *
+     * @param bytes           tamanho físico dos arquivos, inclusive cópias de compactação
+     * @param compactingBytes parte de {@code bytes} em cópias de compactação em curso ({@code *.compacting}), vistas
+     *                        nessa mesma varredura
+     */
+    record Usage(long bytes, long compactingBytes) { }
+
     /** Sonda de disco do spill; substituível nos testes por um filesystem simulado. */
     interface Disk {
-        /** Tamanho físico dos arquivos sob {@code dir} (inclusive cópias de compactação); {@code 0} se não existir. */
-        long directoryBytes(Path dir) throws IOException;
+        /**
+         * Uso físico dos arquivos sob {@code dir} numa só varredura, com a parte em cópias de compactação separada;
+         * zerado se o diretório não existir.
+         */
+        Usage directoryUsage(Path dir) throws IOException;
 
         /** Espaço utilizável do filesystem de {@code dir}. */
         long usableBytes(Path dir) throws IOException;
@@ -162,15 +177,23 @@ final class SpillSizing {
     /** Sonda real: soma o tamanho dos arquivos e consulta o {@link java.nio.file.FileStore}. */
     static final Disk REAL_DISK = new Disk() {
         @Override
-        public long directoryBytes(Path dir) throws IOException {
+        public Usage directoryUsage(Path dir) throws IOException {
             if (!Files.exists(dir)) {
-                return 0L;
+                return new Usage(0L, 0L);
             }
+            long[] sums = new long[2];
             try (Stream<Path> files = Files.walk(dir)) {
-                return files.mapToLong(SpillSizing::sizeQuietly).sum();
+                files.forEach(path -> {
+                    long size = sizeQuietly(path);
+                    sums[0] += size;
+                    if (path.getFileName().toString().endsWith(COMPACTING_SUFFIX)) {
+                        sums[1] += size;
+                    }
+                });
             } catch (UncheckedIOException e) {
                 throw e.getCause();
             }
+            return new Usage(sums[0], sums[1]);
         }
 
         @Override
