@@ -253,8 +253,14 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
     private FileChannel channel;
     private volatile long forces;
     private volatile long compactions;
-    // Entradas ACTIVE sem vínculo; escrito sob o lock.
+    // Entradas ACTIVE sem vínculo cuja chave não está em absentKeys; escrito sob o lock.
     private volatile long unboundActive;
+    /**
+     * Chaves com entrada {@code ACTIVE} cujo objeto não está no volume deste nó (8.17, §7.7). Só afeta a métrica
+     * {@code definitions.unboundSeries}: não é persistido, começa vazio a cada abertura e só contém chaves com entrada
+     * {@code ACTIVE}. Escrito sob o lock, lido sem lock.
+     */
+    private final Set<String> absentKeys = ConcurrentHashMap.newKeySet();
     private volatile long staleBindings;
     private long compactThreshold;
     private volatile boolean failed;
@@ -472,8 +478,128 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
     /** Número de hashes distintos referenciados por alguma entrada. */
     public int referencedDefinitions() { return definitionReferences.size(); }
 
-    /** Entradas {@code ACTIVE} sem vínculo persistido. */
+    /**
+     * Entradas {@code ACTIVE} sem vínculo persistido cuja série tem objeto no volume do nó (8.17, §7.7): as chaves de
+     * {@link #staleActiveEntries()} não contam.
+     */
     public long unboundActiveSeries() { return unboundActive; }
+
+    /**
+     * Entradas {@code ACTIVE} cujo objeto não está no volume deste nó ({@code definitions.staleActiveEntries}, 8.17):
+     * resíduo de migrações de saída, que o journal não remove. Em memória; zera a cada abertura.
+     */
+    public int staleActiveEntries() { return absentKeys.size(); }
+
+    /** Indica se a chave está no conjunto de entradas {@code ACTIVE} sem objeto no volume. */
+    public boolean isAbsent(String key) { return absentKeys.contains(key); }
+
+    /**
+     * Percorre as entradas {@code ACTIVE} sem vínculo persistido, o mesmo predicado de {@link #unboundActiveSeries()},
+     * mas <strong>sem</strong> descontar as chaves de {@link #staleActiveEntries()} (8.17, §7.5 passo 2). Sem lock: a
+     * visão é a do mapa concorrente durante a passada, e quem usa reconfere cada chave depois.
+     */
+    public void forEachUnboundActive(java.util.function.BiConsumer<String, Entry> action) {
+        Objects.requireNonNull(action, "action");
+        entries.forEach((key, entry) -> {
+            if (isUnboundActive(entry)) action.accept(key, entry);
+        });
+    }
+
+    /**
+     * Chaves de todas as entradas {@code ACTIVE}, sem lock (conferência do journal contra o volume, §7.5 passo 7).
+     */
+    public Set<String> activeKeys() {
+        Set<String> keys = new HashSet<>();
+        entries.forEach((key, entry) -> {
+            if (entry.phase() == Phase.ACTIVE) keys.add(key);
+        });
+        return keys;
+    }
+
+    /**
+     * Marca que o objeto da chave não está mais no volume deste nó (fim da migração de saída, ciclo do reconciliador).
+     * Só vale para entrada {@code ACTIVE} e, com {@code expected} não nulo, só se a entrada corrente ainda é essa mesma
+     * instância: uma entrada instalada depois da conferência do volume não entra no conjunto. Só muda a métrica.
+     *
+     * @return {@code true} se a chave entrou no conjunto agora
+     */
+    public boolean markAbsent(String key, Entry expected) {
+        Objects.requireNonNull(key, "key");
+        lock.lock();
+        try {
+            Entry current = entries.get(key);
+            if (current == null || current.phase() != Phase.ACTIVE || (expected != null && current != expected)
+                    || !absentKeys.add(key)) {
+                return false;
+            }
+            if (current.definition() == null) unboundActive--;
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Como {@link #markAbsent(String, Entry)}, sem conferir a instância da entrada. */
+    public boolean markAbsent(String key) {
+        return markAbsent(key, null);
+    }
+
+    /**
+     * Tira a chave do conjunto de entradas sem objeto: o objeto voltou ao volume. Só muda a métrica.
+     *
+     * @return {@code true} se a chave estava no conjunto
+     */
+    public boolean markPresent(String key) {
+        Objects.requireNonNull(key, "key");
+        lock.lock();
+        try {
+            return unmarkAbsentLocked(key, entries.get(key));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Recalcula o conjunto de entradas {@code ACTIVE} sem objeto a partir de uma listagem do volume (fim do ciclo do
+     * reconciliador local, 8.17, §7.7). Entra a chave {@code ACTIVE} fora da listagem cujo objeto também não existe na
+     * reconferência ({@code objectExists}), desde que a entrada seja a mesma da passada; sai a chave do conjunto cujo
+     * objeto voltou à listagem e continua na reconferência. Só as chaves listadas são reconferidas para sair: o
+     * conjunto inteiro não é reconferido a cada ciclo (uma consulta ao volume por chave). A listagem e as
+     * reconferências rodam fora do lock; cada mudança passa por {@link #markAbsent(String, Entry)} ou
+     * {@link #markPresent(String)}.
+     *
+     * <p><strong>Janela conhecida.</strong> A conferência não é atômica com a criação de série: se um {@code OPEN}
+     * que cria instala a entrada {@code ACTIVE} antes de o objeto existir no volume e a reconferência cai entre os
+     * dois passos, a série recém-criada entra no conjunto e some de {@code definitions.unboundSeries} até o ciclo
+     * seguinte do reconciliador (ou até a vinculação em lote reconferi-la no volume). O erro é só na métrica, e para
+     * menos; nenhuma fase, custódia ou vínculo depende do conjunto.</p>
+     *
+     * @param volumeKeys   chaves de série listadas no volume
+     * @param objectExists reconferência da existência do objeto da chave, agora
+     */
+    public void reconcileAbsent(Set<String> volumeKeys, java.util.function.Predicate<String> objectExists) {
+        Objects.requireNonNull(volumeKeys, "volumeKeys");
+        Objects.requireNonNull(objectExists, "objectExists");
+        for (String key : List.copyOf(absentKeys)) {
+            if (volumeKeys.contains(key) && objectExists.test(key)) markPresent(key);
+        }
+        Map<String, Entry> candidates = new HashMap<>();
+        entries.forEach((key, entry) -> {
+            if (entry.phase() == Phase.ACTIVE && !volumeKeys.contains(key) && !absentKeys.contains(key)) {
+                candidates.put(key, entry);
+            }
+        });
+        candidates.forEach((key, entry) -> {
+            if (!objectExists.test(key)) markAbsent(key, entry);
+        });
+    }
+
+    /** Sob o lock: tira a chave de {@code absentKeys} e devolve a entrada {@code ACTIVE} sem vínculo à contagem. */
+    private boolean unmarkAbsentLocked(String key, Entry current) {
+        if (!absentKeys.remove(key)) return false;
+        if (isUnboundActive(current)) unboundActive++;
+        return true;
+    }
 
     /** Atualizações de {@link #bindDefinitions} descartadas por fase ou geração obsoleta. */
     public long staleBindings() { return staleBindings; }
@@ -501,6 +627,9 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
     public void commitIn(String key, Entry entry, CustodyIn in) {
         Objects.requireNonNull(entry, "entry");
         mutate(key, current -> {
+            // Chegada de migração (8.17, §7.7), sob o lock: a série volta a ter objeto neste nó, mesmo na mesma
+            // geração (A → B → A).
+            unmarkAbsentLocked(key, current);
             Entry inherited = inherit(current, entry, true);
             Custody previous = current != null && Objects.equals(current.generationId(), entry.generationId())
                     && current.custodyValid() ? current.custody().withoutPrev() : null;
@@ -758,7 +887,15 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
         Entry stored = canonical == entry.definition() ? entry : entry.withDefinition(canonical);
         Entry previous = entries.put(key, stored);
         if (previous != null) release(previous.definition());
-        long delta = (isUnboundActive(stored) ? 1 : 0) - (isUnboundActive(previous) ? 1 : 0);
+        boolean wasCounted = isUnboundActive(previous) && !absentKeys.contains(key);
+        // §7.7: uma entrada nova para a chave (nascimento, outra geração ou volta a ACTIVE) tira a chave do conjunto
+        // de entradas sem objeto; só a mesma entrada ACTIVE, regravada, continua nele.
+        if (stored.phase() != Phase.ACTIVE || previous == null || previous.phase() != Phase.ACTIVE
+                || !Objects.equals(previous.generationId(), stored.generationId())) {
+            absentKeys.remove(key);
+        }
+        boolean counted = isUnboundActive(stored) && !absentKeys.contains(key);
+        long delta = (counted ? 1 : 0) - (wasCounted ? 1 : 0);
         if (delta != 0) unboundActive += delta;
     }
 

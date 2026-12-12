@@ -929,6 +929,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                         + "imagem de " + seriesKey + " (migrationId=" + migrationId + ")");
             } else {
                 LOGGER.log(Level.FINE, "MIGRATE_FINISH apagou " + storageKey + " (seriesKey=" + seriesKey + ")");
+                markAbsentAfterFinish(seriesKey, migrationId);
             }
         }
         updateState(migrationId, seriesKey, Role.SOURCE, MigratePhase.FINISHED, storageKey, null);
@@ -947,6 +948,23 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         // série está esquecida: sem um OPEN explícito (que só acontece com o dono confirmado pelo
         // líder), nada reabre nem recria a cópia local.
         registry.clearMigrating(seriesKey);
+    }
+
+    /**
+     * 8.17 (§7.7): a entrada {@code ACTIVE} da origem fica no journal depois do FINISH, mas a série saiu deste nó. A
+     * chave entra no conjunto de entradas sem objeto do journal e deixa de contar em {@code definitions.unboundSeries}.
+     * Só muda a métrica; uma falha é logada e o reconciliador local recalcula o conjunto no ciclo seguinte.
+     */
+    private void markAbsentAfterFinish(String seriesKey, String migrationId) {
+        if (registry.lifecycle() == null) {
+            return;
+        }
+        try {
+            registry.lifecycle().journal().markAbsent(seriesKey);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, "Falha ao marcar a entrada de " + seriesKey + " sem objeto depois do FINISH"
+                    + " (migrationId=" + migrationId + ")", e);
+        }
     }
 
     // ---------------------------------------------------------------- destino (TARGET)

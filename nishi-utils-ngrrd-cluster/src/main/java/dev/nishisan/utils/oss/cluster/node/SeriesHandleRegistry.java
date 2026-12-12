@@ -26,6 +26,7 @@ import dev.nishisan.utils.oss.api.SeriesNotFoundException;
 import dev.nishisan.utils.oss.blob.BlobVolume;
 import dev.nishisan.utils.oss.blob.NgrrdUri;
 import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
+import dev.nishisan.utils.oss.cluster.protocol.DefinitionBindResponse;
 import dev.nishisan.utils.oss.config.NgrrdYamlLoader;
 import dev.nishisan.utils.oss.definition.NgrrdDefinition;
 import dev.nishisan.utils.oss.format.DefinitionHash;
@@ -1194,6 +1195,119 @@ public final class SeriesHandleRegistry implements Closeable {
     }
 
     /**
+     * Desfecho de {@link #bindColdDefinition}.
+     *
+     * @param outcome um de {@link DefinitionBindResponse.Outcome}
+     * @param commit  future do commit em grupo do vínculo (só com {@code BOUND} gravado); quem chama o espera
+     *                <strong>fora</strong> do stripe
+     */
+    public record ColdBind(String outcome, CompletableFuture<Void> commit) {
+        public ColdBind {
+            Objects.requireNonNull(outcome, "outcome");
+        }
+    }
+
+    /**
+     * Grava o vínculo de uma série sem vínculo, sem abrir a série (8.17, §7.5 passo 5; D15: a época da cerca não
+     * muda). Sob o stripe da série, reconfere, lendo o pendente do {@link BindingCommitter} <strong>antes</strong> da
+     * entrada do journal (ver {@link #pendingBinding}), que a entrada continua {@code ACTIVE} na geração esperada, sem
+     * vínculo durável nem pendente, fora de migração (nem cópia nem congelamento) e sem marca de custódia. Com a série
+     * aberta, a geometria do handle tem de ser a do candidato. O vínculo só em memória ({@code hashBySeriesKey}) não
+     * conta: ele não indica vínculo gravado.
+     *
+     * <p>Com {@code confirm}, grava pelo mesmo caminho de {@link #bindDefinition}: {@link DefinitionStore#ensure} sob
+     * o {@link DefinitionStore#referenceGuard()} e o vínculo assíncrono no {@link BindingCommitter}, com época
+     * {@code 0} ("sem mudança") e durabilidade nula (padrão do nó). Sem {@code confirm}, só simula e responde o
+     * desfecho que gravaria.</p>
+     *
+     * <p>A existência do objeto é reconferida no volume sob o stripe; com o objeto presente e a chave no conjunto de
+     * entradas sem objeto do journal, a chave sai do conjunto ({@link SeriesLifecycleJournal#markPresent}).</p>
+     *
+     * @param objectKey    chave do objeto da série no volume
+     * @param generationId geração da entrada lida na enumeração e confirmada no líder
+     * @param hash         SHA-256 do YAML candidato
+     * @param geometryId   id da geometria do candidato
+     * @return {@code BOUND} (com o future do commit, se gravou), {@code ALREADY_BOUND}, {@code BUSY},
+     *         {@code NOT_OWNER} (inclui a série esquecida por uma migração de saída), {@code OBJECT_MISSING} (objeto
+     *         ausente do volume), {@code GEOMETRY_MISMATCH} ou {@code ERROR} (persistência desligada, repositório no
+     *         teto, YAML grande demais ou falha de I/O)
+     */
+    public ColdBind bindColdDefinition(String seriesKey, String objectKey, String generationId, String hash,
+            String yaml, String name, String geometryId, boolean confirm) {
+        Objects.requireNonNull(seriesKey, "seriesKey");
+        Objects.requireNonNull(objectKey, "objectKey");
+        Objects.requireNonNull(generationId, "generationId");
+        Objects.requireNonNull(hash, "hash");
+        Objects.requireNonNull(yaml, "yaml");
+        if (!definitionsEnabled()) {
+            return new ColdBind(DefinitionBindResponse.Outcome.ERROR, null);
+        }
+        try (var stripe = dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks.acquire(operationLock(seriesKey))) {
+            return bindColdLocked(seriesKey, objectKey, generationId, hash, yaml, name, geometryId, confirm);
+        }
+    }
+
+    /** Corpo de {@link #bindColdDefinition}, sob o stripe da série. */
+    private ColdBind bindColdLocked(String seriesKey, String objectKey, String generationId, String hash, String yaml,
+            String name, String geometryId, boolean confirm) {
+        BindingCommitter committer = bindingCommitter;
+        // Pendente antes da entrada: um commit em grupo que termina entre as duas leituras aparece na entrada.
+        BindingCommitter.Pending pending = committer.pendingRequest(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
+        if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE) {
+            return new ColdBind(DefinitionBindResponse.Outcome.NOT_OWNER, null);
+        }
+        if (!entry.generationId().equals(generationId)) {
+            // Série apagada e recriada (ou reinstalada) depois da enumeração: rodar de novo depois.
+            return new ColdBind(DefinitionBindResponse.Outcome.BUSY, null);
+        }
+        if (entry.definition() != null || pendingBinding(pending, entry) != null) {
+            return new ColdBind(DefinitionBindResponse.Outcome.ALREADY_BOUND, null);
+        }
+        if (migrating.contains(seriesKey) || copying.contains(seriesKey) || entry.marked()) {
+            return new ColdBind(DefinitionBindResponse.Outcome.BUSY, null);
+        }
+        if (forgotten.contains(seriesKey)) {
+            // Migração de saída concluída depois da consulta ao líder: a entrada ACTIVE ficou, a série não.
+            return new ColdBind(DefinitionBindResponse.Outcome.NOT_OWNER, null);
+        }
+        // O volume decide, não o conjunto de entradas sem objeto do journal, que pode estar atrasado um ciclo do
+        // reconciliador nos dois sentidos. A coleta de órfã apaga sob este stripe, e o FINISH apaga com a série em
+        // migração (recusada acima): a resposta vale até o fim do stripe.
+        if (!volume.storage().exists(objectKey)) {
+            return new ColdBind(DefinitionBindResponse.Outcome.OBJECT_MISSING, null);
+        }
+        // Objeto presente com a chave marcada sem objeto (OPEN que criou a série durante um ciclo do reconciliador):
+        // a série volta à métrica.
+        if (lifecycle.journal().isAbsent(seriesKey)) lifecycle.journal().markPresent(seriesKey);
+        if (isOpen(seriesKey)) {
+            String openHash = hashBySeriesKey.get(seriesKey);
+            DefinitionRecord openRecord = openHash == null ? null : definitionByHash.get(openHash);
+            if (openRecord == null || !Objects.equals(openRecord.geometryId(), geometryId)) {
+                return new ColdBind(DefinitionBindResponse.Outcome.GEOMETRY_MISMATCH, null);
+            }
+        }
+        if (!confirm) {
+            return new ColdBind(DefinitionBindResponse.Outcome.BOUND, null);
+        }
+        BindFailure failure;
+        try (var guard = definitionStore.referenceGuard()) {
+            if (definitionStore.ensure(hash, yaml, name, geometryId)) {
+                CompletableFuture<Void> commit = committer.submit(seriesKey, new SeriesLifecycleJournal.BindingUpdate(
+                        entry.generationId(), new DefinitionBinding(hash, null), 0L), false);
+                return new ColdBind(DefinitionBindResponse.Outcome.BOUND, commit);
+            }
+            failure = yaml.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > definitionStore.maxYamlBytes()
+                    ? BindFailure.SIZE : BindFailure.CEILING;
+        } catch (java.io.UncheckedIOException | IllegalArgumentException e) {
+            failure = BindFailure.IO;
+            LOGGER.log(Level.FINE, "Falha de I/O ao guardar a definição " + hash + " da série " + seriesKey, e);
+        }
+        recordBindFailed(seriesKey, hash, failure, false);
+        return new ColdBind(DefinitionBindResponse.Outcome.ERROR, null);
+    }
+
+    /**
      * Entrada do journal da série, lida <strong>depois</strong> do pedido pendente no {@link BindingCommitter}; roda
      * antes o gancho de teste {@link #afterBindingPendingRead}.
      */
@@ -1573,6 +1687,7 @@ public final class SeriesHandleRegistry implements Closeable {
         metrics.put("definitions.commitMs", committer == null ? 0L : committer.commitLatency().p99Micros() / 1_000L);
         metrics.put("definitions.gcRemoved", store == null ? 0L : store.gcRemoved());
         metrics.put("definitions.unboundSeries", service == null ? 0L : service.journal().unboundActiveSeries());
+        metrics.put("definitions.staleActiveEntries", service == null ? 0L : service.journal().staleActiveEntries());
         for (BindFailure failure : BindFailure.values()) {
             metrics.put(failure.metricKey, bindFailedByCause.get(failure).get());
         }

@@ -200,6 +200,11 @@ public final class Commands {
     public static final String DELETE_RECOVER = "ngrrd.series.delete.recover";
     public static final String SERIES_INSPECT = "ngrrd.series.inspect";
     public static final String RECONCILE = "ngrrd.admin.reconcile";
+    /**
+     * Qualquer storage node com a capacidade {@code definitions.bind} (8.17, §7.4): inicia, consulta ou cancela o
+     * trabalho de vinculação em lote das séries sem vínculo de definição deste nó. O admin fala direto com o nó alvo.
+     */
+    public static final String ADMIN_DEFINITIONS_BIND = "ngrrd.admin.definitions.bind";
 
     private Commands() {
     }

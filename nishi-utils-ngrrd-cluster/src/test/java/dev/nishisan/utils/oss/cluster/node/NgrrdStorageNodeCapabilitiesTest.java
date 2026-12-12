@@ -42,7 +42,8 @@ class NgrrdStorageNodeCapabilitiesTest {
     void persistenciaLigadaAnunciaDefinicaoPersistida() {
         Set<String> capabilities = NgrrdStorageNode.dynamicCapabilities(DefinitionSettings.defaults(), Set::of).get();
 
-        assertEquals(Set.of(StorageCapabilities.SERIES_DEFINITION_PERSISTED), capabilities);
+        assertEquals(Set.of(StorageCapabilities.SERIES_DEFINITION_PERSISTED, StorageCapabilities.DEFINITIONS_BIND),
+                capabilities);
     }
 
     @Test
@@ -53,8 +54,8 @@ class NgrrdStorageNodeCapabilitiesTest {
 
         writerEpoch.set(Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER));
 
-        assertEquals(Set.of(StorageCapabilities.SERIES_DEFINITION_PERSISTED, StorageCapabilities.WRITER_EPOCH_PROVIDER),
-                enabled.get());
+        assertEquals(Set.of(StorageCapabilities.SERIES_DEFINITION_PERSISTED, StorageCapabilities.DEFINITIONS_BIND,
+                StorageCapabilities.WRITER_EPOCH_PROVIDER), enabled.get());
         assertEquals(Set.of(StorageCapabilities.WRITER_EPOCH_PROVIDER), disabled.get());
     }
 }
