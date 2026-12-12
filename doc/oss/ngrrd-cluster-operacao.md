@@ -1878,3 +1878,9 @@ líder. Marcadores e métricas `custody.*` na [seção 10](ngrrd-cluster.md#10-m
 - **Prévia do aceite de linhagem** não mostra quantas vezes o líder já respondeu rótulo 0: num `BOOTSTRAP_PENDING`
   de motivo não confiável ela só avisa que o aceite depende de o líder recusar com rótulo 0.
 - **Sem comando para "vale a cópia do seguidor"** no hold de tópico: a saída é trocar o líder.
+- **Troca de definição com falha de `fsync` do journal.** Um `OPEN` que troca a definição de uma série abre a
+  série e admite escritas com a definição nova antes de o vínculo ficar durável. Se o `fsync` desse vínculo falhar
+  (falha de I/O do journal de lifecycle), o journal entra em fail-closed e o `OPEN` recebe `ERROR`. A série segue
+  servida com a definição nova e o journal fica com a anterior até o restart do nó, que volta à anterior. As escritas
+  admitidas nesse intervalo já foram aplicadas com a definição nova. Corrija o disco e reinicie o nó. A
+  aplicação deve repetir o `OPEN`.

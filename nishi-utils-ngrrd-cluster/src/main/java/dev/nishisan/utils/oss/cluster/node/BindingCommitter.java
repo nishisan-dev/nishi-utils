@@ -75,18 +75,39 @@ public final class BindingCommitter implements AutoCloseable {
         }
     }
 
-    /** Pedido pendente de uma série; identidade importa (remoção condicional depois do commit). */
-    private static final class Pending {
+    /**
+     * Pedido pendente de uma série; identidade importa (remoção condicional depois do commit). Imutável: uma fusão cria
+     * outro pedido, então quem o leu de {@code pending} vê vínculo, epoch e future coerentes entre si.
+     */
+    static final class Pending {
         private final SeriesLifecycleJournal.BindingUpdate update;
         private final List<CompletableFuture<Void>> waiters;
         // Subconjunto de waiters vindos de pedidos que trazem um vínculo de definição.
         private final List<CompletableFuture<Void>> definitionWaiters;
+        // Future da troca síncrona que trouxe o vínculo de update (ou herdado por uma fusão), ou nulo.
+        private final CompletableFuture<Void> definitionSync;
 
         private Pending(SeriesLifecycleJournal.BindingUpdate update, List<CompletableFuture<Void>> waiters,
-                List<CompletableFuture<Void>> definitionWaiters) {
+                List<CompletableFuture<Void>> definitionWaiters, CompletableFuture<Void> definitionSync) {
             this.update = update;
             this.waiters = waiters;
             this.definitionWaiters = definitionWaiters;
+            this.definitionSync = definitionSync;
+        }
+
+        /** Vínculo e/ou epoch do pedido. */
+        SeriesLifecycleJournal.BindingUpdate update() {
+            return update;
+        }
+
+        /**
+         * Future da troca síncrona que trouxe o vínculo deste pedido, ou {@code null} se nenhuma troca síncrona da série
+         * está pendente (vínculo só assíncrono, ou pedido sem vínculo). Um vínculo assíncrono fundido sobre uma troca
+         * síncrona pendente não a apaga: o future passa a ser o waiter dele. Conclui depois do {@code fsync} do commit
+         * que grava o vínculo, ou falha com a mesma exceção dele.
+         */
+        CompletableFuture<Void> definitionSync() {
+            return definitionSync;
         }
 
         private static boolean changesDefinition(SeriesLifecycleJournal.BindingUpdate update) {
@@ -160,16 +181,18 @@ public final class BindingCommitter implements AutoCloseable {
             return waiter;
         }
         List<CompletableFuture<Void>> superseded = new ArrayList<>(0);
+        Pending queued;
         pendingLock.lock();
         try {
-        pending.compute(seriesKey, (key, current) -> {
+        queued = pending.compute(seriesKey, (key, current) -> {
             Pending merged;
             List<CompletableFuture<Void>> own = Pending.changesDefinition(update) ? List.of(waiter) : List.of();
+            CompletableFuture<Void> ownSync = Pending.changesDefinition(update) && sync ? waiter : null;
             if (current == null) {
-                merged = new Pending(update, List.of(waiter), own);
+                merged = new Pending(update, List.of(waiter), own, ownSync);
             } else if (!current.update.generationId().equals(update.generationId())) {
                 superseded.addAll(current.waiters);
-                merged = new Pending(update, List.of(waiter), own);
+                merged = new Pending(update, List.of(waiter), own, ownSync);
             } else {
                 // A escrita mais recente vence: um vínculo novo substitui o pendente; um epoch sozinho o preserva.
                 var definition = update.definition() != null ? update.definition() : current.update.definition();
@@ -179,8 +202,19 @@ public final class BindingCommitter implements AutoCloseable {
                 waiters.add(waiter);
                 List<CompletableFuture<Void>> definitionWaiters = new ArrayList<>(current.definitionWaiters);
                 definitionWaiters.addAll(own);
+                // O future síncrono acompanha o vínculo: um vínculo novo síncrono traz o dele. Um vínculo novo
+                // assíncrono sobre uma troca síncrona pendente não a apaga. O waiter dele passa a ser o future, porque
+                // só conclui no commit que grava o pedido fundido. Um epoch sozinho preserva o future corrente.
+                CompletableFuture<Void> definitionSync;
+                if (!Pending.changesDefinition(update)) {
+                    definitionSync = current.definitionSync;
+                } else if (ownSync != null || current.definitionSync == null) {
+                    definitionSync = ownSync;
+                } else {
+                    definitionSync = waiter;
+                }
                 merged = new Pending(new SeriesLifecycleJournal.BindingUpdate(update.generationId(), definition, epoch),
-                        List.copyOf(waiters), List.copyOf(definitionWaiters));
+                        List.copyOf(waiters), List.copyOf(definitionWaiters), definitionSync);
             }
             // Conta o hash novo antes de descontar o antigo: a coleta nunca vê o hash pendente sem contagem.
             incrementHash(pendingByHash, merged.hash());
@@ -193,7 +227,9 @@ public final class BindingCommitter implements AutoCloseable {
         for (CompletableFuture<Void> old : superseded) {
             old.completeExceptionally(new StaleBindingException("geração substituída antes do commit: " + seriesKey));
         }
-        if (sync || pending.size() >= WAKE_THRESHOLD) requestWake();
+        // Um pedido assíncrono que herdou a troca síncrona pendente acorda o committer como ela.
+        boolean inheritedSync = !sync && queued.definitionSync == waiter;
+        if (sync || inheritedSync || pending.size() >= WAKE_THRESHOLD) requestWake();
         if (closed && !abandoned) {
             // Corrida com o close(): a thread pode já ter feito o último commit; o pedido não fica para trás.
             flushNow();
@@ -209,7 +245,15 @@ public final class BindingCommitter implements AutoCloseable {
     public record PendingDefinition(DefinitionBinding binding) {
     }
 
-    /** Vínculo pendente da série na geração dada, se algum pedido pendente trouxer um vínculo. */
+    /**
+     * Vínculo pendente da série na geração dada, se algum pedido pendente trouxer um vínculo.
+     *
+     * <p><strong>Atenção à ordem.</strong> Não combine esta consulta com uma entrada do journal lida
+     * <strong>antes</strong> dela (por exemplo, filtrando pela geração dessa entrada): um commit em grupo que termine
+     * entre as duas leituras publica o vínculo no journal e tira o pedido do pendente, e quem leu nessa ordem não vê o
+     * vínculo em nenhum dos dois. Quem decide entre o pendente e o journal lê o pedido com {@link #pendingRequest}
+     * <strong>antes</strong> da entrada. Esta consulta serve a diagnóstico e a testes.</p>
+     */
     public Optional<PendingDefinition> pendingDefinition(String seriesKey, String generationId) {
         Pending current = pending.get(seriesKey);
         if (current == null || !current.update.generationId().equals(generationId)) {
@@ -217,6 +261,18 @@ public final class BindingCommitter implements AutoCloseable {
         }
         return current.update.definition() == null ? Optional.empty()
                 : Optional.of(new PendingDefinition(current.update.definition()));
+    }
+
+    /**
+     * Pedido pendente da série (vínculo e/ou epoch, com o future da troca síncrona que trouxe o vínculo), sem filtro de
+     * geração, ou {@code null}. Sem alocação. Serve a quem precisa ler o pendente <strong>antes</strong> da entrada do
+     * journal: um pedido só sai de {@code pending} depois que o commit em grupo o publicou no journal, então, lido o
+     * pendente primeiro, ou ele ainda vale, ou a entrada lida depois já traz o vínculo dele. Quem chama confere a
+     * geração contra essa entrada. A única exceção é {@link #supersedeDefinition}, que tira o vínculo antes de gravar
+     * no journal, sob o stripe da série ou o {@code seriesLock} da migração (ver lá).
+     */
+    Pending pendingRequest(String seriesKey) {
+        return pending.get(seriesKey);
     }
 
     /**
@@ -231,6 +287,12 @@ public final class BindingCommitter implements AutoCloseable {
      * {@code commitLock} e depois o lock do journal (dentro de {@code journalWrite}), a mesma ordem de {@link #flushNow}.
      * A coleta de lixo toma o lock de escrita do store sem {@code commitLock}, e nenhum caminho toma {@code commitLock}
      * e depois o store.</p>
+     *
+     * <p>Exceção à ordem de {@link #pendingRequest}: aqui o vínculo sai de {@code pending} <strong>antes</strong> da
+     * escrita no journal. É seguro porque os chamadores rodam sob o stripe da série (revogação B1 no OPEN) ou sob o
+     * {@code seriesLock} do destino da migração, onde nenhum leitor da mesma série se intercala; um leitor sem esses
+     * locks entre os dois passos veria o vínculo durável anterior, linearizável antes da substituição, e o vínculo
+     * descartado nunca fica durável.</p>
      *
      * @param journalWrite escrita no journal; uma exceção dela volta ao chamador (o pendente já foi ajustado)
      */
@@ -254,7 +316,7 @@ public final class BindingCommitter implements AutoCloseable {
                     List<CompletableFuture<Void>> remaining = new ArrayList<>(current.waiters);
                     remaining.removeAll(current.definitionWaiters);
                     return new Pending(new SeriesLifecycleJournal.BindingUpdate(current.update.generationId(), null,
-                            current.update.writerEpoch()), List.copyOf(remaining), List.of());
+                            current.update.writerEpoch()), List.copyOf(remaining), List.of(), null);
                 });
             } finally {
                 pendingLock.unlock();

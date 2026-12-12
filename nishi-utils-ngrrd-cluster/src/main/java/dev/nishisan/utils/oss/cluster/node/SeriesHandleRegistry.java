@@ -364,6 +364,13 @@ public final class SeriesHandleRegistry implements Closeable {
     private volatile BindingCommitter bindingCommitter;
     /** Durabilidade do nó, usada quando o vínculo persistido não traz uma. */
     private volatile Durability defaultDurability;
+    /**
+     * Gancho <strong>só para teste</strong>: roda em {@link #bindDefinition} (na thread do OPEN), em
+     * {@link #migrationDefinition} e na leitura do vínculo corrente da reabertura e de {@link #definitionRef}, depois da
+     * leitura do vínculo pendente no {@link BindingCommitter} e antes da leitura da entrada do journal (simula um commit
+     * em grupo que termina nesse instante). Nulo em produção.
+     */
+    Runnable afterBindingPendingRead;
     /** Reaberturas automáticas a partir do vínculo do journal ({@code reopen.fromJournal}). */
     private final AtomicLong reopenFromJournal = new AtomicLong();
     /** Reaberturas recusadas porque o YAML do hash não foi achado ({@code reopen.missingDefinition}). */
@@ -806,7 +813,8 @@ public final class SeriesHandleRegistry implements Closeable {
      *       deste processo;</li>
      *   <li>com a definição persistida ligada, o vínculo da entrada {@code ACTIVE} do journal, <strong>só</strong> se a
      *       posse já foi confirmada no líder neste processo ({@link #markOwnerConfirmed}); quem chama faz a barreira
-     *       de dono antes (ver {@link #needsOwnerBarrier}).</li>
+     *       de dono antes (ver {@link #needsOwnerBarrier}). Com uma troca de hash ainda em commit, não reabre
+     *       ({@link #reopenBinding}).</li>
      * </ol>
      * O YAML vem de {@code definitionByHash} e, se faltar, do {@link DefinitionStore} ({@link #loadDefinition}, com
      * uma nova tentativa se o hash mudar no meio).
@@ -902,8 +910,9 @@ public final class SeriesHandleRegistry implements Closeable {
     }
 
     /**
-     * Resolve a definição de uma reabertura (memória, depois journal confirmado), ou {@code null}. Roda sob o lock da
-     * entrada; o {@code load} em disco é o mesmo de {@link #loadDefinition}.
+     * Resolve a definição de uma reabertura (memória, depois o vínculo do journal confirmado, ver
+     * {@link #reopenBinding}), ou {@code null}. Roda sob o lock da entrada; o {@code load} em disco é o mesmo de
+     * {@link #loadDefinition}.
      */
     private Resolved resolveForReopen(String seriesKey) {
         // §5.3: uma série com marca "cedida" nunca reabre sozinha.
@@ -917,7 +926,8 @@ public final class SeriesHandleRegistry implements Closeable {
             if (!confirmedAfterRestart.contains(seriesKey)) {
                 return null;
             }
-            persisted = persistedBinding(seriesKey);
+            // Só um vínculo durável, ou um pendente que muda só a durabilidade dele (ver reopenBinding).
+            persisted = reopenBinding(seriesKey);
             if (persisted == null) {
                 return null;
             }
@@ -1027,7 +1037,11 @@ public final class SeriesHandleRegistry implements Closeable {
         memoryRefsByHash.computeIfPresent(hash, (h, count) -> count <= 1 ? null : count - 1);
     }
 
-    /** Vínculo persistido da entrada {@code ACTIVE} do journal, ou {@code null} (outra fase, sem vínculo, desligado). */
+    /**
+     * Vínculo persistido da entrada {@code ACTIVE} do journal, ou {@code null} (outra fase, sem vínculo, desligado). Só
+     * para decidir <strong>se</strong> há vínculo durável; para saber <strong>qual</strong> definição servir, use
+     * {@link #currentBinding}.
+     */
     private DefinitionBinding persistedBinding(String seriesKey) {
         if (!definitionsEnabled()) {
             return null;
@@ -1037,11 +1051,60 @@ public final class SeriesHandleRegistry implements Closeable {
     }
 
     /**
+     * Vínculo corrente de uma série sem vínculo em memória: o pendente no {@link BindingCommitter} na geração da entrada
+     * {@code ACTIVE}, que é mais novo, senão o durável dessa entrada. Devolve {@code null} sempre que
+     * {@link #persistedBinding} também devolveria (sem vínculo durável, outra fase, desligado): um vínculo só pendente,
+     * de uma série que nunca teve vínculo durável, continua sem reabertura automática (D4). O pendente é lido antes da
+     * entrada (ver {@link #pendingBinding}).
+     */
+    private DefinitionBinding currentBinding(String seriesKey) {
+        if (!definitionsEnabled()) {
+            return null;
+        }
+        BindingCommitter.Pending pending = bindingCommitter.pendingRequest(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
+        if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE || entry.definition() == null) {
+            return null;
+        }
+        DefinitionBinding pendingBinding = pendingBinding(pending, entry);
+        return pendingBinding != null ? pendingBinding : entry.definition();
+    }
+
+    /**
+     * Vínculo de uma reabertura automática sem vínculo em memória: o durável da entrada {@code ACTIVE}, ou o pendente
+     * na geração dela quando ele tem o mesmo hash do durável (muda só a durabilidade). Com uma troca de hash ainda
+     * pendente, devolve {@code null} e quem chama responde {@code NOT_OPEN}: a reabertura não admite escrita nem
+     * leitura com uma definição que o journal ainda não tem. Se o commit da troca falhasse, a série ficaria servida
+     * com ela e o journal com a anterior. O cliente refaz o OPEN com a definição dele, e esse OPEN espera o
+     * {@code fsync} do vínculo (D27). Depois do commit, a reabertura usa o novo durável. Se o commit falhar, usa o
+     * anterior. Como {@link #currentBinding}, devolve {@code null} sempre que {@link #persistedBinding} devolveria
+     * (D4), e o pendente é lido antes da entrada (ver {@link #pendingBinding}).
+     */
+    private DefinitionBinding reopenBinding(String seriesKey) {
+        if (!definitionsEnabled()) {
+            return null;
+        }
+        BindingCommitter.Pending pending = bindingCommitter.pendingRequest(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
+        if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE || entry.definition() == null) {
+            return null;
+        }
+        DefinitionBinding durable = entry.definition();
+        DefinitionBinding pendingBinding = pendingBinding(pending, entry);
+        if (pendingBinding == null) {
+            return durable;
+        }
+        return pendingBinding.definitionHash().equals(durable.definitionHash()) ? pendingBinding : null;
+    }
+
+    /**
      * Grava o vínculo da série com a definição com que ela está aberta agora (§2.3.2). Chamado pelo OPEN, sob o stripe,
      * logo depois de {@link #open}: o YAML fica durável no {@link DefinitionStore} antes da referência, e o vínculo vai
-     * ao {@link BindingCommitter}. Vínculo novo (sem vínculo efetivo) ou com o mesmo hash é assíncrono; troca de hash
-     * na mesma geração é síncrona, e o future devolvido conclui depois do {@code fsync} — quem chama o espera
-     * <strong>fora</strong> do stripe. A guarda do store cobre só o {@code ensure} e o enfileiramento.
+     * ao {@link BindingCommitter}. Vínculo novo (sem vínculo efetivo) ou com o mesmo hash do efetivo e do durável é
+     * assíncrono. É síncrono o vínculo cujo hash difere do efetivo ou do durável na mesma geração, e também qualquer
+     * vínculo pedido enquanto uma troca síncrona da série está pendente (por exemplo, o mesmo hash com outra
+     * durabilidade). O future devolvido conclui depois do {@code fsync}, e quem chama o espera <strong>fora</strong>
+     * do stripe. A guarda do store cobre só o {@code ensure} e o enfileiramento.
      *
      * <p>Não vincula (e o OPEN não falha) com a persistência desligada ou sem entrada {@code ACTIVE} no journal. Com o
      * repositório no teto, YAML acima de {@code maxYamlBytes} ou falha de I/O no repositório, o vínculo não é gravado
@@ -1052,7 +1115,8 @@ public final class SeriesHandleRegistry implements Closeable {
      * OPEN responde {@code ERROR}.</p>
      *
      * @param requestedDurability durabilidade pedida no OPEN; nulo = padrão do nó
-     * @return o future do commit síncrono (vínculo ou revogação), se houver
+     * @return o future do commit síncrono (vínculo ou revogação), se houver; com o mesmo vínculo de uma troca síncrona
+     *         ainda pendente, o future dessa troca (D27)
      */
     public Optional<CompletableFuture<Void>> bindDefinition(String seriesKey, Durability requestedDurability) {
         Objects.requireNonNull(seriesKey, "seriesKey");
@@ -1061,19 +1125,35 @@ public final class SeriesHandleRegistry implements Closeable {
         }
         String hash = hashBySeriesKey.get(seriesKey);
         DefinitionRecord record = hash == null ? null : definitionByHash.get(hash);
-        SeriesLifecycleJournal.Entry entry = lifecycle.journal().get(seriesKey);
-        if (record == null || entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE) {
+        if (record == null) {
+            return Optional.empty();
+        }
+        BindingCommitter committer = bindingCommitter;
+        // Pendente antes da entrada (ver pendingBinding): um commit em grupo que termina entre as duas leituras não
+        // faz o vínculo efetivo voltar ao durável anterior.
+        BindingCommitter.Pending pending = committer.pendingRequest(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
+        if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE) {
             return Optional.empty();
         }
         DefinitionBinding binding = new DefinitionBinding(hash, requestedDurability);
-        BindingCommitter committer = bindingCommitter;
-        DefinitionBinding effective = committer.pendingDefinition(seriesKey, entry.generationId())
-                .map(BindingCommitter.PendingDefinition::binding)
-                .orElse(entry.definition());
+        DefinitionBinding pendingBinding = pendingBinding(pending, entry);
+        DefinitionBinding effective = pendingBinding != null ? pendingBinding : entry.definition();
         if (binding.equals(effective)) {
-            return Optional.empty();
+            // D27: o mesmo vínculo de uma troca síncrona ainda em voo (por exemplo, o retry do cliente) espera o mesmo
+            // fsync antes do OK, e falha se ele falhar. O future é esperado por quem chama fora do stripe, e o commit
+            // não toma o stripe. Vínculo durável ou pendente assíncrono: nada a esperar, como antes.
+            CompletableFuture<Void> inFlight = pendingBinding != null ? pending.definitionSync() : null;
+            return inFlight == null ? Optional.empty() : Optional.of(inFlight);
         }
-        boolean sync = effective != null && !effective.definitionHash().equals(hash);
+        // B1 decide pelo vínculo efetivo: é ele que o commit gravaria por cima da definição aberta agora.
+        boolean diverges = effective != null && !effective.definitionHash().equals(hash);
+        // D27 decide pelo durável: o OK espera o fsync quando o hash difere do vínculo durável, ou quando uma troca
+        // síncrona da série ainda está pendente. Nesse caso, o pedido pode ter o mesmo hash dela com outra
+        // durabilidade. Ele leva o próprio future, e a fusão o preserva.
+        DefinitionBinding durable = entry.definition();
+        boolean sync = diverges || durable != null && !durable.definitionHash().equals(hash)
+                || pendingBinding != null && pending.definitionSync() != null;
         BindFailure failure;
         try (var guard = definitionStore.referenceGuard()) {
             if (definitionStore.ensure(hash, record.yaml(), record.name(), record.geometryId())) {
@@ -1087,10 +1167,12 @@ public final class SeriesHandleRegistry implements Closeable {
             failure = BindFailure.IO;
             LOGGER.log(Level.FINE, "Falha de I/O ao guardar a definição " + hash + " da série " + seriesKey, e);
         }
-        recordBindFailed(seriesKey, hash, failure, sync);
-        if (!sync) {
-            // Sem vínculo efetivo para revogar: a série só fica sem vínculo persistido (comportamento da 8.15).
-            return Optional.empty();
+        recordBindFailed(seriesKey, hash, failure, diverges);
+        if (!diverges) {
+            // Sem vínculo efetivo para revogar: a série só fica sem vínculo persistido (comportamento da 8.15). Se o
+            // efetivo é uma troca síncrona pendente com o mesmo hash, o OK ainda espera o fsync dela (D27).
+            return pendingBinding != null && pending.definitionSync() != null
+                    ? Optional.of(pending.definitionSync()) : Optional.empty();
         }
         // B1: a série foi reaberta com outra definição (a imagem pode ter mudado) e o journal ainda aponta a anterior.
         // A revogação vai direto ao journal pela primitiva do committer, que descarta o vínculo pendente da série
@@ -1105,6 +1187,30 @@ public final class SeriesHandleRegistry implements Closeable {
         } catch (RuntimeException e) {
             return Optional.of(CompletableFuture.failedFuture(e));
         }
+    }
+
+    /**
+     * Entrada do journal da série, lida <strong>depois</strong> do pedido pendente no {@link BindingCommitter}; roda
+     * antes o gancho de teste {@link #afterBindingPendingRead}.
+     */
+    private SeriesLifecycleJournal.Entry entryAfterPendingRead(String seriesKey) {
+        Runnable hook = afterBindingPendingRead;
+        if (hook != null) hook.run();
+        return lifecycle.journal().get(seriesKey);
+    }
+
+    /**
+     * Vínculo do pedido pendente na geração da entrada, ou {@code null} (sem pedido, pedido só de epoch ou de outra
+     * geração). O pendente tem de ter sido lido <strong>antes</strong> da entrada: o commit em grupo publica o vínculo
+     * no journal e só depois tira o pedido de {@code pending}, e sob o stripe da série nenhum vínculo pendente novo
+     * aparece. Lido primeiro, ou ele ainda vale, ou a entrada lida depois já traz o vínculo dele. Na ordem inversa, um
+     * commit que terminasse entre as duas leituras devolveria o vínculo durável anterior: o OPEN que volta a ele não
+     * submeteria nada, e journal e memória divergiriam.
+     */
+    private static DefinitionBinding pendingBinding(BindingCommitter.Pending pending,
+            SeriesLifecycleJournal.Entry entry) {
+        return pending != null && entry != null && pending.update().generationId().equals(entry.generationId())
+                ? pending.update().definition() : null;
     }
 
     /** Causa de um vínculo que não pôde ser gravado ({@code definitions.bindFailed.<causa>}). */
@@ -1182,14 +1288,15 @@ public final class SeriesHandleRegistry implements Closeable {
 
     /**
      * Fase 1 da resolução em duas fases (D34): o hash da definição da série, só em memória — {@code hashBySeriesKey} e,
-     * se não houver, a entrada {@code ACTIVE} do journal. Sem I/O, sem o lock da série e sem o lock do store; nome e
-     * geometria vêm do índice em memória do {@link DefinitionStore} (ou do registro em memória).
+     * se não houver, o vínculo corrente da entrada {@code ACTIVE} do journal (o pendente da mesma geração, se houver,
+     * ver {@link #currentBinding}). Sem I/O, sem o lock da série e sem o lock do store; nome e geometria vêm do índice
+     * em memória do {@link DefinitionStore} (ou do registro em memória).
      */
     public Optional<DefinitionRef> definitionRef(String seriesKey) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         String hash = hashBySeriesKey.get(seriesKey);
         if (hash == null) {
-            DefinitionBinding persisted = persistedBinding(seriesKey);
+            DefinitionBinding persisted = currentBinding(seriesKey);
             hash = persisted == null ? null : persisted.definitionHash();
         }
         return hash == null ? Optional.empty() : Optional.of(refOf(hash));
@@ -1277,22 +1384,24 @@ public final class SeriesHandleRegistry implements Closeable {
         if (!definitionsEnabled()) {
             return Optional.empty();
         }
-        SeriesLifecycleJournal.Entry entry = lifecycle.journal().get(seriesKey);
+        // Da fonte mais nova para a mais velha: memória, pendente e só então a entrada do journal. Cada fonte é
+        // preenchida antes de a anterior sair (o OPEN vincula a memória antes de submeter; o commit publica no journal
+        // antes de tirar o pendente), então nenhum vínculo some entre duas leituras (ver pendingBinding).
+        String memoryHash = hashBySeriesKey.get(seriesKey);
+        BindingCommitter.Pending pendingRequest = bindingCommitter.pendingRequest(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
         DefinitionBinding persisted = entry != null && entry.phase() == SeriesLifecycleJournal.Phase.ACTIVE
                 ? entry.definition() : null;
-        String memoryHash = hashBySeriesKey.get(seriesKey);
+        DefinitionBinding pending = pendingBinding(pendingRequest, entry);
         if (memoryHash != null) {
             // O vínculo em memória é o mais novo: sem o YAML dele, levar o pendente ou o do journal seria levar um velho.
             return loadByHash(memoryHash)
-                    .map(yaml -> new MigrationDefinition(yaml, bindingDurability(seriesKey, entry, memoryHash)));
+                    .map(yaml -> new MigrationDefinition(yaml, bindingDurability(pending, entry, memoryHash)));
         }
-        Optional<BindingCommitter.PendingDefinition> pending = entry == null ? Optional.empty()
-                : bindingCommitter.pendingDefinition(seriesKey, entry.generationId());
-        if (pending.isPresent()) {
-            DefinitionBinding binding = pending.get().binding();
+        if (pending != null) {
             // O pendente é o vínculo mais novo: sem o YAML dele, levar o do journal seria levar um vínculo velho.
-            return loadByHash(binding.definitionHash())
-                    .map(yaml -> new MigrationDefinition(yaml, binding.durability()));
+            return loadByHash(pending.definitionHash())
+                    .map(yaml -> new MigrationDefinition(yaml, pending.durability()));
         }
         if (persisted != null) {
             Optional<String> yaml = loadByHash(persisted.definitionHash());
@@ -1303,13 +1412,16 @@ public final class SeriesHandleRegistry implements Closeable {
         return Optional.empty();
     }
 
-    /** Durabilidade do vínculo da série com o hash dado: o pendente no committer, senão o do journal, senão nula. */
-    private Durability bindingDurability(String seriesKey, SeriesLifecycleJournal.Entry entry, String hash) {
+    /**
+     * Durabilidade do vínculo da série com o hash dado: o pendente no committer, senão o do journal, senão nula.
+     *
+     * @param pending vínculo pendente na geração da entrada ({@link #pendingBinding}), lido antes da entrada
+     */
+    private static Durability bindingDurability(DefinitionBinding pending, SeriesLifecycleJournal.Entry entry,
+            String hash) {
         if (entry == null) {
             return null;
         }
-        DefinitionBinding pending = bindingCommitter.pendingDefinition(seriesKey, entry.generationId())
-                .map(BindingCommitter.PendingDefinition::binding).orElse(null);
         if (pending != null && pending.definitionHash().equals(hash)) {
             return pending.durability();
         }

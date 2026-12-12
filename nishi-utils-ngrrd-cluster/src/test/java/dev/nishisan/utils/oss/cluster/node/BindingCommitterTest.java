@@ -17,6 +17,7 @@
 
 package dev.nishisan.utils.oss.cluster.node;
 
+import dev.nishisan.utils.oss.api.Durability;
 import dev.nishisan.utils.oss.format.DefinitionHash;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,14 +30,17 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.ACTIVE;
 import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.DELETED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -115,6 +119,42 @@ class BindingCommitterTest {
         second.get(1, TimeUnit.SECONDS);
         assertEquals(V2, journal.get("s").definition());
         assertEquals(9L, journal.get("s").writerEpoch());
+    }
+
+    @Test
+    void vinculoAssincronoFundidoSobreUmaTrocaSincronaPendenteNaoApagaOFutureDaTroca() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        CountDownLatch windowHeld = new CountDownLatch(1);
+        CountDownLatch releaseWindow = new CountDownLatch(1);
+        AtomicBoolean holdOnce = new AtomicBoolean();
+        committer.beforeCommitWindow = () -> {
+            if (holdOnce.compareAndSet(false, true)) {
+                windowHeld.countDown();
+                try {
+                    releaseWindow.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        CompletableFuture<Void> swap = committer.submit("s", update("g", V1, 0), true);
+        assertTrue(windowHeld.await(10, TimeUnit.SECONDS), "o commit síncrono de V1 não chegou à janela");
+        DefinitionBinding otherDurability = new DefinitionBinding(V1.definitionHash(), Durability.OS_CACHE);
+        try {
+            committer.submit("s", update("g", otherDurability, 0), false);
+
+            CompletableFuture<Void> inherited = committer.pendingRequest("s").definitionSync();
+            assertNotNull(inherited, "a fusão assíncrona apagou o future da troca síncrona pendente");
+            assertFalse(inherited.isDone());
+            releaseWindow.countDown();
+            swap.get(10, TimeUnit.SECONDS);
+            // Sem espera da janela de uma hora: o pedido fundido herdou o acordar da troca síncrona.
+            inherited.get(10, TimeUnit.SECONDS);
+            assertEquals(otherDurability, journal.get("s").definition(), "o future concluiu com o vínculo fundido durável");
+        } finally {
+            releaseWindow.countDown();
+        }
     }
 
     @Test
