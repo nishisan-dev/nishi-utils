@@ -98,6 +98,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   formato): o cliente pula a checagem de cerca local de cada série enquanto nenhuma rota está cercada, e o nó testa
   primeiro os predicados baratos da barreira de dono e não monta o conjunto de gerações de uma série cuja entrada já
   está no journal.
+- Corrigida uma janela no nó em que um `OPEN` ou uma escrita com época antiga passava pela cerca: se o commit de uma
+  subida de época terminasse entre a leitura da entrada do journal e a da época pendente, a cerca comparava com a
+  época durável anterior. A época pendente passa a ser lida antes da entrada.
 
 #### Manutenção de nó e modo degradado (T9)
 - `maintenance <nó> [--off]` na CLI e `NodeMaintenanceView` no cliente: escritas retidas sem `WARNING` e prazos
