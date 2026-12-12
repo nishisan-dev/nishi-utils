@@ -365,9 +365,10 @@ public final class SeriesHandleRegistry implements Closeable {
     /** Durabilidade do nó, usada quando o vínculo persistido não traz uma. */
     private volatile Durability defaultDurability;
     /**
-     * Gancho <strong>só para teste</strong>: roda em {@link #bindDefinition} (na thread do OPEN) e em
-     * {@link #migrationDefinition}, depois da leitura do vínculo pendente no {@link BindingCommitter} e antes da
-     * leitura da entrada do journal (simula um commit em grupo que termina nesse instante). Nulo em produção.
+     * Gancho <strong>só para teste</strong>: roda em {@link #bindDefinition} (na thread do OPEN), em
+     * {@link #migrationDefinition} e na leitura do vínculo corrente da reabertura e de {@link #definitionRef}, depois da
+     * leitura do vínculo pendente no {@link BindingCommitter} e antes da leitura da entrada do journal (simula um commit
+     * em grupo que termina nesse instante). Nulo em produção.
      */
     Runnable afterBindingPendingRead;
     /** Reaberturas automáticas a partir do vínculo do journal ({@code reopen.fromJournal}). */
@@ -908,8 +909,9 @@ public final class SeriesHandleRegistry implements Closeable {
     }
 
     /**
-     * Resolve a definição de uma reabertura (memória, depois journal confirmado), ou {@code null}. Roda sob o lock da
-     * entrada; o {@code load} em disco é o mesmo de {@link #loadDefinition}.
+     * Resolve a definição de uma reabertura (memória, depois o vínculo corrente do journal confirmado, com o pendente
+     * de um commit em voo à frente do durável), ou {@code null}. Roda sob o lock da entrada; o {@code load} em disco é o
+     * mesmo de {@link #loadDefinition}.
      */
     private Resolved resolveForReopen(String seriesKey) {
         // §5.3: uma série com marca "cedida" nunca reabre sozinha.
@@ -923,7 +925,8 @@ public final class SeriesHandleRegistry implements Closeable {
             if (!confirmedAfterRestart.contains(seriesKey)) {
                 return null;
             }
-            persisted = persistedBinding(seriesKey);
+            // O vínculo pendente de um commit ainda em voo é mais novo que o do journal (ver currentBinding).
+            persisted = currentBinding(seriesKey);
             if (persisted == null) {
                 return null;
             }
@@ -1033,13 +1036,37 @@ public final class SeriesHandleRegistry implements Closeable {
         memoryRefsByHash.computeIfPresent(hash, (h, count) -> count <= 1 ? null : count - 1);
     }
 
-    /** Vínculo persistido da entrada {@code ACTIVE} do journal, ou {@code null} (outra fase, sem vínculo, desligado). */
+    /**
+     * Vínculo persistido da entrada {@code ACTIVE} do journal, ou {@code null} (outra fase, sem vínculo, desligado). Só
+     * para decidir <strong>se</strong> há vínculo durável; para saber <strong>qual</strong> definição servir, use
+     * {@link #currentBinding}.
+     */
     private DefinitionBinding persistedBinding(String seriesKey) {
         if (!definitionsEnabled()) {
             return null;
         }
         SeriesLifecycleJournal.Entry entry = lifecycle.journal().get(seriesKey);
         return entry != null && entry.phase() == SeriesLifecycleJournal.Phase.ACTIVE ? entry.definition() : null;
+    }
+
+    /**
+     * Vínculo corrente de uma série sem vínculo em memória: o pendente no {@link BindingCommitter} na geração da entrada
+     * {@code ACTIVE}, que é mais novo, senão o durável dessa entrada. Devolve {@code null} sempre que
+     * {@link #persistedBinding} também devolveria (sem vínculo durável, outra fase, desligado): um vínculo só pendente,
+     * de uma série que nunca teve vínculo durável, continua sem reabertura automática (D4). O pendente é lido antes da
+     * entrada (ver {@link #pendingBinding}).
+     */
+    private DefinitionBinding currentBinding(String seriesKey) {
+        if (!definitionsEnabled()) {
+            return null;
+        }
+        SeriesLifecycleJournal.BindingUpdate pending = bindingCommitter.pendingUpdate(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
+        if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE || entry.definition() == null) {
+            return null;
+        }
+        DefinitionBinding pendingBinding = pendingBinding(pending, entry);
+        return pendingBinding != null ? pendingBinding : entry.definition();
     }
 
     /**
@@ -1217,14 +1244,15 @@ public final class SeriesHandleRegistry implements Closeable {
 
     /**
      * Fase 1 da resolução em duas fases (D34): o hash da definição da série, só em memória — {@code hashBySeriesKey} e,
-     * se não houver, a entrada {@code ACTIVE} do journal. Sem I/O, sem o lock da série e sem o lock do store; nome e
-     * geometria vêm do índice em memória do {@link DefinitionStore} (ou do registro em memória).
+     * se não houver, o vínculo corrente da entrada {@code ACTIVE} do journal (o pendente da mesma geração, se houver,
+     * ver {@link #currentBinding}). Sem I/O, sem o lock da série e sem o lock do store; nome e geometria vêm do índice
+     * em memória do {@link DefinitionStore} (ou do registro em memória).
      */
     public Optional<DefinitionRef> definitionRef(String seriesKey) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         String hash = hashBySeriesKey.get(seriesKey);
         if (hash == null) {
-            DefinitionBinding persisted = persistedBinding(seriesKey);
+            DefinitionBinding persisted = currentBinding(seriesKey);
             hash = persisted == null ? null : persisted.definitionHash();
         }
         return hash == null ? Optional.empty() : Optional.of(refOf(hash));
