@@ -28,7 +28,9 @@ import java.util.Objects;
  * Pedido ao dono para abrir (ou confirmar aberta) uma série local.
  *
  * @param seriesKey         chave lógica da série
- * @param yaml              definição YAML da série
+ * @param yaml              definição YAML da série; pode vir {@code null} (8.17) quando {@code definitionHash} está
+ *                          presente e o dono anuncia {@code open.definitionRef}: o dono carrega o YAML do seu
+ *                          repositório de definições ou responde {@link SeriesStatus#DEFINITION_UNKNOWN}
  * @param tags              tags associadas à série; nunca {@code null} (vazio quando ausente)
  * @param durability        política de durabilidade do writer
  * @param onGeometryChange  política aplicada quando a geometria da definição diverge da gravada
@@ -43,6 +45,9 @@ import java.util.Objects;
  * @param writerEpoch       epoch do escritor (8.16, cerca por escritor): {@code > 0} pede que o dono cerque
  *                          escritas e OPENs de epoch menor na geração corrente; {@code null} ou {@code <= 0} =
  *                          sem epoch (cliente anterior ou escritor sem cerca)
+ * @param definitionHash    SHA-256 hex (minúsculo) do YAML (8.17); {@code null} = não informado (cliente anterior).
+ *                          Com {@code yaml} presente, o dono confere que o hash bate com o texto e responde
+ *                          {@link SeriesStatus#ERROR} se divergir; um nó 8.16 ignora o campo
  */
 public record OpenRequest(
         String seriesKey,
@@ -52,10 +57,18 @@ public record OpenRequest(
         OnGeometryChange onGeometryChange,
         SeriesPlacement placementHint,
         Boolean createIfMissing,
-        Long writerEpoch) {
+        Long writerEpoch,
+        String definitionHash) {
 
     public OpenRequest {
         tags = Map.copyOf(Objects.requireNonNullElse(tags, Map.of()));
+    }
+
+    /** Construtor de compatibilidade com a assinatura da 8.16 (8 argumentos), sem {@code definitionHash}. */
+    public OpenRequest(String seriesKey, String yaml, Map<String, String> tags, Durability durability,
+            OnGeometryChange onGeometryChange, SeriesPlacement placementHint, Boolean createIfMissing,
+            Long writerEpoch) {
+        this(seriesKey, yaml, tags, durability, onGeometryChange, placementHint, createIfMissing, writerEpoch, null);
     }
 
     /** Construtor de compatibilidade com a assinatura da 8.15 (7 argumentos), sem {@code writerEpoch}. */

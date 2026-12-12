@@ -48,6 +48,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -108,6 +109,13 @@ import java.util.logging.Logger;
  * capacidade, e a falta de eco marca a série como não cercada (ou a torna terminal com
  * {@code client.requireFencing}, D40). {@code FENCED} na abertura do chamador ou na subida só lança; na reabertura,
  * torna a rota e o handle gravável terminais com {@code FENCED}.</p>
+ *
+ * <p><strong>OPEN por hash (8.17).</strong> Quando o status local do dono anuncia {@code open.definitionRef}
+ * ({@link NodeCapabilities#localAdvertisedAtUnlessSuspended}, sem leitura forte), o {@code OPEN} vai só com o hash.
+ * {@code DEFINITION_UNKNOWN}, ou {@code ERROR} num {@code OPEN} sem YAML, leva a um único reenvio com o YAML; o
+ * {@code ERROR} ainda suspende o OPEN por hash nesse nó até o status local dele mudar. Um segundo
+ * {@code DEFINITION_UNKNOWN} vira {@code REMOTE_ERROR}. Um {@code ERROR} recebido com o prazo já esgotado não é
+ * reenviado: sai como {@code REMOTE_ERROR} com a mensagem do nó.</p>
  */
 public final class RemoteSeriesHandle implements NgrrdHandle {
 
@@ -149,6 +157,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     private final BooleanSupplier clientClosed;
     /** Manutenção dos donos: estende o prazo de {@code flush}/{@code checkpoint}/{@code open}. */
     private final ClientMaintenance maintenance;
+    /** Contador do cliente de OPENs por hash reenviados com o YAML ({@code definitions.resent}, 8.17). */
+    private final LongAdder definitionsResent;
 
     private volatile String owner;
 
@@ -238,6 +248,18 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             BiConsumer<String, RemoteSeriesHandle> onClose, NodeCapabilities capabilities,
             BooleanSupplier clientClosed, GeometryDescriptor geometry, String definitionName,
             ClientMaintenance maintenance) {
+        this(seriesKey, yaml, definitionHashHex, tags, options, resolver, rpc, dispatcher, retryPolicy,
+                requestTimeout, closeTimeout, clock, onClose, capabilities, clientClosed, geometry, definitionName,
+                maintenance, new LongAdder());
+    }
+
+    RemoteSeriesHandle(String seriesKey, String yaml, String definitionHashHex, Map<String, String> tags,
+            Ngrrd.OpenOptions options, PlacementLookup resolver, ClusterRpc rpc, WriteBuffer dispatcher,
+            RetryPolicy retryPolicy, Duration requestTimeout, Duration closeTimeout, Clock clock,
+            BiConsumer<String, RemoteSeriesHandle> onClose, NodeCapabilities capabilities,
+            BooleanSupplier clientClosed, GeometryDescriptor geometry, String definitionName,
+            ClientMaintenance maintenance, LongAdder definitionsResent) {
+        this.definitionsResent = Objects.requireNonNull(definitionsResent, "definitionsResent");
         this.seriesKey = Objects.requireNonNull(seriesKey, "seriesKey");
         this.yaml = Objects.requireNonNull(yaml, "yaml");
         this.geometry = geometry;
@@ -313,11 +335,35 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                     return;
                 }
             }
-            OpenRequest request = new OpenRequest(seriesKey, yaml, tags, options.durability(),
-                    options.onGeometryChange(), placement, writable ? null : Boolean.FALSE, epoch > 0 ? epoch : null);
+            // 8.17 (§6.4, D26): só o hash quando o status LOCAL do dono anuncia open.definitionRef; sem status, sem a
+            // capacidade ou com ela suspensa por um ERROR anterior, o YAML inteiro (com o hash, que um nó 8.16 ignora).
+            long refAdvertisedAt = capabilities.localAdvertisedAtUnlessSuspended(candidateOwner,
+                    StorageCapabilities.OPEN_DEFINITION_REF);
+            OpenRequest request = openRequest(refAdvertisedAt >= 0 ? null : yaml, placement, writable, epoch);
             retry.remaining(candidateOwner);
             SeriesStatusResponse response = callWithTransportRetry(NodeId.of(candidateOwner), Commands.OPEN, request,
                     SeriesStatusResponse.class, retry.deadline);
+            if (request.yaml() == null && response.status() == SeriesStatus.ERROR) {
+                // Nó que voltou para a versão anterior com o status ainda anunciando a capacidade: YAML para ele
+                // até o status local mudar.
+                capabilities.suspendLocally(candidateOwner, StorageCapabilities.OPEN_DEFINITION_REF,
+                        refAdvertisedAt);
+            }
+            // Sem prazo para o reenvio, o ERROR do nó sai como veio (REMOTE_ERROR com a mensagem dele), em vez de virar
+            // TIMEOUT só por causa do reenvio.
+            boolean resend = request.yaml() == null && (response.status() == SeriesStatus.DEFINITION_UNKNOWN
+                    || (response.status() == SeriesStatus.ERROR && retry.deadline.remainingMs(candidateOwner) > 0));
+            if (resend) {
+                // Um único reenvio do mesmo pedido, com o YAML; um segundo DEFINITION_UNKNOWN cai no REMOTE_ERROR.
+                definitionsResent.increment();
+                if (LOGGER.isLoggable(Level.FINE)) {
+                    LOGGER.fine("OPEN de " + seriesKey + " em " + candidateOwner + " respondeu " + response.status()
+                            + " ao hash " + definitionHashHex + "; reenviando com o YAML");
+                }
+                request = openRequest(yaml, placement, writable, epoch);
+                response = callWithTransportRetry(NodeId.of(candidateOwner), Commands.OPEN, request,
+                        SeriesStatusResponse.class, retry.deadline);
+            }
             if (response.status() == SeriesStatus.OK) {
                 if (!writable && !Boolean.TRUE.equals(response.createIfMissingHonored())) {
                     // Terminal: o dono é um storage que não honra createIfMissing=false; o handle sai do mapa
@@ -381,6 +427,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                         response.message() != null ? response.message() : ("OPEN respondeu " + response.status()));
             }
         }
+    }
+
+    /** {@code OPEN} desta série; {@code yamlOrNull == null} é o OPEN por hash (8.17). O hash vai sempre. */
+    private OpenRequest openRequest(String yamlOrNull, SeriesPlacement placement, boolean writable, long epoch) {
+        return new OpenRequest(seriesKey, yamlOrNull, tags, options.durability(), options.onGeometryChange(),
+                placement, writable ? null : Boolean.FALSE, epoch > 0 ? epoch : null, definitionHashHex);
     }
 
     /**

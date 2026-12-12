@@ -24,6 +24,7 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.protocol.*;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.Test;
@@ -32,7 +33,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.*;
 import java.util.*;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -48,6 +51,8 @@ class RemoteSeriesRetryBudgetTest {
     private Responder responder;
     /** Quando presente, substitui {@link #responder} e recebe também o nó de destino. */
     private TargetResponder targetResponder;
+    /** Observa cada OPEN enviado depois da abertura inicial. */
+    private Consumer<OpenRequest> openRequestObserver = request -> { };
     /** Resposta do líder a {@code resolveExistingAtLeader}; por padrão, o dono corrente do fake. */
     private Function<String, SeriesPlacement> atLeader = key -> new SeriesPlacement(owner, null, dev.nishisan.utils.oss.cluster.catalog.PlacementState.ACTIVE, null, 0, 0, null, false, null, "fixture-generation", null);
 
@@ -133,6 +138,46 @@ class RemoteSeriesRetryBudgetTest {
         assertEquals(ErrorCode.REMOTE_ERROR, failure.code());
         assertEquals("storage failure", failure.getMessage());
         assertEquals(List.of(Commands.CHECKPOINT, Commands.OPEN), commands);
+    }
+
+    @Test
+    void erroPermanenteNaReaberturaPorHashReenviaUmaVezEPreservaAMensagem() {
+        RemoteSeriesHandle handle = handle(0, true, CapabilityFixtures.advertisingAll());
+        List<Boolean> openCarriedYaml = new ArrayList<>();
+        openRequestObserver = request -> openCarriedYaml.add(request.yaml() != null);
+        responder = (command, timeout) -> command.equals(Commands.OPEN)
+                ? new SeriesStatusResponse(SeriesStatus.ERROR, owner, "storage failure")
+                : status(SeriesStatus.NOT_OPEN, owner);
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, handle::checkpoint);
+
+        assertEquals(ErrorCode.REMOTE_ERROR, failure.code());
+        assertEquals("storage failure", failure.getMessage());
+        assertEquals(List.of(Commands.CHECKPOINT, Commands.OPEN, Commands.OPEN), commands);
+        assertEquals(List.of(false, true), openCarriedYaml, "primeiro só o hash, depois o reenvio com o YAML");
+    }
+
+    @Test
+    void erroNoOpenPorHashComPrazoEsgotadoNaoReenviaENaoViraTimeout() {
+        RemoteSeriesHandle handle = handle(0, true, CapabilityFixtures.advertisingAll());
+        List<Boolean> openCarriedYaml = new ArrayList<>();
+        openRequestObserver = request -> openCarriedYaml.add(request.yaml() != null);
+        responder = (command, timeout) -> {
+            if (command.equals(Commands.OPEN)) {
+                // O OPEN só com o hash consome o resto do prazo e volta ERROR.
+                clock.advance(timeout.toMillis());
+                return new SeriesStatusResponse(SeriesStatus.ERROR, owner, "storage failure");
+            }
+            return status(SeriesStatus.NOT_OPEN, owner);
+        };
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, handle::checkpoint);
+
+        assertEquals(ErrorCode.REMOTE_ERROR, failure.code());
+        assertEquals("storage failure", failure.getMessage());
+        assertEquals(List.of(Commands.CHECKPOINT, Commands.OPEN), commands);
+        assertEquals(List.of(false), openCarriedYaml, "sem prazo, nenhum reenvio com o YAML");
+        assertEquals(100, clock.millis());
     }
 
     @Test
@@ -248,6 +293,14 @@ class RemoteSeriesRetryBudgetTest {
     }
 
     private RemoteSeriesHandle handle(long writeDrainMillis, boolean writable) {
+        // Storage sem open.definitionRef: os cenários medem o orçamento do OPEN com YAML, sem o reenvio do OPEN por
+        // hash (8.17), que acrescentaria um OPEN a cada ERROR; os casos por hash passam as capacidades explícitas.
+        return handle(writeDrainMillis, writable, CapabilityFixtures.advertising(StorageCapabilities.ALL.stream()
+                .filter(capability -> !capability.equals(StorageCapabilities.OPEN_DEFINITION_REF))
+                .collect(Collectors.toSet())));
+    }
+
+    private RemoteSeriesHandle handle(long writeDrainMillis, boolean writable, NodeCapabilities capabilities) {
         var lookup = new PlacementLookup() {
             public SeriesPlacement resolve(String key, String hash) { return new SeriesPlacement(owner, null, dev.nishisan.utils.oss.cluster.catalog.PlacementState.ACTIVE, null, 0, 0, null, false, null, "fixture-generation", null); }
             public SeriesPlacement resolve(String key, String hash, GeometryDescriptor geometry, Duration maxWait) {
@@ -274,6 +327,7 @@ class RemoteSeriesRetryBudgetTest {
                 if (initialOpen) return type.cast(new SeriesStatusResponse(SeriesStatus.OK, owner, null, Boolean.TRUE));
                 commands.add(command);
                 targets.add(target.value());
+                if (body instanceof OpenRequest open) openRequestObserver.accept(open);
                 rpcBudgets.add(timeout);
                 SeriesStatusResponse response = targetResponder != null
                         ? targetResponder.respond(target.value(), command, timeout)
@@ -299,7 +353,7 @@ class RemoteSeriesRetryBudgetTest {
                 Ngrrd.OpenOptions.defaults().withCreateIfMissing(writable),
                 lookup, rpc, buffer, new RetryPolicy(Duration.ofMillis(100), Duration.ofMillis(1), Duration.ofMillis(2)),
                 Duration.ofSeconds(5), Duration.ofSeconds(5), clock, (key, handle2) -> { },
-                CapabilityFixtures.advertisingAll(), () -> false);
+                capabilities, () -> false);
         handle.open();
         initialOpen = false;
         return handle;

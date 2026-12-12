@@ -833,4 +833,69 @@ class ProtocolCodecTest {
                 "{\"seriesKey\":\"series-1\",\"yaml\":\"ds: [in_octets]\"}", OpenRequest.class);
         assertTrue(legacy.createIfMissingOrDefault());
     }
+
+    // ------------------------------------------------------------------ OPEN por referência de definição (8.17)
+
+    @Test
+    void openRequestComDefinitionHashESemYamlSobreviveAoRoundTrip() throws IOException {
+        String hash = "a".repeat(64);
+        OpenRequest byRef = new OpenRequest("series-1", null, Map.of("iface", "eth0"), Durability.FSYNC,
+                OnGeometryChange.MIGRATE, SeriesPlacement.active("node-a", 1_000L), null, 7L, hash);
+
+        OpenRequest roundTripped = roundTripRequestBody(Commands.OPEN, byRef);
+
+        assertEquals(byRef, roundTripped);
+        assertNull(roundTripped.yaml());
+        assertEquals(hash, roundTripped.definitionHash());
+    }
+
+    @Test
+    void openRequestComYamlEHashSobreviveAoRoundTrip() throws IOException {
+        OpenRequest withBoth = new OpenRequest("series-1", "ds: [in_octets]", Map.of(), null, null, null, null, null,
+                "b".repeat(64));
+        assertEquals(withBoth, roundTripRequestBody(Commands.OPEN, withBoth));
+    }
+
+    @Test
+    void openRequestDaVersaoAnteriorChegaSemDefinitionHash() throws IOException {
+        ObjectMapper mapper = JacksonMessageCodec.createDefaultMapper();
+        String json816 = mapper.writeValueAsString(new OpenRequest816("series-1", "ds: [in_octets]", Map.of(), null,
+                null, null, null, 3L));
+
+        OpenRequest read = mapper.readValue(json816, OpenRequest.class);
+
+        assertNull(read.definitionHash(), "cliente 8.16 não manda o hash");
+        assertEquals("ds: [in_octets]", read.yaml());
+        assertEquals(3L, read.writerEpoch());
+        assertEquals(new OpenRequest("series-1", "ds: [in_octets]", Map.of(), null, null, null, null, 3L), read,
+                "o construtor de compatibilidade de 8 argumentos equivale a definitionHash nulo");
+    }
+
+    @Test
+    void openRequestDa817LidoPorRecordDa816IgnoraOHash() throws IOException {
+        ObjectMapper mapper = JacksonMessageCodec.createDefaultMapper();
+        String json817 = mapper.writeValueAsString(new OpenRequest("series-1", "ds: [in_octets]", Map.of(), null,
+                null, null, null, 3L, "c".repeat(64)));
+        assertTrue(json817.contains("definitionHash"));
+
+        OpenRequest816 read = mapper.readValue(json817, OpenRequest816.class);
+
+        assertEquals("ds: [in_octets]", read.yaml());
+        assertEquals(3L, read.writerEpoch());
+    }
+
+    @Test
+    void respostaDefinitionUnknownSobreviveAoRoundTrip() throws IOException {
+        SeriesStatusResponse original = new SeriesStatusResponse(SeriesStatus.DEFINITION_UNKNOWN, "node-a",
+                "definição desconhecida");
+        assertEquals(original, roundTripResponseBody(Commands.OPEN, original));
+        assertEquals(SeriesStatus.values().length - 1, SeriesStatus.DEFINITION_UNKNOWN.ordinal(),
+                "valor novo no fim do enum");
+    }
+
+    /** Forma do {@code OpenRequest} da 8.16 (8 componentes), para a leitura cruzada de versões. */
+    private record OpenRequest816(String seriesKey, String yaml, Map<String, String> tags, Durability durability,
+            OnGeometryChange onGeometryChange, SeriesPlacement placementHint, Boolean createIfMissing,
+            Long writerEpoch) {
+    }
 }
