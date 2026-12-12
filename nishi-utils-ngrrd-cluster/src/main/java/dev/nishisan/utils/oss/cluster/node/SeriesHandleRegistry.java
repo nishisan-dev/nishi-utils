@@ -813,7 +813,8 @@ public final class SeriesHandleRegistry implements Closeable {
      *       deste processo;</li>
      *   <li>com a definição persistida ligada, o vínculo da entrada {@code ACTIVE} do journal, <strong>só</strong> se a
      *       posse já foi confirmada no líder neste processo ({@link #markOwnerConfirmed}); quem chama faz a barreira
-     *       de dono antes (ver {@link #needsOwnerBarrier}).</li>
+     *       de dono antes (ver {@link #needsOwnerBarrier}). Com uma troca de hash ainda em commit, não reabre
+     *       ({@link #reopenBinding}).</li>
      * </ol>
      * O YAML vem de {@code definitionByHash} e, se faltar, do {@link DefinitionStore} ({@link #loadDefinition}, com
      * uma nova tentativa se o hash mudar no meio).
@@ -909,9 +910,9 @@ public final class SeriesHandleRegistry implements Closeable {
     }
 
     /**
-     * Resolve a definição de uma reabertura (memória, depois o vínculo corrente do journal confirmado, com o pendente
-     * de um commit em voo à frente do durável), ou {@code null}. Roda sob o lock da entrada; o {@code load} em disco é o
-     * mesmo de {@link #loadDefinition}.
+     * Resolve a definição de uma reabertura (memória, depois o vínculo do journal confirmado, ver
+     * {@link #reopenBinding}), ou {@code null}. Roda sob o lock da entrada; o {@code load} em disco é o mesmo de
+     * {@link #loadDefinition}.
      */
     private Resolved resolveForReopen(String seriesKey) {
         // §5.3: uma série com marca "cedida" nunca reabre sozinha.
@@ -925,8 +926,8 @@ public final class SeriesHandleRegistry implements Closeable {
             if (!confirmedAfterRestart.contains(seriesKey)) {
                 return null;
             }
-            // O vínculo pendente de um commit ainda em voo é mais novo que o do journal (ver currentBinding).
-            persisted = currentBinding(seriesKey);
+            // Só um vínculo durável, ou um pendente que muda só a durabilidade dele (ver reopenBinding).
+            persisted = reopenBinding(seriesKey);
             if (persisted == null) {
                 return null;
             }
@@ -1067,6 +1068,33 @@ public final class SeriesHandleRegistry implements Closeable {
         }
         DefinitionBinding pendingBinding = pendingBinding(pending, entry);
         return pendingBinding != null ? pendingBinding : entry.definition();
+    }
+
+    /**
+     * Vínculo de uma reabertura automática sem vínculo em memória: o durável da entrada {@code ACTIVE}, ou o pendente
+     * na geração dela quando ele tem o mesmo hash do durável (muda só a durabilidade). Com uma troca de hash ainda
+     * pendente, devolve {@code null} e quem chama responde {@code NOT_OPEN}: a reabertura não admite escrita nem
+     * leitura com uma definição que o journal ainda não tem. Se o commit da troca falhasse, a série ficaria servida
+     * com ela e o journal com a anterior. O cliente refaz o OPEN com a definição dele, e esse OPEN espera o
+     * {@code fsync} do vínculo (D27). Depois do commit, a reabertura usa o novo durável. Se o commit falhar, usa o
+     * anterior. Como {@link #currentBinding}, devolve {@code null} sempre que {@link #persistedBinding} devolveria
+     * (D4), e o pendente é lido antes da entrada (ver {@link #pendingBinding}).
+     */
+    private DefinitionBinding reopenBinding(String seriesKey) {
+        if (!definitionsEnabled()) {
+            return null;
+        }
+        BindingCommitter.Pending pending = bindingCommitter.pendingRequest(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
+        if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE || entry.definition() == null) {
+            return null;
+        }
+        DefinitionBinding durable = entry.definition();
+        DefinitionBinding pendingBinding = pendingBinding(pending, entry);
+        if (pendingBinding == null) {
+            return durable;
+        }
+        return pendingBinding.definitionHash().equals(durable.definitionHash()) ? pendingBinding : null;
     }
 
     /**
