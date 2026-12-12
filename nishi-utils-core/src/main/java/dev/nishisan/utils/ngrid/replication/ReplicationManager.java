@@ -301,6 +301,8 @@ public class ReplicationManager
     /**
      * Snapshot chain lifecycle. Lock order (8.16.0): never requested under the coordinator's
      * {@code leaderComputationLock}; the leadership listener ({@link #onLeaderChanged}) defers the work that needs it.
+     * The bootstrap promotion reaches the coordinator only after releasing it; the handback cutover
+     * ({@code completeHandbackAsCandidate}) still does it under this lock.
      */
     private final java.util.concurrent.locks.ReentrantLock snapshotLifecycleLock = new java.util.concurrent.locks.ReentrantLock();
     private final Map<String, SnapshotInstall> snapshotInstalls = new ConcurrentHashMap<>();
@@ -1766,6 +1768,7 @@ public class ReplicationManager
                         // Full checkpoint runs on the replication executor, never a transport or
                         // heartbeat thread. Its completion is fenced by session and handback attempt.
                         handler.onSnapshotInstalled();
+                        boolean reevaluateLeadership = false;
                         snapshotLifecycleLock.lock();
                         try {
                             if (!isCurrentSnapshotInstall(topic, install)) {
@@ -1787,10 +1790,15 @@ public class ReplicationManager
                             }
                             failedSnapshotInstalls.remove(topic);
                             if (leaderSyncTopics.remove(topic) && leaderSyncTopics.isEmpty()) leaderSyncing.set(false);
-                            if (completedBootstrap) completeBootstrapPromotion(topic, payload.sequence());
+                            if (completedBootstrap) {
+                                reevaluateLeadership = completeBootstrapPromotion(topic, payload.sequence());
+                            }
                         } finally {
                             snapshotLifecycleLock.unlock();
                         }
+                        // Lock order (8.16.0): the coordinator is reached only after snapshotLifecycleLock is released,
+                        // after the chain was released (finishSyncChain) and the drain gate updated, as before.
+                        if (reevaluateLeadership) coordinator.reevaluateLeadership();
                     }
                 } catch (Throwable e) {
                     LOGGER.log(Level.SEVERE, "Failed to install snapshot chunk", e);
@@ -2671,7 +2679,14 @@ public class ReplicationManager
         return completedBootstrap && relayPendingBootstrap.isEmpty();
     }
 
-    private void completeBootstrapPromotion(String topic, long watermark) {
+    /**
+     * Ends the bootstrap of the last pending topic, under {@code snapshotLifecycleLock}.
+     *
+     * @return whether the caller must re-evaluate the leadership once it released {@code snapshotLifecycleLock}
+     *         (8.16.0: the coordinator takes its own lock, which its leadership listeners hold while they reach this
+     *         manager)
+     */
+    private boolean completeBootstrapPromotion(String topic, long watermark) {
         dualLeaderYielding = false;
         if (handbackRole.get() == HandbackRole.CANDIDATE_INSTALLING) {
             // 8.11.2: the cutover is only complete once EVERY topic the GRANT named is installed. The
@@ -2684,12 +2699,12 @@ public class ReplicationManager
             if (!missing.isEmpty()) {
                 LOGGER.info(() -> "Affinity handback: topic " + topic + " installed at " + watermark
                         + "; still waiting for " + missing + " before the cutover (8.11.2)");
-                return;
+                return false;
             }
             completeHandbackAsCandidate(watermark);
-        } else {
-            coordinator.reevaluateLeadership();
+            return false;
         }
+        return true;
     }
 
     private boolean requestSync(String topic) {

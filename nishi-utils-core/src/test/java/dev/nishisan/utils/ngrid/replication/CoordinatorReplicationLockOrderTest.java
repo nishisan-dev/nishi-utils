@@ -239,6 +239,31 @@ class CoordinatorReplicationLockOrderTest {
 
     @Test
     @Timeout(30)
+    void fimDoCutoverDoBootstrapNaoChamaCoordinatorSegurandoLockDoSnapshot() throws Exception {
+        // B1: a promoção pós-bootstrap chama o coordinator só depois de soltar o lock do snapshot. Uma thread que
+        // segura o lock do coordinator e pede o do snapshot (qualquer caminho L_C → L_S, presente ou futuro) não
+        // fecha ciclo com o fim do cutover.
+        ReentrantLock coordinatorLock = coordinatorLock();
+        ReentrantLock lifecycle = lifecycleLock();
+        armRivalInsideCutover("test-coordinator-lock", () -> {
+            coordinatorLock.lock();
+            try {
+                lifecycle.lock();
+                lifecycle.unlock();
+            } finally {
+                coordinatorLock.unlock();
+            }
+        });
+
+        respond(request(), 0, false, 50L);
+
+        awaitWithoutDeadlock(() -> rivalDone() && installTaskLeft(), 10_000);
+        awaitWithoutDeadlock(() -> !snapshotInstalls().containsKey(TOPIC)
+                && manager.appliedFrontiers().byTopic().getOrDefault(TOPIC, 0L) == 50L, 5_000);
+    }
+
+    @Test
+    @Timeout(30)
     void trocaDeLiderComLockDoSnapshotLivreAbandonaACadeiaNaHora() throws Exception {
         // Sem disputa pelo lock do snapshot, o abandono continua síncrono como antes: um stop() logo depois da troca
         // não pode encontrar a cadeia obsoleta ainda registrada (ele a limparia sem restaurar o estado do handler).
@@ -367,6 +392,16 @@ class CoordinatorReplicationLockOrderTest {
             Field field = ReplicationManager.class.getDeclaredField(name);
             field.setAccessible(true);
             return field.get(manager);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private ReentrantLock coordinatorLock() {
+        try {
+            Field field = ClusterCoordinator.class.getDeclaredField("leaderComputationLock");
+            field.setAccessible(true);
+            return (ReentrantLock) field.get(coordinator);
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }
