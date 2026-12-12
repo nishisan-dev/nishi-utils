@@ -1072,9 +1072,11 @@ public final class SeriesHandleRegistry implements Closeable {
     /**
      * Grava o vínculo da série com a definição com que ela está aberta agora (§2.3.2). Chamado pelo OPEN, sob o stripe,
      * logo depois de {@link #open}: o YAML fica durável no {@link DefinitionStore} antes da referência, e o vínculo vai
-     * ao {@link BindingCommitter}. Vínculo novo (sem vínculo efetivo) ou com o mesmo hash é assíncrono; troca de hash
-     * na mesma geração é síncrona, e o future devolvido conclui depois do {@code fsync} — quem chama o espera
-     * <strong>fora</strong> do stripe. A guarda do store cobre só o {@code ensure} e o enfileiramento.
+     * ao {@link BindingCommitter}. Vínculo novo (sem vínculo efetivo) ou com o mesmo hash do efetivo e do durável é
+     * assíncrono. É síncrono o vínculo cujo hash difere do efetivo ou do durável na mesma geração, e também qualquer
+     * vínculo pedido enquanto uma troca síncrona da série está pendente (por exemplo, o mesmo hash com outra
+     * durabilidade). O future devolvido conclui depois do {@code fsync}, e quem chama o espera <strong>fora</strong>
+     * do stripe. A guarda do store cobre só o {@code ensure} e o enfileiramento.
      *
      * <p>Não vincula (e o OPEN não falha) com a persistência desligada ou sem entrada {@code ACTIVE} no journal. Com o
      * repositório no teto, YAML acima de {@code maxYamlBytes} ou falha de I/O no repositório, o vínculo não é gravado
@@ -1116,7 +1118,14 @@ public final class SeriesHandleRegistry implements Closeable {
             CompletableFuture<Void> inFlight = pendingBinding != null ? pending.definitionSync() : null;
             return inFlight == null ? Optional.empty() : Optional.of(inFlight);
         }
-        boolean sync = effective != null && !effective.definitionHash().equals(hash);
+        // B1 decide pelo vínculo efetivo: é ele que o commit gravaria por cima da definição aberta agora.
+        boolean diverges = effective != null && !effective.definitionHash().equals(hash);
+        // D27 decide pelo durável: o OK espera o fsync quando o hash difere do vínculo durável, ou quando uma troca
+        // síncrona da série ainda está pendente. Nesse caso, o pedido pode ter o mesmo hash dela com outra
+        // durabilidade. Ele leva o próprio future, e a fusão o preserva.
+        DefinitionBinding durable = entry.definition();
+        boolean sync = diverges || durable != null && !durable.definitionHash().equals(hash)
+                || pendingBinding != null && pending.definitionSync() != null;
         BindFailure failure;
         try (var guard = definitionStore.referenceGuard()) {
             if (definitionStore.ensure(hash, record.yaml(), record.name(), record.geometryId())) {
@@ -1130,10 +1139,12 @@ public final class SeriesHandleRegistry implements Closeable {
             failure = BindFailure.IO;
             LOGGER.log(Level.FINE, "Falha de I/O ao guardar a definição " + hash + " da série " + seriesKey, e);
         }
-        recordBindFailed(seriesKey, hash, failure, sync);
-        if (!sync) {
-            // Sem vínculo efetivo para revogar: a série só fica sem vínculo persistido (comportamento da 8.15).
-            return Optional.empty();
+        recordBindFailed(seriesKey, hash, failure, diverges);
+        if (!diverges) {
+            // Sem vínculo efetivo para revogar: a série só fica sem vínculo persistido (comportamento da 8.15). Se o
+            // efetivo é uma troca síncrona pendente com o mesmo hash, o OK ainda espera o fsync dela (D27).
+            return pendingBinding != null && pending.definitionSync() != null
+                    ? Optional.of(pending.definitionSync()) : Optional.empty();
         }
         // B1: a série foi reaberta com outra definição (a imagem pode ter mudado) e o journal ainda aponta a anterior.
         // A revogação vai direto ao journal pela primitiva do committer, que descarta o vínculo pendente da série

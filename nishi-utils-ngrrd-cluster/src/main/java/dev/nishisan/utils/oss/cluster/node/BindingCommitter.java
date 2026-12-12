@@ -84,7 +84,7 @@ public final class BindingCommitter implements AutoCloseable {
         private final List<CompletableFuture<Void>> waiters;
         // Subconjunto de waiters vindos de pedidos que trazem um vínculo de definição.
         private final List<CompletableFuture<Void>> definitionWaiters;
-        // Future do pedido síncrono que trouxe o vínculo de update, ou nulo se ele veio de um pedido assíncrono.
+        // Future da troca síncrona que trouxe o vínculo de update (ou herdado por uma fusão), ou nulo.
         private final CompletableFuture<Void> definitionSync;
 
         private Pending(SeriesLifecycleJournal.BindingUpdate update, List<CompletableFuture<Void>> waiters,
@@ -101,9 +101,10 @@ public final class BindingCommitter implements AutoCloseable {
         }
 
         /**
-         * Future do pedido síncrono (troca de hash na mesma geração) que trouxe o vínculo deste pedido, ou {@code null}
-         * se o vínculo veio de um pedido assíncrono (ou o pedido não traz vínculo). Conclui depois do {@code fsync} do
-         * commit que grava o vínculo, ou falha com a mesma exceção dele.
+         * Future da troca síncrona que trouxe o vínculo deste pedido, ou {@code null} se nenhuma troca síncrona da série
+         * está pendente (vínculo só assíncrono, ou pedido sem vínculo). Um vínculo assíncrono fundido sobre uma troca
+         * síncrona pendente não a apaga: o future passa a ser o waiter dele. Conclui depois do {@code fsync} do commit
+         * que grava o vínculo, ou falha com a mesma exceção dele.
          */
         CompletableFuture<Void> definitionSync() {
             return definitionSync;
@@ -180,9 +181,10 @@ public final class BindingCommitter implements AutoCloseable {
             return waiter;
         }
         List<CompletableFuture<Void>> superseded = new ArrayList<>(0);
+        Pending queued;
         pendingLock.lock();
         try {
-        pending.compute(seriesKey, (key, current) -> {
+        queued = pending.compute(seriesKey, (key, current) -> {
             Pending merged;
             List<CompletableFuture<Void>> own = Pending.changesDefinition(update) ? List.of(waiter) : List.of();
             CompletableFuture<Void> ownSync = Pending.changesDefinition(update) && sync ? waiter : null;
@@ -200,9 +202,17 @@ public final class BindingCommitter implements AutoCloseable {
                 waiters.add(waiter);
                 List<CompletableFuture<Void>> definitionWaiters = new ArrayList<>(current.definitionWaiters);
                 definitionWaiters.addAll(own);
-                // O future síncrono acompanha o vínculo: um vínculo novo traz o dele (ou nenhum, se assíncrono).
-                CompletableFuture<Void> definitionSync = Pending.changesDefinition(update) ? ownSync
-                        : current.definitionSync;
+                // O future síncrono acompanha o vínculo: um vínculo novo síncrono traz o dele. Um vínculo novo
+                // assíncrono sobre uma troca síncrona pendente não a apaga. O waiter dele passa a ser o future, porque
+                // só conclui no commit que grava o pedido fundido. Um epoch sozinho preserva o future corrente.
+                CompletableFuture<Void> definitionSync;
+                if (!Pending.changesDefinition(update)) {
+                    definitionSync = current.definitionSync;
+                } else if (ownSync != null || current.definitionSync == null) {
+                    definitionSync = ownSync;
+                } else {
+                    definitionSync = waiter;
+                }
                 merged = new Pending(new SeriesLifecycleJournal.BindingUpdate(update.generationId(), definition, epoch),
                         List.copyOf(waiters), List.copyOf(definitionWaiters), definitionSync);
             }
@@ -217,7 +227,9 @@ public final class BindingCommitter implements AutoCloseable {
         for (CompletableFuture<Void> old : superseded) {
             old.completeExceptionally(new StaleBindingException("geração substituída antes do commit: " + seriesKey));
         }
-        if (sync || pending.size() >= WAKE_THRESHOLD) requestWake();
+        // Um pedido assíncrono que herdou a troca síncrona pendente acorda o committer como ela.
+        boolean inheritedSync = !sync && queued.definitionSync == waiter;
+        if (sync || inheritedSync || pending.size() >= WAKE_THRESHOLD) requestWake();
         if (closed && !abandoned) {
             // Corrida com o close(): a thread pode já ter feito o último commit; o pedido não fica para trás.
             flushNow();
