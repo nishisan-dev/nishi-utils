@@ -111,10 +111,25 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   explícito).
   - O teto do spill (`client.spill.maxBytesPerNode` e `client.spill.maxBytesTotal`) vale também durante a
     compactação do segmento em disco. A cópia da compactação leva, além dos bytes de cada bloco vivo, os 70 B do
-    registro do NQueue dele, e a conta do teto passa a incluí-los. Sem isso, com blocos pequenos, o pico durante a
-    compactação passava do teto em até ~28%.
+    registro do NQueue dele, e a conta do teto passa a incluí-los, também durante a rotação do segmento. Sem isso,
+    com blocos pequenos, o pico durante a compactação passava do teto em até ~28%. Limite conhecido: um consumo do
+    spill no intervalo entre o disparo da compactação e o início da cópia pode passar do teto por alguns blocos
+    (intercalação teórica, não reproduzida).
   - Por causa desses 70 B por bloco, a capacidade útil do spill cai com blocos pequenos: −33% com blocos de 36 B,
     −12% com 225 B, −3% com 1,1 KB e −0,5% com 7 KB. Blocos cheios (`batchMaxSamples`) quase não sentem.
+  - O teto `auto` por nó passa a ser `taxa ofertada × maintenanceTimeout × 2 × (bytes por amostra + 70 B / amostras
+    por bloco) × 1,25`, com o piso de 1 GiB e o corte em 25% do disco de antes. A regra de admissão deixa o vivo
+    chegar só à metade do teto (a outra metade fica para a cópia da compactação), e a conta anterior não tinha esse
+    fator 2 nem os 70 B: com o nó parado, o spill guardava de 24% (blocos de 1 amostra) a 61% (blocos de 500) do
+    `maintenanceTimeout`; agora guarda 125%. Para o mesmo prazo, o `auto` reserva ~2× mais disco que antes com blocos
+    cheios (ex.: 20 mil amostras/s, 15 min e 120 B por amostra: 2,7 GB → 5,4 GB), ~2,5× com blocos de 10 amostras e
+    ~5× com blocos de 1 amostra. Quando o disco corta o teto, sai o `NGRRD_CLIENT_SPILL_UNDERSIZED` com
+    `motivo=disco`; para fixar o teto à mão, use `client.spill.maxBytesPerNode` com um tamanho (ex.: `4GiB`).
+  - A cobertura projetada (`spillProjectedCoverageSeconds` e o `coberturaSeg=` do WARN) passa a usar o espaço que a
+    regra de admissão deixa livre e o custo de cada amostra nela, e deixa de prometer mais do que o spill guarda. A
+    métrica `spillBytesPerSample` continua sendo só os bytes de dado por amostra.
+  - `NGRRD_CLIENT_SPILL_FULL` passa a mostrar em `vivo=` o vivo da regra do teto (com os registros do NQueue), com os
+    bytes de dado em `vivoDados=` e a reserva da rotação em `reserva=`.
 
 #### Persistência de definição de série
 - Vínculo de definição e época do escritor persistidos no journal; repositório local de definições com coleta de
