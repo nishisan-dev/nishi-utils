@@ -220,6 +220,17 @@ public final class BindingCommitter implements AutoCloseable {
     }
 
     /**
+     * Pedido pendente da série (vínculo e/ou epoch), sem filtro de geração, ou {@code null}. Sem alocação. Serve a
+     * quem precisa ler o pendente <strong>antes</strong> da entrada do journal: um pedido só sai de {@code pending}
+     * depois que o commit em grupo o publicou no journal, então, lido o pendente primeiro, ou ele ainda vale, ou a
+     * entrada lida depois já traz o vínculo dele. Quem chama confere a geração contra essa entrada.
+     */
+    SeriesLifecycleJournal.BindingUpdate pendingUpdate(String seriesKey) {
+        Pending current = pending.get(seriesKey);
+        return current == null ? null : current.update;
+    }
+
+    /**
      * Substitui o vínculo de definição pendente da série por uma escrita direta no journal (B1: revogação; T4: vínculo
      * recebido numa migração). Sob {@code commitLock} — nenhum commit em grupo corre ao mesmo tempo — tira do pedido
      * pendente da série a parte do vínculo: se houver epoch pendente, o pedido fica só com ele (os waiters de epoch
