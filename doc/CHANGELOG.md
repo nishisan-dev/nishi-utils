@@ -115,6 +115,13 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   lixo (`definitions/`). O nó reabre as séries sozinho depois de um restart, confirmando o dono no líder. A
   definição e a época acompanham a série na migração. Capacidade `series.definition.persisted` (anunciada só com a
   persistência ligada).
+- Corrigida uma janela no nó em que a série passava a ser servida, em silêncio, com uma definição antiga depois de
+  restart, `CLOSE` com reabertura ou migração. Com dois `OPEN` quase simultâneos que trocam a definição (sem cerca, ou
+  com a mesma época), por exemplo um que troca para outra definição e outro que volta à anterior: se o commit da troca
+  terminasse entre a leitura da entrada do journal e a do vínculo pendente, o `OPEN` de volta concluía que nada tinha
+  mudado e não gravava nada. O journal ficava com a troca e a memória com o último `OPEN`. A mesma janela valia para a
+  definição e a durabilidade levadas pela migração. O vínculo pendente passa a ser lido antes da entrada, como já
+  acontece com a época da cerca.
 
 #### Hold de tópico do NGrid no storage node e na CLI
 - `NGRRD_NODE_STATUS` ganha `ngridHeld=`, `ngridHoldDiverged=`, `ngridHandbackBlocked=`, `ngridAcceptPending=` e
