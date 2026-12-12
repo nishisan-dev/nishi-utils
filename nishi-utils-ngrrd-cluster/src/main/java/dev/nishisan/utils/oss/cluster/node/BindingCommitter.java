@@ -233,7 +233,15 @@ public final class BindingCommitter implements AutoCloseable {
     public record PendingDefinition(DefinitionBinding binding) {
     }
 
-    /** Vínculo pendente da série na geração dada, se algum pedido pendente trouxer um vínculo. */
+    /**
+     * Vínculo pendente da série na geração dada, se algum pedido pendente trouxer um vínculo.
+     *
+     * <p><strong>Atenção à ordem.</strong> Não combine esta consulta com uma entrada do journal lida
+     * <strong>antes</strong> dela (por exemplo, filtrando pela geração dessa entrada): um commit em grupo que termine
+     * entre as duas leituras publica o vínculo no journal e tira o pedido do pendente, e quem leu nessa ordem não vê o
+     * vínculo em nenhum dos dois. Quem decide entre o pendente e o journal lê o pedido com {@link #pendingRequest}
+     * <strong>antes</strong> da entrada. Esta consulta serve a diagnóstico e a testes.</p>
+     */
     public Optional<PendingDefinition> pendingDefinition(String seriesKey, String generationId) {
         Pending current = pending.get(seriesKey);
         if (current == null || !current.update.generationId().equals(generationId)) {
