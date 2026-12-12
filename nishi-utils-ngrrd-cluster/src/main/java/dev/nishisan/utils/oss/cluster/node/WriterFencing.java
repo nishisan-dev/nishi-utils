@@ -26,6 +26,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 
 /**
  * Cerca por escritor no storage node (8.16, §3.3.1, D7/D27): o maior {@code writerEpoch} visto por série e geração,
@@ -93,11 +94,24 @@ public final class WriterFencing {
     private final LongAdder epochRaises = new LongAdder();
     private final LongAdder epochAdoptedOnWrite = new LongAdder();
     private final LongAdder legacyRejected = new LongAdder();
+    /**
+     * Gancho <strong>só para teste</strong>: roda logo depois de cada leitura da entrada do journal feita pela cerca
+     * (simula um commit do {@link BindingCommitter} que termina nesse instante). Nulo em produção.
+     */
+    volatile Consumer<String> afterEntryRead;
 
     public WriterFencing(SeriesLifecycleJournal journal, BindingCommitter committer, UnfencedWrites unfencedWrites) {
         this.journal = Objects.requireNonNull(journal, "journal");
         this.committer = Objects.requireNonNull(committer, "committer");
         this.unfencedWrites = Objects.requireNonNull(unfencedWrites, "unfencedWrites");
+    }
+
+    /** Entrada do journal da série; roda o gancho de teste logo depois da leitura. */
+    private SeriesLifecycleJournal.Entry entry(String seriesKey) {
+        SeriesLifecycleJournal.Entry entry = journal.get(seriesKey);
+        Consumer<String> hook = afterEntryRead;
+        if (hook != null) hook.accept(seriesKey);
+        return entry;
     }
 
     /** Política configurada para escritas sem epoch. */
@@ -107,12 +121,19 @@ public final class WriterFencing {
 
     /** Epoch corrente da série na geração da entrada {@code ACTIVE}: o máximo entre o durável e o pendente. */
     public long currentEpoch(String seriesKey) {
-        SeriesLifecycleJournal.Entry entry = journal.get(seriesKey);
-        return entry == null ? 0L : current(seriesKey, entry);
+        PendingEpoch pending = pendingEpochs.get(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entry(seriesKey);
+        return entry == null ? 0L : current(pending, entry);
     }
 
-    private long current(String seriesKey, SeriesLifecycleJournal.Entry entry) {
-        PendingEpoch pending = pendingEpochs.get(seriesKey);
+    /**
+     * Máximo entre o epoch durável da entrada e o pendente da mesma geração. O pendente tem de ser lido
+     * <strong>antes</strong> da entrada: ele só sai de {@code pendingEpochs} depois que o commit gravou o epoch no
+     * journal (ou o descartou por geração substituída), e sob o stripe nenhum pendente novo aparece. Lido primeiro, ou
+     * ele ainda vale, ou a entrada lida depois já traz o epoch dele. Na ordem inversa, um commit que terminasse entre
+     * as duas leituras devolveria o durável antigo e deixaria passar um escritor de epoch menor.
+     */
+    private static long current(PendingEpoch pending, SeriesLifecycleJournal.Entry entry) {
         long inMemory = pending != null && pending.generationId().equals(entry.generationId()) ? pending.epoch() : 0L;
         return Math.max(entry.writerEpoch(), inMemory);
     }
@@ -122,11 +143,13 @@ public final class WriterFencing {
      * {@code <= 0}), aceita sem mudar nada.
      */
     public OpenDecision onOpen(String seriesKey, Long requested) {
-        SeriesLifecycleJournal.Entry entry = journal.get(seriesKey);
+        // Pendente antes da entrada (ver current); a mesma leitura decide o reaproveitamento do future abaixo.
+        PendingEpoch pending = pendingEpochs.get(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entry(seriesKey);
         if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE) {
             return new OpenDecision(false, 0L, null);
         }
-        long stored = current(seriesKey, entry);
+        long stored = current(pending, entry);
         if (requested == null || requested <= 0) {
             return new OpenDecision(false, stored, null);
         }
@@ -138,7 +161,6 @@ public final class WriterFencing {
         if (epoch == entry.writerEpoch()) {
             return new OpenDecision(false, epoch, null);
         }
-        PendingEpoch pending = pendingEpochs.get(seriesKey);
         if (pending != null && pending.generationId().equals(entry.generationId()) && pending.epoch() == epoch
                 && !pending.durable().isCompletedExceptionally()) {
             // D27: o retry com o epoch pendente espera o mesmo fsync antes de responder. Um future já falho (I/O no
@@ -167,7 +189,9 @@ public final class WriterFencing {
      * @param requestHasEpochs se o pedido trouxe o campo {@code writerEpochs} (mesmo vazio): cliente 8.16
      */
     public WriteDecision onWrite(String seriesKey, Long epoch, boolean requestHasEpochs) {
-        SeriesLifecycleJournal.Entry entry = journal.get(seriesKey);
+        // Pendente antes da entrada (ver current).
+        PendingEpoch pending = pendingEpochs.get(seriesKey);
+        SeriesLifecycleJournal.Entry entry = entry(seriesKey);
         if (entry == null) {
             // Alcançável: série com placement ACTIVE(self) e handle aberto, mas sem entrada no journal (a escrita
             // chega sem um OPEN que passe por beforeOpen, ex.: série aberta antes do journal de lifecycle). Nesse
@@ -178,7 +202,7 @@ public final class WriterFencing {
             // entrada da geração nova (D7).
             return epoch != null && epoch > 0 ? new WriteDecision(null, epoch, null) : WriteDecision.ACCEPT;
         }
-        long stored = current(seriesKey, entry);
+        long stored = current(pending, entry);
         if (epoch == null || epoch <= 0) {
             if (stored == 0 || unfencedWrites == UnfencedWrites.ACCEPT) {
                 return WriteDecision.ACCEPT;
