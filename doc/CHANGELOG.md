@@ -123,11 +123,17 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     fator 2 nem os 70 B: com o nó parado, o spill guardava de 24% (blocos de 1 amostra) a 61% (blocos de 500) do
     `maintenanceTimeout`; agora guarda 125%. Para o mesmo prazo, o `auto` reserva ~2× mais disco que antes com blocos
     cheios (ex.: 20 mil amostras/s, 15 min e 120 B por amostra: 2,7 GB → 5,4 GB), ~2,5× com blocos de 10 amostras e
-    ~5× com blocos de 1 amostra. Quando o disco corta o teto, sai o `NGRRD_CLIENT_SPILL_UNDERSIZED` com
+    ~5,3× com blocos de 1 amostra. Quando o disco corta o teto, sai o `NGRRD_CLIENT_SPILL_UNDERSIZED` com
     `motivo=disco`; para fixar o teto à mão, use `client.spill.maxBytesPerNode` com um tamanho (ex.: `4GiB`).
   - A cobertura projetada (`spillProjectedCoverageSeconds` e o `coberturaSeg=` do WARN) passa a usar o espaço que a
     regra de admissão deixa livre e o custo de cada amostra nela, e deixa de prometer mais do que o spill guarda. A
     métrica `spillBytesPerSample` continua sendo só os bytes de dado por amostra.
+  - A cobertura e o WARN passam a contar também o teto total (`client.spill.maxBytesTotal`): valem contra o menor
+    entre o teto do nó e o que o total deixa depois do uso dos outros spills, e o WARN sai com `motivo=total` quando
+    o total corta. Antes, um `maxBytesTotal` fixo abaixo do `auto` do nó (ex.: `4GiB`, que cobria os 2,7 GB da
+    primeira conta, mas não os 5,4 GB de agora), ou vários nós em spill ao mesmo tempo sob o total `auto` de 50% do
+    disco, enchiam o spill antes do prazo sem aviso. Dimensione um `maxBytesTotal` fixo para a soma dos nós que podem
+    estar em spill ao mesmo tempo.
   - `NGRRD_CLIENT_SPILL_FULL` passa a mostrar em `vivo=` o vivo da regra do teto (com os registros do NQueue), com os
     bytes de dado em `vivoDados=` e a reserva da rotação em `reserva=`.
 
