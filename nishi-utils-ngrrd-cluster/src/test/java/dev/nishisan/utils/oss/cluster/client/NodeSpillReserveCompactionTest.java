@@ -58,8 +58,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code WriteDispatcherSpillTest#invarianteDaReservaValeACadaPassoSemCompactacao}). A compactação real dos
  * segmentos fica desligada.</p>
  *
- * <p>O teto dos cenários é o exato da conferência do início da rotação: reserva mais os arquivos fixos do segmento
- * novo ({@link NodeSpill#NEW_SEGMENT_BYTES}), que a rotação abre depois de conferir.</p>
+ * <p>O teto dos cenários é o exato da conferência do início da rotação: físico, vivo com os registros do NQueue
+ * ({@link NodeSpill#recordedLiveBytes}), reserva e os arquivos fixos do segmento novo
+ * ({@link NodeSpill#NEW_SEGMENT_BYTES}), que a rotação abre depois de conferir.</p>
  */
 class NodeSpillReserveCompactionTest {
 
@@ -123,11 +124,12 @@ class NodeSpillReserveCompactionTest {
             assertTrue(sink.allWritten.await(WAIT_SECONDS, TimeUnit.SECONDS), "x e y gravados no disco");
             assertEquals(BLOCKS, spill.blocksWritten());
 
-            // Teto justo para a reserva da rotação (físico + vivo + 2·L_antigo), e x passa a ter outro dono.
+            // Teto justo para a reserva da rotação (físico + vivo + 2·L_antigo, com o vivo contado com os registros
+            // do NQueue), e x passa a ter outro dono.
             long live = spill.liveBytes();
             long reserve = 2L * ((long) Math.ceil(live * NodeSpill.COPY_FACTOR)
                     + NodeSpill.RECORD_OVERHEAD_BYTES * BLOCKS);
-            sink.ceiling = spill.physicalBytes() + live + reserve + slack;
+            sink.ceiling = spill.physicalBytes() + spill.recordedLiveBytes() + reserve + slack;
             disk.armed = withCopy;
             sink.redirected = true;
             lock.lock();

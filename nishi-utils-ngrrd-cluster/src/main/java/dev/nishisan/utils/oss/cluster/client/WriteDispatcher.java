@@ -2374,7 +2374,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             NodeSpill spill = buf.spill;
             if (spill != null) {
                 physical += spill.physicalBytes();
-                live += spill.liveBytes() + spill.rotationReserve();
+                // O vivo com o registro do NQueue de cada bloco: é o tamanho da cópia da compactação.
+                live += spill.recordedLiveBytes() + spill.rotationReserve();
             }
         }
         return SpillSizing.admits(physical, live, incomingBytes, spillTotalMax);

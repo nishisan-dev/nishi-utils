@@ -38,7 +38,9 @@ import java.util.stream.Stream;
  *       ocupam, para o teto não encolher à medida que o próprio spill cresce.</li>
  *   <li><b>Admissão</b> ({@link #admits}): o teto vale sobre o uso físico mais o volume vivo (a reserva da
  *       compactação do NQueue, cujo pico chega a ~3× o volume vivo); a gravação de um bloco de {@code b} bytes
- *       só acontece se {@code físico + vivo + 2b ≤ teto}, de modo que nem a compactação seguinte passa do teto.</li>
+ *       só acontece se {@code físico + vivo + 2b ≤ teto}, de modo que nem a compactação seguinte passa do teto. O
+ *       vivo conta também o registro do NQueue de cada bloco vivo ({@code NodeSpill.NQUEUE_RECORD_BYTES}), que a
+ *       cópia da compactação leva junto.</li>
  * </ul>
  */
 final class SpillSizing {

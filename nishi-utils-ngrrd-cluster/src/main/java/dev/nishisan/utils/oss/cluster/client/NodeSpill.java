@@ -108,6 +108,14 @@ final class NodeSpill {
      * o segmento novo depois dessa conferência (ver {@link #startRotation}).
      */
     static final long NEW_SEGMENT_BYTES = 128L;
+    /**
+     * Bytes exatos do registro do NQueue de cada bloco além dos bytes do bloco, no formato atual: prefixo de 9 B (MAGIC
+     * 4, versão 1, tamanho do cabeçalho 4), cabeçalho de 34 B (índice 8, timestamp 8, tamanho da chave 4 sem chave,
+     * contagem de headers 2, tamanho do payload 4, tamanho do nome da classe 2 e {@code "byte[]"} 6) e 27 B da
+     * serialização Java do {@code byte[]}. A compactação copia o trecho vivo com esses registros, então a regra do
+     * teto (D29) conta o vivo com eles ({@link #recordedLiveBytes}); um teste trava o valor contra o formato real.
+     */
+    static final long NQUEUE_RECORD_BYTES = 70L;
 
     /** Desfecho de uma amostra entregue a {@link Sink#drain}. */
     enum Outcome {
@@ -184,6 +192,8 @@ final class NodeSpill {
      */
     private long compactingBytes;
     private volatile long liveBytes;
+    /** Blocos vivos em disco, nos dois segmentos (espelho publicado de {@code currentBlocks + rotationTargetBlocks}). */
+    private volatile long liveBlocks;
     private final AtomicLong liveSamples = new AtomicLong();
     private final AtomicLong fullEpisodes = new AtomicLong();
     private final AtomicLong rotations = new AtomicLong();
@@ -323,6 +333,19 @@ final class NodeSpill {
     /** Bytes vivos em disco (gravados menos consumidos); só para a métrica {@code spill.bytes}. */
     long liveBytes() {
         return liveBytes;
+    }
+
+    /** Blocos vivos em disco, nos dois segmentos (gravados menos consumidos). */
+    long liveBlocks() {
+        return liveBlocks;
+    }
+
+    /**
+     * Vivo da regra do teto (D29): os bytes vivos mais o registro do NQueue de cada bloco vivo
+     * ({@link #NQUEUE_RECORD_BYTES}), que é o tamanho da cópia da compactação.
+     */
+    long recordedLiveBytes() {
+        return liveBytes + NQUEUE_RECORD_BYTES * liveBlocks;
     }
 
     /** Tamanho físico do diretório do spill na última medição. */
@@ -505,7 +528,7 @@ final class NodeSpill {
             return;
         }
         boolean nowFull = rotating ? !rotationAdmits(lastBlockBytes)
-                : !SpillSizing.admits(physicalBytes, liveBytes, lastBlockBytes, sink.ceilingBytes())
+                : !SpillSizing.admits(physicalBytes, recordedLiveBytes(), lastBlockBytes, sink.ceilingBytes())
                         || !sink.totalAllows(lastBlockBytes);
         setFull(nowFull);
     }
@@ -670,10 +693,11 @@ final class NodeSpill {
 
     /**
      * Inicia a rotação só se a reserva couber (D29 aplicado à rotação): {@code físico + vivo + 2·L_antigo ≤ teto},
-     * no nó e na soma dos spills, com o custo dos arquivos fixos do segmento novo ({@link #NEW_SEGMENT_BYTES}) somado
-     * à reserva, já que ele é aberto depois da conferência e a primeira medição da rotação o inclui no físico. Sem
-     * espaço, a rotação não começa, as séries redirecionadas seguem pausadas e o reabastecimento normal continua
-     * (§5.3.2: "Sem espaço, a rotação espera").
+     * no nó e na soma dos spills, com o vivo contado com os registros do NQueue ({@link #recordedLiveBytes}) e o
+     * custo dos arquivos fixos do segmento novo ({@link #NEW_SEGMENT_BYTES}) somado à reserva, já que ele é aberto
+     * depois da conferência e a primeira medição da rotação o inclui no físico. Sem espaço, a rotação não começa, as
+     * séries redirecionadas seguem pausadas e o reabastecimento normal continua (§5.3.2: "Sem espaço, a rotação
+     * espera").
      */
     private boolean startRotation() {
         long handReserve = 0L;
@@ -686,7 +710,7 @@ final class NodeSpill {
         // O segmento novo só é aberto depois desta conferência: os arquivos fixos dele já entram na conta aqui.
         long required = reserve + NEW_SEGMENT_BYTES;
         long ceiling = sink.ceilingBytes();
-        if (physicalBytes + liveBytes + required > ceiling || !sink.totalAllows((required + 1) / 2)) {
+        if (physicalBytes + recordedLiveBytes() + required > ceiling || !sink.totalAllows((required + 1) / 2)) {
             if (!rotationDeferring) {
                 rotationDeferring = true;
                 rotationDeferred.incrementAndGet();
@@ -745,6 +769,7 @@ final class NodeSpill {
         currentBlocks = rotationTargetBlocks;
         rotationTarget = null;
         rotationTargetBlocks = 0;
+        publishLiveBlocks();
         targetLiveBytes = 0L;
         rotating = false;
         keptSeries.clear();
@@ -785,6 +810,7 @@ final class NodeSpill {
             return false;
         }
         rotationTargetBlocks++;
+        publishLiveBlocks();
         markOnDisk(keptForming);
         liveBytes += bytes.length;
         targetLiveBytes += bytes.length;
@@ -899,6 +925,7 @@ final class NodeSpill {
                 return progressed;
             }
             currentBlocks++;
+            publishLiveBlocks();
             markOnDisk(toWrite);
             liveBytes += bytes.length;
             lastBlockBytes = bytes.length + RECORD_OVERHEAD_BYTES;
@@ -1041,9 +1068,13 @@ final class NodeSpill {
         }
     }
 
+    private void publishLiveBlocks() {
+        liveBlocks = (long) currentBlocks + rotationTargetBlocks;
+    }
+
     private boolean fits(long bytes) {
         long incoming = bytes + RECORD_OVERHEAD_BYTES;
-        return SpillSizing.admits(physicalBytes, liveBytes, incoming, sink.ceilingBytes())
+        return SpillSizing.admits(physicalBytes, recordedLiveBytes(), incoming, sink.ceilingBytes())
                 && sink.totalAllows(incoming);
     }
 
@@ -1064,6 +1095,7 @@ final class NodeSpill {
             return null;
         }
         currentBlocks--;
+        publishLiveBlocks();
         unmarkOnDisk(block.samples());
         liveBytes -= bytes.length;
         // Em mão antes de medir: o bloco já saiu do disco (onDisk), e um erro na medição não pode deixá-lo fora das
@@ -1112,6 +1144,7 @@ final class NodeSpill {
         updateReserve();
         currentBlocks = 0;
         rotationTargetBlocks = 0;
+        publishLiveBlocks();
         liveBytes = 0L;
         closeSegments();
         if (!lost.isEmpty()) {
