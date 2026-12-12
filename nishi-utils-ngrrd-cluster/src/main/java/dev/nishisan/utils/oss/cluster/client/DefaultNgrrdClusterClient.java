@@ -161,6 +161,9 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         dispatcher.maintenanceView(maintenance.view());
         // 8.16 (D9/D40): conferência de write.fencing no redirecionamento e a política requireFencing.
         dispatcher.fencingPolicy(config.requireFencing(), fencingSupport(capabilities, config.requestTimeout()));
+        // 8.17 (§8.3, D26): forma compacta da época só para dono cujo status local anuncia write.fencing.batchEpoch.
+        dispatcher.batchEpochSupport(nodeId -> capabilities.localAdvertisedAt(nodeId,
+                StorageCapabilities.WRITE_FENCING_BATCH_EPOCH));
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
         dispatcher.maintenanceSweep(() -> maintenance.sweep(Clock.systemUTC().millis(),
                 (key, holder) -> handles.get(key) == holder));

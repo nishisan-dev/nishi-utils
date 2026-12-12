@@ -437,6 +437,153 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
+     * Consulta local de {@code write.fencing.batchEpoch} (8.17, §8.3 e D26), feita no envio de cada lote: nunca lê o
+     * líder nem espera. Precisa responder rápido.
+     */
+    @FunctionalInterface
+    interface BatchEpochSupport {
+        /** Nenhum nó anuncia a forma compacta: todo lote vai na forma da 8.16 (testes e uso sem catálogo). */
+        BatchEpochSupport NONE = nodeId -> -1L;
+
+        /**
+         * {@code reportedAtEpochMs} do status local de {@code nodeId} quando ele anuncia
+         * {@code write.fencing.batchEpoch}; negativo quando não anuncia ou não há status (suporte desconhecido conta
+         * como ausente, §9.1).
+         */
+        long advertisedAt(String nodeId);
+    }
+
+    /** Intervalo mínimo entre dois {@code NGRRD_WRITER_BATCH_EPOCH_UNCONFIRMED} do mesmo nó. */
+    static final long BATCH_EPOCH_UNCONFIRMED_WARN_INTERVAL_MS = 60_000L;
+    private volatile BatchEpochSupport batchEpochSupport = BatchEpochSupport.NONE;
+    /**
+     * Nós marcados como "forma antiga" (§8.3): um lote compacto voltou sem {@code batchWriterEpochHonored}. O valor é o
+     * {@code reportedAtEpochMs} do status com que o lote foi montado; o nó só volta à forma compacta quando o status
+     * local anunciar a capacidade com um {@code reportedAtEpochMs} maior. Comparar com o relógio do próprio nó evita
+     * depender do relógio do cliente.
+     */
+    private final ConcurrentMap<String, Long> legacyBatchFormSince = new ConcurrentHashMap<>();
+    /** Último {@code NGRRD_WRITER_BATCH_EPOCH_UNCONFIRMED} por nó. */
+    private final ConcurrentMap<String, Long> lastBatchEpochUnconfirmedWarnMs = new ConcurrentHashMap<>();
+    /** Lotes compactos sem eco de leitura cujas séries da época padrão voltaram para a fila (métrica). */
+    private final LongAdder batchEpochFallbacksCount = new LongAdder();
+
+    /** Consulta local de {@code write.fencing.batchEpoch} ({@code null} = {@link BatchEpochSupport#NONE}). */
+    void batchEpochSupport(BatchEpochSupport support) {
+        this.batchEpochSupport = support != null ? support : BatchEpochSupport.NONE;
+    }
+
+    /** {@code writerEpoch.batchEpochFallbacks}: lotes compactos reenviados na forma da 8.16 por falta do eco. */
+    long batchEpochFallbacks() {
+        return batchEpochFallbacksCount.sum();
+    }
+
+    /**
+     * {@code reportedAtEpochMs} do status com que {@code owner} recebe a forma compacta, ou {@code -1} para a forma da
+     * 8.16: sem a capacidade no status local, suporte desconhecido, ou nó marcado como "forma antiga" sem status mais
+     * novo que a marcação. Uma falha da consulta local vai para o log e conta como ausência.
+     */
+    private long compactBatchAdvertisedAt(String owner) {
+        long advertisedAt;
+        try {
+            advertisedAt = batchEpochSupport.advertisedAt(owner);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, e, () -> "Falha ao consultar write.fencing.batchEpoch de " + owner);
+            return -1L;
+        }
+        if (advertisedAt < 0) {
+            return -1L;
+        }
+        Long markedAt = legacyBatchFormSince.get(owner);
+        if (markedAt != null) {
+            if (advertisedAt <= markedAt) {
+                return -1L;
+            }
+            legacyBatchFormSince.remove(owner, markedAt);
+        }
+        return advertisedAt;
+    }
+
+    /**
+     * Época padrão do lote (D12): a mais frequente entre as séries (cada série leva uma época só no lote, D31). Empate
+     * vai para a maior. Sem nenhuma segunda época no lote (o caso comum), nenhum mapa é alocado.
+     */
+    static long mostFrequentEpoch(Collection<List<Pending>> seriesWrites) {
+        long first = 0L;
+        int firstCount = 0;
+        Map<Long, int[]> counts = null;
+        for (List<Pending> writes : seriesWrites) {
+            long epoch = writes.get(0).epoch();
+            if (counts == null) {
+                if (firstCount == 0 || epoch == first) {
+                    first = epoch;
+                    firstCount++;
+                    continue;
+                }
+                counts = new HashMap<>();
+                counts.put(first, new int[]{firstCount});
+            }
+            counts.computeIfAbsent(epoch, ignored -> new int[1])[0]++;
+        }
+        if (counts == null) {
+            return first;
+        }
+        long best = 0L;
+        int bestCount = -1;
+        for (Map.Entry<Long, int[]> entry : counts.entrySet()) {
+            int count = entry.getValue()[0];
+            if (count > bestCount || (count == bestCount && entry.getKey() > best)) {
+                best = entry.getKey();
+                bestCount = count;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Lote compacto sem {@code batchWriterEpochHonored} (§8.3, D11): o dono não leu a época padrão. As séries que
+     * dependiam dela e voltaram {@code OK} ou {@code FENCED} (os dois status que dependem da época) saem de
+     * {@code bySeries} e voltam para a frente da fila, para o reenvio na forma da 8.16; o nó fica marcado como "forma
+     * antiga". As séries com época explícita no mapa de exceções seguem para o {@code applyStatus}: o dono leu a época
+     * delas. Os demais status (dono errado, migração, série apagada...) não dependem da época e também seguem.
+     */
+    private void fallBackFromCompactBatch(String owner, NodeBuffer buf, Map<String, List<Pending>> bySeries,
+            long defaultEpoch, long advertisedAt, WriteBatchResponse response, int batchSamples) {
+        legacyBatchFormSince.merge(owner, advertisedAt, Math::max);
+        List<Pending> requeue = new ArrayList<>();
+        int requeuedSeries = 0;
+        Iterator<Map.Entry<String, List<Pending>>> it = bySeries.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, List<Pending>> entry = it.next();
+            if (entry.getValue().get(0).epoch() != defaultEpoch) {
+                continue;
+            }
+            SeriesStatus status = response.statusBySeries().get(entry.getKey());
+            if (status != SeriesStatus.OK && status != SeriesStatus.FENCED) {
+                continue;
+            }
+            requeue.addAll(entry.getValue());
+            requeuedSeries++;
+            it.remove();
+        }
+        batchEpochFallbacksCount.increment();
+        requeueFront(buf, requeue);
+        long now = clock.millis();
+        boolean[] emit = {false};
+        lastBatchEpochUnconfirmedWarnMs.compute(owner, (node, last) -> {
+            if (last == null || now - last >= BATCH_EPOCH_UNCONFIRMED_WARN_INTERVAL_MS) {
+                emit[0] = true;
+                return now;
+            }
+            return last;
+        });
+        if (emit[0]) {
+            LOGGER.warning("NGRRD_WRITER_BATCH_EPOCH_UNCONFIRMED nó=" + owner + " lote=" + batchSamples
+                    + " reenviadas=" + requeue.size() + " séries=" + requeuedSeries);
+        }
+    }
+
+    /**
      * Recusa confirmada do dono novo {@code newOwner} para a rota com epoch, ou {@code null}. Sem epoch, ou sem troca
      * de dono, não consulta nada. Uma falha inesperada da conferência vai para o log e não recusa.
      */
@@ -2616,17 +2763,39 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         // D16/D31: um epoch por série no lote (takeBatch não mistura); o mapa vai sempre, mesmo vazio (cliente 8.16).
         List<SeriesWrite> writes = new ArrayList<>(batch.size());
-        // Pré-dimensionado pelo número de séries do lote (no máximo uma época por série), sem rehash.
-        Map<String, Long> writerEpochs = HashMap.newHashMap(bySeries.size());
         for (Pending pending : batch) {
             writes.add(pending.write());
-            if (pending.epoch() > 0) {
-                writerEpochs.put(pending.write().seriesKey(), pending.epoch());
+        }
+        // 8.17 (§8.3): com o dono anunciando write.fencing.batchEpoch no status local, a época mais frequente vai como
+        // padrão do lote e o mapa leva só as exceções (0 = série sem época). Sem época positiva mais frequente, a
+        // forma da 8.16 (mapa esparso das séries com época) já é a menor e vai sem época padrão.
+        long advertisedAt = compactBatchAdvertisedAt(owner);
+        long defaultEpoch = advertisedAt >= 0 ? mostFrequentEpoch(bySeries.values()) : 0L;
+        Map<String, Long> writerEpochs;
+        if (defaultEpoch > 0) {
+            Map<String, Long> exceptions = null;
+            for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
+                long epoch = entry.getValue().get(0).epoch();
+                if (epoch != defaultEpoch) {
+                    if (exceptions == null) exceptions = new HashMap<>();
+                    exceptions.put(entry.getKey(), Math.max(0L, epoch));
+                }
+            }
+            writerEpochs = exceptions == null ? Map.of() : exceptions;
+        } else {
+            // Pré-dimensionado pelo número de séries do lote (no máximo uma época por série), sem rehash.
+            writerEpochs = HashMap.newHashMap(bySeries.size());
+            for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
+                long epoch = entry.getValue().get(0).epoch();
+                if (epoch > 0) {
+                    writerEpochs.put(entry.getKey(), epoch);
+                }
             }
         }
         WriteBatchResponse response;
         try {
-            response = rpc.call(NodeId.of(owner), Commands.WRITE_BATCH, new WriteBatchRequest(writes, writerEpochs),
+            response = rpc.call(NodeId.of(owner), Commands.WRITE_BATCH,
+                    new WriteBatchRequest(writes, writerEpochs, defaultEpoch > 0 ? defaultEpoch : null),
                     WriteBatchResponse.class);
         } catch (NgrrdClusterException e) {
             requeueFront(buf, batch);
@@ -2644,6 +2813,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             buf.maintenance = maintenanceView.maintenance(owner).isPresent();
         }
 
+        if (defaultEpoch > 0 && !Boolean.TRUE.equals(response.batchWriterEpochHonored())) {
+            fallBackFromCompactBatch(owner, buf, bySeries, defaultEpoch, advertisedAt, response, batch.size());
+        }
         List<String> succeeded = new ArrayList<>(bySeries.size());
         try {
             for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {

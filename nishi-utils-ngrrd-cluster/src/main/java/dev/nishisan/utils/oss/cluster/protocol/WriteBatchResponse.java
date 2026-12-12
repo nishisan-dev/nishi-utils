@@ -38,12 +38,17 @@ import java.util.Objects;
  *                       {@code null} nos outros casos (dono 8.15, dono sem journal de lifecycle, pedido de cliente
  *                       8.15). Vale para o lote inteiro: com ele, um {@code OK} confirma que a série foi escrita sob a
  *                       cerca
+ * @param batchWriterEpochHonored eco de leitura da época padrão (8.17, D25): {@code TRUE} quando o pedido trouxe
+ *                       {@code batchWriterEpoch} e o dono o leu, com a cerca ligada ou não; {@code null} nos outros
+ *                       casos (inclusive dono 8.16, que ignora o campo). Não diz que a cerca está ligada: isso continua
+ *                       sendo {@code writerEpochsHonored}
  */
 public record WriteBatchResponse(
         Map<String, SeriesStatus> statusBySeries,
         Map<String, String> ownerBySeries,
         Map<String, String> errorBySeries,
-        Boolean writerEpochsHonored) {
+        Boolean writerEpochsHonored,
+        Boolean batchWriterEpochHonored) {
 
     public WriteBatchResponse {
         statusBySeries = Map.copyOf(Objects.requireNonNullElse(statusBySeries, Map.of()));
@@ -54,6 +59,12 @@ public record WriteBatchResponse(
     /** Resposta sem o eco da cerca por escritor (assinatura da 8.15). */
     public WriteBatchResponse(Map<String, SeriesStatus> statusBySeries, Map<String, String> ownerBySeries,
             Map<String, String> errorBySeries) {
-        this(statusBySeries, ownerBySeries, errorBySeries, null);
+        this(statusBySeries, ownerBySeries, errorBySeries, null, null);
+    }
+
+    /** Resposta sem o eco de leitura da época padrão (assinatura da 8.16). */
+    public WriteBatchResponse(Map<String, SeriesStatus> statusBySeries, Map<String, String> ownerBySeries,
+            Map<String, String> errorBySeries, Boolean writerEpochsHonored) {
+        this(statusBySeries, ownerBySeries, errorBySeries, writerEpochsHonored, null);
     }
 }
