@@ -233,7 +233,7 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   conhecida da base; isolada, passou 3 de 3 na 8.16.0 e 3 de 3 na base.
 - `nishi-utils-core`: 912 testes, 2 falhas, 9 ignorados. As duas, `HalfOpenConnectionTest` e
   `LegacyHandbackCompleteCrossTopicTest`, são instáveis sob carga; isoladas, passaram 3 de 3 nos dois lados. A
-  release não altera esse módulo.
+  integração das correções do cluster não toca esse módulo.
 - `nishi-utils-oss`: 354 testes, sem falhas.
 - Escrita sem cerca, 8.16.0 × 8.15.0 (24 pares, em duas placas ARM): vazão −1,1% (IC95% −3,9% a +1,8%), `itP50`
   −1,2%, CPU das threads portadoras 0,0%. O enfileiramento no cliente (`enqP50`) sobe 6,9%, resíduo herdado que não
