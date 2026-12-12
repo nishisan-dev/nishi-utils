@@ -416,6 +416,7 @@ class NodeStatusReporterTest {
                 Set<String> expected = new HashSet<>(StorageCapabilities.ALL);
                 if (definitions.persist()) {
                     expected.add(StorageCapabilities.SERIES_DEFINITION_PERSISTED);
+                    expected.add(StorageCapabilities.DEFINITIONS_BIND);
                 }
                 assertEquals(expected, catalog.published.get(0).capabilities(), "persist=" + definitions.persist());
             } finally {

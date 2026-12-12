@@ -134,6 +134,8 @@ public final class NgrrdStorageNode implements Closeable {
     private CustodyWorker custodyWorker;
     /** Reflip pela cadeia de tags e liberação administrativa, no líder (8.16.0). */
     private dev.nishisan.utils.oss.cluster.rebalance.CustodyReconciler custodyReconciler;
+    /** Vinculação em lote das séries sem vínculo de definição (8.17, §7.5). */
+    private DefinitionBindHandler definitionBindHandler;
 
     /** Intervalo da coleta dos cercamentos de custódia (§2.5). */
     private static final Duration CUSTODY_FENCE_GC_INTERVAL = Duration.ofHours(1);
@@ -319,6 +321,7 @@ public final class NgrrdStorageNode implements Closeable {
             WriterEpochRequestHandler startupWriterEpoch = null;
             CustodyWorker startupCustodyWorker = null;
             dev.nishisan.utils.oss.cluster.rebalance.CustodyReconciler startupCustodyReconciler = null;
+            DefinitionBindHandler startupDefinitionBind = null;
             try {
                 CatalogService catalog = CatalogService.from(node);
                 TransportClusterRpc rpc = new TransportClusterRpc(node.transport(), node.coordinator(),
@@ -456,6 +459,12 @@ public final class NgrrdStorageNode implements Closeable {
                         catalog, rpc, leaderView, Clock.systemUTC(), cfg.requestTimeout());
                 startupCustodyReconciler = custodyReconciler;
                 migrationCoordinator.custodyReconcile(custodyReconciler::enqueue);
+                // 8.17 (§7.5): vinculação em lote das séries sem vínculo; o placement vem do líder.
+                DefinitionStore bindStore = definitionStore;
+                DefinitionBindHandler definitionBindHandler = new DefinitionBindHandler(node.transport(),
+                        cfg.nodeId(), registry, () -> bindStore, bindingCommitter, volume, cfg.seriesObjectPrefix(),
+                        keys -> placementsAtLeaderOf(node, catalog, rpc, keys, cfg.requestTimeout()));
+                startupDefinitionBind = definitionBindHandler;
 
                 NodeStatusReporter statusReporter = new NodeStatusReporter(catalog, volume, registry, cfg.nodeId(),
                         cfg.capacityBytes(), cfg.statusReportInterval(), Clock.systemUTC(),
@@ -487,6 +496,7 @@ public final class NgrrdStorageNode implements Closeable {
                     custody.put("drain.blockedByCustody", rebalancer.drainBlockedByCustody());
                     custody.putAll(seriesKeyAudit.metrics());
                     custody.putAll(localReconciler.custodyMetrics());
+                    custody.putAll(definitionBindHandler.metrics());
                     return custody;
                 });
                 statusReporter.ngridHoldMetrics(ngridLineage::holdMetrics);
@@ -525,6 +535,8 @@ public final class NgrrdStorageNode implements Closeable {
                 rpc.registerLocalHandler(writerEpochHandler);
                 node.transport().addListener(custodyReconciler);
                 rpc.registerLocalHandler(custodyReconciler);
+                node.transport().addListener(definitionBindHandler);
+                rpc.registerLocalHandler(definitionBindHandler);
                 node.coordinator().addLeadershipListener(writerEpochHandler);
 
                 node.coordinator().addLeadershipListener(statusReporter);
@@ -552,8 +564,10 @@ public final class NgrrdStorageNode implements Closeable {
                         localCheckpointer, forcePool, bindingCommitter, definitionStore, writerEpochHandler);
                 started.custodyWorker = custodyWorker;
                 started.custodyReconciler = custodyReconciler;
+                started.definitionBindHandler = definitionBindHandler;
                 return started;
             } catch (IOException | RuntimeException e) {
+                if (startupDefinitionBind != null) startupDefinitionBind.close();
                 if (startupCustodyReconciler != null) startupCustodyReconciler.close();
                 if (startupCustodyWorker != null) startupCustodyWorker.close();
                 if (startupWriterEpoch != null) startupWriterEpoch.close();
@@ -651,7 +665,7 @@ public final class NgrrdStorageNode implements Closeable {
     /**
      * Capacidades dinâmicas publicadas pelo {@link NodeStatusReporter}, somadas a {@link StorageCapabilities#ALL}:
      * {@code series.definition.persisted} só com {@code ngrrd.definitions.persist=true} (a 8.17 escolhe o caminho do
-     * cliente por ela), mais as do registrador de época do momento.
+     * cliente por ela) e, com ela, {@code definitions.bind} (8.17, §9.1), mais as do registrador de época do momento.
      */
     static Supplier<Set<String>> dynamicCapabilities(DefinitionSettings definitions,
             Supplier<Set<String>> writerEpochCapabilities) {
@@ -663,6 +677,7 @@ public final class NgrrdStorageNode implements Closeable {
             }
             Set<String> all = new HashSet<>(writerEpoch);
             all.add(StorageCapabilities.SERIES_DEFINITION_PERSISTED);
+            all.add(StorageCapabilities.DEFINITIONS_BIND);
             return Set.copyOf(all);
         };
     }
@@ -828,6 +843,9 @@ public final class NgrrdStorageNode implements Closeable {
     }
 
     private void close(boolean abrupt) {
+        safely("definition bind job", () -> {
+            if (definitionBindHandler != null) definitionBindHandler.close();
+        });
         safely("series deletion recovery", deleteHandler::close);
         safely("geometry service", geometryService::close);
         safely("status reporter", statusReporter::close);
@@ -870,6 +888,10 @@ public final class NgrrdStorageNode implements Closeable {
             if (custodyReconciler != null) {
                 node.transport().removeListener(custodyReconciler);
                 rpc.unregisterLocalHandler(custodyReconciler);
+            }
+            if (definitionBindHandler != null) {
+                node.transport().removeListener(definitionBindHandler);
+                rpc.unregisterLocalHandler(definitionBindHandler);
             }
         });
         // 8.16 (D-8.15-9): o committer drena os vínculos pendentes depois de nenhuma requisição nova entrar e antes

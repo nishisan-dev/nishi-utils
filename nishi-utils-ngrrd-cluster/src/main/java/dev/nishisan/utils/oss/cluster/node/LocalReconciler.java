@@ -37,6 +37,7 @@ import java.io.Closeable;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -227,6 +228,8 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
 
         Map<String, SeriesPlacement> placements = catalog.placementsLocal();
         List<String> seriesKeys = seriesKeysInVolume();
+        // §7.7 (8.17): chaves listadas no início do ciclo e apagadas por ele (órfãs coletadas).
+        Set<String> deletedThisCycle = new HashSet<>();
         for (String seriesKey : seriesKeys) {
             if (registry.isMigrating(seriesKey)) {
                 // Preserve local migrations; unplaced open handles are still quarantined below.
@@ -325,6 +328,7 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
                 continue;
             }
             retainedMarked.remove(seriesKey);
+            deletedThisCycle.add(seriesKey);
             orphansDeleted++;
             LOGGER.log(Level.INFO, "NGRRD_RECONCILE_ORPHAN_DELETED série=" + seriesKey + " dono=" + strong.ownerNodeId());
         }
@@ -354,6 +358,7 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
 
         pruneRetainedMarked();
         alertStaleRetainedMarked();
+        refreshAbsentEntries(seriesKeys, deletedThisCycle);
 
         firstCycleDone = true;
         long durationMs = clock.millis() - startedAt;
@@ -513,6 +518,26 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
         LOGGER.warning("NGRRD_CUSTODY_COPY_RETAINED_STALE nó=" + self + " séries=" + stale + " idadeMaxMs=" + oldestMs
                 + " exemplos=" + samples + " ação='conferir a cadeia e liberar com ngrrd-admin custody " + self
                 + " --release <série> antes de reconcile --adopt/--purge-orphans'");
+    }
+
+    /**
+     * 8.17 (§7.7): recalcula, no journal, as entradas {@code ACTIVE} cujo objeto não está no volume, a partir da
+     * listagem do início do ciclo menos as órfãs que o próprio ciclo apagou, com a existência de cada divergente
+     * reconferida agora. Só afeta as métricas {@code definitions.unboundSeries} e {@code definitions.staleActiveEntries};
+     * uma falha não interrompe o ciclo.
+     */
+    private void refreshAbsentEntries(List<String> seriesKeys, Set<String> deletedThisCycle) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        if (lifecycle == null) {
+            return;
+        }
+        Set<String> present = new HashSet<>(seriesKeys);
+        present.removeAll(deletedThisCycle);
+        try {
+            lifecycle.journal().reconcileAbsent(present, seriesKey -> volume.storage().exists(objectKey(seriesKey)));
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, "Falha ao recalcular as entradas ACTIVE sem objeto no nó " + self, e);
+        }
     }
 
     /** Métricas de custódia do reconciliador: {@code custody.retainedMarkedCopies}. */

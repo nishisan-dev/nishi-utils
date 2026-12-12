@@ -108,6 +108,12 @@ public final class StorageCapabilities {
      */
     public static final String OPEN_DEFINITION_REF = "open.definitionRef";
     /**
+     * O nó atende {@code ngrrd.admin.definitions.bind} (8.17): vinculação em lote das séries sem vínculo de definição.
+     * Dinâmica: anunciada só com a persistência de definições ligada ({@code ngrrd.definitions.persist=true}), como
+     * {@link #SERIES_DEFINITION_PERSISTED}, por isso fica fora de {@link #ALL}.
+     */
+    public static final String DEFINITIONS_BIND = "definitions.bind";
+    /**
      * Capacidades fixas anunciadas por todo storage node desta versão. As dinâmicas
      * ({@link #SERIES_DEFINITION_PERSISTED}, {@link #WRITER_EPOCH_PROVIDER} e o marcador
      * {@link #WRITER_EPOCH_STATE_CORRUPT}) dependem da configuração ou do estado do nó e ficam fora.
