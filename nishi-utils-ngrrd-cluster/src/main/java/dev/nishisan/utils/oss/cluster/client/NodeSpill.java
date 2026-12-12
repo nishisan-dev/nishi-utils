@@ -102,6 +102,12 @@ final class NodeSpill {
     static final long RECORD_OVERHEAD_BYTES = 128L;
     /** Folga do custo de cópia de um bloco na rotação sobre o tamanho dele (ver {@link #copyCost}). */
     static final double COPY_FACTOR = 1.1;
+    /**
+     * Bytes dos arquivos fixos de um segmento NQueue recém-aberto (o {@code queue.meta}, de 38 B no formato atual,
+     * e o {@code data.log} vazio), com folga. A rotação soma este custo à reserva ao conferir se começa, porque abre
+     * o segmento novo depois dessa conferência (ver {@link #startRotation}).
+     */
+    static final long NEW_SEGMENT_BYTES = 128L;
 
     /** Desfecho de uma amostra entregue a {@link Sink#drain}. */
     enum Outcome {
@@ -664,8 +670,10 @@ final class NodeSpill {
 
     /**
      * Inicia a rotação só se a reserva couber (D29 aplicado à rotação): {@code físico + vivo + 2·L_antigo ≤ teto},
-     * no nó e na soma dos spills. Sem espaço, a rotação não começa, as séries redirecionadas seguem pausadas e o
-     * reabastecimento normal continua (§5.3.2: "Sem espaço, a rotação espera").
+     * no nó e na soma dos spills, com o custo dos arquivos fixos do segmento novo ({@link #NEW_SEGMENT_BYTES}) somado
+     * à reserva, já que ele é aberto depois da conferência e a primeira medição da rotação o inclui no físico. Sem
+     * espaço, a rotação não começa, as séries redirecionadas seguem pausadas e o reabastecimento normal continua
+     * (§5.3.2: "Sem espaço, a rotação espera").
      */
     private boolean startRotation() {
         long handReserve = 0L;
@@ -675,8 +683,10 @@ final class NodeSpill {
             handReserve = copyCost(rest.length, 1);
         }
         long reserve = 2L * (copyCost(liveBytes, currentBlocks) + handReserve);
+        // O segmento novo só é aberto depois desta conferência: os arquivos fixos dele já entram na conta aqui.
+        long required = reserve + NEW_SEGMENT_BYTES;
         long ceiling = sink.ceilingBytes();
-        if (physicalBytes + liveBytes + reserve > ceiling || !sink.totalAllows((reserve + 1) / 2)) {
+        if (physicalBytes + liveBytes + required > ceiling || !sink.totalAllows((required + 1) / 2)) {
             if (!rotationDeferring) {
                 rotationDeferring = true;
                 rotationDeferred.incrementAndGet();

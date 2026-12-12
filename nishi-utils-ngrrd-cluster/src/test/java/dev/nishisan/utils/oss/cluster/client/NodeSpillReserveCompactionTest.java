@@ -42,6 +42,7 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -56,6 +57,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code data.log} antigo fica no lugar, que é o estado sem compactação, em que o invariante vale (ver
  * {@code WriteDispatcherSpillTest#invarianteDaReservaValeACadaPassoSemCompactacao}). A compactação real dos
  * segmentos fica desligada.</p>
+ *
+ * <p>O teto dos cenários é o exato da conferência do início da rotação: reserva mais os arquivos fixos do segmento
+ * novo ({@link NodeSpill#NEW_SEGMENT_BYTES}), que a rotação abre depois de conferir.</p>
  */
 class NodeSpillReserveCompactionTest {
 
@@ -63,27 +67,34 @@ class NodeSpillReserveCompactionTest {
     private static final long ROUTE_Y = 2L;
     private static final int BLOCKS = 40;
     private static final long WAIT_SECONDS = 30L;
-    /**
-     * Folga do teto sobre a reserva para os arquivos fixos do segmento novo da rotação ({@code queue.meta}), que
-     * {@code startRotation} abre depois de conferir a reserva e que ela não conta.
-     */
-    private static final long NEW_SEGMENT_SLACK = 1_024L;
 
     @TempDir
     Path tempDir;
 
     @Test
     void copiaDaCompactacaoQueTerminaEntreAMedicaoEAConferenciaNaoViolaAReserva() throws Exception {
-        rotate(true, NEW_SEGMENT_SLACK);
+        rotate(true, NodeSpill.NEW_SEGMENT_BYTES, true);
     }
 
-    /** Controle: o mesmo cenário sem a cópia da compactação não viola a reserva. */
+    /**
+     * Controle: o mesmo cenário sem a cópia da compactação não viola a reserva, com o teto exato da conferência do
+     * início da rotação (reserva mais os arquivos fixos do segmento novo).
+     */
     @Test
     void semCopiaDaCompactacaoARotacaoNaoViolaAReserva() throws Exception {
-        rotate(false, NEW_SEGMENT_SLACK);
+        rotate(false, NodeSpill.NEW_SEGMENT_BYTES, true);
     }
 
-    private void rotate(boolean withCopy, long slack) throws Exception {
+    /**
+     * Teto que comporta a reserva, mas não os arquivos fixos do segmento novo ({@code queue.meta}), que a rotação
+     * abre depois de conferir a reserva: a rotação fica adiada, em vez de começar e passar do teto.
+     */
+    @Test
+    void tetoSemEspacoParaOSegmentoNovoAdiaARotacaoSemViolarAReserva() throws Exception {
+        rotate(false, 0L, false);
+    }
+
+    private void rotate(boolean withCopy, long slack, boolean fits) throws Exception {
         SevereLog severe = new SevereLog(Logger.getLogger(NodeSpill.class.getName()));
         CompactionWindowDisk disk = new CompactionWindowDisk();
         StoppedNodeSink sink = new StoppedNodeSink(2L * BLOCKS);
@@ -126,6 +137,15 @@ class NodeSpillReserveCompactionTest {
                 lock.unlock();
             }
 
+            if (!fits) {
+                assertTrue(sink.settled.await(WAIT_SECONDS, TimeUnit.SECONDS), "rotação adiada ou concluída");
+                assertEquals(0L, spill.reserveViolations(), "rotação começou sem espaço para o segmento novo (teto="
+                        + sink.ceiling + " B)" + severe.text());
+                assertEquals(0L, spill.rotations(), "rotação concluída sem espaço para o segmento novo");
+                assertFalse(spill.isRotating(), "rotação começou sem espaço para o segmento novo");
+                assertEquals(1L, spill.rotationDeferred(), "rotação adiada");
+                return;
+            }
             assertTrue(sink.rotated.await(WAIT_SECONDS, TimeUnit.SECONDS), "rotação concluída");
             assertEquals(withCopy, disk.copyBytes.get() > 0L, "a medição pegou a cópia da compactação");
             assertEquals(BLOCKS, sink.xDelivered.get(), "x entregue ao dono novo pela rotação");
@@ -230,6 +250,7 @@ class NodeSpillReserveCompactionTest {
         final AtomicLong xDelivered = new AtomicLong();
         final CountDownLatch allWritten = new CountDownLatch(1);
         final CountDownLatch rotated = new CountDownLatch(1);
+        final CountDownLatch settled = new CountDownLatch(1);
         volatile NodeSpill spill;
         volatile boolean redirected;
         volatile long ceiling = Long.MAX_VALUE / 4;
@@ -285,6 +306,9 @@ class NodeSpillReserveCompactionTest {
             NodeSpill current = spill;
             if (current != null && current.rotations() >= 1L) {
                 rotated.countDown();
+            }
+            if (current != null && (current.rotations() >= 1L || current.rotationDeferred() >= 1L)) {
+                settled.countDown();
             }
         }
     }
