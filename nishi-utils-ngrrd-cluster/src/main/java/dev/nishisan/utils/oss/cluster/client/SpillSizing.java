@@ -30,9 +30,12 @@ import java.util.stream.Stream;
  * sonda de disco ({@link Disk}); o estado por nó (valores congelados, rate limit do WARN) mora no dispatcher.
  *
  * <ul>
- *   <li><b>Teto efetivo por nó</b> ({@code auto}):
- *       {@code clamp(taxaOfertada × prazo × bytesPorAmostra × 1,25, mín = 1 GiB, máx = 25% do disco)}. Com o
- *       máximo abaixo do mínimo (disco pequeno), vale o máximo. Um valor fixo é respeitado como está.</li>
+ *   <li><b>Teto efetivo por nó</b> ({@code auto}): {@code clamp(taxaOfertada × prazo × 2 × (bytesPorAmostra +
+ *       registroPorAmostra) × 1,25, mín = 1 GiB, máx = 25% do disco)}. O fator 2 é o da regra de admissão abaixo
+ *       (cada byte vivo ocupa o físico e reserva a cópia da compactação), e {@code registroPorAmostra} é o registro
+ *       do NQueue de cada bloco ({@code NodeSpill.NQUEUE_RECORD_BYTES}) dividido pelas amostras do bloco: é o teto
+ *       que a admissão exige para guardar {@code taxaOfertada × prazo} amostras, com a folga de 1,25 uma vez só.
+ *       Com o máximo abaixo do mínimo (disco pequeno), vale o máximo. Um valor fixo é respeitado como está.</li>
  *   <li><b>Teto total</b> ({@code auto}): 50% do disco. Um valor fixo é respeitado como está.</li>
  *   <li><b>Disco</b> é o espaço utilizável do filesystem de {@code dataDir} <em>somado</em> ao que os spills já
  *       ocupam, para o teto não encolher à medida que o próprio spill cresce.</li>
@@ -53,13 +56,23 @@ final class SpillSizing {
     static final double NODE_DISK_FRACTION = 0.25;
     /** Fração do disco do teto {@code auto} total. */
     static final double TOTAL_DISK_FRACTION = 0.50;
-    /** Folga sobre a conta {@code taxa × prazo × bytes/amostra}. */
+    /** Folga sobre o teto que a regra de admissão exige para guardar {@code taxa × prazo} amostras. */
     static final double SAFETY_FACTOR = 1.25;
+    /**
+     * Fator da regra de admissão ({@link #admits}) sobre o volume vivo: sem consumo, o físico é o próprio vivo, e a
+     * regra reserva outro tanto para a cópia da compactação.
+     */
+    static final double ADMISSION_FACTOR = 2.0;
     /**
      * Bytes por amostra assumidos antes da primeira medição: o pior caso do codec com dicionário (uma amostra por
      * série no bloco, chave de 64 caracteres), para o teto inicial não ser otimista.
      */
     static final double DEFAULT_BYTES_PER_SAMPLE = 120.0;
+    /**
+     * Bytes de registro do NQueue por amostra assumidos antes da primeira medição: o pior caso, blocos de uma amostra
+     * (o registro inteiro, {@code NodeSpill.NQUEUE_RECORD_BYTES}, por amostra).
+     */
+    static final double DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE = NodeSpill.NQUEUE_RECORD_BYTES;
     /** Peso de cada medição nova na média móvel de bytes por amostra. */
     static final double BYTES_PER_SAMPLE_ALPHA = 0.2;
     /** Intervalo de recálculo do teto e de medição de bytes por amostra sem spill. */
@@ -76,19 +89,20 @@ final class SpillSizing {
     /**
      * Teto efetivo de um nó.
      *
-     * @param configured     {@link #AUTO} ou um tamanho fixo em bytes
-     * @param offeredRate    taxa ofertada do nó, em amostras/s
-     * @param coverageTarget prazo que o spill deve cobrir ({@code maintenanceTimeout})
-     * @param bytesPerSample bytes por amostra medidos
-     * @param diskBytes      disco disponível para spill (ver a nota da classe)
+     * @param configured                {@link #AUTO} ou um tamanho fixo em bytes
+     * @param offeredRate               taxa ofertada do nó, em amostras/s
+     * @param coverageTarget            prazo que o spill deve cobrir ({@code maintenanceTimeout})
+     * @param bytesPerSample            bytes de bloco por amostra medidos
+     * @param queueRecordBytesPerSample bytes de registro do NQueue por amostra medidos (ver
+     *                                  {@link #updateQueueRecordBytesPerSample})
+     * @param diskBytes                 disco disponível para spill (ver a nota da classe)
      */
     static NodeCeiling nodeCeiling(long configured, double offeredRate, Duration coverageTarget,
-            double bytesPerSample, long diskBytes) {
+            double bytesPerSample, double queueRecordBytesPerSample, long diskBytes) {
         if (configured != AUTO) {
             return new NodeCeiling(configured, false);
         }
-        double wanted = Math.max(0.0, offeredRate) * coverageTarget.toMillis() / 1000.0
-                * Math.max(0.0, bytesPerSample) * SAFETY_FACTOR;
+        double wanted = autoNodeBytes(offeredRate, coverageTarget, bytesPerSample, queueRecordBytesPerSample);
         long max = (long) (Math.max(0L, diskBytes) * NODE_DISK_FRACTION);
         long derived = wanted >= Long.MAX_VALUE / 2.0 ? Long.MAX_VALUE / 2 : (long) Math.ceil(wanted);
         long floored = Math.max(MIN_AUTO_NODE_BYTES, derived);
@@ -98,22 +112,44 @@ final class SpillSizing {
         return new NodeCeiling(floored, false);
     }
 
+    /**
+     * Teto {@code auto} de um nó antes do piso e do corte pelo disco: {@code taxa × prazo × 2 × (bytesPorAmostra +
+     * registroPorAmostra) × 1,25}. Sem consumo, guardar {@code N = taxa × prazo} amostras deixa o vivo da regra em
+     * {@code N × (bytesPorAmostra + registroPorAmostra)} e o físico no mesmo tanto, e a admissão
+     * ({@code físico + vivo + 2b ≤ teto}) exige o dobro disso; a folga de 1,25 cobre o último bloco ({@code 2b}),
+     * os arquivos fixos do segmento e a variação das medições.
+     */
+    static double autoNodeBytes(double offeredRate, Duration coverageTarget, double bytesPerSample,
+            double queueRecordBytesPerSample) {
+        return Math.max(0.0, offeredRate) * coverageTarget.toMillis() / 1000.0 * ADMISSION_FACTOR
+                * (Math.max(0.0, bytesPerSample) + Math.max(0.0, queueRecordBytesPerSample)) * SAFETY_FACTOR;
+    }
+
     /** Teto da soma dos spills: {@code configured} se fixo, senão 50% de {@code diskBytes}. */
     static long totalCeiling(long configured, long diskBytes) {
         return configured != AUTO ? configured : (long) (Math.max(0L, diskBytes) * TOTAL_DISK_FRACTION);
     }
 
     /**
-     * Cobertura projetada em segundos: {@code (efetivo − spillBytes) / (taxa × bytesPorAmostra)}; infinita com
-     * taxa nula e zero com o spill já no teto.
+     * Cobertura projetada em segundos pela regra de admissão: {@code (efetivo − usado) / (2 × taxa ×
+     * (bytesPorAmostra + registroPorAmostra))}, onde {@code usado} é o que a regra já conta (físico, vivo com os
+     * registros e a reserva de uma rotação em curso) e cada amostra nova ocupa o físico e o vivo. Infinita com taxa
+     * nula e zero com o spill já no teto.
+     *
+     * @param effectiveBytes            teto efetivo do nó
+     * @param usedBytes                 físico mais vivo com os registros do NQueue mais a reserva da rotação
+     * @param offeredRate               taxa ofertada do nó, em amostras/s
+     * @param bytesPerSample            bytes de bloco por amostra medidos
+     * @param queueRecordBytesPerSample bytes de registro do NQueue por amostra medidos
      */
-    static double projectedCoverageSeconds(long effectiveBytes, long spillBytes, double offeredRate,
-            double bytesPerSample) {
-        double perSecond = offeredRate * bytesPerSample;
+    static double projectedCoverageSeconds(long effectiveBytes, long usedBytes, double offeredRate,
+            double bytesPerSample, double queueRecordBytesPerSample) {
+        double perSecond = offeredRate * ADMISSION_FACTOR
+                * (Math.max(0.0, bytesPerSample) + Math.max(0.0, queueRecordBytesPerSample));
         if (perSecond <= 0.0) {
             return Double.POSITIVE_INFINITY;
         }
-        return Math.max(0L, effectiveBytes - spillBytes) / perSecond;
+        return Math.max(0L, effectiveBytes - usedBytes) / perSecond;
     }
 
     /**
@@ -150,6 +186,15 @@ final class SpillSizing {
         }
         double measured = (double) bytes / samples;
         return seeded ? current + BYTES_PER_SAMPLE_ALPHA * (measured - current) : measured;
+    }
+
+    /**
+     * Média móvel dos bytes de registro do NQueue por amostra com um bloco novo de {@code samples} amostras: o
+     * registro ({@code NodeSpill.NQUEUE_RECORD_BYTES}) dividido pelas amostras do bloco, com o mesmo peso da média
+     * de bytes por amostra. Fica fora de {@code bytesPorAmostra}, que segue sendo só os bytes de dado.
+     */
+    static double updateQueueRecordBytesPerSample(double current, long samples, boolean seeded) {
+        return updateBytesPerSample(current, NodeSpill.NQUEUE_RECORD_BYTES, samples, seeded);
     }
 
     /** Sufixo da cópia temporária da compactação do NQueue ({@code data.log.compacting}). */

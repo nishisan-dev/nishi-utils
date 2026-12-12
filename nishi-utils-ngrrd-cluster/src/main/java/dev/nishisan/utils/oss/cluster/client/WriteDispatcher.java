@@ -1213,7 +1213,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             long diskBytes = usableSpillDisk();
             this.spillTotalMax = SpillSizing.totalCeiling(spill.maxBytesTotal(), diskBytes);
             this.initialNodeSpillMax = SpillSizing.nodeCeiling(spill.maxBytesPerNode(), 0.0, spill.coverageTarget(),
-                    SpillSizing.DEFAULT_BYTES_PER_SAMPLE, diskBytes).bytes();
+                    SpillSizing.DEFAULT_BYTES_PER_SAMPLE, SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE,
+                    diskBytes).bytes();
         } else {
             this.spillSettings = null;
             this.initialNodeSpillMax = 0L;
@@ -2419,11 +2420,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 continue;
             }
             SpillSizing.NodeCeiling ceiling = SpillSizing.nodeCeiling(spillSettings.maxBytesPerNode(),
-                    buf.offeredRate, target, buf.bytesPerSample, diskBytes);
+                    buf.offeredRate, target, buf.bytesPerSample, buf.queueRecordBytesPerSample, diskBytes);
             buf.spillEffectiveMax = ceiling.bytes();
             NodeSpill spill = buf.spill;
-            double coverage = SpillSizing.projectedCoverageSeconds(ceiling.bytes(),
-                    spill == null ? 0L : spill.liveBytes(), buf.offeredRate, buf.bytesPerSample);
+            // O que a regra de admissão já conta: físico, vivo com os registros e a reserva da rotação em curso.
+            long used = spill == null ? 0L
+                    : spill.physicalBytes() + spill.recordedLiveBytes() + spill.rotationReserve();
+            double coverage = SpillSizing.projectedCoverageSeconds(ceiling.bytes(), used, buf.offeredRate,
+                    buf.bytesPerSample, buf.queueRecordBytesPerSample);
             buf.spillCoverageSeconds = coverage;
             String reason = SpillSizing.undersizedReason(spillSettings.maxBytesPerNode(), ceiling.diskLimited(),
                     coverage, target.toMillis() / 1000.0);
@@ -4708,6 +4712,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private volatile double spillCoverageSeconds = Double.POSITIVE_INFINITY;
         /** Média móvel de bytes por amostra do codec do spill. */
         private volatile double bytesPerSample = SpillSizing.DEFAULT_BYTES_PER_SAMPLE;
+        /**
+         * Média móvel dos bytes de registro do NQueue por amostra (o registro de cada bloco dividido pelas amostras
+         * dele); só entra no teto {@code auto} e na cobertura, fora da métrica de bytes por amostra.
+         */
+        private volatile double queueRecordBytesPerSample = SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE;
         private boolean bytesPerSampleSeeded;
         private volatile long lastSizingMs = Long.MIN_VALUE;
         private volatile long lastUndersizedWarnMs = Long.MIN_VALUE;
@@ -4721,6 +4730,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             rateLock.lock();
             try {
                 bytesPerSample = SpillSizing.updateBytesPerSample(bytesPerSample, bytes, samples, bytesPerSampleSeeded);
+                queueRecordBytesPerSample = SpillSizing.updateQueueRecordBytesPerSample(queueRecordBytesPerSample,
+                        samples, bytesPerSampleSeeded);
                 bytesPerSampleSeeded = samples > 0 || bytesPerSampleSeeded;
             } finally {
                 rateLock.unlock();

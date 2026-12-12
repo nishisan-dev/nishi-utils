@@ -35,39 +35,46 @@ class SpillSizingTest {
     @Test
     void autoSemTaxaFicaNoPisoDeUmGiB() {
         SpillSizing.NodeCeiling ceiling = SpillSizing.nodeCeiling(SpillSizing.AUTO, 0.0, FIFTEEN_MINUTES, 120.0,
-                1_000L * GIB);
+                70.0, 1_000L * GIB);
 
         assertEquals(GIB, ceiling.bytes());
         assertFalse(ceiling.diskLimited());
     }
 
     @Test
-    void autoSegueTaxaVezesPrazoVezesBytesPorAmostraComFolga() {
-        // 20 mil amostras/s × 900 s × 120 B × 1,25 = 2,7 GB (o pior caso do exemplo da spec).
+    void autoPedeODobroDoVivoComORegistroDoNQueuePorAmostraEFolgaUmaVezSo() {
+        // Blocos de 280 amostras: o registro de 70 B do NQueue rende 0,25 B por amostra. 20 mil amostras/s × 900 s ×
+        // 2 (regra de admissão) × (120 + 0,25) B × 1,25 = 5,41 GB, o dobro dos 2,7 GB da conta sem o fator 2.
         SpillSizing.NodeCeiling ceiling = SpillSizing.nodeCeiling(SpillSizing.AUTO, 20_000.0, FIFTEEN_MINUTES,
-                120.0, 1_000L * GIB);
+                120.0, 70.0 / 280, 1_000L * GIB);
 
-        assertEquals(2_700_000_000L, ceiling.bytes());
+        assertEquals(5_411_250_000L, ceiling.bytes());
         assertFalse(ceiling.diskLimited());
+
+        // Blocos de uma amostra: o registro inteiro por amostra. 20 mil × 900 × 2 × (120 + 70) × 1,25 = 8,55 GB.
+        assertEquals(8_550_000_000L, SpillSizing.nodeCeiling(SpillSizing.AUTO, 20_000.0, FIFTEEN_MINUTES, 120.0,
+                70.0, 1_000L * GIB).bytes());
+        assertEquals(8_550_000_000.0, SpillSizing.autoNodeBytes(20_000.0, FIFTEEN_MINUTES, 120.0, 70.0), 1e-3);
     }
 
     @Test
     void autoECortadoEmVinteECincoPorCentoDoDiscoMesmoAbaixoDoPiso() {
         SpillSizing.NodeCeiling cut = SpillSizing.nodeCeiling(SpillSizing.AUTO, 20_000.0, FIFTEEN_MINUTES, 120.0,
-                8L * GIB);
+                0.14, 8L * GIB);
         assertEquals(2L * GIB, cut.bytes());
         assertTrue(cut.diskLimited());
 
         // Disco pequeno: 25% fica abaixo do piso de 1 GiB, e vale o máximo.
         SpillSizing.NodeCeiling small = SpillSizing.nodeCeiling(SpillSizing.AUTO, 0.0, FIFTEEN_MINUTES, 120.0,
-                2L * GIB);
+                0.14, 2L * GIB);
         assertEquals(GIB / 2, small.bytes());
         assertTrue(small.diskLimited());
     }
 
     @Test
     void valorFixoERespeitadoComoEstaMesmoAcimaDoDisco() {
-        SpillSizing.NodeCeiling fixed = SpillSizing.nodeCeiling(4L * GIB, 20_000.0, FIFTEEN_MINUTES, 120.0, GIB);
+        SpillSizing.NodeCeiling fixed = SpillSizing.nodeCeiling(4L * GIB, 20_000.0, FIFTEEN_MINUTES, 120.0, 0.14,
+                GIB);
 
         assertEquals(4L * GIB, fixed.bytes());
         assertFalse(fixed.diskLimited());
@@ -80,10 +87,15 @@ class SpillSizingTest {
     }
 
     @Test
-    void coberturaProjetadaUsaOEspacoRestanteETaxaNulaEInfinita() {
-        assertEquals(500.0, SpillSizing.projectedCoverageSeconds(2_000_000L, 1_000_000L, 100.0, 20.0), 1e-9);
-        assertEquals(0.0, SpillSizing.projectedCoverageSeconds(1_000L, 5_000L, 100.0, 20.0), 1e-9);
-        assertEquals(Double.POSITIVE_INFINITY, SpillSizing.projectedCoverageSeconds(1_000L, 0L, 0.0, 20.0));
+    void coberturaProjetadaUsaOEspacoQueARegraDeAdmissaoDeixaETaxaNulaEInfinita() {
+        // 1 MB livres pela regra; cada amostra ocupa o físico e o vivo: 2 × (20 + 5) B, a 100 amostras/s.
+        assertEquals(200.0, SpillSizing.projectedCoverageSeconds(2_000_000L, 1_000_000L, 100.0, 20.0, 5.0), 1e-9);
+        assertEquals(0.0, SpillSizing.projectedCoverageSeconds(1_000L, 5_000L, 100.0, 20.0, 5.0), 1e-9);
+        assertEquals(Double.POSITIVE_INFINITY, SpillSizing.projectedCoverageSeconds(1_000L, 0L, 0.0, 20.0, 5.0));
+        // Com o spill vazio, o teto auto cobre o prazo com a folga de 1,25.
+        double auto = SpillSizing.autoNodeBytes(100.0, FIFTEEN_MINUTES, 20.0, 5.0);
+        assertEquals(900.0 * SpillSizing.SAFETY_FACTOR,
+                SpillSizing.projectedCoverageSeconds((long) auto, 0L, 100.0, 20.0, 5.0), 1e-6);
     }
 
     /**
@@ -134,5 +146,16 @@ class SpillSizingTest {
         double second = SpillSizing.updateBytesPerSample(first, 2_000L, 100L, true);
         assertEquals(40.0 + SpillSizing.BYTES_PER_SAMPLE_ALPHA * (20.0 - 40.0), second, 1e-9);
         assertEquals(second, SpillSizing.updateBytesPerSample(second, 10L, 0L, true), 1e-9);
+    }
+
+    @Test
+    void mediaDoRegistroDoNQueuePorAmostraDivideORegistroPelasAmostrasDoBloco() {
+        assertEquals(70.0, SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE, 1e-9);
+        double first = SpillSizing.updateQueueRecordBytesPerSample(
+                SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE, 10L, false);
+        assertEquals(7.0, first, 1e-9);
+        double second = SpillSizing.updateQueueRecordBytesPerSample(first, 1L, true);
+        assertEquals(7.0 + SpillSizing.BYTES_PER_SAMPLE_ALPHA * (70.0 - 7.0), second, 1e-9);
+        assertEquals(second, SpillSizing.updateQueueRecordBytesPerSample(second, 0L, true), 1e-9);
     }
 }

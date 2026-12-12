@@ -37,7 +37,9 @@ package dev.nishisan.utils.oss.cluster.api;
  * @param spillBytesPerSample          média móvel dos bytes por amostra do codec do spill: medida nos blocos gravados
  *                                     e, sem spill, num lote de saída codificado a cada minuto só para medir
  * @param spillEffectiveMaxBytes       teto efetivo do spill do nó, em bytes
- * @param spillProjectedCoverageSeconds segundos de taxa ofertada que o espaço restante do spill ainda cobre
+ * @param spillProjectedCoverageSeconds segundos de taxa ofertada que o espaço restante do spill ainda cobre pela regra
+ *                                     de admissão do teto (cada amostra ocupa o disco e reserva a cópia da
+ *                                     compactação, com o registro do NQueue de cada bloco)
  * @param bufferBlockedNanos           tempo acumulado, em nanossegundos, que chamadores de {@code write} esperaram
  *                                     espaço neste buffer
  * @param bufferRateFrozenWindows      janelas de medição da taxa ofertada descartadas, desde a conexão, por o nó
