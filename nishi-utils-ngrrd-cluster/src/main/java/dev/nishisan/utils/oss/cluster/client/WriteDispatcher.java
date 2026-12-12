@@ -2382,10 +2382,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return SpillSizing.admits(physical, live, incomingBytes, spillTotalMax);
     }
 
+    /** O que a regra de admissão já conta de um spill: físico, vivo com os registros e a reserva da rotação. */
+    private static long spillUsedBytes(NodeSpill spill) {
+        return spill == null ? 0L : spill.physicalBytes() + spill.recordedLiveBytes() + spill.rotationReserve();
+    }
+
     /**
      * Recalcula, no máximo a cada minuto por nó, o teto efetivo do spill (D24), a cobertura projetada e o WARN
      * {@code NGRRD_CLIENT_SPILL_UNDERSIZED} (no máximo um a cada 10 min por nó). O teto e a cobertura ficam
-     * <strong>congelados</strong> enquanto o nó está em backoff ou em manutenção, como a taxa ofertada. Chamado pelo
+     * <strong>congelados</strong> enquanto o nó está em backoff ou em manutenção, como a taxa ofertada. A cobertura
+     * vale contra o menor entre o teto do nó e o que o teto total deixa depois do uso dos outros spills
+     * ({@link SpillSizing#coverageCeiling}); quando o total corta, o WARN sai com {@code motivo=total}. Chamado pelo
      * {@code tickLoop}; visível ao pacote para os testes, que controlam o relógio.
      */
     void refreshSpillSizing() {
@@ -2412,6 +2419,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         spillTotalMax = SpillSizing.totalCeiling(spillSettings.maxBytesTotal(), diskBytes);
         Duration target = spillSettings.coverageTarget();
+        // Uso de todos os spills pela regra de admissão (a mesma soma de totalSpillAllows): a cobertura de um nó
+        // conta o que o teto total deixa depois dos outros.
+        long allUsed = 0L;
+        for (NodeBuffer other : buffers.values()) {
+            allUsed += spillUsedBytes(other.spill);
+        }
         for (Map.Entry<String, NodeBuffer> entry : due) {
             NodeBuffer buf = entry.getValue();
             boolean first = buf.lastSizingMs == Long.MIN_VALUE;
@@ -2422,15 +2435,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             SpillSizing.NodeCeiling ceiling = SpillSizing.nodeCeiling(spillSettings.maxBytesPerNode(),
                     buf.offeredRate, target, buf.bytesPerSample, buf.queueRecordBytesPerSample, diskBytes);
             buf.spillEffectiveMax = ceiling.bytes();
-            NodeSpill spill = buf.spill;
-            // O que a regra de admissão já conta: físico, vivo com os registros e a reserva da rotação em curso.
-            long used = spill == null ? 0L
-                    : spill.physicalBytes() + spill.recordedLiveBytes() + spill.rotationReserve();
-            double coverage = SpillSizing.projectedCoverageSeconds(ceiling.bytes(), used, buf.offeredRate,
+            long used = spillUsedBytes(buf.spill);
+            long coverageCeiling = SpillSizing.coverageCeiling(ceiling.bytes(), spillTotalMax, allUsed - used);
+            double coverage = SpillSizing.projectedCoverageSeconds(coverageCeiling, used, buf.offeredRate,
                     buf.bytesPerSample, buf.queueRecordBytesPerSample);
             buf.spillCoverageSeconds = coverage;
             String reason = SpillSizing.undersizedReason(spillSettings.maxBytesPerNode(), ceiling.diskLimited(),
-                    coverage, target.toMillis() / 1000.0);
+                    coverageCeiling < ceiling.bytes(), coverage, target.toMillis() / 1000.0);
             if (reason != null && (buf.lastUndersizedWarnMs == Long.MIN_VALUE
                     || now - buf.lastUndersizedWarnMs >= SpillSizing.UNDERSIZED_WARN_INTERVAL_MS)) {
                 buf.lastUndersizedWarnMs = now;

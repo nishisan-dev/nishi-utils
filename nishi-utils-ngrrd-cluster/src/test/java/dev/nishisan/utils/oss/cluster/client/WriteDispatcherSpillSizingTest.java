@@ -83,7 +83,11 @@ class WriteDispatcherSpillSizingTest {
     }
 
     private void newDispatcher(long maxBytesPerNode, int batchMaxSamples) {
-        newDispatcher(new WriteDispatcher.SpillSettings(tempDir.resolve("spill"), maxBytesPerNode, SpillSizing.AUTO,
+        newDispatcher(maxBytesPerNode, SpillSizing.AUTO, batchMaxSamples);
+    }
+
+    private void newDispatcher(long maxBytesPerNode, long maxBytesTotal, int batchMaxSamples) {
+        newDispatcher(new WriteDispatcher.SpillSettings(tempDir.resolve("spill"), maxBytesPerNode, maxBytesTotal,
                 Duration.ofMinutes(15), disk), batchMaxSamples);
     }
 
@@ -167,6 +171,25 @@ class WriteDispatcherSpillSizingTest {
 
         assertEquals(4 * GIB, metrics().spillEffectiveMaxBytes());
         assertEquals(1L, log.count("coberturaSeg=565 maintenanceTimeoutSeg=900 motivo=disco"));
+    }
+
+    /**
+     * Teto total fixo abaixo do {@code auto} do nó: a admissão pela soma dos spills enche o spill nos 4 GiB, antes do
+     * prazo. A cobertura conta o total e o WARN sai com motivo {@code total}, em vez de prometer o prazo em silêncio.
+     * Os 4 GiB cobriam o {@code auto} da primeira conta (2,7 GB), não o de agora (8,55 GB com os valores iniciais).
+     */
+    @Test
+    void tetoTotalFixoAbaixoDoAutoDoNoReduzACoberturaEAvisaComMotivoTotal() {
+        disk.usable = 1_000 * GIB;
+        newDispatcher(SpillSizing.AUTO, 4 * GIB, 1_000_000);
+        offer(20_000);
+        clock.advance(60_000L);
+        dispatcher.refreshSpillSizing();
+
+        NodeBufferMetrics metrics = metrics();
+        assertEquals(8_550_000_000L, metrics.spillEffectiveMaxBytes(), "o teto do nó segue o auto");
+        assertEquals(4.0 * GIB / (20_000.0 * 2 * 190.0), metrics.spillProjectedCoverageSeconds(), 1e-6);
+        assertEquals(1L, log.count("coberturaSeg=565 maintenanceTimeoutSeg=900 motivo=total"));
     }
 
     @Test

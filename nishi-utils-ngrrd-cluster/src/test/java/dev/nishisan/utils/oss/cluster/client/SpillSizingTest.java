@@ -131,12 +131,32 @@ class SpillSizingTest {
 
     @Test
     void warnDeCoberturaComAutoSoQuandoODiscoCortaEComValorFixoPeloTeto() {
-        assertEquals("disco", SpillSizing.undersizedReason(SpillSizing.AUTO, true, 100.0, 900.0));
-        assertNull(SpillSizing.undersizedReason(SpillSizing.AUTO, false, 100.0, 900.0),
+        assertEquals("disco", SpillSizing.undersizedReason(SpillSizing.AUTO, true, false, 100.0, 900.0));
+        assertNull(SpillSizing.undersizedReason(SpillSizing.AUTO, false, false, 100.0, 900.0),
                 "auto sem corte do disco: cobertura menor é só o spill em uso");
-        assertEquals("teto", SpillSizing.undersizedReason(GIB, false, 100.0, 900.0));
-        assertNull(SpillSizing.undersizedReason(GIB, false, 900.0, 900.0));
-        assertNull(SpillSizing.undersizedReason(SpillSizing.AUTO, true, 1_000.0, 900.0));
+        assertEquals("teto", SpillSizing.undersizedReason(GIB, false, false, 100.0, 900.0));
+        assertNull(SpillSizing.undersizedReason(GIB, false, false, 900.0, 900.0));
+        assertNull(SpillSizing.undersizedReason(SpillSizing.AUTO, true, false, 1_000.0, 900.0));
+    }
+
+    @Test
+    void warnDeCoberturaComOTetoTotalCortandoONoTemMotivoTotal() {
+        assertEquals("total", SpillSizing.undersizedReason(SpillSizing.AUTO, false, true, 100.0, 900.0));
+        assertEquals("total", SpillSizing.undersizedReason(SpillSizing.AUTO, true, true, 100.0, 900.0),
+                "o total corta abaixo do que o disco deixaria");
+        assertEquals("total", SpillSizing.undersizedReason(GIB, false, true, 100.0, 900.0));
+        assertNull(SpillSizing.undersizedReason(SpillSizing.AUTO, false, true, 900.0, 900.0),
+                "o total corta o teto do nó, mas o que sobra ainda cobre o prazo");
+    }
+
+    @Test
+    void tetoDaCoberturaEOMenorEntreONoEOQueOTotalDeixaDepoisDosOutrosSpills() {
+        assertEquals(4L * GIB, SpillSizing.coverageCeiling(8L * GIB, 10L * GIB, 6L * GIB));
+        assertEquals(8L * GIB, SpillSizing.coverageCeiling(8L * GIB, 10L * GIB, GIB));
+        assertEquals(4L * GIB, SpillSizing.coverageCeiling(8L * GIB, 4L * GIB, 0L), "total fixo abaixo do nó");
+        assertEquals(0L, SpillSizing.coverageCeiling(8L * GIB, 4L * GIB, 5L * GIB), "outros já passam do total");
+        assertEquals(8L * GIB, SpillSizing.coverageCeiling(8L * GIB, 10L * GIB, -1L),
+                "leituras fora de ordem não aumentam o espaço");
     }
 
     @Test

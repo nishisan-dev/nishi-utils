@@ -36,7 +36,9 @@ import java.util.stream.Stream;
  *       do NQueue de cada bloco ({@code NodeSpill.NQUEUE_RECORD_BYTES}) dividido pelas amostras do bloco: é o teto
  *       que a admissão exige para guardar {@code taxaOfertada × prazo} amostras, com a folga de 1,25 uma vez só.
  *       Com o máximo abaixo do mínimo (disco pequeno), vale o máximo. Um valor fixo é respeitado como está.</li>
- *   <li><b>Teto total</b> ({@code auto}): 50% do disco. Um valor fixo é respeitado como está.</li>
+ *   <li><b>Teto total</b> ({@code auto}): 50% do disco. Um valor fixo é respeitado como está. A cobertura e o WARN
+ *       de um nó usam o menor entre o teto do nó e o que o total deixa depois do uso dos outros spills
+ *       ({@link #coverageCeiling}).</li>
  *   <li><b>Disco</b> é o espaço utilizável do filesystem de {@code dataDir} <em>somado</em> ao que os spills já
  *       ocupam, para o teto não encolher à medida que o próprio spill cresce.</li>
  *   <li><b>Admissão</b> ({@link #admits}): o teto vale sobre o uso físico mais o volume vivo (a reserva da
@@ -153,15 +155,32 @@ final class SpillSizing {
     }
 
     /**
-     * Motivo do WARN de cobertura ({@code NGRRD_CLIENT_SPILL_UNDERSIZED}), ou {@code null} sem WARN. Com valor fixo,
-     * avisa ({@code teto}) que o tamanho configurado não cobre o prazo; com {@code auto}, só quando o disco cortou o
-     * teto ({@code disco}): sem o corte, o próprio {@code auto} já cobre o prazo com folga, e uma cobertura menor é
-     * só o spill em uso.
+     * Teto que vale para a cobertura de um nó: o teto do nó ou, se for menor, o que o teto total deixa depois do uso
+     * dos outros spills ({@code físico + vivo com registros + reserva da rotação} de cada um), que é o que a admissão
+     * pela soma dos spills deixa para este nó.
+     *
+     * @param nodeCeiling     teto efetivo do nó
+     * @param totalCeiling    teto da soma dos spills
+     * @param othersUsedBytes uso dos outros spills pela regra de admissão
      */
-    static String undersizedReason(long configured, boolean diskLimited, double coverageSeconds,
-            double targetSeconds) {
+    static long coverageCeiling(long nodeCeiling, long totalCeiling, long othersUsedBytes) {
+        return Math.min(nodeCeiling, Math.max(0L, totalCeiling - Math.max(0L, othersUsedBytes)));
+    }
+
+    /**
+     * Motivo do WARN de cobertura ({@code NGRRD_CLIENT_SPILL_UNDERSIZED}), ou {@code null} sem WARN. Com o teto
+     * total cortando o do nó ({@code totalLimited}, ver {@link #coverageCeiling}), avisa {@code total}: o teto total
+     * fixo é pequeno para o prazo, ou outros spills já ocupam o total. Fora disso, com valor fixo, avisa ({@code teto})
+     * que o tamanho configurado não cobre o prazo; com {@code auto}, só quando o disco cortou o teto ({@code disco}):
+     * sem o corte, o próprio {@code auto} já cobre o prazo com folga, e uma cobertura menor é só o spill em uso.
+     */
+    static String undersizedReason(long configured, boolean diskLimited, boolean totalLimited,
+            double coverageSeconds, double targetSeconds) {
         if (coverageSeconds >= targetSeconds) {
             return null;
+        }
+        if (totalLimited) {
+            return "total";
         }
         if (configured != AUTO) {
             return "teto";
