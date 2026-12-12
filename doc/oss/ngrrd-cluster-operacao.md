@@ -1704,6 +1704,11 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
 - **Métricas do cliente:** `maintenance.heldNodes` (gauge) e `maintenance.extendedOperations`. No líder,
   `NGRRD_MAINTENANCE_LOST nó= motivo=versão sem suporte a manutenção` (`WARNING`) quando a marca cai porque o nó
   voltou numa versão sem a capacidade.
+- **Desligamento gracioso do líder.** Ao parar, o storage sincroniza no disco as séries abertas, uma a uma, antes de
+  anunciar a saída ao cluster, e a eleição do novo líder só começa depois disso. Com muitas séries, o desligamento
+  do líder pode levar dezenas de segundos. Nessa janela, operações que dependem do líder (por exemplo, a confirmação
+  do dono antes de criar uma série e os comandos de `ngrrd-admin`) podem esperar ou estourar o timeout no cliente.
+  O comportamento é o mesmo da 8.15. Em manutenção planejada, prefira parar o líder fora do pico de criação de séries.
 
 ### Hold de tópico do NGrid (runbook)
 
