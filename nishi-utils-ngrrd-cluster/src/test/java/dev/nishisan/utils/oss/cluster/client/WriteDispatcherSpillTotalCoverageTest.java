@@ -61,7 +61,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * tempo no mesmo cliente: a cobertura de cada nó vale contra {@code min(teto do nó, max(0, total − uso dos outros))},
  * o {@code NGRRD_CLIENT_SPILL_UNDERSIZED motivo=total} não oscila com a carga parada e, com os nós em backoff ou em
  * manutenção, o teto do nó, a taxa e os bytes por amostra ficam congelados, mas o teto da cobertura, o uso, a
- * cobertura e o WARN continuam recalculados.
+ * cobertura e o WARN continuam recalculados. O corte dinâmico (pelo uso dos outros spills) só gera WARN em nó com spill
+ * ativo; um nó saudável segue com os motivos da configuração.
  */
 class WriteDispatcherSpillTotalCoverageTest {
 
@@ -433,6 +434,126 @@ class WriteDispatcherSpillTotalCoverageTest {
             }
 
             assertFrozenNodesKeepCoverageAndWarn("MAINT", frozenBefore, coverageBefore, warnsBefore);
+        } catch (AssertionError e) {
+            throw new AssertionError(e.getMessage() + "\nDIAG\n" + diag, e);
+        }
+    }
+
+    /**
+     * Cliente com o teto por nó fixo em {@code maxBytesPerNode}, o total fixo em {@link #TOTAL} e só o nó A fora do
+     * ar quando {@link #nodesDown}; B segue no ar, saudável e sem spill.
+     */
+    private void newDispatcherWithOnlyADown(long maxBytesPerNode) {
+        RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
+        rpc.respondByTarget((target, command, body) -> {
+            if (nodesDown && target.value().equals(A)) {
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "nó fora do ar");
+            }
+            Map<String, SeriesStatus> status = new LinkedHashMap<>();
+            ((WriteBatchRequest) body).writes().forEach(w -> status.put(w.seriesKey(), SeriesStatus.OK));
+            return new WriteBatchResponse(status, Map.of(), Map.of());
+        });
+        WriteDispatcher.SpillSettings settings = new WriteDispatcher.SpillSettings(tempDir.resolve("spill"),
+                maxBytesPerNode, TOTAL, Duration.ofMinutes(15), disk);
+        dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, BATCH, Duration.ofHours(1),
+                new BufferLimit.Samples(100), NgrrdClusterConfig.BufferFullPolicy.SPILL, Duration.ofSeconds(5),
+                key -> true, (key, owner) -> { }, clock, null, null, NgrrdClusterConfig.WriteFailureReporting.BARRIER,
+                2, settings);
+        for (String node : List.of(A, B)) {
+            for (int i = 0; i < SERIES_PER_NODE; i++) {
+                dispatcher.beginGeneration(key(node, i), "g1", node);
+            }
+        }
+        log = WriteDispatcherSpillTest.CapturedLog.on(WriteDispatcher.class);
+    }
+
+    /**
+     * Taxa baixa nos dois nós (2 amostras/s), primeiro cálculo com os dois no ar, e depois A cai e enche o spill com
+     * 12 mil amostras, ocupando parte do total. Devolve a cobertura de B antes da queda.
+     */
+    private double dropAAndFillItsSpill() throws InterruptedException {
+        seedRates(2);
+        write(A, 10, 2);
+        write(B, 10, 2);
+        clock.advance(1_000L);
+        dispatcher.refreshOfferedRates();
+        clock.advance(60_000L);
+        dispatcher.refreshSpillSizing();
+        double before = metrics(B).spillProjectedCoverageSeconds();
+
+        nodesDown = true;
+        AtomicLong admittedA = new AtomicLong();
+        writer(A, 1_000, 12_000, admittedA).join(30_000L);
+        assertEquals(12_000L, admittedA.get());
+        Await.untilTrue("A em backoff", Duration.ofSeconds(30), () -> dispatcher.isInTransportBackoff(A));
+        awaitQuiescent();
+        assertTrue(dispatcher.nodeSpill(A).liveSamples() > 0, "A em spill");
+        return before;
+    }
+
+    /** Linhas do WARN de cobertura de {@code node} com o {@code motivo} informado. */
+    private long undersizedWithReason(String node, String reason) {
+        return log.messages().stream()
+                .filter(message -> message.contains("NGRRD_CLIENT_SPILL_UNDERSIZED nó=" + node + " ")
+                        && message.endsWith("motivo=" + reason))
+                .count();
+    }
+
+    /**
+     * Teto do nó igual ao total (1 MiB), a configuração que o guia recomenda para um nó em spill por vez. Só A cai e
+     * faz spill; B, saudável e sem spill, não recebe {@code motivo=total} pelo uso de A (corte dinâmico), mas a
+     * cobertura dele, exposta na métrica, continua descontando o uso de A.
+     */
+    @Test
+    void noSaudavelSemSpillNaoRecebeMotivoTotalPeloUsoDoOutroNoEmSpill() throws Exception {
+        try {
+            newDispatcherWithOnlyADown(TOTAL);
+            double before = dropAAndFillItsSpill();
+            assertEquals(0L, undersized(B), "sem WARN em B antes da queda: " + log.messages());
+
+            clock.advance(60_000L);
+            dispatcher.refreshSpillSizing();
+            Expected exp = expected(B);
+            NodeBufferMetrics mb = metrics(B);
+            diag("HEALTHY usoA=%d tetoB=%d tetoCobB=%d cobBAntes=%.1f cobB=%.1f cobBEsperada=%.1f spillB=%s msgs=%s",
+                    used(dispatcher.nodeSpill(A)), mb.spillEffectiveMaxBytes(), exp.coverageCeiling(), before,
+                    mb.spillProjectedCoverageSeconds(), exp.coverage(), mb.spillActive(), log.messages());
+            assertFalse(mb.spillActive(), "B sem spill");
+            assertEquals("total", exp.reason(), "o corte dinâmico, sozinho, daria motivo=total em B");
+            assertEquals(exp.coverage(), mb.spillProjectedCoverageSeconds(), Math.max(1e-9, exp.coverage() * 1e-9),
+                    "a métrica de B segue o corte dinâmico");
+            assertTrue(mb.spillProjectedCoverageSeconds() < before, "a métrica de B desconta o uso de A");
+            assertEquals(0L, undersized(B), "B, saudável e sem spill, recebeu WARN pela queda de A");
+        } catch (AssertionError e) {
+            throw new AssertionError(e.getMessage() + "\nDIAG\n" + diag, e);
+        }
+    }
+
+    /**
+     * Teto fixo do nó (640 KB) que, sozinho, não cobre o prazo na taxa de B: o {@code motivo=teto}, que vem da
+     * configuração, continua valendo para B saudável e sem spill, também quando o spill de A ocupa o total a ponto
+     * de o corte dinâmico cortar o teto de B. O WARN de B segue com {@code motivo=teto}, nunca {@code motivo=total}.
+     */
+    @Test
+    void noSaudavelSemSpillSegueRecebendoMotivoTetoComOutroNoOcupandoOTotal() throws Exception {
+        try {
+            long nodeCeiling = 640_000L;
+            newDispatcherWithOnlyADown(nodeCeiling);
+            dropAAndFillItsSpill();
+            assertEquals(1L, undersizedWithReason(B, "teto"), "WARN de B antes da queda: " + log.messages());
+
+            clock.advance(10 * 60_000L);
+            dispatcher.refreshSpillSizing();
+            Expected exp = expected(B);
+            NodeBufferMetrics mb = metrics(B);
+            diag("TETO usoA=%d tetoB=%d tetoCobB=%d cobB=%.1f spillB=%s msgs=%s", used(dispatcher.nodeSpill(A)),
+                    mb.spillEffectiveMaxBytes(), exp.coverageCeiling(), mb.spillProjectedCoverageSeconds(),
+                    mb.spillActive(), log.messages());
+            assertFalse(mb.spillActive(), "B sem spill");
+            assertEquals(nodeCeiling, mb.spillEffectiveMaxBytes());
+            assertTrue(exp.coverageCeiling() < nodeCeiling, "o uso de A corta o teto de B (corte dinâmico)");
+            assertEquals(2L, undersizedWithReason(B, "teto"), "WARNs de B: " + log.messages());
+            assertEquals(0L, undersizedWithReason(B, "total"), "B sem spill recebeu motivo=total");
         } catch (AssertionError e) {
             throw new AssertionError(e.getMessage() + "\nDIAG\n" + diag, e);
         }

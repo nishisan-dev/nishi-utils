@@ -138,6 +138,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     com os valores de antes da parada. O teto total, o uso dos spills, a cobertura e o WARN seguem recalculados a cada
     minuto com esses valores: nós que caem juntos e enchem o total recebem o `motivo=total` durante a parada. Antes, o
     recálculo inteiro parava com o nó parado, e a cobertura ficava no valor de antes da queda.
+  - O WARN separa dois cortes pelo total. O estático (o menor entre o teto do nó e o total, sem o uso dos outros
+    spills) vale para todos os nós, como os motivos `teto` e `disco`. O dinâmico (com o uso dos outros spills) só vale
+    para nós com spill ativo (`spillActive`). Um nó saudável, sem spill, não recebe `motivo=total` pelo spill de outro
+    nó, e o `coberturaSeg=` do WARN dele é a cobertura pelo corte estático. A métrica `spillProjectedCoverageSeconds`
+    continua com o corte dinâmico para todos os nós.
   - `NGRRD_CLIENT_SPILL_FULL` passa a mostrar em `vivo=` o vivo da regra do teto (com os registros do NQueue), com os
     bytes de dado em `vivoDados=` e a reserva da rotação em `reserva=`.
 

@@ -1759,13 +1759,21 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   com os registros e a reserva de uma rotação em curso.
 
   O teto total (`client.spill.maxBytesTotal`) também limita cada nó: a admissão confere a soma dos spills, e a
-  cobertura e o WARN valem contra o menor entre o teto do nó e o que o total deixa depois do uso dos outros spills.
-  Quando o total corta, o WARN sai com `motivo=total`. Isso acontece com um `maxBytesTotal` fixo abaixo do teto do nó
-  (ex.: `4GiB` cobria os 2,7 GB da primeira conta, mas não os 5,4 GB de agora) ou com vários nós em spill ao mesmo
-  tempo: com o total `auto` (50% do disco) e o `auto` por nó cortado em 25%, dois nós no corte já ocupam o total, e um
-  terceiro em spill fica sem espaço. Dimensione um `maxBytesTotal` fixo para a soma dos tetos dos nós que podem estar
-  em spill ao mesmo tempo (numa manutenção, normalmente um). Como o uso dos outros spills varia, o `motivo=total` pode
-  ir e voltar; o WARN segue no máximo um a cada 10 min por nó.
+  cobertura de todos os nós (`spillProjectedCoverageSeconds`) vale contra o menor entre o teto do nó e o que o total
+  deixa depois do uso dos outros spills. O WARN separa dois cortes pelo total:
+
+  - **Estático, para todos os nós:** o menor entre o teto do nó e o total, sem o uso dos outros spills. Sai
+    `motivo=total` quando o `maxBytesTotal` fixo, sozinho, fica abaixo do teto do nó e não cobre o prazo (ex.: `4GiB`
+    cobria os 2,7 GB da primeira conta, mas não os 5,4 GB de agora). Os motivos `teto` e `disco`, que também vêm da
+    configuração, valem para todos os nós do mesmo jeito.
+  - **Dinâmico, só para nós com spill ativo** (`spillActive`, estado `SPILLING`): entra o uso dos outros spills, e sai
+    `motivo=total` quando vários nós em spill ao mesmo tempo ocupam o total. Com o total `auto` (50% do disco) e o
+    `auto` por nó cortado em 25%, dois nós no corte já ocupam o total, e um terceiro em spill fica sem espaço.
+
+  Um nó saudável, sem spill, não recebe `motivo=total` pelo spill de outro nó: a queda aparece só na métrica dele, e o
+  `coberturaSeg=` do WARN dele é a cobertura pelo corte estático. Dimensione um `maxBytesTotal` fixo para a soma dos
+  tetos dos nós que podem estar em spill ao mesmo tempo (numa manutenção, normalmente um). Como o uso dos outros
+  spills varia, o `motivo=total` de um nó em spill pode ir e voltar; o WARN segue no máximo um a cada 10 min por nó.
 
   Limite transitório da cobertura: durante uma rotação do spill (séries redirecionadas para outro dono com o nó
   parado), cada bloco admitido custa ~4,2× o tamanho dele (a gravação e a reserva da cópia), e a cobertura, que conta
