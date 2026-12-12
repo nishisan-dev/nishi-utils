@@ -285,6 +285,66 @@ class ProtocolCodecTest {
     }
 
     @Test
+    void writeBatchRequestCompactoSobreviveAoRoundTrip() throws IOException {
+        WriteBatchRequest original = new WriteBatchRequest(List.of(
+                new SeriesWrite("series-1", "in_octets", 1_700_000_000_000L, 42.5),
+                new SeriesWrite("series-2", "out_octets", 1_700_000_000_500L, 7.0)), Map.of("series-2", 0L), 7L);
+        WriteBatchRequest roundTripped = roundTripRequestBody(Commands.WRITE_BATCH, original);
+        assertEquals(original, roundTripped);
+        assertEquals(7L, roundTripped.batchWriterEpoch());
+    }
+
+    @Test
+    void writeBatchRequestDaVersao816ChegaSemEpocaPadrao() throws IOException {
+        // Cliente 8.16 -> nó 8.17: sem batchWriterEpoch, a semântica é exatamente a da 8.16.
+        WriteBatchRequest legacy = JacksonMessageCodec.createDefaultMapper().readValue(
+                "{\"writes\":[{\"seriesKey\":\"s\",\"dsName\":\"in_octets\",\"tsEpochMs\":1700000000000,"
+                        + "\"value\":1.0}],\"writerEpochs\":{\"s\":5}}",
+                WriteBatchRequest.class);
+        assertEquals(Map.of("s", 5L), legacy.writerEpochs());
+        assertNull(legacy.batchWriterEpoch());
+        assertEquals(new WriteBatchRequest(legacy.writes(), Map.of("s", 5L)), legacy);
+    }
+
+    /** Forma do {@code WriteBatchRequest} da 8.16, sem a época padrão do lote. */
+    private record LegacyWriteBatchRequest(List<SeriesWrite> writes, Map<String, Long> writerEpochs) {
+    }
+
+    /** Forma do {@code WriteBatchResponse} da 8.16, sem o eco de leitura da época padrão. */
+    private record LegacyWriteBatchResponse(Map<String, SeriesStatus> statusBySeries,
+            Map<String, String> ownerBySeries, Map<String, String> errorBySeries, Boolean writerEpochsHonored) {
+    }
+
+    @Test
+    void writeBatchRequestCompactoELidoPorNo816QueIgnoraAEpocaPadrao() throws IOException {
+        // Cliente 8.17 -> nó 8.16: o mapper tolerante ignora batchWriterEpoch (o cliente percebe pela falta do eco).
+        var mapper = JacksonMessageCodec.createDefaultMapper();
+        SeriesWrite write = new SeriesWrite("s", "in_octets", 1_700_000_000_000L, 1.0);
+        String json = mapper.writeValueAsString(new WriteBatchRequest(List.of(write), Map.of("t", 0L), 9L));
+
+        LegacyWriteBatchRequest legacy = mapper.readValue(json, LegacyWriteBatchRequest.class);
+
+        assertEquals(new LegacyWriteBatchRequest(List.of(write), Map.of("t", 0L)), legacy);
+    }
+
+    @Test
+    void writeBatchResponseDaVersao817ELidaPorClienteDa816() throws IOException {
+        // Nó 8.17 -> cliente 8.16: o eco de leitura é ignorado, o eco da cerca continua.
+        var mapper = JacksonMessageCodec.createDefaultMapper();
+        String json = mapper.writeValueAsString(new WriteBatchResponse(Map.of("s", SeriesStatus.OK), Map.of(),
+                Map.of(), Boolean.TRUE, Boolean.TRUE));
+
+        LegacyWriteBatchResponse legacy = mapper.readValue(json, LegacyWriteBatchResponse.class);
+
+        assertEquals(new LegacyWriteBatchResponse(Map.of("s", SeriesStatus.OK), Map.of(), Map.of(), Boolean.TRUE),
+                legacy);
+        WriteBatchResponse fromLegacyNode = mapper.readValue(mapper.writeValueAsString(legacy),
+                WriteBatchResponse.class);
+        assertNull(fromLegacyNode.batchWriterEpochHonored(), "resposta de nó 8.16 chega sem o eco de leitura");
+        assertEquals(Boolean.TRUE, fromLegacyNode.writerEpochsHonored());
+    }
+
+    @Test
     void seriesCommandRequestSobreviveAoRoundTrip() throws IOException {
         SeriesCommandRequest original = new SeriesCommandRequest("series-1");
         assertEquals(original, roundTripRequestBody(Commands.CHECKPOINT, original));

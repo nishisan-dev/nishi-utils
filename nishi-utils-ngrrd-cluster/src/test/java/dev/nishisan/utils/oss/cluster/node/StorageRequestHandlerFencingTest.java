@@ -82,7 +82,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Cerca por escritor no storage node (8.16, T6): tabela de §3.3.1 no OPEN e no {@code WRITE_BATCH}, {@code ERROR}
  * para o cliente 8.15 (sem {@code writerEpochs}), durabilidade antes do OK (D27), adoção do epoch no fsync de
- * {@code receipts()} e commit em grupo das subidas de epoch.
+ * {@code receipts()} e commit em grupo das subidas de epoch. Desde a 8.17, também a forma compacta do lote
+ * ({@code batchWriterEpoch} com o mapa de exceções) e o eco de leitura {@code batchWriterEpochHonored}.
  */
 @Timeout(value = 120, unit = TimeUnit.SECONDS)
 class StorageRequestHandlerFencingTest {
@@ -108,6 +109,8 @@ class StorageRequestHandlerFencingTest {
     private final LookupFake lookup = new LookupFake();
     private final Duration commitInterval = Duration.ofHours(1);
     private WriterFencing.UnfencedWrites policy = WriterFencing.UnfencedWrites.REJECT;
+    /** Cerca ligada no próximo {@link Node} (desligada: lifecycle sem {@link WriterFencing}). */
+    private boolean fencingEnabled = true;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private Node node;
 
@@ -633,6 +636,163 @@ class StorageRequestHandlerFencingTest {
         assertEquals(live, node.journal.get(withEntry).generationId());
     }
 
+    // ------------------------------------------------------------------ WRITE_BATCH compacto (8.17, §8.4)
+
+    @Test
+    void epocaPadraoValeParaTodaSerieForaDoMapa() {
+        String a = "s-padrao-a";
+        String b = "s-padrao-b";
+        openAll(5L, a, b);
+
+        WriteBatchResponse stale = compact(List.of(a, b), Map.of(), 4L);
+        assertEquals(SeriesStatus.FENCED, stale.statusBySeries().get(a));
+        assertEquals(SeriesStatus.FENCED, stale.statusBySeries().get(b));
+        assertEquals("FENCED série=" + a + " epoch=4 atual=5", stale.errorBySeries().get(a));
+
+        WriteBatchResponse current = compact(List.of(a, b), Map.of(), 5L);
+        assertEquals(SeriesStatus.OK, current.statusBySeries().get(a));
+        assertEquals(SeriesStatus.OK, current.statusBySeries().get(b));
+
+        long fsyncs = node.journal.fsyncCount();
+        WriteBatchResponse raised = compact(List.of(a, b), Map.of(), 7L);
+        assertEquals(SeriesStatus.OK, raised.statusBySeries().get(a));
+        assertEquals(SeriesStatus.OK, raised.statusBySeries().get(b));
+        assertEquals(7L, node.journal.get(a).writerEpoch(), "a época padrão é adotada como a do mapa");
+        assertEquals(7L, node.journal.get(b).writerEpoch());
+        assertEquals(fsyncs + 1, node.journal.fsyncCount(), "adoção no mesmo fsync de receipts()");
+        assertEquals(3L, node.lifecycle.metrics().get("fencing.batchEpochBatches"));
+    }
+
+    @Test
+    void excecaoNoMapaComOutraEpocaVenceAEpocaPadrao() {
+        String common = "s-excecao-comum";
+        String other = "s-excecao-outra";
+        openAll(5L, common);
+        openAll(9L, other);
+
+        WriteBatchResponse ok = compact(List.of(common, other), Map.of(other, 9L), 5L);
+        assertEquals(SeriesStatus.OK, ok.statusBySeries().get(common));
+        assertEquals(SeriesStatus.OK, ok.statusBySeries().get(other), "a exceção leva a época dela, não a padrão");
+
+        WriteBatchResponse mixed = compact(List.of(common, other), Map.of(other, 8L), 5L);
+        assertEquals(SeriesStatus.OK, mixed.statusBySeries().get(common));
+        assertEquals(SeriesStatus.FENCED, mixed.statusBySeries().get(other));
+        assertEquals("FENCED série=" + other + " epoch=8 atual=9", mixed.errorBySeries().get(other));
+        assertEquals(9L, node.journal.get(other).writerEpoch());
+        assertEquals(5L, node.journal.get(common).writerEpoch());
+    }
+
+    @Test
+    void excecaoZeroEEscritaSemEpoca() {
+        String fenced = "s-zero-cercada";
+        String plain = "s-zero-livre";
+        String common = "s-zero-comum";
+        openAll(5L, fenced, common);
+        openAll(null, plain);
+
+        WriteBatchResponse response = compact(List.of(fenced, plain, common), Map.of(fenced, 0L, plain, 0L), 5L);
+        assertEquals(SeriesStatus.FENCED, response.statusBySeries().get(fenced),
+                "0 no mapa é sem época: série cercada recusa com FENCED (cliente que conhece a cerca)");
+        assertEquals("FENCED série=" + fenced + " epoch=0 atual=5", response.errorBySeries().get(fenced));
+        assertEquals(SeriesStatus.OK, response.statusBySeries().get(plain));
+        assertEquals(0L, node.journal.get(plain).writerEpoch(), "a época padrão não vale para a exceção 0");
+        assertEquals(SeriesStatus.OK, response.statusBySeries().get(common));
+        assertEquals(0L, node.lifecycle.metrics().get("fencing.legacyRejected"));
+    }
+
+    @Test
+    void pedidoSoComBatchWriterEpochContaComoClienteQueConheceACerca() {
+        String key = "s-so-padrao";
+        openAll(5L, key);
+
+        // writerEpochs nulo com batchWriterEpoch presente e sem valor (0): sem época, mas cliente 8.17.
+        WriteBatchResponse noDefault = compact(List.of(key), null, 0L);
+        assertEquals(SeriesStatus.FENCED, noDefault.statusBySeries().get(key), "FENCED, e não o ERROR do 8.15");
+        assertEquals(Boolean.TRUE, noDefault.writerEpochsHonored());
+        assertEquals(Boolean.TRUE, noDefault.batchWriterEpochHonored());
+
+        WriteBatchResponse withDefault = compact(List.of(key), null, 5L);
+        assertEquals(SeriesStatus.OK, withDefault.statusBySeries().get(key));
+        assertEquals(Boolean.TRUE, withDefault.writerEpochsHonored());
+        assertEquals(0L, node.lifecycle.metrics().get("fencing.legacyRejected"));
+    }
+
+    @Test
+    void ecoDeLeituraDaEpocaPadraoComACercaLigadaEDesligada() throws Exception {
+        String key = "s-eco-padrao";
+        openAll(5L, key);
+        WriteBatchResponse compactResponse = compact(List.of(key), Map.of(), 5L);
+        assertEquals(Boolean.TRUE, compactResponse.batchWriterEpochHonored());
+        assertEquals(Boolean.TRUE, compactResponse.writerEpochsHonored());
+        WriteBatchResponse refused = compact(List.of(key), Map.of(), 4L);
+        assertEquals(SeriesStatus.FENCED, refused.statusBySeries().get(key));
+        assertEquals(Boolean.TRUE, refused.batchWriterEpochHonored(), "o eco de leitura sai também na recusa");
+        WriteBatchResponse legacyForm = write(key, Map.of(key, 5L));
+        assertNull(legacyForm.batchWriterEpochHonored(), "forma da 8.16: sem eco de leitura");
+        assertEquals(Boolean.TRUE, legacyForm.writerEpochsHonored());
+
+        node.close();
+        fencingEnabled = false;
+        node = new Node();
+        String unfenced = "s-eco-sem-cerca";
+        openAll(null, unfenced);
+        WriteBatchResponse off = compact(List.of(unfenced), Map.of(), 5L);
+        assertEquals(SeriesStatus.OK, off.statusBySeries().get(unfenced));
+        assertEquals(Boolean.TRUE, off.batchWriterEpochHonored(), "D25: leu o campo, com a cerca desligada");
+        assertNull(off.writerEpochsHonored(), "cerca desligada: sem o eco da cerca");
+        assertNull(write(unfenced, Map.of()).batchWriterEpochHonored());
+    }
+
+    @Test
+    void loteSemEpocaNenhumaEMapaVazioNaoConsultamOMapaPorSerie() {
+        String a = "s-rapido-a";
+        String b = "s-rapido-b";
+        openAll(null, a, b);
+        String fencedKey = "s-rapido-cercada";
+        openAll(5L, fencedKey);
+
+        // Mapa vazio que falha em qualquer consulta: nenhum dos dois caminhos pode ler o mapa por série.
+        WriteBatchResponse none = compact(List.of(a, b), new UnreadableEmptyMap(), 0L);
+        assertEquals(SeriesStatus.OK, none.statusBySeries().get(a));
+        assertEquals(SeriesStatus.OK, none.statusBySeries().get(b));
+        assertEquals(0L, node.journal.get(a).writerEpoch(), "sem época, nada adotado");
+        assertEquals(0L, node.lifecycle.metrics().get("fencing.epochAdoptedOnWrite"));
+
+        WriteBatchResponse withDefault = compact(List.of(fencedKey), new UnreadableEmptyMap(), 5L);
+        assertEquals(SeriesStatus.OK, withDefault.statusBySeries().get(fencedKey),
+                "mapa vazio: a época de toda série é a padrão, sem consulta");
+
+        WriteBatchResponse legacy = write(a, Map.of());
+        assertEquals(SeriesStatus.OK, legacy.statusBySeries().get(a), "forma da 8.16 sem época continua igual");
+        assertNull(legacy.batchWriterEpochHonored());
+    }
+
+    /** Mapa vazio que lança em qualquer leitura por chave (prova que o handler não o consulta). */
+    private static final class UnreadableEmptyMap extends java.util.AbstractMap<String, Long> {
+        @Override public Set<Entry<String, Long>> entrySet() { return Set.of(); }
+        @Override public Long get(Object key) { throw new AssertionError("consulta por série ao mapa: " + key); }
+        @Override public Long getOrDefault(Object key, Long fallback) {
+            throw new AssertionError("consulta por série ao mapa: " + key);
+        }
+        @Override public boolean containsKey(Object key) {
+            throw new AssertionError("consulta por série ao mapa: " + key);
+        }
+    }
+
+    private void openAll(Long epoch, String... keys) {
+        for (String key : keys) {
+            place(key);
+            assertEquals(SeriesStatus.OK, open(key, epoch).status());
+        }
+    }
+
+    private WriteBatchResponse compact(List<String> keys, Map<String, Long> exceptions, Long batchWriterEpoch) {
+        List<SeriesWrite> writes = new ArrayList<>();
+        for (String key : keys) writes.add(new SeriesWrite(key, "in_octets", T0, 1d));
+        return (WriteBatchResponse) node.handler.handle(Commands.WRITE_BATCH,
+                new WriteBatchRequest(writes, exceptions, batchWriterEpoch), SOURCE);
+    }
+
     private int strongReadsOf(String key) {
         AtomicInteger reads = strongReads.get(key);
         return reads == null ? 0 : reads.get();
@@ -725,7 +885,7 @@ class StorageRequestHandlerFencingTest {
             lifecycle = new SeriesLifecycleService(journal, volume, catalog(), registry, SELF, "series", clock, HOUR);
             registry.lifecycle(lifecycle);
             committer = new BindingCommitter(journal, commitInterval);
-            lifecycle.fencing(new WriterFencing(journal, committer, policy));
+            if (fencingEnabled) lifecycle.fencing(new WriterFencing(journal, committer, policy));
             store = null;
             registry.definitions(null, committer, Durability.FSYNC);
             handler = new StorageRequestHandler(new FakeTransport(NodeId.of(SELF)), lookup, registry, volume,

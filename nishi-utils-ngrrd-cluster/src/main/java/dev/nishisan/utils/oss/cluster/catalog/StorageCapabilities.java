@@ -59,6 +59,12 @@ public final class StorageCapabilities {
      * escritas e OPENs de epoch menor com {@code FENCED}. Exigida pelo cliente que abre com {@code WriterOptions}.
      */
     public static final String WRITE_FENCING = "write.fencing";
+    /**
+     * O dono lê {@code batchWriterEpoch} no {@code WRITE_BATCH} (8.17): época padrão do lote, com {@code writerEpochs}
+     * levando só as exceções, e responde o eco {@code batchWriterEpochHonored}. O cliente só manda a forma compacta a
+     * quem a anuncia no status local; sem ela, manda o mapa completo da 8.16.
+     */
+    public static final String WRITE_FENCING_BATCH_EPOCH = "write.fencing.batchEpoch";
     /** O líder atende {@code ngrrd.admin.maintenance} (marca e desmarca o nó em manutenção) — exigida pela CLI. */
     public static final String NODE_MAINTENANCE = "node.maintenance";
     /** O líder atende {@code ngrrd.node.statusReport} com merge do status — exigida pelo {@code NodeStatusReporter}. */
@@ -101,7 +107,7 @@ public final class StorageCapabilities {
      * {@link #WRITER_EPOCH_STATE_CORRUPT}) dependem da configuração ou do estado do nó e ficam fora.
      */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
-            SERIES_DELETE, RECONCILE, WRITE_FENCING, NODE_MAINTENANCE,
+            SERIES_DELETE, RECONCILE, WRITE_FENCING, WRITE_FENCING_BATCH_EPOCH, NODE_MAINTENANCE,
             NODE_STATUS_REPORT, WRITER_EPOCH_ACQUIRE, SERIES_CUSTODY, NGRID_LINEAGE);
 
     private StorageCapabilities() {

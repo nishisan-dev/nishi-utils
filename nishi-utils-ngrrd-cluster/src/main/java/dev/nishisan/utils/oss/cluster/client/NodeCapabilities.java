@@ -184,6 +184,18 @@ public final class NodeCapabilities {
         return evaluate(nodeId, capability, maxWait, null).support();
     }
 
+    /**
+     * Consulta só local, sem RPC nem espera (D26 da 8.17): {@code reportedAtEpochMs} do status de {@code nodeId} na
+     * réplica local quando ele anuncia {@code capability}; {@code -1} quando não anuncia ou quando não há status
+     * local. Feita para o caminho de envio do lote, onde nenhuma leitura forte pode acontecer.
+     */
+    long localAdvertisedAt(String nodeId, String capability) {
+        return localStatus.apply(nodeId)
+                .filter(status -> status.advertises(capability))
+                .map(StorageNodeStatus::reportedAtEpochMs)
+                .orElse(-1L);
+    }
+
     private record Evaluation(Support support, RuntimeException lastFailure) { }
 
     private Evaluation evaluate(String nodeId, String capability, Duration maxWait, Duration refusingLeaderLimit) {

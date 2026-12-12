@@ -94,6 +94,8 @@ public final class WriterFencing {
     private final LongAdder epochRaises = new LongAdder();
     private final LongAdder epochAdoptedOnWrite = new LongAdder();
     private final LongAdder legacyRejected = new LongAdder();
+    /** Lotes {@code WRITE_BATCH} que trouxeram a época padrão {@code batchWriterEpoch} (forma compacta, 8.17). */
+    private final LongAdder batchEpochBatches = new LongAdder();
     /**
      * Gancho <strong>só para teste</strong>: roda logo depois de cada leitura da entrada do journal feita pela cerca
      * (simula um commit do {@link BindingCommitter} que termina nesse instante). Nulo em produção. Não é
@@ -245,6 +247,11 @@ public final class WriterFencing {
         if (series > 0) epochAdoptedOnWrite.add(series);
     }
 
+    /** Conta um {@code WRITE_BATCH} na forma compacta (com {@code batchWriterEpoch}). */
+    void recordBatchEpochBatch() {
+        batchEpochBatches.increment();
+    }
+
     /** {@code FENCED série=<k> epoch=<e> atual=<stored>}. */
     static String fencedMessage(String seriesKey, long epoch, long stored) {
         return "FENCED série=" + seriesKey + " epoch=" + epoch + " atual=" + stored;
@@ -258,6 +265,7 @@ public final class WriterFencing {
         metrics.put("fencing.epochRaises", epochRaises.sum());
         metrics.put("fencing.epochAdoptedOnWrite", epochAdoptedOnWrite.sum());
         metrics.put("fencing.legacyRejected", legacyRejected.sum());
+        metrics.put("fencing.batchEpochBatches", batchEpochBatches.sum());
         return metrics;
     }
 }

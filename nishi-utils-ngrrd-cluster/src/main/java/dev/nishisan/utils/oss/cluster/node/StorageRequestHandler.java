@@ -711,8 +711,15 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         WriterFencing fencing = fencing();
         // null = cliente 8.15 (recebe ERROR numa série cercada); vazio = cliente 8.16 (recebe FENCED).
         Map<String, Long> writerEpochs = request.writerEpochs();
+        // 8.17 (§8.4): época padrão do lote; com ela, writerEpochs leva só as exceções (0 = série sem época).
+        Long batchWriterEpoch = request.batchWriterEpoch();
+        long batchEpoch = batchWriterEpoch == null ? 0L : Math.max(0L, batchWriterEpoch);
+        // Cliente que conhece a cerca: trouxe o mapa (8.16) ou a época padrão (8.17).
+        boolean requestHasEpochs = writerEpochs != null || batchWriterEpoch != null;
+        boolean hasEpochExceptions = writerEpochs != null && !writerEpochs.isEmpty();
         // Lote sem nenhuma época (escritores sem cerca): nenhuma consulta por série ao mapa.
-        boolean hasEpochValues = writerEpochs != null && !writerEpochs.isEmpty();
+        boolean hasEpochValues = batchEpoch > 0 || hasEpochExceptions;
+        if (batchWriterEpoch != null && fencing != null) fencing.recordBatchEpochBatch();
         if (registry.lifecycle() != null) {
             Map<String, Optional<SeriesPlacement>> gatePlacements = null;
             index = 0;
@@ -752,9 +759,11 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 for (String key : writesBySeries.keySet()) {
                     int i = index++;
                     if ((gates != null && gates[i] != null) || owners[i].status() != SeriesStatus.OK) continue;
-                    // Uma leitura da época por série do lote (a chave do mapa vem do fio e não é a mesma String).
-                    Long batchEpoch = hasEpochValues ? writerEpochs.get(key) : null;
-                    WriterFencing.WriteDecision decision = fencing.onWrite(key, batchEpoch, writerEpochs != null);
+                    // Uma leitura da época por série do lote (a chave do mapa vem do fio e não é a mesma String), e
+                    // nenhuma quando o mapa de exceções vem vazio. Época <= 0 é escrita sem época para onWrite.
+                    Long seriesEpoch = !hasEpochValues ? null
+                            : hasEpochExceptions ? writerEpochs.getOrDefault(key, batchEpoch) : batchEpoch;
+                    WriterFencing.WriteDecision decision = fencing.onWrite(key, seriesEpoch, requestHasEpochs);
                     if (decision.status() != null) {
                         if (fenced == null) fenced = new WriterFencing.WriteDecision[size];
                         fenced[i] = decision;
@@ -905,9 +914,11 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 recordError(SeriesStatus.ERROR);
             }
         }
-        // D40: eco da cerca para o lote inteiro, só a quem mandou writerEpochs (cliente 8.16) e com o gate ativo.
+        // D40: eco da cerca para o lote inteiro, só a quem conhece a cerca e com o gate ativo. D25: o eco de leitura
+        // da época padrão vale com a cerca ligada ou não (inclusive sem journal de lifecycle).
         return new WriteBatchResponse(statusBySeries, ownerBySeries, errorBySeries,
-                writerEpochs != null && fencing != null ? Boolean.TRUE : null);
+                requestHasEpochs && fencing != null ? Boolean.TRUE : null,
+                batchWriterEpoch != null ? Boolean.TRUE : null);
     }
 
     private Object handleCheckpoint(SeriesCommandRequest request) {
