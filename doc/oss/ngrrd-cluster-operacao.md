@@ -1704,6 +1704,21 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
 - **Métricas do cliente:** `maintenance.heldNodes` (gauge) e `maintenance.extendedOperations`. No líder,
   `NGRRD_MAINTENANCE_LOST nó= motivo=versão sem suporte a manutenção` (`WARNING`) quando a marca cai porque o nó
   voltou numa versão sem a capacidade.
+- **Teto do spill do cliente** (`bufferFullPolicy: SPILL`). O teto por nó (`client.spill.maxBytesPerNode`) e o da
+  soma dos spills (`client.spill.maxBytesTotal`) valem sobre o uso físico do disco, **inclusive durante a
+  compactação** do segmento do spill, quando o arquivo antigo e a cópia da parte viva convivem. Cada bloco gravado
+  ocupa no disco, além dos próprios bytes, 70 B do registro do NQueue, e a cópia da compactação leva esses registros
+  junto. Por isso a conta do teto inclui os 70 B de cada bloco vivo, e a capacidade útil cai com blocos pequenos:
+
+  | Bloco no disco | Capacidade útil |
+  |---|---|
+  | 36 B (1 amostra, chave curta) | −33% |
+  | 225 B (10 amostras) | −12% |
+  | 1,1 KB (50 amostras) | −3% |
+  | 7 KB (500 amostras, `batchMaxSamples` cheio) | −0,5% |
+
+  Blocos pequenos aparecem num nó de taxa baixa, em que os blocos são selados por idade (`batchMaxDelay`) antes de
+  encher. Num teto fixo pequeno com esse perfil, dimensione o teto com essa perda.
 
 ### Hold de tópico do NGrid (runbook)
 

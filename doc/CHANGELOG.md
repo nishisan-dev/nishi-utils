@@ -109,6 +109,12 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Reabertura estendida com uma vaga por dono em manutenção e teto global; o modo degradado reabre por sonda por dono.
 - Buffer por nó dimensionado em amostras, bytes ou tempo e política `SPILL` (transbordo para disco, `dataDir`
   explícito).
+  - O teto do spill (`client.spill.maxBytesPerNode` e `client.spill.maxBytesTotal`) vale também durante a
+    compactação do segmento em disco. A cópia da compactação leva, além dos bytes de cada bloco vivo, os 70 B do
+    registro do NQueue dele, e a conta do teto passa a incluí-los. Sem isso, com blocos pequenos, o pico durante a
+    compactação passava do teto em até ~28%.
+  - Por causa desses 70 B por bloco, a capacidade útil do spill cai com blocos pequenos: −33% com blocos de 36 B,
+    −12% com 225 B, −3% com 1,1 KB e −0,5% com 7 KB. Blocos cheios (`batchMaxSamples`) quase não sentem.
 
 #### Persistência de definição de série
 - Vínculo de definição e época do escritor persistidos no journal; repositório local de definições com coleta de
