@@ -115,13 +115,16 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   lixo (`definitions/`). O nó reabre as séries sozinho depois de um restart, confirmando o dono no líder. A
   definição e a época acompanham a série na migração. Capacidade `series.definition.persisted` (anunciada só com a
   persistência ligada).
-- Corrigida uma janela no nó em que a série passava a ser servida, em silêncio, com uma definição antiga depois de
-  restart, `CLOSE` com reabertura ou migração. Com dois `OPEN` quase simultâneos que trocam a definição (sem cerca, ou
-  com a mesma época), por exemplo um que troca para outra definição e outro que volta à anterior: se o commit da troca
-  terminasse entre a leitura da entrada do journal e a do vínculo pendente, o `OPEN` de volta concluía que nada tinha
-  mudado e não gravava nada. O journal ficava com a troca e a memória com o último `OPEN`. A mesma janela valia para a
-  definição e a durabilidade levadas pela migração. O vínculo pendente passa a ser lido antes da entrada, como já
-  acontece com a época da cerca.
+- Corrigidas, no nó, as janelas em que o vínculo de definição ainda em commit (troca de definição ou de durabilidade
+  de um `OPEN`, sem cerca ou com a mesma época) era ignorado ou confirmado cedo demais:
+  - A série passava a ser servida, em silêncio, com a definição (ou a durabilidade) anterior depois de restart, de
+    `CLOSE` com reabertura, de reabertura automática por escrita ou de migração. Isso acontecia quando o commit
+    terminava entre a leitura da entrada do journal e a do vínculo pendente, por exemplo com um `OPEN` que voltava à
+    definição anterior, que concluía que nada tinha mudado. Também acontecia quando a reabertura automática ou a origem
+    da migração liam só o journal com o commit ainda em voo.
+  - Um `OPEN` que repetia o vínculo de uma troca ainda em voo (por exemplo, o retry do cliente) respondia `OK` antes do
+    `fsync`. Agora ele espera o mesmo commit e falha com o mesmo erro, como já acontece com a época da cerca.
+  - O vínculo pendente passa a ser lido antes da entrada do journal em todos esses caminhos.
 
 #### Hold de tópico do NGrid no storage node e na CLI
 - `NGRRD_NODE_STATUS` ganha `ngridHeld=`, `ngridHoldDiverged=`, `ngridHandbackBlocked=`, `ngridAcceptPending=` e
