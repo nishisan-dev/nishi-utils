@@ -236,6 +236,40 @@ class StorageRequestHandlerWriteBatchGoldenTest {
         assertEquals(1L, node.lifecycle.metrics().get("fencing.legacyRejected"));
     }
 
+    @Test
+    void serieRepetidaForaDeSequenciaNaoDesalinhaODonoDasSeguintes() throws Exception {
+        prepareMixedSeries();
+        lookup.batches.clear();
+
+        // a-ok reaparece depois de g-plain: o lote tem 3 séries e 4 escritas; o dono de e-wrong-owner (3ª série) não
+        // pode sair da 3ª escrita (a-ok).
+        WriteBatchResponse response = writeBatch(List.of(
+                new SeriesWrite("a-ok", DS, T0, 1d),
+                new SeriesWrite("g-plain", DS, T0, 1d),
+                new SeriesWrite("a-ok", DS, T0 + 300_000L, 2d),
+                new SeriesWrite("e-wrong-owner", DS, T0, 1d)), Map.of("a-ok", 6L));
+
+        assertEquals(List.of("a-ok=OK", "e-wrong-owner=WRONG_OWNER", "g-plain=OK"),
+                entries(response.statusBySeries()));
+        assertEquals(List.of("e-wrong-owner=" + OTHER), entries(response.ownerBySeries()));
+        assertEquals(null, node.journal.get("e-wrong-owner"));
+    }
+
+    @Test
+    void serieRecusadaPelaBarreiraComEpochNaoAdotaNemContaAdocao() throws Exception {
+        prepareMixedSeries();
+        long adoptedBefore = node.lifecycle.metrics().getOrDefault("fencing.epochAdoptedOnWrite", 0L);
+        long barrierEpoch = node.journal.get("d-barrier").writerEpoch();
+
+        WriteBatchResponse response = writeBatch(List.of(
+                new SeriesWrite("a-ok", DS, T0, 1d),
+                new SeriesWrite("d-barrier", DS, T0, 1d)), Map.of("a-ok", 6L, "d-barrier", 9L));
+
+        assertEquals(List.of("a-ok=OK", "d-barrier=WRONG_OWNER"), entries(response.statusBySeries()));
+        assertEquals(1L, node.lifecycle.metrics().getOrDefault("fencing.epochAdoptedOnWrite", 0L) - adoptedBefore);
+        assertEquals(barrierEpoch, node.journal.get("d-barrier").writerEpoch());
+    }
+
     // ------------------------------------------------------------------ helpers
 
     /**
