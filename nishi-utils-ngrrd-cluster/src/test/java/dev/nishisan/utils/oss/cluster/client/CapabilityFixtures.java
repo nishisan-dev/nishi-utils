@@ -65,6 +65,16 @@ final class CapabilityFixtures {
         });
     }
 
+    /**
+     * Sem status local de nenhum nó e falha se a leitura forte for feita: para caminhos que só podem fazer a consulta
+     * local, sem espera (ex.: a escolha entre OPEN por hash e com YAML, 8.17).
+     */
+    static NodeCapabilities localOnlyWithoutStatus() {
+        return new NodeCapabilities(nodeId -> Optional.empty(), nodeId -> {
+            throw new AssertionError("leitura forte de capacidade não deveria ocorrer (" + nodeId + ")");
+        });
+    }
+
     /** Status mínimo de {@code nodeId} anunciando {@code capabilities}. */
     static StorageNodeStatus status(String nodeId, Set<String> capabilities) {
         return new StorageNodeStatus(nodeId, NodeState.ACTIVE, 0, 0, 0, 1L, DistributionMode.COUNT, 1, 0,

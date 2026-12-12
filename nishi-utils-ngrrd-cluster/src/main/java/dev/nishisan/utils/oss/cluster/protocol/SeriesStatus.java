@@ -70,5 +70,13 @@ public enum SeriesStatus {
      * corrente da série. Terminal para as amostras daquele epoch. Só é enviado a quem mandou {@code writerEpochs} (ou
      * {@code writerEpoch} no {@code OPEN}); um cliente 8.15 recebe {@link #ERROR} com a mensagem {@code FENCED}.
      */
-    FENCED
+    FENCED,
+
+    /**
+     * OPEN por referência de definição (8.17): o pedido veio só com {@code definitionHash}, sem YAML, e o dono não tem
+     * esse hash no seu repositório de definições (nem na memória). Nada da série foi tocado; o cliente reenvia o mesmo
+     * pedido com o YAML. Só é emitido em resposta a um {@code OPEN} com {@code yaml == null}, que um cliente anterior à
+     * 8.17 nunca envia: um par antigo nunca recebe este valor. Nunca chega às marcas nem a {@code retriesByStatus}.
+     */
+    DEFINITION_UNKNOWN
 }

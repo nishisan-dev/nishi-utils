@@ -128,6 +128,49 @@ public interface NgrrdClusterClient extends Closeable {
     NgrrdHandle open(Path yamlFile, Map<String, String> tags);
 
     /**
+     * Analisa a definição YAML uma vez por conteúdo e devolve a referência imutável a ela (8.17). Chamadas com o mesmo
+     * texto devolvem a mesma referência enquanto o cliente não passar do teto de definições internadas; acima dele, a
+     * referência é calculada a cada chamada e continua válida para quem a guarda.
+     *
+     * @throws IllegalArgumentException se o YAML for inválido
+     * @throws UnsupportedOperationException numa implementação sem referência de definição (default desta interface)
+     * @since 8.17.0
+     */
+    default DefinitionRef definition(String yaml) {
+        throw new UnsupportedOperationException("definition");
+    }
+
+    /**
+     * Variante de {@link #definition(String)} que lê a definição YAML de um arquivo (UTF-8).
+     *
+     * @throws java.io.UncheckedIOException se o arquivo não puder ser lido
+     * @throws UnsupportedOperationException numa implementação sem referência de definição (default desta interface)
+     * @since 8.17.0
+     */
+    default DefinitionRef definition(Path yamlFile) {
+        throw new UnsupportedOperationException("definition");
+    }
+
+    /**
+     * Abre o handle da série a partir de uma referência de definição (8.17), com as mesmas regras de
+     * {@link #open(String, Map, Ngrrd.OpenOptions, WriterOptions)}; {@code open(String yaml, ...)} é um atalho para
+     * {@code open(definition(yaml), ...)}. O {@code OPEN} vai ao dono só com o hash quando ele anuncia
+     * {@code open.definitionRef}, e com o YAML quando não anuncia ou não conhece o hash.
+     *
+     * @param definition referência obtida por {@link #definition(String)} ou {@link #definition(Path)} deste cliente
+     * @param options    opções de abertura; {@code null} vale {@link Ngrrd.OpenOptions#defaults()}
+     * @param writer     opções do escritor; {@code null} = sem epoch
+     * @throws IllegalArgumentException se {@code definition} não foi criada por {@code NgrrdClusterClient#definition}
+     *         (implementação da aplicação), ou nos casos de {@link #open(String, Map, Ngrrd.OpenOptions, WriterOptions)}
+     * @throws UnsupportedOperationException numa implementação sem referência de definição (default desta interface)
+     * @since 8.17.0
+     */
+    default NgrrdHandle open(DefinitionRef definition, Map<String, String> tags, Ngrrd.OpenOptions options,
+            WriterOptions writer) {
+        throw new UnsupportedOperationException("open.definitionRef");
+    }
+
+    /**
      * Indica se a série existe no cluster: existência é presença de placement no catálogo
      * ({@code ngrrd.catalog}) — {@code MIGRATING} conta como existente. Um hit local — na réplica do
      * catálogo replicado OU num override recente (ex.: de um {@code WRONG_OWNER}) — responde sem RPC;

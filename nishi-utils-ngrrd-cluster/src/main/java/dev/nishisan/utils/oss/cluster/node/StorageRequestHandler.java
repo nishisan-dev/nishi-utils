@@ -53,6 +53,7 @@ import dev.nishisan.utils.oss.cluster.rpc.RequestHandlerSupport;
 import dev.nishisan.utils.oss.config.NgrrdYamlLoader;
 import dev.nishisan.utils.oss.definition.NgrrdDefinition;
 import dev.nishisan.utils.oss.definition.ObjectNaming;
+import dev.nishisan.utils.oss.format.DefinitionHash;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -475,11 +476,73 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
     }
 
     /**
-     * Sob o stripe da série. Devolve a resposta, ou um {@link PendingOpen} quando o OK depende de um commit síncrono
-     * do vínculo (troca de hash na mesma geração, §2.3.2), esperado por {@link #handle} depois de soltar o stripe.
+     * Carga do YAML por hash no OPEN por referência de definição (8.17). Padrão: memória do registry e depois o
+     * repositório de definições ({@link SeriesHandleRegistry#loadDefinitionByHash}); trocável só em teste.
      */
-    private Object handleOpen(OpenRequest request) {
-        seriesKeyAudit.check(request.seriesKey(), "OPEN");
+    private volatile Function<String, Optional<String>> definitionLoader;
+
+    /** Troca a carga do YAML por hash (teste: observar a carga ou intercalar a coleta do repositório). */
+    void definitionLoader(Function<String, Optional<String>> loader) {
+        this.definitionLoader = Objects.requireNonNull(loader, "loader");
+    }
+
+    /**
+     * Resolve a definição do OPEN antes do stripe (8.17, §6.3; D9: nenhum I/O de definição sob o stripe).
+     *
+     * <ul>
+     *   <li>YAML e hash: o hash precisa bater com o texto, senão {@code ERROR}.</li>
+     *   <li>Só o hash: hash inválido é {@code ERROR}; o YAML vem da memória do registry e depois do repositório
+     *       (com conferência do SHA-256, sem o lock do store). Ausente: {@code DEFINITION_UNKNOWN}, sem tocar a série
+     *       (nem journal, nem registry, nem cerca).</li>
+     *   <li>Só o YAML (cliente anterior à 8.17): o pedido segue como veio.</li>
+     * </ul>
+     *
+     * <p>Se o hash for coletado do repositório entre esta carga e o vínculo, {@code bindDefinition} grava de novo o
+     * texto que o OPEN tem ({@code ensure}).</p>
+     *
+     * @return o pedido com o YAML em mãos, ou a {@link SeriesStatusResponse} de recusa
+     */
+    private Object resolveDefinition(OpenRequest request) {
+        String hash = request.definitionHash();
+        if (request.yaml() != null) {
+            if (hash != null && !hash.equals(DefinitionHash.hex(request.yaml()))) {
+                recordError(SeriesStatus.ERROR);
+                return new SeriesStatusResponse(SeriesStatus.ERROR, self.value(), "hash da definição não confere com o"
+                        + " YAML do OPEN de " + request.seriesKey() + " (definitionHash=" + hash + ")");
+            }
+            return request;
+        }
+        if (!DefinitionBinding.isValidHash(hash)) {
+            recordError(SeriesStatus.ERROR);
+            return new SeriesStatusResponse(SeriesStatus.ERROR, self.value(), "OPEN de " + request.seriesKey()
+                    + " sem YAML exige definitionHash SHA-256 hex minúsculo (recebido: " + hash + ")");
+        }
+        Function<String, Optional<String>> loader = definitionLoader;
+        Optional<String> yaml = loader != null ? loader.apply(hash) : registry.loadDefinitionByHash(hash);
+        registry.noteOpenByRef(yaml.isPresent());
+        if (yaml.isEmpty()) {
+            // Contado em open.definitionUnknown, não em errorsByStatus: é o caminho normal do primeiro OPEN por hash.
+            return new SeriesStatusResponse(SeriesStatus.DEFINITION_UNKNOWN, self.value(),
+                    "definição " + hash + " desconhecida neste nó; reenvie o OPEN de " + request.seriesKey()
+                            + " com o YAML");
+        }
+        return new OpenRequest(request.seriesKey(), yaml.get(), request.tags(), request.durability(),
+                request.onGeometryChange(), request.placementHint(), request.createIfMissing(), request.writerEpoch(),
+                hash);
+    }
+
+    /**
+     * Sob o stripe da série, depois de {@link #resolveDefinition} (fora dele). Devolve a resposta, ou um
+     * {@link PendingOpen} quando o OK depende de um commit síncrono do vínculo (troca de hash na mesma geração,
+     * §2.3.2), esperado por {@link #handle} depois de soltar o stripe.
+     */
+    private Object handleOpen(OpenRequest received) {
+        seriesKeyAudit.check(received.seriesKey(), "OPEN");
+        Object resolved = resolveDefinition(received);
+        if (resolved instanceof SeriesStatusResponse refusal) {
+            return refusal;
+        }
+        OpenRequest request = (OpenRequest) resolved;
         try (var guard = CoordinationLocks.acquire(registry.operationLock(request.seriesKey()))) {
             if (registry.lifecycle() != null) {
                 String generation = request.placementHint() == null ? null : request.placementHint().generationId();

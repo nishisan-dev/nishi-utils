@@ -24,6 +24,7 @@ import dev.nishisan.utils.ngrid.structures.NGridNode;
 import dev.nishisan.utils.ngrid.structures.NGridNodeBuilder;
 import dev.nishisan.utils.oss.Ngrrd;
 import dev.nishisan.utils.oss.NgrrdHandle;
+import dev.nishisan.utils.oss.cluster.api.DefinitionRef;
 import dev.nishisan.utils.oss.cluster.api.DeleteResult;
 import dev.nishisan.utils.oss.cluster.protocol.DeleteRequest;
 import dev.nishisan.utils.oss.cluster.protocol.DeleteBatchRequest;
@@ -90,6 +91,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -136,6 +138,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     private final SeriesReleaser releaser;
     /** Manutenção dos storage nodes vista pelo cliente: prazos estendidos e métricas {@code maintenance.*}. */
     private final ClientMaintenance maintenance;
+    /** OPENs por hash reenviados com o YAML ({@code definitions.resent}, 8.17, §6.4). */
+    private final LongAdder definitionsResent = new LongAdder();
 
     private volatile boolean closed;
 
@@ -361,10 +365,33 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
 
     @Override
     public NgrrdHandle open(String yaml, Map<String, String> tags, Ngrrd.OpenOptions options, WriterOptions writer) {
+        Objects.requireNonNull(yaml, "yaml");
+        return open(definition(yaml), tags, options, writer);
+    }
+
+    @Override
+    public DefinitionRef definition(String yaml) {
         ensureOpen();
         Objects.requireNonNull(yaml, "yaml");
+        return interner.intern(yaml);
+    }
+
+    @Override
+    public DefinitionRef definition(Path yamlFile) {
+        Objects.requireNonNull(yamlFile, "yamlFile");
+        try {
+            return definition(Files.readString(yamlFile, StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new UncheckedIOException("falha ao ler a definição YAML: " + yamlFile, e);
+        }
+    }
+
+    @Override
+    public NgrrdHandle open(DefinitionRef ref, Map<String, String> tags, Ngrrd.OpenOptions options,
+            WriterOptions writer) {
+        ensureOpen();
+        InternedDefinition definition = DefinitionInterner.fromRef(ref);
         Objects.requireNonNull(tags, "tags");
-        InternedDefinition definition = interner.intern(yaml);
         String seriesKey = SeriesKeyTemplate.resolve(definition.seriesKeyTemplate(), tags);
         Ngrrd.OpenOptions effective = options != null ? options : Ngrrd.OpenOptions.defaults();
         requireWritableForWriter(effective, writer);
@@ -545,10 +572,15 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         RemoteSeriesHandle handle = new RemoteSeriesHandle(seriesKey, definition.yaml(), definition.hashHex(), tags,
                 options, resolver, rpc, dispatcher, opRetry, config.requestTimeout(), config.closeTimeout(),
                 Clock.systemUTC(), handles::remove, capabilities, () -> closed, definition.geometry(),
-                definition.definitionName(), maintenance);
+                definition.definitionName(), maintenance, definitionsResent);
         handle.initialWriterEpoch(writerEpoch);
         handle.open();
         return handle;
+    }
+
+    /** OPENs por hash reenviados com o YAML ({@code definitions.resent}); ainda não publicado em {@link #metrics()}. */
+    long definitionsResent() {
+        return definitionsResent.sum();
     }
 
     @Override

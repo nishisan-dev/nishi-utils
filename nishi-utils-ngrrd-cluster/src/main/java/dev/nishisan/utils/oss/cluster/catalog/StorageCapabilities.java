@@ -96,13 +96,19 @@ public final class StorageCapabilities {
      */
     public static final String NGRID_LINEAGE = "ngrid.lineage";
     /**
+     * O dono aceita {@code OPEN} só com {@code definitionHash}, sem YAML (8.17): carrega o YAML do repositório de
+     * definições ou responde {@code DEFINITION_UNKNOWN}. Fixa da versão. O cliente só manda o OPEN sem YAML a quem a
+     * anuncia no status local; sem status ou sem a capacidade, manda o YAML inteiro.
+     */
+    public static final String OPEN_DEFINITION_REF = "open.definitionRef";
+    /**
      * Capacidades fixas anunciadas por todo storage node desta versão. As dinâmicas
      * ({@link #SERIES_DEFINITION_PERSISTED}, {@link #WRITER_EPOCH_PROVIDER} e o marcador
      * {@link #WRITER_EPOCH_STATE_CORRUPT}) dependem da configuração ou do estado do nó e ficam fora.
      */
     public static final Set<String> ALL = Set.of(CATALOG_LOOKUP, OPEN_CREATE_IF_MISSING, SERIES_EXISTS_BATCH,
             SERIES_DELETE, RECONCILE, WRITE_FENCING, NODE_MAINTENANCE,
-            NODE_STATUS_REPORT, WRITER_EPOCH_ACQUIRE, SERIES_CUSTODY, NGRID_LINEAGE);
+            NODE_STATUS_REPORT, WRITER_EPOCH_ACQUIRE, SERIES_CUSTODY, NGRID_LINEAGE, OPEN_DEFINITION_REF);
 
     private StorageCapabilities() {
     }

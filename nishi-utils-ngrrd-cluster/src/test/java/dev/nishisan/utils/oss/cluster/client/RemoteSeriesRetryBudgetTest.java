@@ -24,6 +24,7 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.protocol.*;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.Test;
@@ -33,6 +34,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import java.time.*;
 import java.util.*;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -299,7 +301,11 @@ class RemoteSeriesRetryBudgetTest {
                 Ngrrd.OpenOptions.defaults().withCreateIfMissing(writable),
                 lookup, rpc, buffer, new RetryPolicy(Duration.ofMillis(100), Duration.ofMillis(1), Duration.ofMillis(2)),
                 Duration.ofSeconds(5), Duration.ofSeconds(5), clock, (key, handle2) -> { },
-                CapabilityFixtures.advertisingAll(), () -> false);
+                // Storage sem open.definitionRef: os cenários medem o orçamento do OPEN com YAML, sem o reenvio
+                // do OPEN por hash (8.17), que acrescentaria um OPEN a cada ERROR.
+                CapabilityFixtures.advertising(StorageCapabilities.ALL.stream()
+                        .filter(capability -> !capability.equals(StorageCapabilities.OPEN_DEFINITION_REF))
+                        .collect(Collectors.toSet())), () -> false);
         handle.open();
         initialOpen = false;
         return handle;

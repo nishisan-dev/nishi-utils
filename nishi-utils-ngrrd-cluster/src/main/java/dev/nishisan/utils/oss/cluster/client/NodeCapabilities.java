@@ -27,6 +27,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
@@ -76,6 +77,8 @@ public final class NodeCapabilities {
     private final Function<String, Optional<StorageNodeStatus>> strongStatus;
     private final Clock clock;
     private final Consumer<Duration> sleeper;
+    /** Suspensões locais de capacidade por nó: o {@code reportedAtEpochMs} visto quando o nó não a honrou. */
+    private final ConcurrentHashMap<SuspensionKey, Long> suspendedLocally = new ConcurrentHashMap<>();
 
     /**
      * @param localStatus  status do nó na réplica local (leitura eventual, sem RPC)
@@ -183,6 +186,48 @@ public final class NodeCapabilities {
     Support probe(String nodeId, String capability, Duration maxWait) {
         return evaluate(nodeId, capability, maxWait, null).support();
     }
+
+    /**
+     * Consulta local, sem RPC nem espera (D26): o {@code reportedAtEpochMs} do status de {@code nodeId} na réplica
+     * local quando ele anuncia {@code capability}, ou {@code -1} quando não anuncia ou não há status local.
+     */
+    long localAdvertisedAt(String nodeId, String capability) {
+        return localStatus.apply(nodeId).filter(s -> s.advertises(capability))
+                .map(StorageNodeStatus::reportedAtEpochMs).orElse(-1L);
+    }
+
+    /**
+     * {@link #localAdvertisedAt} respeitando a suspensão de {@link #suspendLocally}: enquanto o status local de
+     * {@code nodeId} for o mesmo (ou anterior) ao visto na suspensão, devolve {@code -1}; um status mais novo
+     * encerra a suspensão. Local, sem RPC nem espera.
+     */
+    long localAdvertisedAtUnlessSuspended(String nodeId, String capability) {
+        long reportedAt = localAdvertisedAt(nodeId, capability);
+        if (reportedAt < 0) {
+            return -1L;
+        }
+        SuspensionKey key = new SuspensionKey(nodeId, capability);
+        Long suspendedAt = suspendedLocally.get(key);
+        if (suspendedAt == null) {
+            return reportedAt;
+        }
+        if (reportedAt <= suspendedAt) {
+            return -1L;
+        }
+        suspendedLocally.remove(key, suspendedAt);
+        return reportedAt;
+    }
+
+    /**
+     * Suspende o uso local de {@code capability} em {@code nodeId} até o status local dele passar de
+     * {@code seenReportedAt}: o nó respondeu como quem não a honra apesar do status (ex.: voltou para a versão
+     * anterior e o status ainda não foi republicado, §6.4). Só cresce: uma suspensão nunca recua.
+     */
+    void suspendLocally(String nodeId, String capability, long seenReportedAt) {
+        suspendedLocally.merge(new SuspensionKey(nodeId, capability), seenReportedAt, Math::max);
+    }
+
+    private record SuspensionKey(String nodeId, String capability) { }
 
     private record Evaluation(Support support, RuntimeException lastFailure) { }
 
