@@ -2644,6 +2644,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * {@code takeBatch} dele é desta mesma thread, depois daqui: o estado com que o buffer segue é o mesmo de zerar
      * série a série dentro do {@code applyStatus}. Muda só o momento: tentativas que outra thread traga para a série
      * neste buffer entre o {@code OK} e aqui (redirecionamento) são zeradas, como se tivessem chegado antes do OK.
+     * <p>
+     * A janela tem outra direção: nela, outra thread pode redirecionar a série para fora deste buffer
+     * ({@code applyOwnerLookup} → {@code rerouteLocked} → {@code extract} → {@code carryAttempts}, com {@code max})
+     * ou chamar {@code nextAttempt} nela; as tentativas então chegam ao destino sem o zeramento, e o primeiro backoff
+     * lá sai {@code backoffFor(k+1)} em vez de {@code backoffFor(1)}. O efeito é só de backoff, limitado por
+     * {@code backoffMax}: o único consumidor das tentativas é {@code deferSeries}, e nenhum abandono ou limite
+     * depende delas. A janela já existia na 8.15 e agora cobre também o {@code applyStatus} das séries seguintes do
+     * lote.
      */
     private static void clearAttempts(NodeBuffer buf, List<String> seriesKeys) {
         if (seriesKeys.isEmpty()) {
