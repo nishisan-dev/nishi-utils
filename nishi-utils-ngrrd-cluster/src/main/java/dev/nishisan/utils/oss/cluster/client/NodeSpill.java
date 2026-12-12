@@ -540,8 +540,10 @@ final class NodeSpill {
         full = nowFull;
         if (nowFull) {
             fullEpisodes.incrementAndGet();
-            LOGGER.warning("NGRRD_CLIENT_SPILL_FULL nó=" + nodeId + " fisico=" + physicalBytes + " vivo=" + liveBytes
-                    + " teto=" + sink.ceilingBytes() + " — admissões do nó passam a bloquear (BLOCK)");
+            // O vivo da regra do teto (com os registros do NQueue) e a reserva da rotação; vivoDados é só o dado.
+            LOGGER.warning("NGRRD_CLIENT_SPILL_FULL nó=" + nodeId + " fisico=" + physicalBytes + " vivo="
+                    + recordedLiveBytes() + " vivoDados=" + liveBytes + " reserva=" + currentReserve() + " teto="
+                    + sink.ceilingBytes() + " — admissões do nó passam a bloquear (BLOCK)");
         } else {
             lock.lock();
             try {
