@@ -799,7 +799,7 @@ final class NodeSpill {
             return false;
         }
         byte[] bytes = SpillBlockCodec.encode(keptForming, inHandTsBase, inHand != null ? inHand : keptForming);
-        if (!SpillSizing.admits(stablePhysicalBytes(), liveBytes, bytes.length + RECORD_OVERHEAD_BYTES,
+        if (!SpillSizing.admits(stablePhysicalBytes(), recordedLiveBytes(), bytes.length + RECORD_OVERHEAD_BYTES,
                 rotationCeiling)) {
             reserveViolation("regravação de " + bytes.length + " B não coube");
         }
@@ -826,20 +826,23 @@ final class NodeSpill {
 
     /**
      * Admissão de um bloco de {@code blockBytes} (com o registro) na cauda do segmento antigo durante a rotação: paga a
-     * gravação e a cópia futura, {@code +4b}, para o invariante da reserva continuar valendo.
+     * gravação e a cópia futura, {@code +4b}, para o invariante da reserva continuar valendo. O vivo é o da regra do
+     * teto, com os registros do NQueue ({@link #recordedLiveBytes}), como no início da rotação e fora dela: assim o
+     * invariante vale com os registros a cada passo, e não só no fim da rotação.
      */
     private boolean rotationAdmits(long blockBytes) {
         long copy = (long) Math.ceil(blockBytes * COPY_FACTOR) + RECORD_OVERHEAD_BYTES;
         // O teto da admissão segue o recálculo, se ele cair; a reserva continua medida contra o teto do início.
         long ceiling = Math.min(rotationCeiling, sink.ceilingBytes());
-        return physicalBytes + liveBytes + currentReserve() + 2L * blockBytes + 2L * copy <= ceiling
+        return physicalBytes + recordedLiveBytes() + currentReserve() + 2L * blockBytes + 2L * copy <= ceiling
                 && sink.totalAllows(blockBytes + copy);
     }
 
     /**
-     * Confere o invariante da reserva ({@code físico + vivo + 2·L_antigo ≤ teto}) durante a rotação, com o físico sem
-     * as cópias de compactação ({@link #stablePhysicalBytes}): a cópia do segmento antigo em curso é transitória e
-     * coberta pelo próprio {@code 2·L_antigo}.
+     * Confere o invariante da reserva ({@code físico + vivo + 2·L_antigo ≤ teto}) durante a rotação, com o vivo da
+     * regra do teto ({@link #recordedLiveBytes}) e o físico sem as cópias de compactação
+     * ({@link #stablePhysicalBytes}): a cópia do segmento antigo em curso é transitória e coberta pelo próprio
+     * {@code 2·L_antigo}.
      */
     private void checkReserve() {
         if (!rotating) {
@@ -847,9 +850,10 @@ final class NodeSpill {
         }
         reserveChecks.incrementAndGet();
         long stable = stablePhysicalBytes();
-        if (stable + liveBytes + currentReserve() > rotationCeiling) {
-            reserveViolation("físico=" + stable + " compactando=" + compactingBytes + " vivo=" + liveBytes
-                    + " reserva=" + currentReserve() + " teto=" + rotationCeiling);
+        long recordedLive = recordedLiveBytes();
+        if (stable + recordedLive + currentReserve() > rotationCeiling) {
+            reserveViolation("físico=" + stable + " compactando=" + compactingBytes + " vivo=" + recordedLive
+                    + " vivoDados=" + liveBytes + " reserva=" + currentReserve() + " teto=" + rotationCeiling);
         }
     }
 
