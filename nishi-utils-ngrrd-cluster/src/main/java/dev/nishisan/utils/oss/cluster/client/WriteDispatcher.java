@@ -2544,7 +2544,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 return List.of();
             }
             List<Pending> batch = new ArrayList<>(n);
-            // D31: epoch de cada série já no lote; amostras dela com outro epoch ficam para o próximo lote.
+            // D31: epoch, no lote, das séries com mais de um epoch na fila; amostras delas com outro epoch ficam para o
+            // próximo lote. Quase sempre fica vazio (a tabela do HashMap só é alocada no primeiro put).
             Map<String, Long> batchEpochs = new HashMap<>();
             for (int i = 0; i < n; i++) {
                 Pending pending = buf.queue.pollFirst(clock.millis(), batchEpochs);
@@ -4186,6 +4187,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             return headEpoch;
         }
 
+        /** Se as escritas têm mais de um epoch (mais de uma corrida). */
+        boolean hasManyEpochs() {
+            return rest != null;
+        }
+
         Pending pollFirst() {
             long epoch = headEpoch;
             if (--headCount == 0 && rest != null) {
@@ -4220,8 +4226,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         boolean isEmpty() { return writes.isEmpty(); }
     }
 
-    /** All access is under NodeBuffer.lock. FIFO within a series; round-robin between ready series. */
-    private static final class PendingWrites {
+    /**
+     * All access is under NodeBuffer.lock. FIFO within a series; round-robin between ready series. Visível no pacote
+     * para os testes da composição do lote.
+     */
+    static final class PendingWrites {
         private final Map<String, SeriesQueue> series = new HashMap<>();
         private final LinkedHashSet<String> ready = new LinkedHashSet<>();
         private final Map<String, Delay> paused = new HashMap<>();
@@ -4263,7 +4272,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         /**
          * Próxima amostra pronta, em rodízio entre as séries. Uma série que já está no lote ({@code batchEpochs}) só
          * entrega amostras do mesmo epoch (D31: o lote nunca mistura epochs de uma série); com a cabeça noutro
-         * epoch, ela é pulada e continua pronta para o próximo lote. Registra o epoch das séries novas no lote.
+         * epoch, ela é pulada e continua pronta para o próximo lote.
+         *
+         * <p>Só entram em {@code batchEpochs} as séries com mais de um epoch na fila no momento da retirada. Uma
+         * série de epoch único não muda de epoch até o fim do lote (quem chama segura o {@code NodeBuffer.lock}
+         * durante todo o lote, e só a retirada mexe nas corridas), então registrá-la não mudaria nenhuma decisão.
+         * Com o mapa vazio (o caso comum), a próxima série é a cabeça de {@code ready}, sem iterador nem consulta:
+         * o lote sai igual ao que sairia registrando todas as séries.</p>
          */
         Pending pollFirst(long now, Map<String, Long> batchEpochs) {
             while (!wakeups.isEmpty() && wakeups.peek().until() <= now) {
@@ -4273,21 +4288,26 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 }
             }
             String key = null;
-            for (Iterator<String> it = ready.iterator(); it.hasNext(); ) {
-                String candidate = it.next();
-                Long batchEpoch = batchEpochs.get(candidate);
-                if (batchEpoch == null || batchEpoch == series.get(candidate).headEpoch()) {
-                    it.remove();
-                    key = candidate;
-                    break;
+            if (batchEpochs.isEmpty()) {
+                if (!ready.isEmpty()) { key = ready.removeFirst(); }
+            } else {
+                for (Iterator<String> it = ready.iterator(); it.hasNext(); ) {
+                    String candidate = it.next();
+                    Long batchEpoch = batchEpochs.get(candidate);
+                    if (batchEpoch == null || batchEpoch == series.get(candidate).headEpoch()) {
+                        it.remove();
+                        key = candidate;
+                        break;
+                    }
                 }
             }
             if (key == null) { return null; }
             SeriesQueue queue = series.get(key);
+            boolean manyEpochs = queue.hasManyEpochs();
             Pending pending = queue.pollFirst();
             size--;
             if (queue.isEmpty()) { series.remove(key); } else { ready.add(key); }
-            batchEpochs.putIfAbsent(key, pending.epoch());
+            if (manyEpochs) { batchEpochs.putIfAbsent(key, pending.epoch()); }
             return pending;
         }
         /** Como {@link #defer}, devolvendo a pausa aplicada, para desfazê-la depois só se ainda for ela. */
