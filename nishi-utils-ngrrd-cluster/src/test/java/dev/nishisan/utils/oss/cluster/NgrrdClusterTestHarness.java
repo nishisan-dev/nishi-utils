@@ -17,23 +17,45 @@
 
 package dev.nishisan.utils.oss.cluster;
 
+import dev.nishisan.utils.map.NMapPersistenceMode;
+import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.ngrid.common.NodeInfo;
+import dev.nishisan.utils.ngrid.structures.NGrid;
+import dev.nishisan.utils.ngrid.structures.NGridNode;
+import dev.nishisan.utils.ngrid.structures.NGridNodeBuilder;
+import dev.nishisan.utils.oss.Ngrrd;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterClient;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
+import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.OpenRequest;
+import dev.nishisan.utils.oss.cluster.protocol.PlaceRequest;
+import dev.nishisan.utils.oss.cluster.protocol.PlaceResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
+import dev.nishisan.utils.oss.cluster.protocol.WriteBatchRequest;
+import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
 import dev.nishisan.utils.oss.cluster.node.NgrrdStorageNode;
 import dev.nishisan.utils.oss.cluster.node.StorageNodeConfig;
 import dev.nishisan.utils.oss.cluster.node.StorageRequestHandler;
 import dev.nishisan.utils.oss.cluster.rebalance.MigrationCoordinator;
 import dev.nishisan.utils.oss.cluster.rebalance.RebalanceSettings;
+import dev.nishisan.utils.oss.cluster.rpc.TransportClusterRpc;
+import dev.nishisan.utils.oss.config.NgrrdYamlLoader;
+import dev.nishisan.utils.oss.format.DefinitionHash;
+import dev.nishisan.utils.oss.format.SeriesGeometry;
 
 import java.io.Closeable;
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -41,6 +63,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -445,7 +468,7 @@ public final class NgrrdClusterTestHarness implements Closeable {
         return firstLeader;
     }
 
-    private void awaitTrue(String description, BooleanSupplier condition) {
+    private static void awaitTrue(String description, BooleanSupplier condition) {
         long deadline = System.currentTimeMillis() + DEFAULT_AWAIT_TIMEOUT.toMillis();
         while (System.currentTimeMillis() < deadline) {
             if (condition.getAsBoolean()) {
@@ -481,8 +504,226 @@ public final class NgrrdClusterTestHarness implements Closeable {
         return ports;
     }
 
+
+    /**
+     * Espera uma condição arbitrária com o mesmo teto e a mesma cadência das demais esperas do harness. Existe para
+     * que os testes não sincronizem com {@code Thread.sleep}.
+     */
+    public static void awaitCondition(String description, BooleanSupplier condition) {
+        awaitTrue(description, condition);
+    }
+
+    /**
+     * Sobe um membro leve do NGrid: mesmo papel e mesma inelegibilidade a líder do cliente transparente, mas que
+     * declara <strong>só</strong> {@code ngrrd.nodes}, sem {@code ngrrd.catalog} nem {@code ngrrd.geometries}
+     * (8.17, §5.1 e §5.4). Escreve por RPC direto ao líder e ao dono, sem passar pelo catálogo replicado.
+     *
+     * <p>Provisório: enquanto o cliente real ainda registra o catálogo, este membro o substitui nos testes de
+     * pertinência. Na T5 o chamador troca esta fábrica pelo cliente real.</p>
+     *
+     * @param clientId id do membro no NGrid
+     * @param dataDir  diretório de dados do NGrid do membro (pode já ter estado de uma subida anterior)
+     */
+    public ClientMember startLightMember(String clientId, Path dataDir) throws IOException {
+        return startClientMember(clientId, dataDir, false);
+    }
+
+    /**
+     * Sobe um membro do NGrid com o papel e a inelegibilidade do cliente transparente. Com {@code catalogReplica}
+     * ele declara os três mapas do catálogo, como o cliente 8.16; sem, só {@code ngrrd.nodes}, como o da 8.17.
+     */
+    public ClientMember startClientMember(String clientId, Path dataDir, boolean catalogReplica) throws IOException {
+        awaitMeshStable();
+        Files.createDirectories(dataDir);
+        int port = allocateFreePorts(1)[0];
+        NGridNodeBuilder builder = NGrid.node("127.0.0.1", port)
+                .id(clientId)
+                .priority(0)
+                .roles(ClientMember.CLIENT_ROLE, NodeInfo.ROLE_LEADER_INELIGIBLE)
+                .dataDir(dataDir)
+                .peers(storagePeerAddresses());
+        if (catalogReplica) {
+            CatalogService.declareMaps(builder);
+        } else {
+            builder.map(CatalogService.NODES_MAP, NMapPersistenceMode.ASYNC_WITH_FSYNC);
+        }
+        NGridNode node = builder.start();
+        ClientMember member = new ClientMember(node, dataDir, this);
+        clientMembers.add(member);
+        int expectedMembers = storageNodes.size() + 1;
+        awaitTrue("membro leve " + clientId + " enxerga líder e a malha completa", () ->
+                node.coordinator().leaderInfo().isPresent()
+                        && node.coordinator().activeMembers().size() >= expectedMembers);
+        awaitMeshStable();
+        return member;
+    }
+
+    /**
+     * Membro do NGrid com o papel de cliente, montado à mão (sem o cliente transparente); ver
+     * {@link #startClientMember}. Fala com o cluster pelos mesmos comandos de RPC do cliente real.
+     */
+    public static final class ClientMember implements Closeable {
+
+        static final String CLIENT_ROLE = "client";
+        private static final String YAML_RESOURCE = "src/test/resources/iface-traffic-blob.yaml";
+        private static final Duration RPC_TIMEOUT = Duration.ofSeconds(5);
+
+        private final NGridNode node;
+        private final NgrrdClusterTestHarness harness;
+        private final TransportClusterRpc rpc;
+        private final String yaml;
+        private final String yamlHash;
+        private final GeometryDescriptor geometry;
+        private final Path dataDir;
+        private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+
+        private ClientMember(NGridNode node, Path dataDir, NgrrdClusterTestHarness harness) throws IOException {
+            this.node = node;
+            this.dataDir = dataDir;
+            this.harness = harness;
+            this.rpc = new TransportClusterRpc(node.transport(), node.coordinator(), RPC_TIMEOUT);
+            this.yaml = Files.readString(Path.of(YAML_RESOURCE), StandardCharsets.UTF_8);
+            this.yamlHash = DefinitionHash.hex(yaml);
+            this.geometry = GeometryDescriptor.from(new SeriesGeometry(NgrrdYamlLoader.parse(yaml, ignored -> null)));
+        }
+
+        public NGridNode node() {
+            return node;
+        }
+
+        public String nodeId() {
+            return node.transport().local().nodeId().value();
+        }
+
+        /** Diretório de dados do NGrid deste membro. */
+        public Path dataDir() {
+            return dataDir;
+        }
+
+        /** Quantos status de storage node este membro enxerga na réplica local de {@code ngrrd.nodes}. */
+        public int nodeStatusCount() {
+            return node.getMap(CatalogService.NODES_MAP, String.class, StorageNodeStatus.class).values().size();
+        }
+
+        /**
+         * Quantos placements este membro tem na réplica local de {@code ngrrd.catalog}. Só para membros subidos
+         * com réplica: num membro leve, chamar isto <strong>registraria</strong> o mapa (é o mesmo efeito de
+         * {@code NGridNode.getMap}).
+         */
+        public int catalogReplicaSize() {
+            return node.getMap(CatalogService.CATALOG_MAP, String.class, SeriesPlacement.class).values().size();
+        }
+
+        /** Nomes dos mapas registrados neste membro. */
+        public Set<String> mapNames() {
+            return Set.copyOf(node.getMapNames());
+        }
+
+        /** Tópicos presentes no vetor de fronteiras que este membro anuncia (heartbeat e FOLLOWER_PROGRESS). */
+        public Set<String> advertisedTopics() {
+            return Set.copyOf(node.replicationManager().appliedFrontiers().byTopic().keySet());
+        }
+
+        /** Chave da série da definição de teste para o {@code deviceId} dado. */
+        public static String seriesKey(String deviceId) {
+            return "device:" + deviceId + "/iface:eth0";
+        }
+
+        /**
+         * Cria a série no líder (PLACE), abre no dono e grava uma amostra, tudo por RPC. Repete até o cluster
+         * aceitar (troca de líder, dono ainda subindo).
+         */
+        public void writeSample(String deviceId, long tsEpochMs, double value) {
+            String key = seriesKey(deviceId);
+            Map<String, String> tags = Map.of("deviceId", deviceId, "interfaceId", "eth0", "region", "br-sp",
+                    "vendor", "x", "role", "core");
+            String[] lastError = {"nenhuma tentativa"};
+            try {
+                harness.awaitTrue("escrita de " + key + " por " + nodeId(),
+                        () -> tryWrite(key, tags, tsEpochMs, value, lastError));
+            } catch (AssertionError e) {
+                throw new AssertionError(e.getMessage() + " (último erro: " + lastError[0] + ")", e);
+            }
+        }
+
+        private boolean tryWrite(String key, Map<String, String> tags, long tsEpochMs, double value,
+                String[] lastError) {
+            try {
+                PlaceResponse placed = placeAtLeader(key);
+                if (placed == null) {
+                    lastError[0] = "PLACE sem OK";
+                    return false;
+                }
+                var placement = placed.placement();
+                NodeId owner = NodeId.of(placement.ownerNodeId());
+                Ngrrd.OpenOptions options = Ngrrd.OpenOptions.defaults();
+                SeriesStatusResponse opened = rpc.call(owner, Commands.OPEN,
+                        new OpenRequest(key, yaml, tags, options.durability(), options.onGeometryChange(),
+                                placement, null),
+                        SeriesStatusResponse.class);
+                if (opened.status() != SeriesStatus.OK) {
+                    lastError[0] = "OPEN " + opened.status() + " " + opened.message();
+                    return false;
+                }
+                WriteBatchResponse written = rpc.call(owner, Commands.WRITE_BATCH,
+                        new WriteBatchRequest(List.of(new SeriesWrite(key, "in_octets", tsEpochMs, value,
+                                placement.generationId()))),
+                        WriteBatchResponse.class);
+                SeriesStatus status = written.statusBySeries().get(key);
+                if (status != SeriesStatus.OK) {
+                    lastError[0] = "WRITE_BATCH " + status;
+                    return false;
+                }
+                return true;
+            } catch (RuntimeException e) {
+                lastError[0] = e.toString();
+                return false;
+            }
+        }
+
+        /** Só cria a placement da série no líder (uma escrita de catálogo), sem abrir nem gravar. */
+        public void createSeries(String deviceId) {
+            String key = seriesKey(deviceId);
+            harness.awaitTrue("PLACE de " + key + " pelo membro leve", () -> {
+                try {
+                    return placeAtLeader(key) != null;
+                } catch (RuntimeException e) {
+                    return false;
+                }
+            });
+        }
+
+        private PlaceResponse placeAtLeader(String key) {
+            NodeId leader = rpc.leaderId().orElse(null);
+            if (leader == null) {
+                return null;
+            }
+            PlaceResponse response = rpc.call(leader, Commands.PLACE,
+                    new PlaceRequest(key, yamlHash, null, geometry, "iface-traffic-blob", false, true),
+                    PlaceResponse.class);
+            return response.status() == SeriesStatus.OK && response.placement() != null ? response : null;
+        }
+
+        @Override
+        public void close() {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                node.close();
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        }
+    }
+
+    private final List<ClientMember> clientMembers = new CopyOnWriteArrayList<>();
+
     @Override
     public void close() {
+        for (ClientMember member : clientMembers) {
+            member.close();
+        }
         for (NgrrdClusterClient client : clients) {
             client.close();
         }
