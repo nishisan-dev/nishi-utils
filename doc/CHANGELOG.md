@@ -242,7 +242,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   mesma limitação. As escritas admitidas nesse intervalo já foram aplicadas com a definição nova.
 
 ### Validação
-- `nishi-utils-ngrrd-cluster` (`verify`, testes unitários): 1.893 testes, sem falhas nem erros (6 ignorados: benchmarks e compatibilidade).
+- `nishi-utils-ngrrd-cluster` (`verify`, testes unitários, sem reexecução de falhas): a rodada final, com as
+  correções da cobertura do spill, teve 1.898 testes, 0 falhas, 0 erros e 6 ignorados (benchmarks e
+  compatibilidade). A rodada da integração, antes delas, também passou limpa: 1.893 testes, 0 falhas, 6 ignorados.
+- Instáveis conhecidas de `nishi-utils-ngrrd-cluster`, todas pré-existentes: `WriterEpochMirrorWriterTest` falhou 1
+  vez numa outra rodada do `verify`, por uma corrida do próprio teste (a classe não muda desde a versão anterior e,
+  isolada, passou 60 de 60 na 8.16.0 e 60 de 60 na base); `WriteDispatcherSpillTest` (liberação do spill da geração
+  destacada, ~3–5% das execuções); `MigrationBandwidthTest#concurrentTransfersShareOneBudget`;
+  `NgrrdStorageNodeDefinitionCloseTest`.
 - Perfil `ngrrd-cluster` (testes de cluster em processo): 62 testes, 1 falha: `WeightedGeometryClusterTest`, instável
   conhecida da base; isolada, passou 3 de 3 na 8.16.0 e 3 de 3 na base.
 - `nishi-utils-core`: 912 testes, 2 falhas, 9 ignorados. As duas, `HalfOpenConnectionTest` e
