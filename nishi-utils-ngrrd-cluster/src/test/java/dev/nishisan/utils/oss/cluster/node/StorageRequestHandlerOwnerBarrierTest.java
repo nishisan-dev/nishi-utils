@@ -84,7 +84,6 @@ class StorageRequestHandlerOwnerBarrierTest {
     private DefinitionStore store;
     private BindingCommitter committer;
     private StorageRequestHandler handler;
-    private Method ownerBarrier;
     private final Map<String, SeriesPlacement> leader = new ConcurrentHashMap<>();
     private final LookupFake lookup = new LookupFake();
     /** Resposta da fórmula anterior por série: se a reabertura exige a barreira. */
@@ -105,8 +104,6 @@ class StorageRequestHandlerOwnerBarrierTest {
         registry.definitions(store, committer, Durability.FSYNC);
         handler = new StorageRequestHandler(new FakeTransport(NodeId.of(SELF)), lookup, registry, volume, "series",
                 NodeId.of(SELF), Durability.FSYNC, OnGeometryChange.FAIL, Clock.systemUTC());
-        ownerBarrier = StorageRequestHandler.class.getDeclaredMethod("ownerBarrier", Collection.class);
-        ownerBarrier.setAccessible(true);
         prepareAllCombinations();
     }
 
@@ -217,7 +214,7 @@ class StorageRequestHandlerOwnerBarrierTest {
 
     /** Chama a barreira e devolve as recusas como {@code status/dono}, na ordem do mapa devolvido. */
     private Map<String, String> barrier(List<String> batch) throws Exception {
-        Map<?, ?> refusals = (Map<?, ?>) ownerBarrier.invoke(handler, batch);
+        Map<?, ?> refusals = handler.ownerBarrier(batch);
         Map<String, String> described = new LinkedHashMap<>();
         for (Map.Entry<?, ?> entry : refusals.entrySet()) {
             Object ownership = entry.getValue();
