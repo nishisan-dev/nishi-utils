@@ -2308,6 +2308,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return spillPausesReleased.sum();
     }
 
+    /**
+     * Bytes por amostra (dado mais registro do NQueue) que a cobertura do nó usa agora, os do último cálculo do teto
+     * fora do congelamento; {@code NaN} sem buffer do nó — visível para testes.
+     */
+    double spillCoverageBytesPerSample(String ownerNodeId) {
+        NodeBuffer buf = buffers.get(ownerNodeId);
+        return buf == null ? Double.NaN : buf.sizingBytesPerSample + buf.sizingQueueRecordBytesPerSample;
+    }
+
     /** Spill do nó, se já foi criado — visível para testes. */
     NodeSpill nodeSpill(String ownerNodeId) {
         NodeBuffer buf = buffers.get(ownerNodeId);
@@ -2389,9 +2398,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /**
      * Recalcula, no máximo a cada minuto por nó, o teto efetivo do spill (D24), a cobertura projetada e o WARN
-     * {@code NGRRD_CLIENT_SPILL_UNDERSIZED} (no máximo um a cada 10 min por nó). O teto e a cobertura ficam
-     * <strong>congelados</strong> enquanto o nó está em backoff ou em manutenção, como a taxa ofertada. A cobertura
-     * vale contra o menor entre o teto do nó e o que o teto total deixa depois do uso dos outros spills
+     * {@code NGRRD_CLIENT_SPILL_UNDERSIZED} (no máximo um a cada 10 min por nó). Enquanto o nó está em backoff ou em
+     * manutenção, ficam <strong>congelados</strong> o teto do nó e os bytes por amostra usados na cobertura, como a
+     * taxa ofertada; o teto total, o uso dos spills, a cobertura e o WARN continuam recalculados com esses valores. A
+     * cobertura vale contra o menor entre o teto do nó e o que o teto total deixa depois do uso dos outros spills
      * ({@link SpillSizing#coverageCeiling}); quando o total corta, o WARN sai com {@code motivo=total}. Chamado pelo
      * {@code tickLoop}; visível ao pacote para os testes, que controlam o relógio.
      */
@@ -2429,19 +2439,28 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             NodeBuffer buf = entry.getValue();
             boolean first = buf.lastSizingMs == Long.MIN_VALUE;
             buf.lastSizingMs = now;
-            if (!first && buf.isRateFrozen()) {
-                continue;
+            if (first || !buf.isRateFrozen()) {
+                // Fora do congelamento, o teto do nó e o custo por amostra da cobertura são medidos de novo; com o
+                // nó em backoff ou em manutenção, ficam nos valores da última medição (a taxa também fica).
+                double bytesPerSample = buf.bytesPerSample;
+                double queueRecordBytesPerSample = buf.queueRecordBytesPerSample;
+                SpillSizing.NodeCeiling ceiling = SpillSizing.nodeCeiling(spillSettings.maxBytesPerNode(),
+                        buf.offeredRate, target, bytesPerSample, queueRecordBytesPerSample, diskBytes);
+                buf.spillEffectiveMax = ceiling.bytes();
+                buf.spillCeilingDiskLimited = ceiling.diskLimited();
+                buf.sizingBytesPerSample = bytesPerSample;
+                buf.sizingQueueRecordBytesPerSample = queueRecordBytesPerSample;
             }
-            SpillSizing.NodeCeiling ceiling = SpillSizing.nodeCeiling(spillSettings.maxBytesPerNode(),
-                    buf.offeredRate, target, buf.bytesPerSample, buf.queueRecordBytesPerSample, diskBytes);
-            buf.spillEffectiveMax = ceiling.bytes();
+            // O teto da cobertura, o uso e a cobertura são recalculados sempre, mesmo com o nó congelado: o uso dos
+            // spills (o deste nó e o dos outros) muda justamente enquanto os nós estão parados.
+            long nodeCeiling = buf.spillEffectiveMax;
             long used = spillUsedBytes(buf.spill);
-            long coverageCeiling = SpillSizing.coverageCeiling(ceiling.bytes(), spillTotalMax, allUsed - used);
+            long coverageCeiling = SpillSizing.coverageCeiling(nodeCeiling, spillTotalMax, allUsed - used);
             double coverage = SpillSizing.projectedCoverageSeconds(coverageCeiling, used, buf.offeredRate,
-                    buf.bytesPerSample, buf.queueRecordBytesPerSample);
+                    buf.sizingBytesPerSample, buf.sizingQueueRecordBytesPerSample);
             buf.spillCoverageSeconds = coverage;
-            String reason = SpillSizing.undersizedReason(spillSettings.maxBytesPerNode(), ceiling.diskLimited(),
-                    coverageCeiling < ceiling.bytes(), coverage, target.toMillis() / 1000.0);
+            String reason = SpillSizing.undersizedReason(spillSettings.maxBytesPerNode(), buf.spillCeilingDiskLimited,
+                    coverageCeiling < nodeCeiling, coverage, target.toMillis() / 1000.0);
             if (reason != null && (buf.lastUndersizedWarnMs == Long.MIN_VALUE
                     || now - buf.lastUndersizedWarnMs >= SpillSizing.UNDERSIZED_WARN_INTERVAL_MS)) {
                 buf.lastUndersizedWarnMs = now;
@@ -4728,6 +4747,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
          * dele); só entra no teto {@code auto} e na cobertura, fora da métrica de bytes por amostra.
          */
         private volatile double queueRecordBytesPerSample = SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE;
+        /** Teto do nó cortado pelo disco no último cálculo fora do congelamento. */
+        private volatile boolean spillCeilingDiskLimited;
+        /** Bytes por amostra do último cálculo do teto fora do congelamento; a cobertura usa estes. */
+        private volatile double sizingBytesPerSample = SpillSizing.DEFAULT_BYTES_PER_SAMPLE;
+        /** Registro do NQueue por amostra do último cálculo do teto fora do congelamento. */
+        private volatile double sizingQueueRecordBytesPerSample = SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE;
         private boolean bytesPerSampleSeeded;
         private volatile long lastSizingMs = Long.MIN_VALUE;
         private volatile long lastUndersizedWarnMs = Long.MIN_VALUE;
