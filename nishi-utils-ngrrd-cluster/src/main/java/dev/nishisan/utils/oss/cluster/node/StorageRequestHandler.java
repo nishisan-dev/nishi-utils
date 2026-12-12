@@ -56,6 +56,7 @@ import dev.nishisan.utils.oss.definition.ObjectNaming;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -1043,8 +1044,8 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
      * @return as recusas, por série; as confirmadas ficam marcadas no registro e não voltam a consultar
      */
     private Map<String, Ownership> ownerBarrier(Collection<String> seriesKeys) {
-        List<String> needing = seriesKeys.stream().filter(registry::needsOwnerBarrier).toList();
-        if (needing.isEmpty()) {
+        List<String> needing = needingOwnerBarrier(seriesKeys);
+        if (needing == null) {
             return Map.of();
         }
         Map<String, Ownership> refusals = new LinkedHashMap<>();
@@ -1078,6 +1079,22 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             registry.recordOwnerRefused(refusals.size());
         }
         return refusals;
+    }
+
+    /**
+     * Séries de {@code seriesKeys} que precisam da barreira de dono ({@link SeriesHandleRegistry#needsOwnerBarrier}),
+     * na ordem recebida, ou {@code null} se nenhuma precisa. O caso comum (todas abertas ou já confirmadas) é uma
+     * passada pelos predicados, sem stream nem lista: a lista só nasce na primeira série que precisa da barreira.
+     */
+    private List<String> needingOwnerBarrier(Collection<String> seriesKeys) {
+        List<String> needing = null;
+        for (String seriesKey : seriesKeys) {
+            if (registry.needsOwnerBarrier(seriesKey)) {
+                if (needing == null) needing = new ArrayList<>();
+                needing.add(seriesKey);
+            }
+        }
+        return needing;
     }
 
     /**
