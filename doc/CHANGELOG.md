@@ -220,6 +220,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
 - Falha intermitente de um teste de entrega com `closeOnNode` (issue #218), anterior à 8.16 e sem causa conhecida.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
+- A admissão no spill pela soma dos spills (`client.spill.maxBytesTotal`) lê o uso dos outros spills sem
+  coordenação. Com vários nós enchendo o spill ao mesmo tempo, o uso contabilizado pode passar do `maxBytesTotal` por
+  até cerca de um bloco por spill concorrente. Medido com blocos de ~880 B: +186 a +640 B na 8.16.0 e +32 a +520 B
+  com a regra de admissão anterior (sem os registros do NQueue), ou seja, o comportamento já existia. No teste, o
+  disco real não passou do total. A serialização da admissão contra o total fica para a próxima versão.
 - Releitura antes do corte da migração sem métrica própria (prazo `placementInspectTimeout`, 2 s).
 - Sem comando para "vale a cópia do seguidor" no hold de tópico: a saída é trocar o líder.
 - Séries sem marca de custódia continuam expostas à regressão do catálogo depois de uma troca de líder (a marca só

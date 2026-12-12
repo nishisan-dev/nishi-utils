@@ -1784,6 +1784,12 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   disparo da compactação e o começo da cópia, numa thread que ainda não começou a copiar, pode passar do teto por
   alguns blocos (intercalação teórica, não reproduzida).
 
+  Limite conhecido do teto total: a admissão pela soma dos spills lê o uso dos outros spills sem coordenação. Com
+  vários nós enchendo o spill ao mesmo tempo, o uso contabilizado pode passar do `maxBytesTotal` por até cerca de um
+  bloco por spill concorrente. Com blocos de ~880 B, o excesso medido foi de +186 a +640 B na 8.16.0 e de +32 a
+  +520 B com a regra de admissão anterior (sem os registros do NQueue), em que o comportamento já existia; no teste,
+  o disco real não passou do total. A serialização da admissão contra o total fica para a próxima versão.
+
 ### Hold de tópico do NGrid (runbook)
 
 Sinais e comando estão na [seção 10](ngrrd-cluster.md#10-métricas) e na [seção 11](ngrrd-cluster.md#11-cli-de-administração)
