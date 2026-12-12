@@ -227,6 +227,21 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `NOT_OPEN` até o próximo `OPEN`. A reabertura pela memória depois de evicção ou TTL, com a troca em voo, tem a
   mesma limitação. As escritas admitidas nesse intervalo já foram aplicadas com a definição nova.
 
+### Validação
+- `nishi-utils-ngrrd-cluster` (`verify`, testes unitários): 1.893 testes, sem falhas nem erros (6 ignorados: benchmarks e compatibilidade).
+- Perfil `ngrrd-cluster` (testes de cluster em processo): 62 testes, 1 falha: `WeightedGeometryClusterTest`, instável
+  conhecida da base; isolada, passou 3 de 3 na 8.16.0 e 3 de 3 na base.
+- `nishi-utils-core`: 912 testes, 2 falhas, 9 ignorados. As duas, `HalfOpenConnectionTest` e
+  `LegacyHandbackCompleteCrossTopicTest`, são instáveis sob carga; isoladas, passaram 3 de 3 nos dois lados. A
+  release não altera esse módulo.
+- `nishi-utils-oss`: 354 testes, sem falhas.
+- Escrita sem cerca, 8.16.0 × 8.15.0 (24 pares, em duas placas ARM): vazão −1,1% (IC95% −3,9% a +1,8%), `itP50`
+  −1,2%, CPU das threads portadoras 0,0%. O enfileiramento no cliente (`enqP50`) sobe 6,9%, resíduo herdado que não
+  está no caminho crítico da vazão.
+- [PENDENTE] Suíte de resiliência do core: trava num deadlock anterior à release (presente desde a 8.11.1), em
+  correção.
+- [PENDENTE] Gate de desempenho final.
+
 ---
 
 ## 2026-11-26 — Entrega de séries entre clientes, pool de force do checkpoint e métricas de operação — 8.15.0
