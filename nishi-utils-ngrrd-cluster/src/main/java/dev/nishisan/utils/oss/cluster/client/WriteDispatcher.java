@@ -2026,6 +2026,20 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return false;
     }
 
+    /** Tentativas de reenvio de {@code seriesKey} no buffer de {@code ownerNodeId} — visível para testes. */
+    int retryAttempts(String ownerNodeId, String seriesKey) {
+        NodeBuffer buf = buffers.get(ownerNodeId);
+        if (buf == null) {
+            return 0;
+        }
+        buf.lock.lock();
+        try {
+            return buf.queue.attempts(seriesKey);
+        } finally {
+            buf.lock.unlock();
+        }
+    }
+
     /** Se a rota de {@code seriesKey} tem escrita sem desfecho ({@code submitted > completed}) — visível para testes. */
     boolean hasPendingWrites(String seriesKey) {
         SeriesRoute route = routes.get(seriesKey);
@@ -2614,8 +2628,32 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             buf.maintenance = maintenanceView.maintenance(owner).isPresent();
         }
 
-        for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
-            applyStatus(owner, buf, entry.getKey(), entry.getValue(), response);
+        List<String> succeeded = new ArrayList<>(bySeries.size());
+        try {
+            for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
+                applyStatus(owner, buf, entry.getKey(), entry.getValue(), response, succeeded);
+            }
+        } finally {
+            clearAttempts(buf, succeeded);
+        }
+    }
+
+    /**
+     * Zera, numa aquisição só do {@code buf.lock} por lote, as tentativas de reenvio das séries que tiveram o
+     * {@code OK} aplicado. As tentativas só alimentam o backoff por série neste buffer, e o próximo
+     * {@code takeBatch} dele é desta mesma thread, depois daqui: o estado com que o buffer segue é o mesmo de zerar
+     * série a série dentro do {@code applyStatus}. Muda só o momento: tentativas que outra thread traga para a série
+     * neste buffer entre o {@code OK} e aqui (redirecionamento) são zeradas, como se tivessem chegado antes do OK.
+     */
+    private static void clearAttempts(NodeBuffer buf, List<String> seriesKeys) {
+        if (seriesKeys.isEmpty()) {
+            return;
+        }
+        buf.lock.lock();
+        try {
+            buf.queue.succeeded(seriesKeys);
+        } finally {
+            buf.lock.unlock();
         }
     }
 
@@ -2672,8 +2710,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
+    /**
+     * Aplica à rota da série o status dela na resposta do lote. Com {@code OK}, acrescenta a série a
+     * {@code succeeded}: quem chama zera as tentativas de reenvio dela em {@code buf}, uma vez por lote
+     * ({@link #clearAttempts}).
+     */
     private void applyStatus(String owner, NodeBuffer buf, String seriesKey, List<Pending> writes,
-            WriteBatchResponse response) {
+            WriteBatchResponse response, List<String> succeeded) {
         SeriesRoute currentRoute = routes.get(seriesKey);
         if (currentRoute == null) return;
         // Fase 2 da remoção e aviso de série terminal: só depois de soltar o route.lock (ordem bin → route.lock;
@@ -2690,9 +2733,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         SeriesStatus status = response.statusBySeries().getOrDefault(seriesKey, SeriesStatus.ERROR);
         switch (status) {
             case OK -> {
-                buf.lock.lock();
-                try { buf.queue.succeeded(seriesKey); }
-                finally { buf.lock.unlock(); }
+                succeeded.add(seriesKey);
                 samplesSentCount.add(writes.size());
                 seriesSucceededListener.accept(seriesKey);
                 retire = completeWrites(currentRoute, writes.size(), null, SeriesStatus.OK);
@@ -4329,8 +4370,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             ready.remove(key);
         }
         int nextAttempt(String key) { return attempts.merge(key, 1, Integer::sum); }
-        void succeeded(String key) { attempts.remove(key); }
+        /** Zera as tentativas de {@code keys}, as séries com {@code OK} num lote. */
+        void succeeded(List<String> keys) {
+            if (attempts.isEmpty()) { return; }
+            for (String key : keys) { attempts.remove(key); }
+        }
         boolean hasAttempts(String key) { return attempts.containsKey(key); }
+        int attempts(String key) { return attempts.getOrDefault(key, 0); }
         /**
          * A rota da série saiu do mapa: esquece as tentativas dela e, se não houver escrita da série neste buffer,
          * também uma pausa que ficou para trás (uma pausa sem prazo prenderia a próxima rota da mesma chave).
