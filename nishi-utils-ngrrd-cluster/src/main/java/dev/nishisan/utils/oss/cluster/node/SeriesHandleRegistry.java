@@ -1060,7 +1060,7 @@ public final class SeriesHandleRegistry implements Closeable {
         if (!definitionsEnabled()) {
             return null;
         }
-        SeriesLifecycleJournal.BindingUpdate pending = bindingCommitter.pendingUpdate(seriesKey);
+        BindingCommitter.Pending pending = bindingCommitter.pendingRequest(seriesKey);
         SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
         if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE || entry.definition() == null) {
             return null;
@@ -1085,7 +1085,8 @@ public final class SeriesHandleRegistry implements Closeable {
      * OPEN responde {@code ERROR}.</p>
      *
      * @param requestedDurability durabilidade pedida no OPEN; nulo = padrão do nó
-     * @return o future do commit síncrono (vínculo ou revogação), se houver
+     * @return o future do commit síncrono (vínculo ou revogação), se houver; com o mesmo vínculo de uma troca síncrona
+     *         ainda pendente, o future dessa troca (D27)
      */
     public Optional<CompletableFuture<Void>> bindDefinition(String seriesKey, Durability requestedDurability) {
         Objects.requireNonNull(seriesKey, "seriesKey");
@@ -1100,7 +1101,7 @@ public final class SeriesHandleRegistry implements Closeable {
         BindingCommitter committer = bindingCommitter;
         // Pendente antes da entrada (ver pendingBinding): um commit em grupo que termina entre as duas leituras não
         // faz o vínculo efetivo voltar ao durável anterior.
-        SeriesLifecycleJournal.BindingUpdate pending = committer.pendingUpdate(seriesKey);
+        BindingCommitter.Pending pending = committer.pendingRequest(seriesKey);
         SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
         if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE) {
             return Optional.empty();
@@ -1109,7 +1110,11 @@ public final class SeriesHandleRegistry implements Closeable {
         DefinitionBinding pendingBinding = pendingBinding(pending, entry);
         DefinitionBinding effective = pendingBinding != null ? pendingBinding : entry.definition();
         if (binding.equals(effective)) {
-            return Optional.empty();
+            // D27: o mesmo vínculo de uma troca síncrona ainda em voo (por exemplo, o retry do cliente) espera o mesmo
+            // fsync antes do OK, e falha se ele falhar. O future é esperado por quem chama fora do stripe, e o commit
+            // não toma o stripe. Vínculo durável ou pendente assíncrono: nada a esperar, como antes.
+            CompletableFuture<Void> inFlight = pendingBinding != null ? pending.definitionSync() : null;
+            return inFlight == null ? Optional.empty() : Optional.of(inFlight);
         }
         boolean sync = effective != null && !effective.definitionHash().equals(hash);
         BindFailure failure;
@@ -1163,10 +1168,10 @@ public final class SeriesHandleRegistry implements Closeable {
      * commit que terminasse entre as duas leituras devolveria o vínculo durável anterior: o OPEN que volta a ele não
      * submeteria nada, e journal e memória divergiriam.
      */
-    private static DefinitionBinding pendingBinding(SeriesLifecycleJournal.BindingUpdate pending,
+    private static DefinitionBinding pendingBinding(BindingCommitter.Pending pending,
             SeriesLifecycleJournal.Entry entry) {
-        return pending != null && entry != null && pending.generationId().equals(entry.generationId())
-                ? pending.definition() : null;
+        return pending != null && entry != null && pending.update().generationId().equals(entry.generationId())
+                ? pending.update().definition() : null;
     }
 
     /** Causa de um vínculo que não pôde ser gravado ({@code definitions.bindFailed.<causa>}). */
@@ -1344,11 +1349,11 @@ public final class SeriesHandleRegistry implements Closeable {
         // preenchida antes de a anterior sair (o OPEN vincula a memória antes de submeter; o commit publica no journal
         // antes de tirar o pendente), então nenhum vínculo some entre duas leituras (ver pendingBinding).
         String memoryHash = hashBySeriesKey.get(seriesKey);
-        SeriesLifecycleJournal.BindingUpdate pendingUpdate = bindingCommitter.pendingUpdate(seriesKey);
+        BindingCommitter.Pending pendingRequest = bindingCommitter.pendingRequest(seriesKey);
         SeriesLifecycleJournal.Entry entry = entryAfterPendingRead(seriesKey);
         DefinitionBinding persisted = entry != null && entry.phase() == SeriesLifecycleJournal.Phase.ACTIVE
                 ? entry.definition() : null;
-        DefinitionBinding pending = pendingBinding(pendingUpdate, entry);
+        DefinitionBinding pending = pendingBinding(pendingRequest, entry);
         if (memoryHash != null) {
             // O vínculo em memória é o mais novo: sem o YAML dele, levar o pendente ou o do journal seria levar um velho.
             return loadByHash(memoryHash)

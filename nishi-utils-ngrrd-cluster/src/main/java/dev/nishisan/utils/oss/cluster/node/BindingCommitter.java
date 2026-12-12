@@ -75,18 +75,38 @@ public final class BindingCommitter implements AutoCloseable {
         }
     }
 
-    /** Pedido pendente de uma série; identidade importa (remoção condicional depois do commit). */
-    private static final class Pending {
+    /**
+     * Pedido pendente de uma série; identidade importa (remoção condicional depois do commit). Imutável: uma fusão cria
+     * outro pedido, então quem o leu de {@code pending} vê vínculo, epoch e future coerentes entre si.
+     */
+    static final class Pending {
         private final SeriesLifecycleJournal.BindingUpdate update;
         private final List<CompletableFuture<Void>> waiters;
         // Subconjunto de waiters vindos de pedidos que trazem um vínculo de definição.
         private final List<CompletableFuture<Void>> definitionWaiters;
+        // Future do pedido síncrono que trouxe o vínculo de update, ou nulo se ele veio de um pedido assíncrono.
+        private final CompletableFuture<Void> definitionSync;
 
         private Pending(SeriesLifecycleJournal.BindingUpdate update, List<CompletableFuture<Void>> waiters,
-                List<CompletableFuture<Void>> definitionWaiters) {
+                List<CompletableFuture<Void>> definitionWaiters, CompletableFuture<Void> definitionSync) {
             this.update = update;
             this.waiters = waiters;
             this.definitionWaiters = definitionWaiters;
+            this.definitionSync = definitionSync;
+        }
+
+        /** Vínculo e/ou epoch do pedido. */
+        SeriesLifecycleJournal.BindingUpdate update() {
+            return update;
+        }
+
+        /**
+         * Future do pedido síncrono (troca de hash na mesma geração) que trouxe o vínculo deste pedido, ou {@code null}
+         * se o vínculo veio de um pedido assíncrono (ou o pedido não traz vínculo). Conclui depois do {@code fsync} do
+         * commit que grava o vínculo, ou falha com a mesma exceção dele.
+         */
+        CompletableFuture<Void> definitionSync() {
+            return definitionSync;
         }
 
         private static boolean changesDefinition(SeriesLifecycleJournal.BindingUpdate update) {
@@ -165,11 +185,12 @@ public final class BindingCommitter implements AutoCloseable {
         pending.compute(seriesKey, (key, current) -> {
             Pending merged;
             List<CompletableFuture<Void>> own = Pending.changesDefinition(update) ? List.of(waiter) : List.of();
+            CompletableFuture<Void> ownSync = Pending.changesDefinition(update) && sync ? waiter : null;
             if (current == null) {
-                merged = new Pending(update, List.of(waiter), own);
+                merged = new Pending(update, List.of(waiter), own, ownSync);
             } else if (!current.update.generationId().equals(update.generationId())) {
                 superseded.addAll(current.waiters);
-                merged = new Pending(update, List.of(waiter), own);
+                merged = new Pending(update, List.of(waiter), own, ownSync);
             } else {
                 // A escrita mais recente vence: um vínculo novo substitui o pendente; um epoch sozinho o preserva.
                 var definition = update.definition() != null ? update.definition() : current.update.definition();
@@ -179,8 +200,11 @@ public final class BindingCommitter implements AutoCloseable {
                 waiters.add(waiter);
                 List<CompletableFuture<Void>> definitionWaiters = new ArrayList<>(current.definitionWaiters);
                 definitionWaiters.addAll(own);
+                // O future síncrono acompanha o vínculo: um vínculo novo traz o dele (ou nenhum, se assíncrono).
+                CompletableFuture<Void> definitionSync = Pending.changesDefinition(update) ? ownSync
+                        : current.definitionSync;
                 merged = new Pending(new SeriesLifecycleJournal.BindingUpdate(update.generationId(), definition, epoch),
-                        List.copyOf(waiters), List.copyOf(definitionWaiters));
+                        List.copyOf(waiters), List.copyOf(definitionWaiters), definitionSync);
             }
             // Conta o hash novo antes de descontar o antigo: a coleta nunca vê o hash pendente sem contagem.
             incrementHash(pendingByHash, merged.hash());
@@ -220,14 +244,14 @@ public final class BindingCommitter implements AutoCloseable {
     }
 
     /**
-     * Pedido pendente da série (vínculo e/ou epoch), sem filtro de geração, ou {@code null}. Sem alocação. Serve a
-     * quem precisa ler o pendente <strong>antes</strong> da entrada do journal: um pedido só sai de {@code pending}
-     * depois que o commit em grupo o publicou no journal, então, lido o pendente primeiro, ou ele ainda vale, ou a
-     * entrada lida depois já traz o vínculo dele. Quem chama confere a geração contra essa entrada.
+     * Pedido pendente da série (vínculo e/ou epoch, com o future da troca síncrona que trouxe o vínculo), sem filtro de
+     * geração, ou {@code null}. Sem alocação. Serve a quem precisa ler o pendente <strong>antes</strong> da entrada do
+     * journal: um pedido só sai de {@code pending} depois que o commit em grupo o publicou no journal, então, lido o
+     * pendente primeiro, ou ele ainda vale, ou a entrada lida depois já traz o vínculo dele. Quem chama confere a
+     * geração contra essa entrada.
      */
-    SeriesLifecycleJournal.BindingUpdate pendingUpdate(String seriesKey) {
-        Pending current = pending.get(seriesKey);
-        return current == null ? null : current.update;
+    Pending pendingRequest(String seriesKey) {
+        return pending.get(seriesKey);
     }
 
     /**
@@ -265,7 +289,7 @@ public final class BindingCommitter implements AutoCloseable {
                     List<CompletableFuture<Void>> remaining = new ArrayList<>(current.waiters);
                     remaining.removeAll(current.definitionWaiters);
                     return new Pending(new SeriesLifecycleJournal.BindingUpdate(current.update.generationId(), null,
-                            current.update.writerEpoch()), List.copyOf(remaining), List.of());
+                            current.update.writerEpoch()), List.copyOf(remaining), List.of(), null);
                 });
             } finally {
                 pendingLock.unlock();
