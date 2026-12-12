@@ -268,7 +268,8 @@ public final class BindingCommitter implements AutoCloseable {
      * geração, ou {@code null}. Sem alocação. Serve a quem precisa ler o pendente <strong>antes</strong> da entrada do
      * journal: um pedido só sai de {@code pending} depois que o commit em grupo o publicou no journal, então, lido o
      * pendente primeiro, ou ele ainda vale, ou a entrada lida depois já traz o vínculo dele. Quem chama confere a
-     * geração contra essa entrada.
+     * geração contra essa entrada. A única exceção é {@link #supersedeDefinition}, que tira o vínculo antes de gravar
+     * no journal, sob o stripe da série ou o {@code seriesLock} da migração (ver lá).
      */
     Pending pendingRequest(String seriesKey) {
         return pending.get(seriesKey);
@@ -286,6 +287,12 @@ public final class BindingCommitter implements AutoCloseable {
      * {@code commitLock} e depois o lock do journal (dentro de {@code journalWrite}), a mesma ordem de {@link #flushNow}.
      * A coleta de lixo toma o lock de escrita do store sem {@code commitLock}, e nenhum caminho toma {@code commitLock}
      * e depois o store.</p>
+     *
+     * <p>Exceção à ordem de {@link #pendingRequest}: aqui o vínculo sai de {@code pending} <strong>antes</strong> da
+     * escrita no journal. É seguro porque os chamadores rodam sob o stripe da série (revogação B1 no OPEN) ou sob o
+     * {@code seriesLock} do destino da migração, onde nenhum leitor da mesma série se intercala; um leitor sem esses
+     * locks entre os dois passos veria o vínculo durável anterior, linearizável antes da substituição, e o vínculo
+     * descartado nunca fica durável.</p>
      *
      * @param journalWrite escrita no journal; uma exceção dela volta ao chamador (o pendente já foi ajustado)
      */
