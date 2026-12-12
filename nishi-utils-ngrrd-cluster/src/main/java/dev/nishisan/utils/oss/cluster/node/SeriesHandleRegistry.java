@@ -381,6 +381,10 @@ public final class SeriesHandleRegistry implements Closeable {
     private final AtomicLong reopenOwnerConfirmations = new AtomicLong();
     /** Séries recusadas pela barreira de dono, por resposta divergente ou líder indisponível ({@code reopen.ownerRefused}). */
     private final AtomicLong reopenOwnerRefused = new AtomicLong();
+    /** OPENs por referência de definição (sem YAML) cujo hash foi achado ({@code open.byRef}, 8.17). */
+    private final AtomicLong openByRef = new AtomicLong();
+    /** OPENs por referência de definição respondidos com {@code DEFINITION_UNKNOWN} ({@code open.definitionUnknown}). */
+    private final AtomicLong openDefinitionUnknown = new AtomicLong();
     /** Vínculos que não puderam ser gravados, por causa ({@code definitions.bindFailed.*}). */
     private final Map<BindFailure, AtomicLong> bindFailedByCause = newBindFailedCounters();
     /** Falhas de vínculo desde o último WARN agrupado. */
@@ -1351,6 +1355,26 @@ public final class SeriesHandleRegistry implements Closeable {
         return loadByHash(again.get().hash());
     }
 
+    /**
+     * YAML de um hash qualquer, para o OPEN por referência de definição (8.17, §6.3): a memória do registry e depois o
+     * {@link DefinitionStore} (I/O com conferência do SHA-256, sem o lock do store). Com a persistência desligada, só a
+     * memória. Não olha série nenhuma; quem chama não pode estar sob o stripe (D9).
+     *
+     * @return vazio se o hash é desconhecido, foi coletado ou o arquivo está corrompido
+     */
+    public Optional<String> loadDefinitionByHash(String hash) {
+        Objects.requireNonNull(hash, "hash");
+        return loadByHash(hash);
+    }
+
+    /**
+     * Conta um OPEN por referência de definição: {@code open.byRef} quando o hash foi achado,
+     * {@code open.definitionUnknown} quando não foi.
+     */
+    public void noteOpenByRef(boolean known) {
+        (known ? openByRef : openDefinitionUnknown).incrementAndGet();
+    }
+
     private Optional<String> loadByHash(String hash) {
         DefinitionStore store = definitionStore;
         if (store != null) {
@@ -1557,6 +1581,8 @@ public final class SeriesHandleRegistry implements Closeable {
         metrics.put("reopen.ownerRefused", reopenOwnerRefused.get());
         metrics.put("reopen.missingDefinition", reopenMissingDefinition.get());
         metrics.put("reopen.geometryMismatch", reopenGeometryMismatch.get());
+        metrics.put("open.byRef", openByRef.get());
+        metrics.put("open.definitionUnknown", openDefinitionUnknown.get());
         return metrics;
     }
 
@@ -2358,7 +2384,11 @@ public final class SeriesHandleRegistry implements Closeable {
     /**
      * Referência à definição de uma série, resolvida só em memória (D34).
      *
-     * @param hash           SHA-256 hex do YAML
+     * <p>Não confundir com a interface pública {@link dev.nishisan.utils.oss.cluster.api.DefinitionRef} do cliente
+     * (8.17), que a aplicação obtém por {@code NgrrdClusterClient#definition} para abrir séries por hash: este record
+     * é a referência interna do storage node ao vínculo de uma série.</p>
+     *
+     * @param hash          SHA-256 hex do YAML
      * @param definitionName {@code metadata.name}, pelo índice do repositório (pode ser nulo)
      * @param geometryId     id da geometria, pelo índice do repositório (pode ser nulo)
      */

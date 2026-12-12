@@ -17,12 +17,14 @@
 
 package dev.nishisan.utils.oss.cluster.client;
 
+import dev.nishisan.utils.oss.cluster.api.DefinitionRef;
 import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
 import dev.nishisan.utils.oss.config.NgrrdYamlLoader;
 import dev.nishisan.utils.oss.definition.NgrrdDefinition;
 import dev.nishisan.utils.oss.format.DefinitionHash;
 import dev.nishisan.utils.oss.format.SeriesGeometry;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -124,7 +126,23 @@ final class DefinitionInterner {
     }
 
     /**
-     * Definição já analisada, pronta para os handles.
+     * Converte a referência pública na definição do cliente (8.17). É o único ponto em que uma
+     * {@link DefinitionRef} recebida da aplicação vira {@link InternedDefinition}: toda entrada pública que recebe a
+     * referência passa por aqui.
+     *
+     * @throws NullPointerException     se {@code ref} for nulo
+     * @throws IllegalArgumentException se {@code ref} não foi criada por {@code NgrrdClusterClient#definition}
+     */
+    static InternedDefinition fromRef(DefinitionRef ref) {
+        Objects.requireNonNull(ref, "definition");
+        if (ref instanceof InternedDefinition definition) return definition;
+        throw new IllegalArgumentException("DefinitionRef de " + ref.getClass().getName()
+                + " não foi criada pelo cliente: obtenha a referência por NgrrdClusterClient#definition");
+    }
+
+    /**
+     * Definição já analisada, pronta para os handles. É a implementação de {@link DefinitionRef} (8.17): o objeto
+     * continua válido para quem o guarda mesmo quando o teto de internação impediu a publicação.
      *
      * @param yaml              texto canônico da definição
      * @param hashHex           SHA-256 em hexadecimal do texto
@@ -133,6 +151,27 @@ final class DefinitionInterner {
      * @param seriesKeyTemplate template da chave de série
      */
     record InternedDefinition(String yaml, String hashHex, GeometryDescriptor geometry,
-                              String definitionName, String seriesKeyTemplate) {
+                              String definitionName, String seriesKeyTemplate) implements DefinitionRef {
+
+        @Override
+        public String hash() {
+            return hashHex;
+        }
+
+        @Override
+        public String geometryId() {
+            return geometry == null ? null : geometry.id();
+        }
+
+        @Override
+        public String seriesKey(Map<String, String> tags) {
+            return SeriesKeyTemplate.resolve(seriesKeyTemplate, Objects.requireNonNull(tags, "tags"));
+        }
+
+        /** Sem o YAML: o texto pode ser grande e não deve ir para logs. */
+        @Override
+        public String toString() {
+            return "DefinitionRef[name=" + definitionName + ", hash=" + hashHex + ", geometryId=" + geometryId() + "]";
+        }
     }
 }

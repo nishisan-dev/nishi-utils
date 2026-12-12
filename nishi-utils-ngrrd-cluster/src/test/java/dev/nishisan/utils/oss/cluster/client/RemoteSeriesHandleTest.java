@@ -511,7 +511,8 @@ class RemoteSeriesHandleTest {
 
     @Test
     void handleComCriarNaoConfereCapacidade() {
-        capabilities = CapabilityFixtures.unused();
+        // 8.17: a escolha entre OPEN por hash e com YAML só consulta o status local; nenhuma leitura forte.
+        capabilities = CapabilityFixtures.localOnlyWithoutStatus();
         RemoteSeriesHandle handle = newHandle();
         rpc.respondNext((cmd, body) -> openOk(OWNER_A.value()));
         handle.open();
