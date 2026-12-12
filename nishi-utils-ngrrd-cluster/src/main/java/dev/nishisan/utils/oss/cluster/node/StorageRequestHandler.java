@@ -697,18 +697,26 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         // Dono de todas as séries do lote de uma vez: os redirecionamentos que precisam de confirmação no
         // líder saem numa única consulta (issue #177).
         Map<String, Ownership> ownerships = ownershipBatch(writesBySeries.keySet(), null);
-        Map<String, SeriesStatus> gates = new LinkedHashMap<>();
-        Map<String, Ownership> barrierRefusals = new LinkedHashMap<>();
-        Map<String, WriterFencing.WriteDecision> fenced = new LinkedHashMap<>();
-        Map<String, Long> adoptEpochs = new HashMap<>();
-        Map<String, Optional<SeriesPlacement>> gatePlacements = new HashMap<>();
+        // Gating do lote numa passada: o estado de cada série fica em vetores indexados pela posição dela no lote (a
+        // ordem do LinkedHashMap), com uma consulta a ownerships por série. Os vetores e mapas de recusa, adoção e
+        // placement só nascem no primeiro uso; o caso comum (todas aceitas) não aloca nenhum deles.
+        int size = writesBySeries.size();
+        Ownership[] owners = new Ownership[size];
+        int index = 0;
+        for (String key : writesBySeries.keySet()) owners[index++] = ownerships.get(key);
+        SeriesStatus[] gates = null;
+        WriterFencing.WriteDecision[] fenced = null;
+        Map<String, Ownership> barrierRefusals = Map.of();
         WriterFencing fencing = fencing();
         // null = cliente 8.15 (recebe ERROR numa série cercada); vazio = cliente 8.16 (recebe FENCED).
         Map<String, Long> writerEpochs = request.writerEpochs();
         // Lote sem nenhuma época (escritores sem cerca): nenhuma consulta por série ao mapa.
         boolean hasEpochValues = writerEpochs != null && !writerEpochs.isEmpty();
         if (registry.lifecycle() != null) {
+            Map<String, Optional<SeriesPlacement>> gatePlacements = null;
+            index = 0;
             for (var series : writesBySeries.entrySet()) {
+                int i = index++;
                 SeriesStatus blocked = null;
                 for (SeriesWrite write : series.getValue()) {
                     blocked = registry.lifecycle().gate(series.getKey(), write.generationId());
@@ -725,47 +733,104 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                                     series.getValue().stream().map(SeriesWrite::generationId)
                                             .collect(Collectors.toSet()));
                     blocked = entryGate.status();
-                    if (entryGate.placement() != null) gatePlacements.put(series.getKey(), entryGate.placement());
+                    if (entryGate.placement() != null) {
+                        if (gatePlacements == null) gatePlacements = new HashMap<>();
+                        gatePlacements.put(series.getKey(), entryGate.placement());
+                    }
                 }
-                if (blocked != null) gates.put(series.getKey(), blocked);
+                if (blocked != null) {
+                    if (gates == null) gates = new SeriesStatus[size];
+                    gates[i] = blocked;
+                }
             }
             // §3.3.1: gate de writerEpoch logo depois do gate de lifecycle, sob os stripes; a adoção de um epoch maior
             // que o durável vai no mesmo putAll de receipts() (um fsync).
+            long[] adopt = null;
             if (fencing != null) {
+                index = 0;
                 for (String key : writesBySeries.keySet()) {
-                    if (gates.containsKey(key) || ownerships.get(key).status() != SeriesStatus.OK) continue;
+                    int i = index++;
+                    if ((gates != null && gates[i] != null) || owners[i].status() != SeriesStatus.OK) continue;
                     // Uma leitura da época por série do lote (a chave do mapa vem do fio e não é a mesma String).
                     Long batchEpoch = hasEpochValues ? writerEpochs.get(key) : null;
                     WriterFencing.WriteDecision decision = fencing.onWrite(key, batchEpoch, writerEpochs != null);
-                    if (decision.status() != null) fenced.put(key, decision);
-                    else if (decision.adopt() > 0) adoptEpochs.put(key, decision.adopt());
+                    if (decision.status() != null) {
+                        if (fenced == null) fenced = new WriterFencing.WriteDecision[size];
+                        fenced[i] = decision;
+                    } else if (decision.adopt() > 0) {
+                        if (adopt == null) adopt = new long[size];
+                        adopt[i] = decision.adopt();
+                    }
                 }
             }
-            var candidates = writesBySeries.keySet().stream().filter(key -> !gates.containsKey(key)
-                    && !fenced.containsKey(key) && ownerships.get(key).status() == SeriesStatus.OK).toList();
+            // Candidatas à barreira: sem gate, sem cerca e com dono OK, na ordem do lote.
+            boolean[] admittedAt = new boolean[size];
+            List<String> admitted = new ArrayList<>(size);
+            index = 0;
+            for (String key : writesBySeries.keySet()) {
+                int i = index++;
+                if ((gates == null || gates[i] == null) && (fenced == null || fenced[i] == null)
+                        && owners[i].status() == SeriesStatus.OK) {
+                    admittedAt[i] = true;
+                    admitted.add(key);
+                }
+            }
             // D26: a barreira de dono da reabertura vinda do journal roda antes de receipts(), numa consulta só;
             // uma série recusada nunca avança receivedThrough.
-            barrierRefusals.putAll(ownerBarrier(candidates));
-            var admitted = candidates.stream().filter(key -> !barrierRefusals.containsKey(key)).toList();
-            adoptEpochs.keySet().retainAll(admitted);
+            barrierRefusals = ownerBarrier(admitted);
+            if (!barrierRefusals.isEmpty()) {
+                index = 0;
+                for (String key : writesBySeries.keySet()) {
+                    int i = index++;
+                    if (admittedAt[i] && barrierRefusals.containsKey(key)) admittedAt[i] = false;
+                }
+                admitted.removeIf(barrierRefusals::containsKey);
+            }
+            // Adoção só das admitidas (a recusada pela barreira não adota).
+            Map<String, Long> adoptEpochs = Map.of();
+            if (adopt != null) {
+                adoptEpochs = new HashMap<>();
+                index = 0;
+                for (String key : writesBySeries.keySet()) {
+                    int i = index++;
+                    if (admittedAt[i] && adopt[i] > 0) adoptEpochs.put(key, adopt[i]);
+                }
+            }
             try {
-                registry.lifecycle().receipts(admitted, adoptEpochs, gatePlacements);
+                registry.lifecycle().receipts(admitted, adoptEpochs, gatePlacements == null ? Map.of() : gatePlacements);
                 if (fencing != null) fencing.recordAdopted(adoptEpochs.size());
                 // A legacy writer may have had no local journal yet. Check its tokens against
                 // the generation initialized by the authoritative placement before admitting samples.
-                for (String key : admitted) for (var write : writesBySeries.get(key)) {
-                    var blocked = registry.lifecycle().gate(key, write.generationId());
-                    if (blocked != null) gates.put(key, blocked);
+                index = 0;
+                for (var series : writesBySeries.entrySet()) {
+                    int i = index++;
+                    if (!admittedAt[i]) continue;
+                    for (var write : series.getValue()) {
+                        var blocked = registry.lifecycle().gate(series.getKey(), write.generationId());
+                        if (blocked != null) {
+                            if (gates == null) gates = new SeriesStatus[size];
+                            gates[i] = blocked;
+                        }
+                    }
                 }
             }
             catch (RuntimeException e) {
-                for (String key : admitted) { gates.put(key, SeriesStatus.ERROR); errorBySeries.put(key, describe(e)); }
+                if (gates == null) gates = new SeriesStatus[size];
+                index = 0;
+                for (String key : writesBySeries.keySet()) {
+                    int i = index++;
+                    if (!admittedAt[i]) continue;
+                    gates[i] = SeriesStatus.ERROR;
+                    errorBySeries.put(key, describe(e));
+                }
             }
         }
+        index = 0;
         for (Map.Entry<String, List<SeriesWrite>> entry : writesBySeries.entrySet()) {
+            int i = index++;
             String seriesKey = entry.getKey();
-            if (gates.containsKey(seriesKey)) {
-                SeriesStatus blocked = gates.get(seriesKey);
+            SeriesStatus blocked = gates == null ? null : gates[i];
+            if (blocked != null) {
                 statusBySeries.put(seriesKey, blocked);
                 if (blocked == SeriesStatus.WRONG_OWNER) {
                     String hint = registry.lifecycle().custodyOwnerHint(seriesKey);
@@ -776,7 +841,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 samplesFailedCount.add(entry.getValue().size());
                 continue;
             }
-            WriterFencing.WriteDecision fence = fenced.get(seriesKey);
+            WriterFencing.WriteDecision fence = fenced == null ? null : fenced[i];
             if (fence != null) {
                 // Terminal para as amostras deste epoch: contam como falha, como os demais gates.
                 statusBySeries.put(seriesKey, fence.status());
@@ -794,7 +859,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 recordRefusal(seriesKey, refusal.status());
                 continue;
             }
-            Ownership ownership = ownerships.get(seriesKey);
+            Ownership ownership = owners[i];
             if (ownership.status() != SeriesStatus.OK) {
                 statusBySeries.put(seriesKey, ownership.status());
                 if (ownership.owner() != null) {
