@@ -102,8 +102,20 @@ final class NodeSpill {
     static final long RECORD_OVERHEAD_BYTES = 128L;
     /** Folga do custo de cópia de um bloco na rotação sobre o tamanho dele (ver {@link #copyCost}). */
     static final double COPY_FACTOR = 1.1;
-    /** Arquivo temporário da compactação do NQueue. */
-    private static final String COMPACTING_FILE = "data.log.compacting";
+    /**
+     * Bytes dos arquivos fixos de um segmento NQueue recém-aberto (o {@code queue.meta}, de 38 B no formato atual,
+     * e o {@code data.log} vazio), com folga. A rotação soma este custo à reserva ao conferir se começa, porque abre
+     * o segmento novo depois dessa conferência (ver {@link #startRotation}).
+     */
+    static final long NEW_SEGMENT_BYTES = 128L;
+    /**
+     * Bytes exatos do registro do NQueue de cada bloco além dos bytes do bloco, no formato atual: prefixo de 9 B (MAGIC
+     * 4, versão 1, tamanho do cabeçalho 4), cabeçalho de 34 B (índice 8, timestamp 8, tamanho da chave 4 sem chave,
+     * contagem de headers 2, tamanho do payload 4, tamanho do nome da classe 2 e {@code "byte[]"} 6) e 27 B da
+     * serialização Java do {@code byte[]}. A compactação copia o trecho vivo com esses registros, então a regra do
+     * teto (D29) conta o vivo com eles ({@link #recordedLiveBytes}); um teste trava o valor contra o formato real.
+     */
+    static final long NQUEUE_RECORD_BYTES = 70L;
 
     /** Desfecho de uma amostra entregue a {@link Sink#drain}. */
     enum Outcome {
@@ -174,7 +186,14 @@ final class NodeSpill {
     private volatile boolean failed;
     private volatile boolean full;
     private volatile long physicalBytes;
+    /**
+     * Parte de {@link #physicalBytes} em cópias de compactação do NQueue, vistas na mesma medição. Confinado à thread
+     * do spill.
+     */
+    private long compactingBytes;
     private volatile long liveBytes;
+    /** Blocos vivos em disco, nos dois segmentos (espelho publicado de {@code currentBlocks + rotationTargetBlocks}). */
+    private volatile long liveBlocks;
     private final AtomicLong liveSamples = new AtomicLong();
     private final AtomicLong fullEpisodes = new AtomicLong();
     private final AtomicLong rotations = new AtomicLong();
@@ -314,6 +333,19 @@ final class NodeSpill {
     /** Bytes vivos em disco (gravados menos consumidos); só para a métrica {@code spill.bytes}. */
     long liveBytes() {
         return liveBytes;
+    }
+
+    /** Blocos vivos em disco, nos dois segmentos (gravados menos consumidos). */
+    long liveBlocks() {
+        return liveBlocks;
+    }
+
+    /**
+     * Vivo da regra do teto (D29): os bytes vivos mais o registro do NQueue de cada bloco vivo
+     * ({@link #NQUEUE_RECORD_BYTES}), que é o tamanho da cópia da compactação.
+     */
+    long recordedLiveBytes() {
+        return liveBytes + NQUEUE_RECORD_BYTES * liveBlocks;
     }
 
     /** Tamanho físico do diretório do spill na última medição. */
@@ -496,7 +528,7 @@ final class NodeSpill {
             return;
         }
         boolean nowFull = rotating ? !rotationAdmits(lastBlockBytes)
-                : !SpillSizing.admits(physicalBytes, liveBytes, lastBlockBytes, sink.ceilingBytes())
+                : !SpillSizing.admits(physicalBytes, recordedLiveBytes(), lastBlockBytes, sink.ceilingBytes())
                         || !sink.totalAllows(lastBlockBytes);
         setFull(nowFull);
     }
@@ -508,8 +540,10 @@ final class NodeSpill {
         full = nowFull;
         if (nowFull) {
             fullEpisodes.incrementAndGet();
-            LOGGER.warning("NGRRD_CLIENT_SPILL_FULL nó=" + nodeId + " fisico=" + physicalBytes + " vivo=" + liveBytes
-                    + " teto=" + sink.ceilingBytes() + " — admissões do nó passam a bloquear (BLOCK)");
+            // O vivo da regra do teto (com os registros do NQueue) e a reserva da rotação; vivoDados é só o dado.
+            LOGGER.warning("NGRRD_CLIENT_SPILL_FULL nó=" + nodeId + " fisico=" + physicalBytes + " vivo="
+                    + recordedLiveBytes() + " vivoDados=" + liveBytes + " reserva=" + currentReserve() + " teto="
+                    + sink.ceilingBytes() + " — admissões do nó passam a bloquear (BLOCK)");
         } else {
             lock.lock();
             try {
@@ -661,8 +695,11 @@ final class NodeSpill {
 
     /**
      * Inicia a rotação só se a reserva couber (D29 aplicado à rotação): {@code físico + vivo + 2·L_antigo ≤ teto},
-     * no nó e na soma dos spills. Sem espaço, a rotação não começa, as séries redirecionadas seguem pausadas e o
-     * reabastecimento normal continua (§5.3.2: "Sem espaço, a rotação espera").
+     * no nó e na soma dos spills, com o vivo contado com os registros do NQueue ({@link #recordedLiveBytes}) e o
+     * custo dos arquivos fixos do segmento novo ({@link #NEW_SEGMENT_BYTES}) somado à reserva, já que ele é aberto
+     * depois da conferência e a primeira medição da rotação o inclui no físico. Sem espaço, a rotação não começa, as
+     * séries redirecionadas seguem pausadas e o reabastecimento normal continua (§5.3.2: "Sem espaço, a rotação
+     * espera").
      */
     private boolean startRotation() {
         long handReserve = 0L;
@@ -672,8 +709,10 @@ final class NodeSpill {
             handReserve = copyCost(rest.length, 1);
         }
         long reserve = 2L * (copyCost(liveBytes, currentBlocks) + handReserve);
+        // O segmento novo só é aberto depois desta conferência: os arquivos fixos dele já entram na conta aqui.
+        long required = reserve + NEW_SEGMENT_BYTES;
         long ceiling = sink.ceilingBytes();
-        if (physicalBytes + liveBytes + reserve > ceiling || !sink.totalAllows((reserve + 1) / 2)) {
+        if (physicalBytes + recordedLiveBytes() + required > ceiling || !sink.totalAllows((required + 1) / 2)) {
             if (!rotationDeferring) {
                 rotationDeferring = true;
                 rotationDeferred.incrementAndGet();
@@ -732,6 +771,7 @@ final class NodeSpill {
         currentBlocks = rotationTargetBlocks;
         rotationTarget = null;
         rotationTargetBlocks = 0;
+        publishLiveBlocks();
         targetLiveBytes = 0L;
         rotating = false;
         keptSeries.clear();
@@ -761,7 +801,8 @@ final class NodeSpill {
             return false;
         }
         byte[] bytes = SpillBlockCodec.encode(keptForming, inHandTsBase, inHand != null ? inHand : keptForming);
-        if (!SpillSizing.admits(physicalBytes, liveBytes, bytes.length + RECORD_OVERHEAD_BYTES, rotationCeiling)) {
+        if (!SpillSizing.admits(stablePhysicalBytes(), recordedLiveBytes(), bytes.length + RECORD_OVERHEAD_BYTES,
+                rotationCeiling)) {
             reserveViolation("regravação de " + bytes.length + " B não coube");
         }
         try {
@@ -771,6 +812,7 @@ final class NodeSpill {
             return false;
         }
         rotationTargetBlocks++;
+        publishLiveBlocks();
         markOnDisk(keptForming);
         liveBytes += bytes.length;
         targetLiveBytes += bytes.length;
@@ -786,35 +828,46 @@ final class NodeSpill {
 
     /**
      * Admissão de um bloco de {@code blockBytes} (com o registro) na cauda do segmento antigo durante a rotação: paga a
-     * gravação e a cópia futura, {@code +4b}, para o invariante da reserva continuar valendo.
+     * gravação e a cópia futura, {@code +4b}, para o invariante da reserva continuar valendo. O vivo é o da regra do
+     * teto, com os registros do NQueue ({@link #recordedLiveBytes}), como no início da rotação e fora dela: assim o
+     * invariante vale com os registros a cada passo, e não só no fim da rotação.
      */
     private boolean rotationAdmits(long blockBytes) {
         long copy = (long) Math.ceil(blockBytes * COPY_FACTOR) + RECORD_OVERHEAD_BYTES;
         // O teto da admissão segue o recálculo, se ele cair; a reserva continua medida contra o teto do início.
         long ceiling = Math.min(rotationCeiling, sink.ceilingBytes());
-        return physicalBytes + liveBytes + currentReserve() + 2L * blockBytes + 2L * copy <= ceiling
+        return physicalBytes + recordedLiveBytes() + currentReserve() + 2L * blockBytes + 2L * copy <= ceiling
                 && sink.totalAllows(blockBytes + copy);
     }
 
     /**
-     * Confere o invariante da reserva ({@code físico + vivo + 2·L_antigo ≤ teto}) durante a rotação. Uma cópia de
-     * compactação do segmento antigo em curso (o arquivo {@code .compacting}) é transitória e coberta pelo próprio
-     * {@code 2·L_antigo}, então não conta como violação.
+     * Confere o invariante da reserva ({@code físico + vivo + 2·L_antigo ≤ teto}) durante a rotação, com o vivo da
+     * regra do teto ({@link #recordedLiveBytes}) e o físico sem as cópias de compactação
+     * ({@link #stablePhysicalBytes}): a cópia do segmento antigo em curso é transitória e coberta pelo próprio
+     * {@code 2·L_antigo}.
      */
     private void checkReserve() {
         if (!rotating) {
             return;
         }
         reserveChecks.incrementAndGet();
-        if (physicalBytes + liveBytes + currentReserve() > rotationCeiling && !compactionInProgress()) {
-            reserveViolation("físico=" + physicalBytes + " vivo=" + liveBytes + " reserva=" + currentReserve()
-                    + " teto=" + rotationCeiling);
+        long stable = stablePhysicalBytes();
+        long recordedLive = recordedLiveBytes();
+        if (stable + recordedLive + currentReserve() > rotationCeiling) {
+            reserveViolation("físico=" + stable + " compactando=" + compactingBytes + " vivo=" + recordedLive
+                    + " vivoDados=" + liveBytes + " reserva=" + currentReserve() + " teto=" + rotationCeiling);
         }
     }
 
-    private boolean compactionInProgress() {
-        return (current != null && Files.exists(current.dir.resolve(COMPACTING_FILE)))
-                || (rotationTarget != null && Files.exists(rotationTarget.dir.resolve(COMPACTING_FILE)));
+    /**
+     * Físico da última medição sem as cópias de compactação que ela mesma viu. A compactação do NQueue roda em outra
+     * thread e troca {@code data.log} pela cópia sob o lock da fila, então a cópia pode sumir entre a medição e uma
+     * conferência: a conta da reserva usa só o que a medição separou, nunca o estado do diretório lido depois. Com a
+     * troca no meio da varredura, o resultado é o físico de antes ou o de depois da compactação, e os dois respeitam o
+     * invariante.
+     */
+    private long stablePhysicalBytes() {
+        return physicalBytes - compactingBytes;
     }
 
     private void reserveViolation(String detail) {
@@ -878,6 +931,7 @@ final class NodeSpill {
                 return progressed;
             }
             currentBlocks++;
+            publishLiveBlocks();
             markOnDisk(toWrite);
             liveBytes += bytes.length;
             lastBlockBytes = bytes.length + RECORD_OVERHEAD_BYTES;
@@ -1020,9 +1074,13 @@ final class NodeSpill {
         }
     }
 
+    private void publishLiveBlocks() {
+        liveBlocks = (long) currentBlocks + rotationTargetBlocks;
+    }
+
     private boolean fits(long bytes) {
         long incoming = bytes + RECORD_OVERHEAD_BYTES;
-        return SpillSizing.admits(physicalBytes, liveBytes, incoming, sink.ceilingBytes())
+        return SpillSizing.admits(physicalBytes, recordedLiveBytes(), incoming, sink.ceilingBytes())
                 && sink.totalAllows(incoming);
     }
 
@@ -1043,6 +1101,7 @@ final class NodeSpill {
             return null;
         }
         currentBlocks--;
+        publishLiveBlocks();
         unmarkOnDisk(block.samples());
         liveBytes -= bytes.length;
         // Em mão antes de medir: o bloco já saiu do disco (onDisk), e um erro na medição não pode deixá-lo fora das
@@ -1091,6 +1150,7 @@ final class NodeSpill {
         updateReserve();
         currentBlocks = 0;
         rotationTargetBlocks = 0;
+        publishLiveBlocks();
         liveBytes = 0L;
         closeSegments();
         if (!lost.isEmpty()) {
@@ -1162,7 +1222,9 @@ final class NodeSpill {
 
     private void measurePhysical() {
         try {
-            physicalBytes = disk.directoryBytes(dir);
+            SpillSizing.Usage usage = disk.directoryUsage(dir);
+            physicalBytes = usage.bytes();
+            compactingBytes = usage.compactingBytes();
         } catch (IOException | UncheckedIOException e) {
             LOGGER.log(Level.FINE, "Falha ao medir o diretório do spill " + dir, e);
         }

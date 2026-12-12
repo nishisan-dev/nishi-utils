@@ -1147,10 +1147,12 @@ public final class SeriesHandleRegistry implements Closeable {
      * {@code confirmedAfterRestart}. Quem chama faz a barreira de dono no líder antes de reabrir (D18).
      */
     public boolean needsOwnerBarrier(String seriesKey) {
-        // §5.2: com marca "cedida", a barreira não confirma posse; a custódia recusa (MIGRATING) antes dela.
-        if (custodyBlocks(seriesKey)) return false;
+        // Conjunção de predicados sem efeito colateral: os baratos (memória) vêm antes dos que leem o journal, e o
+        // caso comum (série aberta neste processo) decide sem tocá-lo. §5.2: com marca "cedida", a barreira não
+        // confirma posse; a custódia recusa (MIGRATING) antes dela.
         return !hashBySeriesKey.containsKey(seriesKey) && !confirmedAfterRestart.contains(seriesKey)
                 && !forgotten.contains(seriesKey) && !isMigrationFrozen(seriesKey)
+                && !custodyBlocks(seriesKey)
                 && persistedBinding(seriesKey) != null;
     }
 

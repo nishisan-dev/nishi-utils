@@ -1710,6 +1710,69 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   do dono antes de criar uma série e os comandos de `ngrrd-admin`) podem esperar ou estourar o timeout no cliente.
   O comportamento é o mesmo da 8.15. Em manutenção planejada, prefira parar o líder fora do pico de criação de séries.
 
+- **Teto do spill do cliente** (`bufferFullPolicy: SPILL`). O teto por nó (`client.spill.maxBytesPerNode`) e o da
+  soma dos spills (`client.spill.maxBytesTotal`) valem sobre o uso físico do disco, **inclusive durante a
+  compactação** do segmento do spill, quando o arquivo antigo e a cópia da parte viva convivem, e durante a rotação
+  do segmento. Um bloco só é gravado se `físico + vivo + 2 × bloco ≤ teto`: o vivo só chega à metade do teto, e a
+  outra metade fica para a cópia da compactação. Cada bloco gravado ocupa no disco, além dos próprios bytes, 70 B do
+  registro do NQueue, e a cópia da compactação leva esses registros junto. Por isso a conta do teto inclui os 70 B de
+  cada bloco vivo, e a capacidade útil cai com blocos pequenos:
+
+  | Bloco no disco | Capacidade útil |
+  |---|---|
+  | 36 B (1 amostra, chave curta) | −33% |
+  | 225 B (10 amostras) | −12% |
+  | 1,1 KB (50 amostras) | −3% |
+  | 7 KB (500 amostras, `batchMaxSamples` cheio) | −0,5% |
+
+  Blocos pequenos aparecem num nó de taxa baixa, em que os blocos são selados por idade (`batchMaxDelay`) antes de
+  encher. Num teto fixo pequeno com esse perfil, dimensione o teto com essa perda.
+
+  O teto `auto` (padrão) já faz essa conta. Ele vale `taxa ofertada × maintenanceTimeout × 2 × (bytes por amostra +
+  70 B / amostras por bloco) × 1,25`, com piso de 1 GiB e corte em 25% do disco (o total `auto` é 50% do disco). É
+  recalculado a cada minuto com médias móveis: com spill, dos blocos que ele grava; sem spill, de um lote de saída
+  codificado uma vez por minuto só para medir, de onde saem também as amostras por bloco (num nó lento, os blocos do
+  spill podem sair menores que esses lotes, e o registro por amostra fica subestimado até o spill gravar os
+  primeiros blocos). O teto e a cobertura **congelam** enquanto o nó está em backoff ou em manutenção, com os valores
+  de antes da parada. Com o nó parado, o spill guarda 125% do
+  `maintenanceTimeout`. A primeira versão da conta (`taxa × prazo × bytes por amostra × 1,25`) não tinha o fator 2
+  nem os 70 B, e o spill guardava de 24% a 61% do prazo; para o mesmo prazo, o `auto` agora reserva mais disco:
+
+  | Blocos (bytes de dado por amostra medidos) | Teto `auto` agora / antes |
+  |---|---|
+  | 500 amostras (ex.: 120 B, 20 mil amostras/s, 15 min: 2,7 GB → 5,4 GB) | ~2× |
+  | 50 amostras, 28 B | ~2,1× |
+  | 10 amostras, 29 B | ~2,5× |
+  | 1 amostra, 43 B | ~5,3× |
+
+  O piso de 1 GiB continua valendo, então nós de taxa baixa não mudam. Se 25% do disco não comportar o que o `auto`
+  pede, o teto fica nos 25% e sai `NGRRD_CLIENT_SPILL_UNDERSIZED ... motivo=disco` (no máximo um a cada 10 min por
+  nó), com a cobertura real em `coberturaSeg=`; o spill não passa do disco. Para fixar o teto à mão, use um tamanho
+  em `client.spill.maxBytesPerNode` (ex.: `maxBytesPerNode: 4GiB`; unidades binárias), dimensionado pela mesma
+  fórmula com os bytes por amostra da métrica `spillBytesPerSample`. Nenhuma métrica expõe as amostras por bloco:
+  estime-as como `min(batchMaxSamples, taxa do nó × batchMaxDelay)` (um bloco do spill é selado cheio ou por idade)
+  ou, na dúvida, use o pior caso, blocos de 1 amostra (70 B de registro por amostra). Um valor fixo que não cubra o
+  prazo gera o mesmo WARN com `motivo=teto`. A cobertura em `spillProjectedCoverageSeconds` já conta o físico, o vivo
+  com os registros e a reserva de uma rotação em curso.
+
+  O teto total (`client.spill.maxBytesTotal`) também limita cada nó: a admissão confere a soma dos spills, e a
+  cobertura e o WARN valem contra o menor entre o teto do nó e o que o total deixa depois do uso dos outros spills.
+  Quando o total corta, o WARN sai com `motivo=total`. Isso acontece com um `maxBytesTotal` fixo abaixo do teto do nó
+  (ex.: `4GiB` cobria os 2,7 GB da primeira conta, mas não os 5,4 GB de agora) ou com vários nós em spill ao mesmo
+  tempo: com o total `auto` (50% do disco) e o `auto` por nó cortado em 25%, dois nós no corte já ocupam o total, e um
+  terceiro em spill fica sem espaço. Dimensione um `maxBytesTotal` fixo para a soma dos tetos dos nós que podem estar
+  em spill ao mesmo tempo (numa manutenção, normalmente um). Como o uso dos outros spills varia, o `motivo=total` pode
+  ir e voltar; o WARN segue no máximo um a cada 10 min por nó.
+
+  Limite transitório da cobertura: durante uma rotação do spill (séries redirecionadas para outro dono com o nó
+  parado), cada bloco admitido custa ~4,2× o tamanho dele (a gravação e a reserva da cópia), e a cobertura, que conta
+  2× por amostra, promete mais que o spill guarda até a rotação terminar.
+
+  Limites conhecidos da garantia "pico ≤ teto": a regra não tem folga além da própria conta (um erro de poucos bytes
+  por bloco já passaria do teto, e um teste trava os 70 B contra o formato do NQueue); e um consumo do spill entre o
+  disparo da compactação e o começo da cópia, numa thread que ainda não começou a copiar, pode passar do teto por
+  alguns blocos (intercalação teórica, não reproduzida).
+
 ### Hold de tópico do NGrid (runbook)
 
 Sinais e comando estão na [seção 10](ngrrd-cluster.md#10-métricas) e na [seção 11](ngrrd-cluster.md#11-cli-de-administração)

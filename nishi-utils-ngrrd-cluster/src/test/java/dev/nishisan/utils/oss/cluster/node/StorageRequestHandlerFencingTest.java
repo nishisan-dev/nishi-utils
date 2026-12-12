@@ -600,6 +600,54 @@ class StorageRequestHandlerFencingTest {
         assertEquals(4L, node.journal.get(other).writerEpoch());
     }
 
+    @Test
+    void gateDeGeracaoDaOMesmoResultadoComESemEntradaNoJournal() {
+        // Com a entrada no journal o handler nem chama gateWithoutEntry (o conjunto de gerações não é montado); o
+        // resultado para gerações variadas é o mesmo de antes: o gate de lifecycle decide pela geração da entrada.
+        String withEntry = "s-gate-com-entrada";
+        String withoutEntry = "s-gate-sem-entrada";
+        place(withEntry);
+        place(withoutEntry);
+        assertEquals(SeriesStatus.OK, open(withEntry, null).status());
+        String live = node.journal.get(withEntry).generationId();
+        assertNull(node.journal.get(withoutEntry));
+
+        // Entrada existente: o direto no serviço devolve "não lido" para qualquer conjunto, sem consultar o placement.
+        int readsBefore = strongReadsOf(withEntry);
+        for (Set<String> generations : List.of(Set.of(live), Set.of("g-morta"), new java.util.HashSet<>(
+                java.util.Arrays.asList(null, live)))) {
+            SeriesLifecycleService.EntryGate gate = node.lifecycle.gateWithoutEntry(withEntry, generations);
+            assertNull(gate.status());
+            assertNull(gate.placement(), "com entrada, nada é lido");
+        }
+        assertEquals(readsBefore, strongReadsOf(withEntry));
+
+        // Pelo handler: geração viva e sem geração passam; geração morta é SERIES_DELETED, com ou sem entrada.
+        assertEquals(SeriesStatus.OK, writeGenerations(withEntry, live, null).statusBySeries().get(withEntry));
+        assertEquals(SeriesStatus.SERIES_DELETED,
+                writeGenerations(withEntry, live, "g-morta").statusBySeries().get(withEntry));
+        assertEquals(SeriesStatus.SERIES_DELETED,
+                writeGenerations(withoutEntry, leader.get(withoutEntry).generationId(), "g-morta")
+                        .statusBySeries().get(withoutEntry));
+        assertNull(node.journal.get(withoutEntry), "a recusa não cria a entrada");
+        assertEquals(live, node.journal.get(withEntry).generationId());
+    }
+
+    private int strongReadsOf(String key) {
+        AtomicInteger reads = strongReads.get(key);
+        return reads == null ? 0 : reads.get();
+    }
+
+    private WriteBatchResponse writeGenerations(String key, String... generations) {
+        List<SeriesWrite> writes = new java.util.ArrayList<>();
+        long ts = T0;
+        for (String generation : generations) {
+            writes.add(new SeriesWrite(key, "in_octets", ts, 1d, generation));
+            ts += 1_000L;
+        }
+        return (WriteBatchResponse) node.handler.handle(Commands.WRITE_BATCH, new WriteBatchRequest(writes), SOURCE);
+    }
+
     /** Forma da resposta na 8.15, sem o eco. */
     record LegacyWriteBatchResponse(Map<String, SeriesStatus> statusBySeries, Map<String, String> ownerBySeries,
             Map<String, String> errorBySeries) {

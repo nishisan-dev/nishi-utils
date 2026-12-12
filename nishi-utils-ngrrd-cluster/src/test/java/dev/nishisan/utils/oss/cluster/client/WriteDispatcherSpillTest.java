@@ -1877,7 +1877,7 @@ class WriteDispatcherSpillTest {
         }
 
         @Override
-        public long directoryBytes(Path dir) throws IOException {
+        public SpillSizing.Usage directoryUsage(Path dir) throws IOException {
             directoryCallers.add(Thread.currentThread().getName());
             long call = calls.incrementAndGet();
             CountDownLatch blocking = gate;
@@ -1893,9 +1893,10 @@ class WriteDispatcherSpillTest {
             if (call == failAtCall) {
                 throw new IllegalStateException("defeito simulado na medição do spill");
             }
-            long bytes = SpillSizing.REAL_DISK.directoryBytes(dir) * factor;
+            SpillSizing.Usage real = SpillSizing.REAL_DISK.directoryUsage(dir);
+            long bytes = real.bytes() * factor;
             maxObserved.accumulateAndGet(bytes, Math::max);
-            return bytes;
+            return new SpillSizing.Usage(bytes, real.compactingBytes() * factor);
         }
 
         @Override

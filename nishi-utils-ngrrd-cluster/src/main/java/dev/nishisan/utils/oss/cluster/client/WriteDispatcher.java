@@ -192,6 +192,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     private final ConcurrentMap<String, NodeBuffer> buffers = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, SeriesRoute> routes = new ConcurrentHashMap<>();
+    /**
+     * Quantas rotas vivas (no mapa, não destacadas) estão terminais pela cerca ({@code fenceCode != null}). Cada rota
+     * entra na conta em {@link #fenceLocked} e sai em {@link #clearFenceLocked} ou ao ser destacada
+     * ({@link #detachLocked}), sempre sob o {@code route.lock} em que o campo muda. Com {@code 0}, o {@code sendBatch}
+     * pula a checagem de cerca local de cada série do lote.
+     */
+    private final AtomicInteger fencedRoutes = new AtomicInteger();
     // Only outstanding or permanently failed routes participate in global ACK barriers.
     // A linked set keeps snapshots proportional to pending work, even after a large burst.
     // Mutations hold route.lock first; snapshots release pendingLock BEFORE locking routes.
@@ -467,6 +474,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     private void fenceLocked(SeriesRoute route, ErrorCode code, String message, long epoch) {
         route.fenceCode = code;
+        if (!route.fenceCounted && !route.detached) {
+            // Incrementa antes de soltar o lock: quem lê o contador depois deste retorno vê a rota cercada.
+            route.fenceCounted = true;
+            fencedRoutes.incrementAndGet();
+        }
         route.fenceMessage = message;
         route.fenceEpoch = Math.max(route.fenceEpoch, Math.max(epoch, route.writerEpoch));
         // Série removida ou em quarentena tem precedência (o desfecho do release continua SERIES_DELETED), e uma falha
@@ -522,6 +534,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         route.fenceOwnsFirstFailure = false;
         route.fenceCode = null;
+        if (route.fenceCounted) {
+            route.fenceCounted = false;
+            fencedRoutes.decrementAndGet();
+        }
         route.fenceMessage = null;
         if (isIdle(route)) {
             synchronized (pendingLock) {
@@ -708,6 +724,66 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return count;
     }
 
+    /** Rotas vivas terminais pela cerca, como o {@code sendBatch} as vê — visível para testes. */
+    int fencedRoutesCount() {
+        return fencedRoutes.get();
+    }
+
+    /**
+     * Confere, sob o lock de cada rota, que nenhuma rota viva cercada convive com o contador em zero e que o contador
+     * não é negativo — visível para testes.
+     */
+    boolean fencedRoutesCounterBroken() {
+        if (fencedRoutes.get() < 0) {
+            return true;
+        }
+        for (SeriesRoute route : routes.values()) {
+            route.lock.lock();
+            try {
+                if (route.fenceCode != null && !route.detached && fencedRoutes.get() <= 0) {
+                    return true;
+                }
+            } finally {
+                route.lock.unlock();
+            }
+        }
+        return false;
+    }
+
+    /** Quantas rotas do mapa estão cercadas, contadas uma a uma sob o lock — visível para testes. */
+    int liveFencedRoutes() {
+        int count = 0;
+        for (SeriesRoute route : routes.values()) {
+            route.lock.lock();
+            try {
+                if (route.fenceCode != null && !route.detached) {
+                    count++;
+                }
+            } finally {
+                route.lock.unlock();
+            }
+        }
+        return count;
+    }
+
+    /** Torna a rota de {@code key} terminal pela cerca, como uma recusa do dono — visível para testes. */
+    boolean fenceRouteForTest(String key, long epoch) {
+        SeriesRoute route = routes.get(key);
+        if (route == null) {
+            return false;
+        }
+        route.lock.lock();
+        try {
+            if (route.detached) {
+                return false;
+            }
+            fenceLocked(route, ErrorCode.FENCED, "cercada no teste", epoch);
+            return true;
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
     /** Epoch do escritor da rota de {@code key} ({@code -1} sem rota) — visível para testes. */
     long routeWriterEpoch(String key) {
         SeriesRoute route = routes.get(key);
@@ -779,7 +855,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 // Explicit OPEN retires a removed generation, including buffered and in-flight writes.
                 // Destacada já aqui, sob previous.lock: o compute só publica a rota nova depois que este lambda
                 // solta o lock, e quem pegar o lock nessa janela ainda veria previous no mapa.
-                previous.detached = true;
+                detachLocked(previous);
                 // As amostras dela no spill ficam lá e são descartadas no reabastecimento (só decrementam o
                 // spilledPending dela); a geração nova não fica pausada por elas.
                 forgetSpillRedirect(previous);
@@ -864,6 +940,18 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
+     * Destaca a rota (ela saiu ou está saindo do mapa) e, se estava terminal pela cerca, tira-a de
+     * {@link #fencedRoutes}: só rota viva conta. Sob {@code route.lock}.
+     */
+    private void detachLocked(SeriesRoute route) {
+        route.detached = true;
+        if (route.fenceCounted) {
+            route.fenceCounted = false;
+            fencedRoutes.decrementAndGet();
+        }
+    }
+
+    /**
      * Fase 2 da remoção: tira {@code route} do mapa se ela ainda for a rota da chave e continuar
      * {@link #retirable}. Ordem de locks bin do mapa → {@code route.lock}, a mesma de {@link #beginGeneration};
      * por isso nunca roda sob um {@code route.lock} nem dentro de outro {@code compute} de {@link #routes}. Depois
@@ -882,7 +970,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     return current;
                 }
                 // Mesma janela do beginGeneration: o mapa só remove depois que o lambda solta o lock.
-                current.detached = true;
+                detachLocked(current);
                 removed[0] = true;
                 return null;
             } finally {
@@ -1125,7 +1213,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             long diskBytes = usableSpillDisk();
             this.spillTotalMax = SpillSizing.totalCeiling(spill.maxBytesTotal(), diskBytes);
             this.initialNodeSpillMax = SpillSizing.nodeCeiling(spill.maxBytesPerNode(), 0.0, spill.coverageTarget(),
-                    SpillSizing.DEFAULT_BYTES_PER_SAMPLE, diskBytes).bytes();
+                    SpillSizing.DEFAULT_BYTES_PER_SAMPLE, SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE,
+                    diskBytes).bytes();
         } else {
             this.spillSettings = null;
             this.initialNodeSpillMax = 0L;
@@ -1938,6 +2027,20 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return false;
     }
 
+    /** Tentativas de reenvio de {@code seriesKey} no buffer de {@code ownerNodeId} — visível para testes. */
+    int retryAttempts(String ownerNodeId, String seriesKey) {
+        NodeBuffer buf = buffers.get(ownerNodeId);
+        if (buf == null) {
+            return 0;
+        }
+        buf.lock.lock();
+        try {
+            return buf.queue.attempts(seriesKey);
+        } finally {
+            buf.lock.unlock();
+        }
+    }
+
     /** Se a rota de {@code seriesKey} tem escrita sem desfecho ({@code submitted > completed}) — visível para testes. */
     boolean hasPendingWrites(String seriesKey) {
         SeriesRoute route = routes.get(seriesKey);
@@ -2272,16 +2375,24 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             NodeSpill spill = buf.spill;
             if (spill != null) {
                 physical += spill.physicalBytes();
-                live += spill.liveBytes() + spill.rotationReserve();
+                // O vivo com o registro do NQueue de cada bloco: é o tamanho da cópia da compactação.
+                live += spill.recordedLiveBytes() + spill.rotationReserve();
             }
         }
         return SpillSizing.admits(physical, live, incomingBytes, spillTotalMax);
     }
 
+    /** O que a regra de admissão já conta de um spill: físico, vivo com os registros e a reserva da rotação. */
+    private static long spillUsedBytes(NodeSpill spill) {
+        return spill == null ? 0L : spill.physicalBytes() + spill.recordedLiveBytes() + spill.rotationReserve();
+    }
+
     /**
      * Recalcula, no máximo a cada minuto por nó, o teto efetivo do spill (D24), a cobertura projetada e o WARN
      * {@code NGRRD_CLIENT_SPILL_UNDERSIZED} (no máximo um a cada 10 min por nó). O teto e a cobertura ficam
-     * <strong>congelados</strong> enquanto o nó está em backoff ou em manutenção, como a taxa ofertada. Chamado pelo
+     * <strong>congelados</strong> enquanto o nó está em backoff ou em manutenção, como a taxa ofertada. A cobertura
+     * vale contra o menor entre o teto do nó e o que o teto total deixa depois do uso dos outros spills
+     * ({@link SpillSizing#coverageCeiling}); quando o total corta, o WARN sai com {@code motivo=total}. Chamado pelo
      * {@code tickLoop}; visível ao pacote para os testes, que controlam o relógio.
      */
     void refreshSpillSizing() {
@@ -2308,6 +2419,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         spillTotalMax = SpillSizing.totalCeiling(spillSettings.maxBytesTotal(), diskBytes);
         Duration target = spillSettings.coverageTarget();
+        // Uso de todos os spills pela regra de admissão (a mesma soma de totalSpillAllows): a cobertura de um nó
+        // conta o que o teto total deixa depois dos outros.
+        long allUsed = 0L;
+        for (NodeBuffer other : buffers.values()) {
+            allUsed += spillUsedBytes(other.spill);
+        }
         for (Map.Entry<String, NodeBuffer> entry : due) {
             NodeBuffer buf = entry.getValue();
             boolean first = buf.lastSizingMs == Long.MIN_VALUE;
@@ -2316,14 +2433,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 continue;
             }
             SpillSizing.NodeCeiling ceiling = SpillSizing.nodeCeiling(spillSettings.maxBytesPerNode(),
-                    buf.offeredRate, target, buf.bytesPerSample, diskBytes);
+                    buf.offeredRate, target, buf.bytesPerSample, buf.queueRecordBytesPerSample, diskBytes);
             buf.spillEffectiveMax = ceiling.bytes();
-            NodeSpill spill = buf.spill;
-            double coverage = SpillSizing.projectedCoverageSeconds(ceiling.bytes(),
-                    spill == null ? 0L : spill.liveBytes(), buf.offeredRate, buf.bytesPerSample);
+            long used = spillUsedBytes(buf.spill);
+            long coverageCeiling = SpillSizing.coverageCeiling(ceiling.bytes(), spillTotalMax, allUsed - used);
+            double coverage = SpillSizing.projectedCoverageSeconds(coverageCeiling, used, buf.offeredRate,
+                    buf.bytesPerSample, buf.queueRecordBytesPerSample);
             buf.spillCoverageSeconds = coverage;
             String reason = SpillSizing.undersizedReason(spillSettings.maxBytesPerNode(), ceiling.diskLimited(),
-                    coverage, target.toMillis() / 1000.0);
+                    coverageCeiling < ceiling.bytes(), coverage, target.toMillis() / 1000.0);
             if (reason != null && (buf.lastUndersizedWarnMs == Long.MIN_VALUE
                     || now - buf.lastUndersizedWarnMs >= SpillSizing.UNDERSIZED_WARN_INTERVAL_MS)) {
                 buf.lastUndersizedWarnMs = now;
@@ -2456,7 +2574,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 return List.of();
             }
             List<Pending> batch = new ArrayList<>(n);
-            // D31: epoch de cada série já no lote; amostras dela com outro epoch ficam para o próximo lote.
+            // D31: epoch, no lote, das séries com mais de um epoch na fila; amostras delas com outro epoch ficam para o
+            // próximo lote. Quase sempre fica vazio (a tabela do HashMap só é alocada no primeiro put).
             Map<String, Long> batchEpochs = new HashMap<>();
             for (int i = 0; i < n; i++) {
                 Pending pending = buf.queue.pollFirst(clock.millis(), batchEpochs);
@@ -2481,8 +2600,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         for (Pending pending : taken) {
             bySeries.computeIfAbsent(pending.write().seriesKey(), ignored -> new ArrayList<>()).add(pending);
         }
-        // Rota terminal pela cerca: as amostras do epoch cercado falham aqui, sem envio.
-        bySeries.entrySet().removeIf(entry -> failFencedLocally(entry.getKey(), entry.getValue()));
+        // Rota terminal pela cerca: as amostras do epoch cercado falham aqui, sem envio. Sem nenhuma rota cercada
+        // (o caso comum) a checagem por série, com get e lock da rota, é dispensada.
+        if (fencedRoutes.get() > 0) {
+            bySeries.entrySet().removeIf(entry -> failFencedLocally(entry.getKey(), entry.getValue()));
+        }
         if (bySeries.isEmpty()) {
             return;
         }
@@ -2522,8 +2644,40 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             buf.maintenance = maintenanceView.maintenance(owner).isPresent();
         }
 
-        for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
-            applyStatus(owner, buf, entry.getKey(), entry.getValue(), response);
+        List<String> succeeded = new ArrayList<>(bySeries.size());
+        try {
+            for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
+                applyStatus(owner, buf, entry.getKey(), entry.getValue(), response, succeeded);
+            }
+        } finally {
+            clearAttempts(buf, succeeded);
+        }
+    }
+
+    /**
+     * Zera, numa aquisição só do {@code buf.lock} por lote, as tentativas de reenvio das séries que tiveram o
+     * {@code OK} aplicado. As tentativas só alimentam o backoff por série neste buffer, e o próximo
+     * {@code takeBatch} dele é desta mesma thread, depois daqui: o estado com que o buffer segue é o mesmo de zerar
+     * série a série dentro do {@code applyStatus}. Muda só o momento: tentativas que outra thread traga para a série
+     * neste buffer entre o {@code OK} e aqui (redirecionamento) são zeradas, como se tivessem chegado antes do OK.
+     * <p>
+     * A janela tem outra direção: nela, outra thread pode redirecionar a série para fora deste buffer
+     * ({@code applyOwnerLookup} → {@code rerouteLocked} → {@code extract} → {@code carryAttempts}, com {@code max})
+     * ou chamar {@code nextAttempt} nela; as tentativas então chegam ao destino sem o zeramento, e o primeiro backoff
+     * lá sai {@code backoffFor(k+1)} em vez de {@code backoffFor(1)}. O efeito é só de backoff, limitado por
+     * {@code backoffMax}: o único consumidor das tentativas é {@code deferSeries}, e nenhum abandono ou limite
+     * depende delas. A janela já existia na 8.15 e agora cobre também o {@code applyStatus} das séries seguintes do
+     * lote.
+     */
+    private static void clearAttempts(NodeBuffer buf, List<String> seriesKeys) {
+        if (seriesKeys.isEmpty()) {
+            return;
+        }
+        buf.lock.lock();
+        try {
+            buf.queue.succeeded(seriesKeys);
+        } finally {
+            buf.lock.unlock();
         }
     }
 
@@ -2580,8 +2734,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
+    /**
+     * Aplica à rota da série o status dela na resposta do lote. Com {@code OK}, acrescenta a série a
+     * {@code succeeded}: quem chama zera as tentativas de reenvio dela em {@code buf}, uma vez por lote
+     * ({@link #clearAttempts}).
+     */
     private void applyStatus(String owner, NodeBuffer buf, String seriesKey, List<Pending> writes,
-            WriteBatchResponse response) {
+            WriteBatchResponse response, List<String> succeeded) {
         SeriesRoute currentRoute = routes.get(seriesKey);
         if (currentRoute == null) return;
         // Fase 2 da remoção e aviso de série terminal: só depois de soltar o route.lock (ordem bin → route.lock;
@@ -2598,9 +2757,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         SeriesStatus status = response.statusBySeries().getOrDefault(seriesKey, SeriesStatus.ERROR);
         switch (status) {
             case OK -> {
-                buf.lock.lock();
-                try { buf.queue.succeeded(seriesKey); }
-                finally { buf.lock.unlock(); }
+                succeeded.add(seriesKey);
                 samplesSentCount.add(writes.size());
                 seriesSucceededListener.accept(seriesKey);
                 retire = completeWrites(currentRoute, writes.size(), null, SeriesStatus.OK);
@@ -3680,6 +3837,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
          * limpa. Sob {@link #lock}.
          */
         private ErrorCode fenceCode;
+        /** A rota está contada em {@link #fencedRoutes}. Só muda sob {@link #lock}, junto de {@link #fenceCode}. */
+        private boolean fenceCounted;
         private String fenceMessage;
         private long fenceEpoch;
         /** {@code BARRIER}: a primeira falha da rota ({@link #firstFailedSequence}) é da cerca; só então a limpeza a zera. */
@@ -4093,6 +4252,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             return headEpoch;
         }
 
+        /** Se as escritas têm mais de um epoch (mais de uma corrida). */
+        boolean hasManyEpochs() {
+            return rest != null;
+        }
+
         Pending pollFirst() {
             long epoch = headEpoch;
             if (--headCount == 0 && rest != null) {
@@ -4127,8 +4291,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         boolean isEmpty() { return writes.isEmpty(); }
     }
 
-    /** All access is under NodeBuffer.lock. FIFO within a series; round-robin between ready series. */
-    private static final class PendingWrites {
+    /**
+     * All access is under NodeBuffer.lock. FIFO within a series; round-robin between ready series. Visível no pacote
+     * para os testes da composição do lote.
+     */
+    static final class PendingWrites {
         private final Map<String, SeriesQueue> series = new HashMap<>();
         private final LinkedHashSet<String> ready = new LinkedHashSet<>();
         private final Map<String, Delay> paused = new HashMap<>();
@@ -4170,7 +4337,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         /**
          * Próxima amostra pronta, em rodízio entre as séries. Uma série que já está no lote ({@code batchEpochs}) só
          * entrega amostras do mesmo epoch (D31: o lote nunca mistura epochs de uma série); com a cabeça noutro
-         * epoch, ela é pulada e continua pronta para o próximo lote. Registra o epoch das séries novas no lote.
+         * epoch, ela é pulada e continua pronta para o próximo lote.
+         *
+         * <p>Só entram em {@code batchEpochs} as séries com mais de um epoch na fila no momento da retirada. Uma
+         * série de epoch único não muda de epoch até o fim do lote (quem chama segura o {@code NodeBuffer.lock}
+         * durante todo o lote, e só a retirada mexe nas corridas), então registrá-la não mudaria nenhuma decisão.
+         * Com o mapa vazio (o caso comum), a próxima série é a cabeça de {@code ready}, sem iterador nem consulta:
+         * o lote sai igual ao que sairia registrando todas as séries.</p>
          */
         Pending pollFirst(long now, Map<String, Long> batchEpochs) {
             while (!wakeups.isEmpty() && wakeups.peek().until() <= now) {
@@ -4180,21 +4353,26 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 }
             }
             String key = null;
-            for (Iterator<String> it = ready.iterator(); it.hasNext(); ) {
-                String candidate = it.next();
-                Long batchEpoch = batchEpochs.get(candidate);
-                if (batchEpoch == null || batchEpoch == series.get(candidate).headEpoch()) {
-                    it.remove();
-                    key = candidate;
-                    break;
+            if (batchEpochs.isEmpty()) {
+                if (!ready.isEmpty()) { key = ready.removeFirst(); }
+            } else {
+                for (Iterator<String> it = ready.iterator(); it.hasNext(); ) {
+                    String candidate = it.next();
+                    Long batchEpoch = batchEpochs.get(candidate);
+                    if (batchEpoch == null || batchEpoch == series.get(candidate).headEpoch()) {
+                        it.remove();
+                        key = candidate;
+                        break;
+                    }
                 }
             }
             if (key == null) { return null; }
             SeriesQueue queue = series.get(key);
+            boolean manyEpochs = queue.hasManyEpochs();
             Pending pending = queue.pollFirst();
             size--;
             if (queue.isEmpty()) { series.remove(key); } else { ready.add(key); }
-            batchEpochs.putIfAbsent(key, pending.epoch());
+            if (manyEpochs) { batchEpochs.putIfAbsent(key, pending.epoch()); }
             return pending;
         }
         /** Como {@link #defer}, devolvendo a pausa aplicada, para desfazê-la depois só se ainda for ela. */
@@ -4216,8 +4394,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             ready.remove(key);
         }
         int nextAttempt(String key) { return attempts.merge(key, 1, Integer::sum); }
-        void succeeded(String key) { attempts.remove(key); }
+        /** Zera as tentativas de {@code keys}, as séries com {@code OK} num lote. */
+        void succeeded(List<String> keys) {
+            if (attempts.isEmpty()) { return; }
+            for (String key : keys) { attempts.remove(key); }
+        }
         boolean hasAttempts(String key) { return attempts.containsKey(key); }
+        int attempts(String key) { return attempts.getOrDefault(key, 0); }
         /**
          * A rota da série saiu do mapa: esquece as tentativas dela e, se não houver escrita da série neste buffer,
          * também uma pausa que ficou para trás (uma pausa sem prazo prenderia a próxima rota da mesma chave).
@@ -4540,6 +4723,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private volatile double spillCoverageSeconds = Double.POSITIVE_INFINITY;
         /** Média móvel de bytes por amostra do codec do spill. */
         private volatile double bytesPerSample = SpillSizing.DEFAULT_BYTES_PER_SAMPLE;
+        /**
+         * Média móvel dos bytes de registro do NQueue por amostra (o registro de cada bloco dividido pelas amostras
+         * dele); só entra no teto {@code auto} e na cobertura, fora da métrica de bytes por amostra.
+         */
+        private volatile double queueRecordBytesPerSample = SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE;
         private boolean bytesPerSampleSeeded;
         private volatile long lastSizingMs = Long.MIN_VALUE;
         private volatile long lastUndersizedWarnMs = Long.MIN_VALUE;
@@ -4553,6 +4741,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             rateLock.lock();
             try {
                 bytesPerSample = SpillSizing.updateBytesPerSample(bytesPerSample, bytes, samples, bytesPerSampleSeeded);
+                queueRecordBytesPerSample = SpillSizing.updateQueueRecordBytesPerSample(queueRecordBytesPerSample,
+                        samples, bytesPerSampleSeeded);
                 bytesPerSampleSeeded = samples > 0 || bytesPerSampleSeeded;
             } finally {
                 rateLock.unlock();
