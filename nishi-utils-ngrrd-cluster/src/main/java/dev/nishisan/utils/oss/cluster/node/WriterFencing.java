@@ -101,11 +101,25 @@ public final class WriterFencing {
      * definido pela mesma thread que chama a cerca, nunca por outra.
      */
     Consumer<String> afterEntryRead;
+    /**
+     * Gancho <strong>só para teste</strong>: roda logo depois de cada leitura do epoch pendente feita pela cerca, antes
+     * da leitura da entrada do journal (simula um commit que termina entre as duas leituras). Mesmas regras de
+     * {@link #afterEntryRead}: nulo em produção, sem {@code volatile}, definido na thread que chama a cerca.
+     */
+    Consumer<String> afterPendingRead;
 
     public WriterFencing(SeriesLifecycleJournal journal, BindingCommitter committer, UnfencedWrites unfencedWrites) {
         this.journal = Objects.requireNonNull(journal, "journal");
         this.committer = Objects.requireNonNull(committer, "committer");
         this.unfencedWrites = Objects.requireNonNull(unfencedWrites, "unfencedWrites");
+    }
+
+    /** Epoch pendente da série; roda o gancho de teste logo depois da leitura. */
+    private PendingEpoch pending(String seriesKey) {
+        PendingEpoch pending = pendingEpochs.get(seriesKey);
+        Consumer<String> hook = afterPendingRead;
+        if (hook != null) hook.accept(seriesKey);
+        return pending;
     }
 
     /** Entrada do journal da série; roda o gancho de teste logo depois da leitura. */
@@ -123,7 +137,7 @@ public final class WriterFencing {
 
     /** Epoch corrente da série na geração da entrada {@code ACTIVE}: o máximo entre o durável e o pendente. */
     public long currentEpoch(String seriesKey) {
-        PendingEpoch pending = pendingEpochs.get(seriesKey);
+        PendingEpoch pending = pending(seriesKey);
         SeriesLifecycleJournal.Entry entry = entry(seriesKey);
         return entry == null ? 0L : current(pending, entry);
     }
@@ -146,7 +160,7 @@ public final class WriterFencing {
      */
     public OpenDecision onOpen(String seriesKey, Long requested) {
         // Pendente antes da entrada (ver current); a mesma leitura decide o reaproveitamento do future abaixo.
-        PendingEpoch pending = pendingEpochs.get(seriesKey);
+        PendingEpoch pending = pending(seriesKey);
         SeriesLifecycleJournal.Entry entry = entry(seriesKey);
         if (entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE) {
             return new OpenDecision(false, 0L, null);
@@ -192,7 +206,7 @@ public final class WriterFencing {
      */
     public WriteDecision onWrite(String seriesKey, Long epoch, boolean requestHasEpochs) {
         // Pendente antes da entrada (ver current).
-        PendingEpoch pending = pendingEpochs.get(seriesKey);
+        PendingEpoch pending = pending(seriesKey);
         SeriesLifecycleJournal.Entry entry = entry(seriesKey);
         if (entry == null) {
             // Alcançável: série com placement ACTIVE(self) e handle aberto, mas sem entrada no journal (a escrita

@@ -43,7 +43,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Cerca por escritor (8.16, §3.3.1): o commit de uma subida de epoch que termina no instante em que a cerca lê a
  * entrada do journal não abre a cerca para um epoch antigo. O commit é segurado com a janela já montada e solto pelo
  * gancho {@code afterEntryRead}, que espera ele terminar (journal com o epoch novo e pendente removido) antes de a
- * cerca seguir: a intercalação é determinística.
+ * cerca seguir: a intercalação é determinística. O gancho {@code afterPendingRead} cobre o outro ponto: o commit que
+ * termina entre a leitura do pendente e a da entrada.
  */
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
 class WriterFencingRaceTest {
@@ -72,6 +73,7 @@ class WriterFencingRaceTest {
     @AfterEach
     void tearDown() throws IOException {
         fencing.afterEntryRead = null;
+        fencing.afterPendingRead = null;
         commitReleased.countDown();
         committer.close();
         journal.close();
@@ -134,6 +136,60 @@ class WriterFencingRaceTest {
     }
 
     @Test
+    void writeComEpochAntigoECercadoQuandoOCommitTerminaEntreALeituraDoPendenteEADaEntrada() throws Exception {
+        raiseWithCommitHeld();
+        finishCommitOnNextPendingRead();
+
+        WriterFencing.WriteDecision decision = fencing.onWrite(KEY, STALE_EPOCH, true);
+
+        assertCommitFinished();
+        assertEquals(SeriesStatus.FENCED, decision.status(), "epoch " + STALE_EPOCH + " < " + RAISED_EPOCH);
+        assertEquals(0L, decision.adopt());
+        assertEquals(WriterFencing.fencedMessage(KEY, STALE_EPOCH, RAISED_EPOCH), decision.message());
+        assertEquals(1L, fencing.metrics().get("fencing.rejectedWrites"));
+    }
+
+    @Test
+    void openComEpochAntigoECercadoQuandoOCommitTerminaEntreALeituraDoPendenteEADaEntrada() throws Exception {
+        raiseWithCommitHeld();
+        finishCommitOnNextPendingRead();
+
+        WriterFencing.OpenDecision decision = fencing.onOpen(KEY, STALE_EPOCH);
+
+        assertCommitFinished();
+        assertTrue(decision.fenced(), "epoch " + STALE_EPOCH + " < " + RAISED_EPOCH);
+        assertEquals(RAISED_EPOCH, decision.epoch());
+        assertNull(decision.durable());
+        assertEquals(1L, fencing.metrics().get("fencing.rejectedOpens"));
+        assertEquals(1L, fencing.metrics().get("fencing.epochRaises"), "o OPEN cercado não pede outro commit");
+    }
+
+    @Test
+    void openComOEpochNovoNaoPedeCommitQuandoOCommitTerminaEntreALeituraDoPendenteEADaEntrada() throws Exception {
+        raiseWithCommitHeld();
+        finishCommitOnNextPendingRead();
+
+        WriterFencing.OpenDecision retry = fencing.onOpen(KEY, RAISED_EPOCH);
+
+        assertCommitFinished();
+        assertFalse(retry.fenced());
+        assertEquals(RAISED_EPOCH, retry.epoch());
+        assertNull(retry.durable(), "a entrada lida já traz o epoch durável: nada a esperar");
+        assertEquals(1L, fencing.metrics().get("fencing.epochRaises"), "nenhum commit novo para um epoch já durável");
+    }
+
+    @Test
+    void epochCorrenteEOEpochNovoQuandoOCommitTerminaEntreALeituraDoPendenteEADaEntrada() throws Exception {
+        raiseWithCommitHeld();
+        finishCommitOnNextPendingRead();
+
+        long current = fencing.currentEpoch(KEY);
+
+        assertCommitFinished();
+        assertEquals(RAISED_EPOCH, current);
+    }
+
+    @Test
     void pendenteDeGeracaoSubstituidaNaoCercaAGeracaoNova() throws Exception {
         raiseWithCommitHeld();
         // Exclusão e recriação da série com o commit da geração antiga ainda em voo: a entrada nova nasce sem epoch.
@@ -171,6 +227,16 @@ class WriterFencingRaceTest {
     private void finishCommitOnNextEntryRead() {
         AtomicBoolean fired = new AtomicBoolean();
         fencing.afterEntryRead = key -> {
+            if (!fired.compareAndSet(false, true)) return;
+            commitReleased.countDown();
+            committer.flushNow();
+        };
+    }
+
+    /** Como {@link #finishCommitOnNextEntryRead()}, mas logo depois da leitura do epoch pendente (ordem nova). */
+    private void finishCommitOnNextPendingRead() {
+        AtomicBoolean fired = new AtomicBoolean();
+        fencing.afterPendingRead = key -> {
             if (!fired.compareAndSet(false, true)) return;
             commitReleased.countDown();
             committer.flushNow();
