@@ -364,6 +364,11 @@ public final class SeriesHandleRegistry implements Closeable {
     private volatile BindingCommitter bindingCommitter;
     /** Durabilidade do nó, usada quando o vínculo persistido não traz uma. */
     private volatile Durability defaultDurability;
+    /**
+     * Gancho <strong>só para teste</strong>: roda em {@link #bindDefinition} na thread do OPEN, depois da leitura da
+     * entrada do journal e antes da leitura do vínculo pendente no {@link BindingCommitter}. Nulo em produção.
+     */
+    Runnable afterBindingEntryRead;
     /** Reaberturas automáticas a partir do vínculo do journal ({@code reopen.fromJournal}). */
     private final AtomicLong reopenFromJournal = new AtomicLong();
     /** Reaberturas recusadas porque o YAML do hash não foi achado ({@code reopen.missingDefinition}). */
@@ -1065,6 +1070,8 @@ public final class SeriesHandleRegistry implements Closeable {
         if (record == null || entry == null || entry.phase() != SeriesLifecycleJournal.Phase.ACTIVE) {
             return Optional.empty();
         }
+        Runnable hook = afterBindingEntryRead;
+        if (hook != null) hook.run();
         DefinitionBinding binding = new DefinitionBinding(hash, requestedDurability);
         BindingCommitter committer = bindingCommitter;
         DefinitionBinding effective = committer.pendingDefinition(seriesKey, entry.generationId())
