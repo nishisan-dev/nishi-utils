@@ -134,6 +134,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     primeira conta, mas não os 5,4 GB de agora), ou vários nós em spill ao mesmo tempo sob o total `auto` de 50% do
     disco, enchiam o spill antes do prazo sem aviso. Dimensione um `maxBytesTotal` fixo para a soma dos nós que podem
     estar em spill ao mesmo tempo.
+  - Com o nó em backoff ou em manutenção, ficam congelados só a taxa ofertada, os bytes por amostra e o teto do nó,
+    com os valores de antes da parada. O teto total, o uso dos spills, a cobertura e o WARN seguem recalculados a cada
+    minuto com esses valores: nós que caem juntos e enchem o total recebem o `motivo=total` durante a parada. Antes, o
+    recálculo inteiro parava com o nó parado, e a cobertura ficava no valor de antes da queda.
   - `NGRRD_CLIENT_SPILL_FULL` passa a mostrar em `vivo=` o vivo da regra do teto (com os registros do NQueue), com os
     bytes de dado em `vivoDados=` e a reserva da rotação em `reserva=`.
 

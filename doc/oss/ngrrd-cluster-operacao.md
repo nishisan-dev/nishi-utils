@@ -1733,8 +1733,11 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   recalculado a cada minuto com médias móveis: com spill, dos blocos que ele grava; sem spill, de um lote de saída
   codificado uma vez por minuto só para medir, de onde saem também as amostras por bloco (num nó lento, os blocos do
   spill podem sair menores que esses lotes, e o registro por amostra fica subestimado até o spill gravar os
-  primeiros blocos). O teto e a cobertura **congelam** enquanto o nó está em backoff ou em manutenção, com os valores
-  de antes da parada. Com o nó parado, o spill guarda 125% do
+  primeiros blocos). Enquanto o nó está em backoff ou em manutenção, **congelam** a taxa ofertada, os bytes por
+  amostra e o teto do nó, com os valores de antes da parada (medida com o nó parado, a taxa cairia a zero). O teto
+  total, o uso dos spills (o do próprio nó e o dos outros), a cobertura e o WARN continuam recalculados a cada minuto
+  com esses valores congelados: com vários nós parados em spill, a cobertura cai à medida que os spills enchem o total,
+  e o `motivo=total` sai durante a parada. Com o nó parado, o spill guarda 125% do
   `maintenanceTimeout`. A primeira versão da conta (`taxa × prazo × bytes por amostra × 1,25`) não tinha o fator 2
   nem os 70 B, e o spill guardava de 24% a 61% do prazo; para o mesmo prazo, o `auto` agora reserva mais disco:
 
