@@ -118,12 +118,18 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Corrigidas, no nó, as janelas em que o vínculo de definição ainda em commit (troca de definição ou de durabilidade
   de um `OPEN`, sem cerca ou com a mesma época) era ignorado ou confirmado cedo demais:
   - A série passava a ser servida, em silêncio, com a definição (ou a durabilidade) anterior depois de restart, de
-    `CLOSE` com reabertura, de reabertura automática por escrita ou de migração. Isso acontecia quando o commit
-    terminava entre a leitura da entrada do journal e a do vínculo pendente, por exemplo com um `OPEN` que voltava à
-    definição anterior, que concluía que nada tinha mudado. Também acontecia quando a reabertura automática ou a origem
-    da migração liam só o journal com o commit ainda em voo.
-  - Um `OPEN` que repetia o vínculo de uma troca ainda em voo (por exemplo, o retry do cliente) respondia `OK` antes do
-    `fsync`. Agora ele espera o mesmo commit e falha com o mesmo erro, como já acontece com a época da cerca.
+    `CLOSE` com reabertura ou de migração. Isso acontecia quando o commit terminava entre a leitura da entrada do
+    journal e a do vínculo pendente, por exemplo com um `OPEN` que voltava à definição anterior, que concluía que nada
+    tinha mudado. Também acontecia quando a reabertura automática ou a origem da migração liam só o journal com o
+    commit ainda em voo.
+  - Com uma troca de definição ainda em commit, a reabertura automática de uma série fechada (escrita ou leitura
+    depois de um `CLOSE`) responde `NOT_OPEN`. Ela não serve nem a definição anterior nem a que ainda não é durável. O
+    cliente refaz o `OPEN`, que espera o `fsync` do vínculo, e a escrita ou a leitura chega à aplicação sem erro.
+    Depois do commit, a reabertura usa o vínculo durável, o novo ou, se o commit falhou, o anterior. Um vínculo
+    pendente que só muda a durabilidade continua sendo reaberto.
+  - Um `OPEN` com o mesmo hash de uma troca ainda em voo respondia `OK` antes do `fsync`. Isso valia para o retry
+    do cliente e para outra durabilidade. Agora ele espera o commit e recebe `ERROR` se o commit falhar, como já
+    acontece com a época da cerca.
   - O vínculo pendente passa a ser lido antes da entrada do journal em todos esses caminhos.
 
 #### Hold de tópico do NGrid no storage node e na CLI
@@ -184,6 +190,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   (`NGRRD_CUSTODY_COPY_RETAINED`, depois `_STALE`); a saída é conferir a cadeia e rodar `custody A --release <série>`
   antes de qualquer `reconcile --adopt`/`--purge-orphans`.
 - O perfil `PRODUCTION` exige `strictConsistency=true`, que hoje não altera a confirmação da escrita.
+- Um `OPEN` que troca a definição abre a série e admite escritas com a definição nova antes do `fsync` do vínculo.
+  Se esse `fsync` falhar (falha de I/O do journal de lifecycle, que entra em fail-closed e devolve `ERROR` ao
+  cliente), a série segue servida com a definição nova e o journal fica com a anterior até o restart, que volta à
+  anterior. As escritas admitidas nesse intervalo já foram aplicadas com a definição nova.
 
 ---
 
