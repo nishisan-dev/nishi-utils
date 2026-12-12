@@ -698,8 +698,9 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         // líder saem numa única consulta (issue #177).
         Map<String, Ownership> ownerships = ownershipBatch(writesBySeries.keySet(), null);
         // Gating do lote numa passada: o estado de cada série fica em vetores indexados pela posição dela no lote (a
-        // ordem do LinkedHashMap), com uma consulta a ownerships por série. Os vetores e mapas de recusa, adoção e
-        // placement só nascem no primeiro uso; o caso comum (todas aceitas) não aloca nenhum deles.
+        // ordem do LinkedHashMap), com uma consulta a ownerships por série. Os vetores de dono (owners), de admissão
+        // (admittedAt) e a lista de admitidas são sempre alocados; só os vetores e mapas de recusa, adoção e
+        // placement nascem no primeiro uso.
         int size = writesBySeries.size();
         Ownership[] owners = new Ownership[size];
         int index = 0;
@@ -1108,7 +1109,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
      *
      * @return as recusas, por série; as confirmadas ficam marcadas no registro e não voltam a consultar
      */
-    private Map<String, Ownership> ownerBarrier(Collection<String> seriesKeys) {
+    Map<String, Ownership> ownerBarrier(Collection<String> seriesKeys) {
         List<String> needing = needingOwnerBarrier(seriesKeys);
         if (needing == null) {
             return Map.of();
