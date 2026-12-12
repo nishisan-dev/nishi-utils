@@ -183,6 +183,20 @@ class WriteDispatcherPendingWritesTest {
         assertEquals(0, queue.size());
     }
 
+    @Test
+    void serieDeEpochUnicoSeguidaDeSerieComDoisEpochsLevaSoOPrimeiroEpochDaSegunda() {
+        PendingWrites queue = new PendingWrites();
+        queue.addLast(write("a", 1), 5L);
+        queue.addLast(write("b", 11), 5L);
+        queue.addLast(write("b", 12), 7L);
+        queue.addLast(write("b", 13), 7L);
+
+        assertEquals(List.of(pending("a", 1, 5L), pending("b", 11, 5L)), takeBatch(queue, 100, 0L),
+                "o epoch 7 de b fica para o lote seguinte");
+        assertEquals(List.of(pending("b", 12, 7L), pending("b", 13, 7L)), takeBatch(queue, 100, 0L));
+        assertEquals(0, queue.size());
+    }
+
     // ------------------------------------------------------------------ apoio
 
     private static SeriesWrite write(String key, long ts) {
