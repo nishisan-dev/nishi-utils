@@ -1363,7 +1363,7 @@ disco e não há comando novo no protocolo. O `release` usa os `CHECKPOINT`/`CLO
 | `notOpen.restart` | `NOT_OPEN` porque a definição é desconhecida neste processo: reinício do nó ou série nunca aberta ali. Sobe depois de um restart até os clientes reabrirem as séries. |
 | `notOpen.clientClosed` | `CLOSE` explícito de um cliente. O `release` com `closeOnNode=true` conta aqui; o padrão (`false`) evita isso. |
 | `notOpen.migrated` / `notOpen.frozen` | Série recém-migrada para o nó e série congelada pela migração em curso. Esperado durante rebalance. |
-| `notOpen.reopenFailed` | A definição era conhecida mas a reabertura falhou. **É o que merece investigação** (disco, quarentena, objeto sumido). |
+| `notOpen.reopenFailed` | A definição era conhecida mas a reabertura falhou. **É o que merece investigação** (disco, quarentena, objeto sumido). Também conta o `NOT_OPEN` transitório de uma reabertura recusada com a troca de definição ainda em commit: o cliente refaz o `OPEN` de forma transparente e registra um `WARN` com limite de frequência. |
 | `handles.idleClosed` / `handles.evicted` / `handles.selfHealed` | Churn de handles. Fechar por ociosidade ou despejar **não** gera `NOT_OPEN`; o custo de um TTL curto aparece aqui (fechar, reabrir pela autocura). `evicted` alto indica `maxOpenHandles` pequeno. |
 | `handles.idleTtlExtended` | Entradas abertas com TTL maior que o global (efeito do `handleIdleTtlStepFactor`). |
 | `handles.writerAbandoned` e `NGRRD_WRITER_ABANDONED` | Writers abandonados com force preso. Qualquer valor acima de 0 é incidente de disco: ver abaixo. |
@@ -1881,6 +1881,8 @@ líder. Marcadores e métricas `custody.*` na [seção 10](ngrrd-cluster.md#10-m
 - **Troca de definição com falha de `fsync` do journal.** Um `OPEN` que troca a definição de uma série abre a
   série e admite escritas com a definição nova antes de o vínculo ficar durável. Se o `fsync` desse vínculo falhar
   (falha de I/O do journal de lifecycle), o journal entra em fail-closed e o `OPEN` recebe `ERROR`. A série segue
-  servida com a definição nova e o journal fica com a anterior até o restart do nó, que volta à anterior. As escritas
+  servida com a definição nova e o journal fica com a anterior até o restart do nó, que volta à anterior. Isso vale com a
+  mesma geometria; com a geometria trocada, depois do restart a série responde `NOT_OPEN` até o próximo `OPEN`. A
+  reabertura pela memória depois de evicção ou TTL, com a troca em voo, tem a mesma limitação. As escritas
   admitidas nesse intervalo já foram aplicadas com a definição nova. Corrija o disco e reinicie o nó. A
   aplicação deve repetir o `OPEN`.

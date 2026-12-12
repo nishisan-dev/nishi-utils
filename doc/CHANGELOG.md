@@ -155,8 +155,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     Depois do commit, a reabertura usa o vínculo durável, o novo ou, se o commit falhou, o anterior. Um vínculo
     pendente que só muda a durabilidade continua sendo reaberto.
   - Um `OPEN` com o mesmo hash de uma troca ainda em voo respondia `OK` antes do `fsync`. Isso valia para o retry
-    do cliente e para outra durabilidade. Agora ele espera o commit e recebe `ERROR` se o commit falhar, como já
-    acontece com a época da cerca.
+    do cliente e para outra durabilidade. Agora ele espera o commit: se o commit falhar, recebe `ERROR` em falha de I/O
+    e `MIGRATING` quando o pedido pendente é descartado por migração, e em nenhum caso `OK`, como já acontece com a
+    época da cerca. O `NOT_OPEN` transitório da reabertura recusada (troca de definição ainda em commit) conta em
+    `notOpen.reopenFailed` no nó e gera `WARN` com limite de frequência no cliente, que refaz o `OPEN` de forma
+    transparente.
   - O vínculo pendente passa a ser lido antes da entrada do journal em todos esses caminhos.
 
 #### Hold de tópico do NGrid no storage node e na CLI
@@ -220,7 +223,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Um `OPEN` que troca a definição abre a série e admite escritas com a definição nova antes do `fsync` do vínculo.
   Se esse `fsync` falhar (falha de I/O do journal de lifecycle, que entra em fail-closed e devolve `ERROR` ao
   cliente), a série segue servida com a definição nova e o journal fica com a anterior até o restart, que volta à
-  anterior. As escritas admitidas nesse intervalo já foram aplicadas com a definição nova.
+  anterior. Isso vale com a mesma geometria; com a geometria trocada, depois do restart a série responde
+  `NOT_OPEN` até o próximo `OPEN`. A reabertura pela memória depois de evicção ou TTL, com a troca em voo, tem a
+  mesma limitação. As escritas admitidas nesse intervalo já foram aplicadas com a definição nova.
 
 ---
 
