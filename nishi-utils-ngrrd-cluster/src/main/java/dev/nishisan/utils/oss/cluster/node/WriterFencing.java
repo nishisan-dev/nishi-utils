@@ -96,9 +96,11 @@ public final class WriterFencing {
     private final LongAdder legacyRejected = new LongAdder();
     /**
      * Gancho <strong>só para teste</strong>: roda logo depois de cada leitura da entrada do journal feita pela cerca
-     * (simula um commit do {@link BindingCommitter} que termina nesse instante). Nulo em produção.
+     * (simula um commit do {@link BindingCommitter} que termina nesse instante). Nulo em produção. Não é
+     * {@code volatile} de propósito (a leitura fica no caminho quente da escrita, uma por série de cada lote): só é
+     * definido pela mesma thread que chama a cerca, nunca por outra.
      */
-    volatile Consumer<String> afterEntryRead;
+    Consumer<String> afterEntryRead;
 
     public WriterFencing(SeriesLifecycleJournal journal, BindingCommitter committer, UnfencedWrites unfencedWrites) {
         this.journal = Objects.requireNonNull(journal, "journal");
