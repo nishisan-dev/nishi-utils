@@ -189,11 +189,19 @@ class LightClientMembershipClusterTest {
         extras.add(other::close);
         NgrrdStorageNode leader = harness.leaderNode();
         long now = System.currentTimeMillis();
+        assertTrue(BULK_SERIES > 0, "lightClient.bulkSeries tem de ser positivo; lido: " + BULK_SERIES);
         for (int i = 0; i < BULK_SERIES; i++) {
             leader.catalog().putPlacement("bulk:" + i, SeriesPlacement.active("storage-0", now));
         }
         NgrrdClusterTestHarness.awaitCondition(BULK_SERIES + " placements replicados em todos os storages", () ->
                 harness.nodes().stream().allMatch(node -> node.catalog().placementsLocal().size() >= BULK_SERIES));
+        // O catálogo de cada storage tem exatamente as séries pedidas: a quantidade lida da propriedade foi criada.
+        for (NgrrdStorageNode node : harness.nodes()) {
+            long bulk = node.catalog().placementsLocal().keySet().stream().filter(key -> key.startsWith("bulk:")).count();
+            assertEquals(BULK_SERIES, bulk, "séries do item 2 no catálogo de um storage");
+        }
+        System.out.println("LIGHT_CLIENT_T0 item2 bulkSeries=" + BULK_SERIES + " catalogPlacements="
+                + leader.catalog().placementsLocal().size());
 
         // Controle da contagem: o cliente completo que acabou de entrar registra o catálogo e ganha o seu loop; o
         // membro leve continua sem.
