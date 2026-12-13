@@ -111,31 +111,38 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   explícito).
   - O teto do spill (`client.spill.maxBytesPerNode` e `client.spill.maxBytesTotal`) vale também durante a
     compactação do segmento em disco. A cópia da compactação leva, além dos bytes de cada bloco vivo, os 70 B do
-    registro do NQueue dele, e a conta do teto passa a incluí-los, também durante a rotação do segmento. Sem isso,
-    com blocos pequenos, o pico durante a compactação passava do teto em até ~28%. Limite conhecido: um consumo do
-    spill no intervalo entre o disparo da compactação e o início da cópia pode passar do teto por alguns blocos
-    (intercalação teórica, não reproduzida).
+    registro do NQueue dele, e a conta do teto os inclui, também durante a rotação do segmento; sem eles, com blocos
+    pequenos, o pico da compactação passaria do teto em até ~28%. Limite conhecido: um consumo do spill no intervalo
+    entre o disparo da compactação e o início da cópia pode passar do teto por alguns blocos (intercalação teórica,
+    não reproduzida).
   - Por causa desses 70 B por bloco, a capacidade útil do spill cai com blocos pequenos: −33% com blocos de 36 B,
     −12% com 225 B, −3% com 1,1 KB e −0,5% com 7 KB. Blocos cheios (`batchMaxSamples`) quase não sentem.
-  - O teto `auto` por nó passa a ser `taxa ofertada × maintenanceTimeout × 2 × (bytes por amostra + 70 B / amostras
-    por bloco) × 1,25`, com o piso de 1 GiB e o corte em 25% do disco de antes. A regra de admissão deixa o vivo
-    chegar só à metade do teto (a outra metade fica para a cópia da compactação), e a conta anterior não tinha esse
-    fator 2 nem os 70 B: com o nó parado, o spill guardava de 24% (blocos de 1 amostra) a 61% (blocos de 500) do
-    `maintenanceTimeout`; agora guarda 125%. Para o mesmo prazo, o `auto` reserva ~2× mais disco que antes com blocos
-    cheios (ex.: 20 mil amostras/s, 15 min e 120 B por amostra: 2,7 GB → 5,4 GB), ~2,5× com blocos de 10 amostras e
-    ~5,3× com blocos de 1 amostra. Quando o disco corta o teto, sai o `NGRRD_CLIENT_SPILL_UNDERSIZED` com
-    `motivo=disco`; para fixar o teto à mão, use `client.spill.maxBytesPerNode` com um tamanho (ex.: `4GiB`).
-  - A cobertura projetada (`spillProjectedCoverageSeconds` e o `coberturaSeg=` do WARN) passa a usar o espaço que a
-    regra de admissão deixa livre e o custo de cada amostra nela, e deixa de prometer mais do que o spill guarda. A
-    métrica `spillBytesPerSample` continua sendo só os bytes de dado por amostra.
-  - A cobertura e o WARN passam a contar também o teto total (`client.spill.maxBytesTotal`): valem contra o menor
-    entre o teto do nó e o que o total deixa depois do uso dos outros spills, e o WARN sai com `motivo=total` quando
-    o total corta. Antes, um `maxBytesTotal` fixo abaixo do `auto` do nó (ex.: `4GiB`, que cobria os 2,7 GB da
-    primeira conta, mas não os 5,4 GB de agora), ou vários nós em spill ao mesmo tempo sob o total `auto` de 50% do
-    disco, enchiam o spill antes do prazo sem aviso. Dimensione um `maxBytesTotal` fixo para a soma dos nós que podem
-    estar em spill ao mesmo tempo.
-  - `NGRRD_CLIENT_SPILL_FULL` passa a mostrar em `vivo=` o vivo da regra do teto (com os registros do NQueue), com os
-    bytes de dado em `vivoDados=` e a reserva da rotação em `reserva=`.
+  - O teto `auto` por nó é `taxa ofertada × maintenanceTimeout × 2 × (bytes por amostra + 70 B / amostras por
+    bloco) × 1,25`, com piso de 1 GiB e corte em 25% do disco. A regra de admissão deixa o vivo chegar só à metade do
+    teto (a outra metade fica para a cópia da compactação), daí o fator 2: com o nó parado, o spill guarda 125% do
+    `maintenanceTimeout` (ex.: 20 mil amostras/s, 15 min, 120 B por amostra e blocos cheios pedem 5,4 GB). Quando o
+    disco corta o teto, sai o `NGRRD_CLIENT_SPILL_UNDERSIZED` com `motivo=disco`; para fixar o teto à mão, use
+    `client.spill.maxBytesPerNode` com um tamanho (ex.: `4GiB`).
+  - A cobertura projetada (`spillProjectedCoverageSeconds` e o `coberturaSeg=` do WARN) usa o espaço que a regra de
+    admissão deixa livre e o custo de cada amostra nela, sem prometer mais do que o spill guarda. A métrica
+    `spillBytesPerSample` mostra só os bytes de dado por amostra.
+  - A cobertura e o WARN contam também o teto total (`client.spill.maxBytesTotal`): valem contra o menor entre o teto
+    do nó e o que o total deixa depois do uso dos outros spills, e o WARN sai com `motivo=total` quando o total corta.
+    Isso cobre um `maxBytesTotal` fixo abaixo do `auto` do nó (ex.: `4GiB` para os 5,4 GB do exemplo acima) e vários
+    nós em spill ao mesmo tempo sob o total `auto` de 50% do disco. Dimensione um `maxBytesTotal` fixo para a soma
+    dos nós que podem estar em spill ao mesmo tempo.
+  - Com o nó em backoff ou em manutenção, ficam congelados, com os valores de antes da parada, só a taxa ofertada, o
+    teto do nó e o custo por amostra que a cobertura usa (bytes de dado e registro do NQueue por amostra). A métrica
+    `spillBytesPerSample` continua acompanhando a média dos blocos que o spill grava durante a parada. O teto total,
+    o uso dos spills, a cobertura e o WARN seguem recalculados a cada minuto com os valores congelados: nós que caem
+    juntos e enchem o total recebem o `motivo=total` durante a parada.
+  - O WARN separa dois cortes pelo total. O estático (o menor entre o teto do nó e o total, sem o uso dos outros
+    spills) vale para todos os nós, como os motivos `teto` e `disco`. O dinâmico (com o uso dos outros spills) só vale
+    para nós com spill ativo (`spillActive`). Um nó saudável, sem spill, não recebe `motivo=total` pelo spill de outro
+    nó, e o `coberturaSeg=` do WARN dele é a cobertura pelo corte estático. A métrica `spillProjectedCoverageSeconds`
+    continua com o corte dinâmico para todos os nós.
+  - `NGRRD_CLIENT_SPILL_FULL` mostra em `vivo=` o vivo da regra do teto (com os registros do NQueue), com os bytes de
+    dado em `vivoDados=` e a reserva da rotação em `reserva=`.
 
 #### Persistência de definição de série
 - Vínculo de definição e época do escritor persistidos no journal; repositório local de definições com coleta de
@@ -211,6 +218,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
 - Falha intermitente de um teste de entrega com `closeOnNode` (issue #218), anterior à 8.16 e sem causa conhecida.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
+- A admissão no spill pela soma dos spills (`client.spill.maxBytesTotal`) lê o uso dos outros spills sem
+  coordenação. Com vários nós enchendo o spill ao mesmo tempo, o uso contabilizado pode passar do `maxBytesTotal` por
+  até cerca de um bloco por spill concorrente. Medido com blocos de ~880 B: +186 a +640 B na 8.16.0 e +32 a +520 B
+  com a regra de admissão anterior (sem os registros do NQueue), ou seja, o comportamento já existia. No teste, o
+  disco real não passou do total. A serialização da admissão contra o total fica para a próxima versão.
 - Releitura antes do corte da migração sem métrica própria (prazo `placementInspectTimeout`, 2 s).
 - Sem comando para "vale a cópia do seguidor" no hold de tópico: a saída é trocar o líder.
 - Séries sem marca de custódia continuam expostas à regressão do catálogo depois de uma troca de líder (a marca só
@@ -228,7 +240,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   mesma limitação. As escritas admitidas nesse intervalo já foram aplicadas com a definição nova.
 
 ### Validação
-- `nishi-utils-ngrrd-cluster` (`verify`, testes unitários): 1.893 testes, sem falhas nem erros (6 ignorados: benchmarks e compatibilidade).
+- `nishi-utils-ngrrd-cluster` (`verify`, testes unitários, sem reexecução de falhas): a rodada final, com as
+  correções da cobertura do spill, teve 1.898 testes, 0 falhas, 0 erros e 6 ignorados (benchmarks e
+  compatibilidade). A rodada da integração, antes delas, também passou limpa: 1.893 testes, 0 falhas, 6 ignorados.
+- Instáveis conhecidas de `nishi-utils-ngrrd-cluster`, todas pré-existentes: `WriterEpochMirrorWriterTest` falhou 1
+  vez numa outra rodada do `verify`, por uma corrida do próprio teste (a classe não muda desde a versão anterior e,
+  isolada, passou 60 de 60 na 8.16.0 e 60 de 60 na base); `WriteDispatcherSpillTest` (liberação do spill da geração
+  destacada, ~3–5% das execuções); `MigrationBandwidthTest#concurrentTransfersShareOneBudget`;
+  `NgrrdStorageNodeDefinitionCloseTest`.
 - Perfil `ngrrd-cluster` (testes de cluster em processo): 62 testes, 1 falha: `WeightedGeometryClusterTest`, instável
   conhecida da base; isolada, passou 3 de 3 na 8.16.0 e 3 de 3 na base.
 - `nishi-utils-core`: 912 testes, 2 falhas, 9 ignorados. As duas, `HalfOpenConnectionTest` e

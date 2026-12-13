@@ -1927,6 +1927,13 @@ class WriteDispatcherSpillTest {
             }
         }
 
+        /** Cópia das mensagens capturadas até agora. */
+        List<String> messages() {
+            synchronized (messages) {
+                return List.copyOf(messages);
+            }
+        }
+
         @Override
         public void publish(LogRecord record) {
             if (record.getMessage() != null) {
