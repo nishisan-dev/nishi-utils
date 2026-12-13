@@ -98,6 +98,25 @@ import java.util.function.Function;
  *                                  série segue não cercada, com {@code WARNING NGRRD_WRITER_UNFENCED} e a métrica
  *                                  {@code unfencedSeries}. O {@code open} com {@code WriterOptions} é estrito nos dois
  *                                  casos
+ * @param routesMaxEntries          teto do cache de rotas do cliente, em entradas ({@code client.routes.maxEntries});
+ *                                  padrão {@value #DEFAULT_ROUTES_MAX_ENTRIES}; mínimo 1
+ * @param routesMaxActive           teto de rotas ativas quiescentes ({@code client.routes.maxActive}); sem valor
+ *                                  explícito vale {@code min(1048576, routesMaxEntries / 2)} (ao menos 1); nunca maior
+ *                                  que {@code routesMaxEntries}
+ * @param routesActiveIdleTtl       ociosidade que despeja uma rota quiescente ({@code client.routes.activeIdleTtl});
+ *                                  padrão {@link #DEFAULT_ROUTES_ACTIVE_IDLE_TTL}; deve ser &gt; 0
+ * @param routesLookupLinger        espera para agrupar resoluções de rota num só {@code ngrrd.catalog.lookup}
+ *                                  ({@code client.routes.lookupLinger}); padrão {@link #DEFAULT_ROUTES_LOOKUP_LINGER};
+ *                                  {@link Duration#ZERO} desliga a espera; nunca negativo
+ * @param routesMaxUnreportedFailures teto de rotas com falha ainda não coletada por uma marca
+ *                                  ({@code client.routes.maxUnreportedFailures}); padrão
+ *                                  {@value #DEFAULT_ROUTES_MAX_UNREPORTED_FAILURES}; mínimo 1
+ * @param handlesMaxOpen            teto do cache de handles ({@code client.handles.maxOpen}); {@code 0} (padrão) =
+ *                                  sem teto
+ * @param handlesIdleTtl            ociosidade do cache de handles ({@code client.handles.idleTtl});
+ *                                  {@link Duration#ZERO} (padrão) = desligado; nunca negativo
+ * @param checkpointAllTimeout      prazo do checkpoint global por nó ({@code client.checkpointAllTimeout}); padrão
+ *                                  {@link #DEFAULT_CHECKPOINT_ALL_TIMEOUT}; deve ser &gt; 0
  */
 public record NgrrdClusterConfig(
         String clientId,
@@ -123,7 +142,33 @@ public record NgrrdClusterConfig(
         long spillMaxBytesPerNode,
         long spillMaxBytesTotal,
         Duration maintenanceTimeout,
-        boolean requireFencing) {
+        boolean requireFencing,
+        int routesMaxEntries,
+        int routesMaxActive,
+        Duration routesActiveIdleTtl,
+        Duration routesLookupLinger,
+        int routesMaxUnreportedFailures,
+        int handlesMaxOpen,
+        Duration handlesIdleTtl,
+        Duration checkpointAllTimeout) {
+
+    /** Padrão de {@code client.routes.maxEntries} (QL6, 8.17). */
+    public static final int DEFAULT_ROUTES_MAX_ENTRIES = 2_097_152;
+
+    /** Teto do padrão derivado de {@code client.routes.maxActive}: {@code min(este valor, maxEntries / 2)}. */
+    public static final int DEFAULT_ROUTES_MAX_ACTIVE_CEILING = 1_048_576;
+
+    /** Padrão de {@code client.routes.activeIdleTtl}. */
+    public static final Duration DEFAULT_ROUTES_ACTIVE_IDLE_TTL = Duration.ofSeconds(30);
+
+    /** Padrão de {@code client.routes.lookupLinger}. */
+    public static final Duration DEFAULT_ROUTES_LOOKUP_LINGER = Duration.ofMillis(1);
+
+    /** Padrão de {@code client.routes.maxUnreportedFailures}. */
+    public static final int DEFAULT_ROUTES_MAX_UNREPORTED_FAILURES = 100_000;
+
+    /** Padrão de {@code client.checkpointAllTimeout}. */
+    public static final Duration DEFAULT_CHECKPOINT_ALL_TIMEOUT = Duration.ofMinutes(5);
 
     /** Menor {@code catalogLookupBatchSize} aceito. */
     public static final int MIN_CATALOG_LOOKUP_BATCH_SIZE = 1;
@@ -147,6 +192,34 @@ public record NgrrdClusterConfig(
     public static final long DEFAULT_MAX_BUFFERED_SAMPLES_PER_NODE = 100_000L;
 
     /**
+     * Padrão de {@code client.routes.maxActive} para um {@code routesMaxEntries}: metade dele, até
+     * {@value #DEFAULT_ROUTES_MAX_ACTIVE_CEILING} (e ao menos 1). Diminuir só o cache não quebra a subida.
+     */
+    public static int defaultRoutesMaxActive(int routesMaxEntries) {
+        return Math.max(1, Math.min(DEFAULT_ROUTES_MAX_ACTIVE_CEILING, routesMaxEntries / 2));
+    }
+
+    /**
+     * Compatibilidade com a assinatura da 8.16.0 (sem as chaves de rota efêmera da 8.17): as chaves
+     * {@code client.routes.*}, {@code client.handles.*} e {@code client.checkpointAllTimeout} ficam nos padrões.
+     */
+    public NgrrdClusterConfig(String clientId, String host, int port, String seed, List<String> peers,
+            Path dataDir, int batchMaxSamples, Duration batchMaxDelay, BufferLimit maxBufferedPerNode,
+            BufferFullPolicy bufferFullPolicy, Duration requestTimeout, Duration retryTimeout,
+            Duration retryBackoffMin, Duration retryBackoffMax, Duration leaderWaitTimeout, Duration closeTimeout,
+            int catalogLookupBatchSize, NgrrdClusterMetricsListener metricsListener,
+            WriteFailureReporting writeFailureReporting, int reopenParallelism, long spillMaxBytesPerNode,
+            long spillMaxBytesTotal, Duration maintenanceTimeout, boolean requireFencing) {
+        this(clientId, host, port, seed, peers, dataDir, batchMaxSamples, batchMaxDelay, maxBufferedPerNode,
+                bufferFullPolicy, requestTimeout, retryTimeout, retryBackoffMin, retryBackoffMax, leaderWaitTimeout,
+                closeTimeout, catalogLookupBatchSize, metricsListener, writeFailureReporting, reopenParallelism,
+                spillMaxBytesPerNode, spillMaxBytesTotal, maintenanceTimeout, requireFencing,
+                DEFAULT_ROUTES_MAX_ENTRIES, defaultRoutesMaxActive(DEFAULT_ROUTES_MAX_ENTRIES),
+                DEFAULT_ROUTES_ACTIVE_IDLE_TTL, DEFAULT_ROUTES_LOOKUP_LINGER, DEFAULT_ROUTES_MAX_UNREPORTED_FAILURES,
+                0, Duration.ZERO, DEFAULT_CHECKPOINT_ALL_TIMEOUT);
+    }
+
+    /**
      * Compatibilidade com a assinatura anterior à 8.16.0: o limite do buffer é só em amostras
      * ({@link BufferLimit.Samples}), {@code reopenParallelism} fica no padrão
      * ({@value #DEFAULT_REOPEN_PARALLELISM}), os tetos do spill ficam em {@code auto}, {@code maintenanceTimeout}
@@ -164,6 +237,7 @@ public record NgrrdClusterConfig(
                 metricsListener, writeFailureReporting, DEFAULT_REOPEN_PARALLELISM, SPILL_MAX_BYTES_AUTO,
                 SPILL_MAX_BYTES_AUTO, DEFAULT_MAINTENANCE_TIMEOUT, false);
     }
+
 
     private static BufferLimit legacySamples(long maxBufferedSamplesPerNode) {
         if (maxBufferedSamplesPerNode <= 0) {
@@ -241,6 +315,41 @@ public record NgrrdClusterConfig(
         if (bufferFullPolicy == BufferFullPolicy.SPILL && dataDir == null) {
             throw new IllegalArgumentException("bufferFullPolicy=SPILL exige dataDir explícito: o spill grava em "
                     + "<dataDir>/spill/ e não usa diretório temporário");
+        }
+        if (routesMaxEntries < 1) {
+            throw new IllegalArgumentException("client.routes.maxEntries deve ser >= 1: " + routesMaxEntries);
+        }
+        if (routesMaxActive < 1) {
+            throw new IllegalArgumentException("client.routes.maxActive deve ser >= 1: " + routesMaxActive);
+        }
+        if (routesMaxActive > routesMaxEntries) {
+            throw new IllegalArgumentException("client.routes.maxActive (" + routesMaxActive
+                    + ") não pode ser maior que client.routes.maxEntries (" + routesMaxEntries + ")");
+        }
+        Objects.requireNonNull(routesActiveIdleTtl, "client.routes.activeIdleTtl é obrigatório");
+        if (routesActiveIdleTtl.isNegative() || routesActiveIdleTtl.isZero()) {
+            throw new IllegalArgumentException("client.routes.activeIdleTtl deve ser > 0: " + routesActiveIdleTtl);
+        }
+        Objects.requireNonNull(routesLookupLinger, "client.routes.lookupLinger é obrigatório");
+        if (routesLookupLinger.isNegative()) {
+            throw new IllegalArgumentException("client.routes.lookupLinger deve ser >= 0: " + routesLookupLinger);
+        }
+        if (routesMaxUnreportedFailures < 1) {
+            throw new IllegalArgumentException("client.routes.maxUnreportedFailures deve ser >= 1: "
+                    + routesMaxUnreportedFailures);
+        }
+        if (handlesMaxOpen < 0) {
+            throw new IllegalArgumentException("client.handles.maxOpen deve ser >= 0 (0 = sem teto): "
+                    + handlesMaxOpen);
+        }
+        Objects.requireNonNull(handlesIdleTtl, "client.handles.idleTtl é obrigatório");
+        if (handlesIdleTtl.isNegative()) {
+            throw new IllegalArgumentException("client.handles.idleTtl deve ser >= 0 (0 = desligado): "
+                    + handlesIdleTtl);
+        }
+        Objects.requireNonNull(checkpointAllTimeout, "client.checkpointAllTimeout é obrigatório");
+        if (checkpointAllTimeout.isNegative() || checkpointAllTimeout.isZero()) {
+            throw new IllegalArgumentException("client.checkpointAllTimeout deve ser > 0: " + checkpointAllTimeout);
         }
     }
 
@@ -415,6 +524,27 @@ public record NgrrdClusterConfig(
                 applySpillBytes(client.spill.maxBytesTotal, "client.spill.maxBytesTotal",
                         builder::spillMaxBytesTotal);
             }
+            applyDuration(client.checkpointAllTimeout, "client.checkpointAllTimeout", builder::checkpointAllTimeout);
+            if (client.routes != null) {
+                if (client.routes.maxEntries != null) {
+                    builder.routesMaxEntries(client.routes.maxEntries);
+                }
+                if (client.routes.maxActive != null) {
+                    builder.routesMaxActive(client.routes.maxActive);
+                }
+                applyDuration(client.routes.activeIdleTtl, "client.routes.activeIdleTtl",
+                        builder::routesActiveIdleTtl);
+                applyDuration(client.routes.lookupLinger, "client.routes.lookupLinger", builder::routesLookupLinger);
+                if (client.routes.maxUnreportedFailures != null) {
+                    builder.routesMaxUnreportedFailures(client.routes.maxUnreportedFailures);
+                }
+            }
+            if (client.handles != null) {
+                if (client.handles.maxOpen != null) {
+                    builder.handlesMaxOpen(client.handles.maxOpen);
+                }
+                applyDuration(client.handles.idleTtl, "client.handles.idleTtl", builder::handlesIdleTtl);
+            }
             if (client.writeFailureReporting != null && !client.writeFailureReporting.isBlank()) {
                 builder.writeFailureReporting(WriteFailureReporting.valueOf(
                         client.writeFailureReporting.trim().toUpperCase(java.util.Locale.ROOT)));
@@ -499,6 +629,24 @@ public record NgrrdClusterConfig(
         public Integer catalogLookupBatchSize;
         public String writeFailureReporting;
         public SpillSection spill;
+        public String checkpointAllTimeout;
+        public RoutesSection routes;
+        public HandlesSection handles;
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private static final class RoutesSection {
+        public Integer maxEntries;
+        public Integer maxActive;
+        public String activeIdleTtl;
+        public String lookupLinger;
+        public Integer maxUnreportedFailures;
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private static final class HandlesSection {
+        public Integer maxOpen;
+        public String idleTtl;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -538,6 +686,15 @@ public record NgrrdClusterConfig(
         private long spillMaxBytesTotal = SPILL_MAX_BYTES_AUTO;
         private Duration maintenanceTimeout = DEFAULT_MAINTENANCE_TIMEOUT;
         private boolean requireFencing;
+        private int routesMaxEntries = DEFAULT_ROUTES_MAX_ENTRIES;
+        /** {@code null} = não configurado: deriva de {@link #routesMaxEntries} no {@link #build()}. */
+        private Integer routesMaxActive;
+        private Duration routesActiveIdleTtl = DEFAULT_ROUTES_ACTIVE_IDLE_TTL;
+        private Duration routesLookupLinger = DEFAULT_ROUTES_LOOKUP_LINGER;
+        private int routesMaxUnreportedFailures = DEFAULT_ROUTES_MAX_UNREPORTED_FAILURES;
+        private int handlesMaxOpen;
+        private Duration handlesIdleTtl = Duration.ZERO;
+        private Duration checkpointAllTimeout = DEFAULT_CHECKPOINT_ALL_TIMEOUT;
 
         private Builder() {
         }
@@ -698,12 +855,66 @@ public record NgrrdClusterConfig(
             return this;
         }
 
+        /** Teto do cache de rotas, em entradas; padrão {@value #DEFAULT_ROUTES_MAX_ENTRIES}, mínimo 1. */
+        public Builder routesMaxEntries(int routesMaxEntries) {
+            this.routesMaxEntries = routesMaxEntries;
+            return this;
+        }
+
+        /**
+         * Teto de rotas ativas quiescentes; sem chamada, vale {@code min(1048576, routesMaxEntries / 2)}. Com valor
+         * explícito, {@code build()} recusa um teto maior que {@code routesMaxEntries}.
+         */
+        public Builder routesMaxActive(int routesMaxActive) {
+            this.routesMaxActive = routesMaxActive;
+            return this;
+        }
+
+        /** Ociosidade que despeja uma rota quiescente; padrão 30 s, deve ser &gt; 0. */
+        public Builder routesActiveIdleTtl(Duration routesActiveIdleTtl) {
+            this.routesActiveIdleTtl = routesActiveIdleTtl;
+            return this;
+        }
+
+        /** Espera para agrupar resoluções de rota; padrão 1 ms, {@link Duration#ZERO} desliga a espera. */
+        public Builder routesLookupLinger(Duration routesLookupLinger) {
+            this.routesLookupLinger = routesLookupLinger;
+            return this;
+        }
+
+        /** Teto de rotas com falha não coletada; padrão {@value #DEFAULT_ROUTES_MAX_UNREPORTED_FAILURES}, mínimo 1. */
+        public Builder routesMaxUnreportedFailures(int routesMaxUnreportedFailures) {
+            this.routesMaxUnreportedFailures = routesMaxUnreportedFailures;
+            return this;
+        }
+
+        /** Teto do cache de handles; {@code 0} (padrão) = sem teto. */
+        public Builder handlesMaxOpen(int handlesMaxOpen) {
+            this.handlesMaxOpen = handlesMaxOpen;
+            return this;
+        }
+
+        /** Ociosidade do cache de handles; {@link Duration#ZERO} (padrão) = desligado. */
+        public Builder handlesIdleTtl(Duration handlesIdleTtl) {
+            this.handlesIdleTtl = handlesIdleTtl;
+            return this;
+        }
+
+        /** Prazo do checkpoint global por nó; padrão 5 min, deve ser &gt; 0. */
+        public Builder checkpointAllTimeout(Duration checkpointAllTimeout) {
+            this.checkpointAllTimeout = checkpointAllTimeout;
+            return this;
+        }
+
         public NgrrdClusterConfig build() {
             return new NgrrdClusterConfig(clientId, host, port, seed, peers, dataDir, batchMaxSamples,
                     batchMaxDelay, maxBufferedPerNode, bufferFullPolicy, requestTimeout, retryTimeout,
                     retryBackoffMin, retryBackoffMax, leaderWaitTimeout, closeTimeout, catalogLookupBatchSize,
                     metricsListener, writeFailureReporting, reopenParallelism, spillMaxBytesPerNode,
-                    spillMaxBytesTotal, maintenanceTimeout, requireFencing);
+                    spillMaxBytesTotal, maintenanceTimeout, requireFencing, routesMaxEntries,
+                    routesMaxActive != null ? routesMaxActive : defaultRoutesMaxActive(routesMaxEntries),
+                    routesActiveIdleTtl, routesLookupLinger, routesMaxUnreportedFailures, handlesMaxOpen,
+                    handlesIdleTtl, checkpointAllTimeout);
         }
     }
 }
