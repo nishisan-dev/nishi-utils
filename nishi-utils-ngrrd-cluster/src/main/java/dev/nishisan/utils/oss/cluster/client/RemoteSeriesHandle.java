@@ -43,6 +43,7 @@ import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
@@ -115,7 +116,15 @@ import java.util.logging.Logger;
  * {@code DEFINITION_UNKNOWN}, ou {@code ERROR} num {@code OPEN} sem YAML, leva a um único reenvio com o YAML; o
  * {@code ERROR} ainda suspende o OPEN por hash nesse nó até o status local dele mudar. Um segundo
  * {@code DEFINITION_UNKNOWN} vira {@code REMOTE_ERROR}. Um {@code ERROR} recebido com o prazo já esgotado não é
- * reenviado: sai como {@code REMOTE_ERROR} com a mensagem do nó.</p>
+ * reenviado: sai como {@code REMOTE_ERROR} com a mensagem do nó. Se o reenvio motivado por um {@code ERROR} falhar
+ * por prazo ou transporte, o chamador também recebe esse {@code REMOTE_ERROR} com a mensagem do nó, e a falha do
+ * reenvio vai como causa (no reenvio motivado por {@code DEFINITION_UNKNOWN}, a falha sai como veio; um reenvio que
+ * recebe resposta vale pela resposta nova).</p>
+ *
+ * <p>O reenvio é um por chamada de abertura, não por volta do laço: o nó que respondeu {@code DEFINITION_UNKNOWN}
+ * ou {@code ERROR} ao hash recebe o YAML direto no resto daquela chamada (por exemplo, depois de um
+ * {@code MIGRATING} ou {@code WRONG_OWNER} no reenvio). Para {@code DEFINITION_UNKNOWN} esse estado é só da chamada,
+ * sem suspensão entre operações.</p>
  */
 public final class RemoteSeriesHandle implements NgrrdHandle {
 
@@ -313,6 +322,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
 
     private void open(OperationRetry retry, long epoch, OpenMode mode) {
         boolean drained = false;
+        // Nós que responderam DEFINITION_UNKNOWN ou ERROR ao hash nesta chamada: daí em diante, só YAML para eles.
+        Set<String> yamlOnlyNodes = new HashSet<>();
         for (;;) {
             boolean writable = state.get().writable();
             SeriesPlacement placement = resolvePlacement(writable, retry.remaining());
@@ -337,12 +348,18 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             }
             // 8.17 (§6.4, D26): só o hash quando o status LOCAL do dono anuncia open.definitionRef; sem status, sem a
             // capacidade ou com ela suspensa por um ERROR anterior, o YAML inteiro (com o hash, que um nó 8.16 ignora).
-            long refAdvertisedAt = capabilities.localAdvertisedAtUnlessSuspended(candidateOwner,
-                    StorageCapabilities.OPEN_DEFINITION_REF);
+            // Um nó que já recusou o hash nesta chamada recebe o YAML direto no resto dela: um reenvio por chamada.
+            long refAdvertisedAt = yamlOnlyNodes.contains(candidateOwner) ? -1L
+                    : capabilities.localAdvertisedAtUnlessSuspended(candidateOwner,
+                            StorageCapabilities.OPEN_DEFINITION_REF);
             OpenRequest request = openRequest(refAdvertisedAt >= 0 ? null : yaml, placement, writable, epoch);
             retry.remaining(candidateOwner);
             SeriesStatusResponse response = callWithTransportRetry(NodeId.of(candidateOwner), Commands.OPEN, request,
                     SeriesStatusResponse.class, retry.deadline);
+            if (request.yaml() == null && (response.status() == SeriesStatus.DEFINITION_UNKNOWN
+                    || response.status() == SeriesStatus.ERROR)) {
+                yamlOnlyNodes.add(candidateOwner);
+            }
             if (request.yaml() == null && response.status() == SeriesStatus.ERROR) {
                 // Nó que voltou para a versão anterior com o status ainda anunciando a capacidade: YAML para ele
                 // até o status local mudar.
@@ -360,9 +377,22 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                     LOGGER.fine("OPEN de " + seriesKey + " em " + candidateOwner + " respondeu " + response.status()
                             + " ao hash " + definitionHashHex + "; reenviando com o YAML");
                 }
+                SeriesStatusResponse refused = response;
                 request = openRequest(yaml, placement, writable, epoch);
-                response = callWithTransportRetry(NodeId.of(candidateOwner), Commands.OPEN, request,
-                        SeriesStatusResponse.class, retry.deadline);
+                try {
+                    response = callWithTransportRetry(NodeId.of(candidateOwner), Commands.OPEN, request,
+                            SeriesStatusResponse.class, retry.deadline);
+                } catch (NgrrdClusterException resendFailure) {
+                    // Reenvio motivado por um ERROR do nó que estourou o prazo ou o transporte: o chamador recebe o
+                    // erro do nó (com a falha do reenvio como causa), não um TIMEOUT sem a mensagem dele.
+                    if (refused.status() != SeriesStatus.ERROR
+                            || resendFailure instanceof OperationDeadline.ReopenDeferredException
+                            || !TransportRetry.isTransportFailure(resendFailure)) {
+                        throw resendFailure;
+                    }
+                    throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, refused.message() != null
+                            ? refused.message() : ("OPEN respondeu " + refused.status()), resendFailure);
+                }
             }
             if (response.status() == SeriesStatus.OK) {
                 if (!writable && !Boolean.TRUE.equals(response.createIfMissingHonored())) {

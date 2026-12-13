@@ -138,6 +138,29 @@ class RemoteSeriesHandleOpenByRefTest {
     }
 
     @Test
+    void depoisDoDefinitionUnknownORestoDaChamadaVaiComYamlSemNovoReenvio() {
+        rpc.respondNext((cmd, body) -> status(SeriesStatus.DEFINITION_UNKNOWN));
+        rpc.respondNext((cmd, body) -> status(SeriesStatus.MIGRATING));
+        rpc.respondDefault((cmd, body) -> ok());
+
+        RemoteSeriesHandle handle = newHandle();
+        handle.open();
+
+        assertTrue(handle.isOpen());
+        List<OpenRequest> opens = opens();
+        assertEquals(3, opens.size(), "hash, reenvio com YAML (MIGRATING) e a volta seguinte direto com YAML");
+        assertNull(opens.get(0).yaml());
+        assertEquals(YAML, opens.get(1).yaml());
+        assertEquals(YAML, opens.get(2).yaml(), "a volta seguinte não manda só o hash de novo");
+        assertEquals(1, resent.sum(), "um reenvio por chamada");
+
+        // Sem suspensão entre operações para DEFINITION_UNKNOWN: a abertura seguinte volta ao hash.
+        newHandle().open();
+        assertNull(opens().get(3).yaml());
+        assertEquals(0, strongReads.get());
+    }
+
+    @Test
     void segundoDefinitionUnknownViraRemoteError() {
         rpc.respondDefault((cmd, body) -> status(SeriesStatus.DEFINITION_UNKNOWN));
 

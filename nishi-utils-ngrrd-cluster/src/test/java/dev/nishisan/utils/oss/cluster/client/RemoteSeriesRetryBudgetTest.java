@@ -178,6 +178,69 @@ class RemoteSeriesRetryBudgetTest {
         assertEquals(List.of(Commands.CHECKPOINT, Commands.OPEN), commands);
         assertEquals(List.of(false), openCarriedYaml, "sem prazo, nenhum reenvio com o YAML");
         assertEquals(100, clock.millis());
+
+        // O ERROR suspendeu o OPEN por hash nesse nó: a operação seguinte já reabre com o YAML.
+        boolean[] checkpointRefused = {false};
+        responder = (command, timeout) -> {
+            if (command.equals(Commands.OPEN)) return status(SeriesStatus.OK, owner);
+            if (!checkpointRefused[0]) {
+                checkpointRefused[0] = true;
+                return status(SeriesStatus.NOT_OPEN, owner);
+            }
+            return status(SeriesStatus.OK, owner);
+        };
+
+        handle.checkpoint();
+
+        assertEquals(List.of(false, true), openCarriedYaml, "a reabertura seguinte vai direto com o YAML");
+    }
+
+    @Test
+    void reenvioQueEstouraOPrazoDepoisDeErroPreservaAMensagemDoNo() {
+        RemoteSeriesHandle handle = handle(0, true, CapabilityFixtures.advertisingAll());
+        List<Boolean> openCarriedYaml = new ArrayList<>();
+        openRequestObserver = request -> openCarriedYaml.add(request.yaml() != null);
+        responder = (command, timeout) -> {
+            if (!command.equals(Commands.OPEN)) return status(SeriesStatus.NOT_OPEN, owner);
+            if (openCarriedYaml.size() == 1) {
+                // O OPEN só com o hash deixa 1 ms de prazo e volta ERROR.
+                clock.advance(timeout.toMillis() - 1);
+                return new SeriesStatusResponse(SeriesStatus.ERROR, owner, "storage failure");
+            }
+            // O reenvio com o YAML estoura o prazo restante.
+            clock.advance(timeout.toMillis());
+            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "reenvio sem resposta");
+        };
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, handle::checkpoint);
+
+        assertEquals(ErrorCode.REMOTE_ERROR, failure.code());
+        assertEquals("storage failure", failure.getMessage());
+        assertNotNull(failure.getCause(), "a falha do reenvio vai como causa");
+        assertEquals(ErrorCode.TIMEOUT, ((NgrrdClusterException) failure.getCause()).code());
+        assertEquals(List.of(Commands.CHECKPOINT, Commands.OPEN, Commands.OPEN), commands);
+        assertEquals(List.of(false, true), openCarriedYaml);
+    }
+
+    @Test
+    void reenvioQueEstouraOPrazoDepoisDeDefinitionUnknownContinuaTimeout() {
+        RemoteSeriesHandle handle = handle(0, true, CapabilityFixtures.advertisingAll());
+        List<Boolean> openCarriedYaml = new ArrayList<>();
+        openRequestObserver = request -> openCarriedYaml.add(request.yaml() != null);
+        responder = (command, timeout) -> {
+            if (!command.equals(Commands.OPEN)) return status(SeriesStatus.NOT_OPEN, owner);
+            if (openCarriedYaml.size() == 1) {
+                clock.advance(timeout.toMillis() - 1);
+                return new SeriesStatusResponse(SeriesStatus.DEFINITION_UNKNOWN, owner, "hash desconhecido");
+            }
+            clock.advance(timeout.toMillis());
+            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "reenvio sem resposta");
+        };
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, handle::checkpoint);
+
+        assertEquals(ErrorCode.TIMEOUT, failure.code(), "sem erro do nó a preservar");
+        assertEquals(List.of(Commands.CHECKPOINT, Commands.OPEN, Commands.OPEN), commands);
     }
 
     @Test
