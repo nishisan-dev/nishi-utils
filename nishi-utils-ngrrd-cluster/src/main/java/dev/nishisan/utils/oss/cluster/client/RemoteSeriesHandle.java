@@ -127,7 +127,7 @@ import java.util.logging.Logger;
  * {@code MIGRATING} ou {@code WRONG_OWNER} no reenvio). Para {@code DEFINITION_UNKNOWN} esse estado é só da chamada,
  * sem suspensão entre operações.</p>
  */
-public final class RemoteSeriesHandle implements NgrrdHandle {
+public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
 
     private static final Logger LOGGER = Logger.getLogger(RemoteSeriesHandle.class.getName());
 
@@ -543,9 +543,48 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         open(new OperationRetry(Commands.OPEN, true), epoch, OpenMode.RAISE);
     }
 
-    /** Epoch do escritor deste handle ({@code 0} = sem epoch). */
-    long writerEpoch() {
+    /**
+     * Epoch do escritor deste handle ({@code 0} = sem epoch). Público só porque implementa
+     * {@link WriterContext}: é contrato interno do pacote {@code client}, não API.
+     */
+    @Override
+    public long writerEpoch() {
         return state.get().writerEpoch();
+    }
+
+    /** {@link WriterContext}: o handle admite enquanto está aberto e é gravável. */
+    @Override
+    public boolean admissible() {
+        State current = state.get();
+        return current.writable() && !current.closed();
+    }
+
+    /** {@link WriterContext}: o handle fica preso à geração do {@code OPEN}. */
+    @Override
+    public boolean pinsGeneration() {
+        return true;
+    }
+
+    /** {@link WriterContext}: reabre a própria série; qualquer outra chave não é deste handle. */
+    @Override
+    public boolean reopen(String key) {
+        return Objects.equals(seriesKey, key) && reopen();
+    }
+
+    /** {@link WriterContext}: falha terminal da geração do handle ({@link #failGeneration}). */
+    @Override
+    public void onTerminal(String key, String generationId, NgrrdClusterException failure, long fencedEpoch) {
+        if (Objects.equals(seriesKey, key)) {
+            failGeneration(generationId, failure, fencedEpoch);
+        }
+    }
+
+    /** {@link WriterContext}: troca de dono da geração do handle ({@link #ownerChanged(String)}). */
+    @Override
+    public void onOwnerChanged(String key, String generationId, String newOwner) {
+        if (Objects.equals(seriesKey, key) && Objects.equals(generation, generationId)) {
+            ownerChanged(newOwner);
+        }
     }
 
     /** Define o epoch do escritor antes da primeira abertura ({@link #open()}). */
