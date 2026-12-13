@@ -127,6 +127,34 @@ class RemoteSeriesMaintenanceTest {
     }
 
     @Test
+    void reenvioDoOpenAposErroQueEstouraOPrazoEstendidoSaiComTimeoutDeManutencao() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        int[] opens = {0};
+        responder = command -> {
+            if (command.equals(Commands.CHECKPOINT)) {
+                return new SeriesStatusResponse(SeriesStatus.NOT_OPEN, "a", null);
+            }
+            clock.advance(50L);
+            if (++opens[0] == 1) {
+                // O OPEN só com o hash volta ERROR; o reenvio com o YAML não alcança o nó em manutenção.
+                return new SeriesStatusResponse(SeriesStatus.ERROR, "a", "falha do storage (simulada)");
+            }
+            throw transportFailure();
+        };
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, handle::checkpoint);
+
+        // D12: o estouro do prazo estendido continua TIMEOUT com a mensagem de manutenção; o ERROR do nó vai junto.
+        assertEquals(ErrorCode.TIMEOUT, failure.code());
+        assertEquals(MAINTENANCE_MESSAGE, failure.getMessage());
+        assertEquals(MAINTENANCE_TIMEOUT.toMillis(), clock.millis());
+        assertTrue(opens[0] >= 2, "houve reenvio com o YAML");
+        assertEquals(1, failure.getSuppressed().length);
+        assertEquals("falha do storage (simulada)", failure.getSuppressed()[0].getMessage());
+    }
+
+    @Test
     void checkpointQueConcluiDepoisDoOffComTempoMaiorQueRetryTimeoutNaoEstoura() {
         RemoteSeriesHandle handle = handle();
         inMaintenance.add("a");
