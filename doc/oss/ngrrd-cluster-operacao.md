@@ -1737,21 +1737,23 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   a taxa ofertada (medida com o nó parado, cairia a zero), o teto do nó e o custo por amostra que a cobertura usa
   (bytes de dado e registro do NQueue por amostra). A métrica `spillBytesPerSample` não congela: continua
   acompanhando a média dos blocos que o spill grava durante a parada. O teto total, o uso dos spills (o do próprio nó
-  e o dos outros), a cobertura e o WARN continuam recalculados a cada minuto com os valores congelados: com vários nós parados em spill, a cobertura cai à medida que os spills enchem o total,
-  e o `motivo=total` sai durante a parada. Com o nó parado, o spill guarda 125% do
-  `maintenanceTimeout`. A primeira versão da conta (`taxa × prazo × bytes por amostra × 1,25`) não tinha o fator 2
-  nem os 70 B, e o spill guardava de 24% a 61% do prazo; para o mesmo prazo, o `auto` agora reserva mais disco:
+  e o dos outros), a cobertura e o WARN continuam recalculados a cada minuto com os valores congelados: com vários
+  nós parados em spill, a cobertura cai à medida que os spills enchem o total, e o `motivo=total` sai durante a
+  parada. Com o nó parado, o spill guarda 125% do `maintenanceTimeout`.
 
-  | Blocos (bytes de dado por amostra medidos) | Teto `auto` agora / antes |
+  O teto reserva, por amostra a guardar (taxa × prazo), `2 × (bytes por amostra + 70 B / amostras por bloco) × 1,25`:
+
+  | Blocos (bytes de dado por amostra medidos) | Teto por amostra a guardar |
   |---|---|
-  | 500 amostras (ex.: 120 B, 20 mil amostras/s, 15 min: 2,7 GB → 5,4 GB) | ~2× |
-  | 50 amostras, 28 B | ~2,1× |
-  | 10 amostras, 29 B | ~2,5× |
-  | 1 amostra, 43 B | ~5,3× |
+  | 500 amostras, 120 B | ~300 B |
+  | 50 amostras, 28 B | ~74 B |
+  | 10 amostras, 29 B | 90 B |
+  | 1 amostra, 43 B | ~283 B |
 
-  O piso de 1 GiB continua valendo, então nós de taxa baixa não mudam. Se 25% do disco não comportar o que o `auto`
-  pede, o teto fica nos 25% e sai `NGRRD_CLIENT_SPILL_UNDERSIZED ... motivo=disco` (no máximo um a cada 10 min por
-  nó), com a cobertura real em `coberturaSeg=`; o spill não passa do disco. Para fixar o teto à mão, use um tamanho
+  Exemplo: 20 mil amostras/s, 15 min e blocos cheios de 500 amostras com 120 B por amostra pedem
+  20.000 × 900 × ~300 B ≈ 5,4 GB. O piso de 1 GiB vale para nós de taxa baixa. Se 25% do disco não comportar o que
+  o `auto` pede, o teto fica nos 25% e sai `NGRRD_CLIENT_SPILL_UNDERSIZED ... motivo=disco` (no máximo um a cada
+  10 min por nó), com a cobertura real em `coberturaSeg=`; o spill não passa do disco. Para fixar o teto à mão, use um tamanho
   em `client.spill.maxBytesPerNode` (ex.: `maxBytesPerNode: 4GiB`; unidades binárias), dimensionado pela mesma
   fórmula com os bytes por amostra da métrica `spillBytesPerSample`. Nenhuma métrica expõe as amostras por bloco:
   estime-as como `min(batchMaxSamples, taxa do nó × batchMaxDelay)` (um bloco do spill é selado cheio ou por idade)
@@ -1765,7 +1767,7 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
 
   - **Estático, para todos os nós:** o menor entre o teto do nó e o total, sem o uso dos outros spills. Sai
     `motivo=total` quando o `maxBytesTotal` fixo, sozinho, fica abaixo do teto do nó e não cobre o prazo (ex.: `4GiB`
-    cobria os 2,7 GB da primeira conta, mas não os 5,4 GB de agora). Os motivos `teto` e `disco`, que também vêm da
+    para os 5,4 GB do exemplo acima). Os motivos `teto` e `disco`, que também vêm da
     configuração, valem para todos os nós do mesmo jeito.
   - **Dinâmico, só para nós com spill ativo** (`spillActive`, estado `SPILLING`): entra o uso dos outros spills, e sai
     `motivo=total` quando vários nós em spill ao mesmo tempo ocupam o total. Com o total `auto` (50% do disco) e o
