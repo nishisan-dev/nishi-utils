@@ -56,8 +56,9 @@ class SpillTotalLimitTest {
     Path tempDir;
 
     /**
-     * O pior caso da conta: a carga vai quase até o fim da admissão, cada faixa cabe num pedaço, que só sai do disco
-     * com o último bloco lido, e todas as faixas de todos os spills regravam quase tudo na mesma passada.
+     * A forma do pior caso da conta: a carga vai quase até o fim da admissão, cada faixa cabe num pedaço, que só sai do
+     * disco com o último bloco lido, e todas as faixas de todos os spills regravam quase tudo juntas. Pela conta, a soma
+     * chega aqui a uns 86% do total: o teste confere o limite, mas não chega a mostrar o excesso.
      */
     @Test
     void comTodasAsFaixasVarrendoJuntasASomaFisicaFicaNoLimiteCalculado() throws Exception {

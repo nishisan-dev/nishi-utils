@@ -1456,7 +1456,8 @@ class WriteDispatcherSpillTest {
             write("y", ts + 1);
             Await.untilTrue("y nova gravada", AWAIT, () -> spill.blocksWritten() > written);
         }
-        assertTrue(dispatcher.nodeStalled(A), "A segue parado: só a falta do que soltar impede outra varredura");
+        // Só a falta do que soltar impede outra varredura. O critério de parado é reavaliado no tick.
+        Await.untilTrue("A segue parado", AWAIT, () -> dispatcher.nodeStalled(A));
         assertEquals(sweeps, metrics(A).spillSweeps(), "varredura repetida com o destino cheio");
         assertEquals(0L, dispatcher.samplesFailed(), "o salto não faz nenhuma amostra ser abandonada");
         assertTrue(dispatcher.spilledPending("x") > 0L, "o resto de x ficou no spill de A");
