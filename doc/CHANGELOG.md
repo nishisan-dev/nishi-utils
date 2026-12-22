@@ -244,10 +244,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Recusa de escrita do op-log com marcador próprio:** as gravações recusadas aparecem no log do líder como
   `NGRID_OPLOG_WRITES_REFUSED`, no máximo uma linha por minuto e por tópico, com o arquivo, a causa e, em `tail=`, se o
   registro recusado foi cortado do arquivo. `refused=` soma também as recusas que ficaram sem linha. A volta sai como
-  `NGRID_OPLOG_WRITES_RESUMED`, se a recusa teve linha. Antes saía um aviso genérico por escrita, com stack trace. Se o
-  op-log do tópico nem abre, continua saindo um WARNING por escrita. Confira o espaço e a saúde do disco; só é preciso
-  reiniciar o nó se o sistema de arquivos tiver passado a somente leitura. Ver "Tópico que recusa escritas por falha no
-  op-log" no guia do NGrid.
+  `NGRID_OPLOG_WRITES_RESUMED`, se a recusa teve linha. Antes saía um aviso genérico por escrita, com stack trace.
+  Confira o espaço e a saúde do disco; só é preciso reiniciar o nó se o sistema de arquivos tiver passado a somente
+  leitura. Ver "Tópico que recusa escritas por falha no op-log" no guia do NGrid.
 - **Abertura do op-log que falha não deixa arquivos abertos:** a abertura é repetida a cada escrita e a cada busca de
   seguidor, e cada tentativa vazava os segmentos já lidos.
 - **`Replication operation interrupted` quer dizer resultado desconhecido, não recusa:** a escrita pode ter sido
@@ -255,6 +254,23 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   quando a interrupção chegava durante a espera da confirmação. Com a correção acima, vale também para a thread que já
   chega interrompida, cuja escrita antes era recusada. `remove`, `clear` e `destroy` do mapa têm o mesmo
   comportamento. Documentado no Javadoc de `put`, `remove`, `clear`, `destroy` e `offer` e no guia do NGrid.
+- **Contador de sequência depois de uma queda do processo:** o contador do tópico vai ao disco cerca de uma vez por
+  segundo, e o op-log, a cada escrita. Se o processo do líder caía nesse intervalo e o nó voltava a liderar sem outro nó
+  no ar, as escritas novas recebiam números que o op-log já tinha. Um seguidor em dia nunca as recebia, sem aviso. Agora
+  o nó numera a partir da maior sequência do op-log ao registrar o tópico. Ele não reaplica nada: as últimas operações
+  que ainda não tinha aplicado, nunca confirmadas a quem escreveu, ficam de fora do estado dele, e seguidores que já as
+  tinham buscado continuam com elas. Numa fila, essa diferença pode ser permanente. `NGRID_SEQUENCE_SEEDED_FROM_OPLOG`
+  informa o intervalo em dúvida. `NGRID_OPLOG_SEQUENCE_REUSED` aponta um op-log que já tem números repetidos, gravados por
+  uma versão anterior; a atualização não os conserta. Ver "Operações em dúvida depois de uma queda do processo" no guia
+  do NGrid.
+- **O op-log de cada tópico passa a ser aberto no registro do tópico**, e não na primeira escrita ou busca. Com op-logs
+  grandes, a subida do nó demora mais e a primeira escrita, menos.
+- **Tópico cujo op-log não abre:** além de recusar as escritas, o nó deixa de responder buscas e pedidos de snapshot do
+  tópico e de aplicar o relay dele, porque não sabe até onde ele foi numerado. Os outros tópicos seguem, e ele volta
+  sozinho quando o op-log abre. `NGRID_OPLOG_OPEN_FAILED` sai no máximo uma vez por minuto e por tópico, no lugar de um
+  WARNING por escrita, e `NGRID_OPLOG_OPEN_RECOVERED` marca a volta.
+- **Instalação de snapshot com sobra do op-log antigo:** se um arquivo do op-log substituído não puder ser apagado, a
+  instalação falha e é repetida. Antes, ela concluía com um aviso, e a sobra voltava a ser servida depois de um reinício.
 - **O líder aplica as escritas na ordem do op-log:** cada tópico passa a ter uma fila e uma thread próprias
   (`ngrid-apply-<tópico>`). Antes, o líder aplicava em quatro threads, sem ordem dentro do tópico, enquanto os seguidores
   seguiam a ordem do op-log. Duas escritas próximas na mesma chave, ou duas ofertas à mesma fila, podiam deixar o líder
