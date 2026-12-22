@@ -923,8 +923,14 @@ Uma linha de volta recente não garante que o tópico está aceitando: se a recu
 de recusa, ela só aparece na primeira tentativa depois desse prazo. A confirmação é o resultado das escritas: o tópico
 voltou quando `put`/`offer` retorna sem a exceção acima. Não há métrica de escritas recusadas.
 
-Se o op-log do tópico nem abrir, os marcadores não saem: cada escrita gera um WARNING `RELAY_STREAM op-log append failed`
-com o tópico e a causa.
+**Se o op-log do tópico nem abrir**, os marcadores são outros. O nó não sabe até onde o tópico foi numerado, então, além
+de recusar as escritas dele, não responde aos pedidos dos seguidores e não segue o líder nesse tópico. Os outros tópicos
+seguem. Cada escrita e cada pedido tentam abrir de novo, e não é preciso reiniciar depois do conserto:
+
+- `NGRID_OPLOG_OPEN_FAILED topic= dir= failures= cause= action=refuse` (SEVERE), no máximo uma vez a cada 60 s por tópico.
+  Confira o espaço, as permissões e os arquivos do diretório em `dir`. A causa da exceção de quem escreve no líder é
+  `The op-log of topic ... does not open, write rejected`;
+- `NGRID_OPLOG_OPEN_RECOVERED topic= dir= failures= opLogNewest=` (INFO), quando ele abre.
 
 Num seguidor, o marcador não recusa escrita de ninguém: o nó continua aplicando o que recebe, mas a cópia dele do op-log
 fica sem os registros desse período. Se ele assumir a liderança, um seguidor atrasado que precise desse trecho pode
@@ -942,12 +948,11 @@ parar de avançar.
    - se só um pedaço do registro chegou ao arquivo, ele é descartado na abertura e nada muda. Se nem na abertura der para
      cortá-lo, o op-log do tópico não abre e as escritas continuam recusadas;
    - se o registro chegou inteiro e o que falhou foi o `fsync` (só com `relayDurability(ALWAYS)`), ele volta ao op-log
-     como se tivesse sido aceito. O líder não o aplica, mas pode entregá-lo aos seguidores, e a próxima escrita do tópico
-     recebe a mesma sequência. Um seguidor pode então ficar com a escrita recusada e sem a seguinte.
+     como se tivesse sido aceito. O líder não o aplica, mas pode entregá-lo aos seguidores, que ficam com uma escrita que
+     o líder não tem. As escritas seguintes recebem números novos e chegam a todos.
 4. Se o reinício foi inevitável com `relayDurability(ALWAYS)`, trate essa escrita como de resultado desconhecido e
-   compare o líder com os seguidores antes de repeti-la. `NGRID_FOLLOWER_AHEAD_OF_LEADER` indica que um seguidor recebeu
-   o que o líder não tem; nesse caso ele se reinstala sozinho. Se o tópico receber outra escrita antes disso, a diferença
-   não é detectada.
+   compare o líder com os seguidores antes de repeti-la. Se o nó voltou a liderar, `NGRID_SEQUENCE_SEEDED_FROM_OPLOG`
+   informa quantas operações podem estar nesse caso (ver "Operações em dúvida depois de uma queda do processo").
 
 ### Tópico parado por falha ao aplicar no líder
 
@@ -991,6 +996,39 @@ nesse nó:
 A parada termina quando o disco volta, quando um snapshot do tópico é instalado com sucesso ou quando o nó é parado. Se o nó
 voltar a liderar ainda parado, só esse tópico recusa escritas. Um pedido de handback feito a um líder com tópico parado é
 recusado com `local apply stalled for [...]` e repetido pelo candidato mais tarde.
+
+### Operações em dúvida depois de uma queda do processo
+
+Depois de uma queda do processo, o nó compara, por tópico, a última posição que gravou com o que está no log de
+replicação. As operações desse intervalo estão **em dúvida**: o nó não sabe quais delas já tinha aplicado. A posição é
+gravada cerca de uma vez por segundo, então o normal é que todas, ou quase todas, já estivessem aplicadas, inclusive as
+que foram confirmadas a quem escreveu. As escritas novas são numeradas depois delas.
+
+Só as que o nó **não** tinha aplicado ficam de fora do estado dele, e essas **nunca foram confirmadas**: quem escreveu
+recebeu erro, estouro de tempo ou nenhuma resposta, e deve tratar o resultado como desconhecido. O nó não as aplica de
+novo, porque não consegue separá-las das que já aplicou e repetir duplicaria itens de fila. Seguidores que já as tinham
+buscado continuam com elas, e os nós podem ficar diferentes nessas operações até que um deles instale um snapshot do
+outro.
+
+- **Num mapa**, uma escrita nova na mesma chave também iguala os nós. **Numa fila**, a diferença pode ser permanente: nada
+  a corrige sozinho, e nenhum detector a percebe, porque a numeração é igual nos dois.
+- **Com `affinityHandbackMode` ligado**, a devolução da liderança pode levar a diferença ao nó preferencial: ele instala o
+  snapshot do nó que voltou da queda e fica igual a ele, sem essas operações, mesmo que já as tivesse.
+
+Se houver outro nó elegível no ar, nada disso se aplica: o nó que caiu instala o snapshot do líder antes de voltar a
+participar.
+
+O aviso `NGRID_SEQUENCE_SEEDED_FROM_OPLOG topic= savedFrontier= savedCounter= opLogNewest= inDoubt= uncleanRestart=`
+(WARNING) informa o tópico, o intervalo e a quantidade em dúvida, uma vez por tópico em cada subida. Ele não quer dizer
+que algo se perdeu, e não há ação do operador.
+
+Até a 8.15.0, o contador podia voltar atrás do log de replicação nessa situação, e escritas novas recebiam números já
+usados. Um seguidor em dia não as recebia, e nada avisava. `NGRID_OPLOG_SEQUENCE_REUSED topic= seq= file=` (SEVERE), uma
+vez a cada abertura do log, indica que isso já aconteceu com o tópico: existem duas operações diferentes com o número
+`seq`. A atualização não conserta o que já está assim. Trate os nós do tópico como descrito em "Nós que já divergiram".
+
+Isto não cobre o que o próprio armazenamento perde numa queda: mapa com persistência desligada ou assíncrona e fila com
+estágio em memória podem perder escritas confirmadas, como antes.
 
 ### Nós que já divergiram
 
