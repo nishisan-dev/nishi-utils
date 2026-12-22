@@ -18,13 +18,19 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -129,17 +135,33 @@ class NgrrdStorageNodeCloseTest {
     @Test
     void interrupcaoDuranteOFechamentoNaoEncurtaAEspera() throws Exception {
         holdDurableWriter();
+        // A flag que uma etapa devolve não passa para as seguintes: ligada, o checkpoint final do volume falharia no force.
+        List<String> failures = new CopyOnWriteArrayList<>();
+        Handler capture = new Handler() {
+            @Override public void publish(LogRecord record) {
+                if (record.getMessage().startsWith("Falha ao fechar ")) failures.add(record.getMessage());
+            }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        Logger logger = Logger.getLogger(NgrrdStorageNode.class.getName());
+        logger.addHandler(capture);
         AtomicBoolean flag = new AtomicBoolean();
-        Thread closer = ThreadGate.closing(() -> {
-            node.close();
-            flag.set(Thread.currentThread().isInterrupted());
-        });
-        closer.interrupt();
+        try {
+            Thread closer = ThreadGate.closing(() -> {
+                node.close();
+                flag.set(Thread.currentThread().isInterrupted());
+            });
+            closer.interrupt();
 
-        assertJournalStaysOpen("a interrupção encurtou a espera e o journal fechou com uma gravação em curso");
-        gate.open();
-        ThreadGate.join(closer);
+            assertJournalStaysOpen("a interrupção encurtou a espera e o journal fechou com uma gravação em curso");
+            gate.open();
+            ThreadGate.join(closer);
+        } finally {
+            logger.removeHandler(capture);
+        }
         assertTrue(flag.get(), "flag de interrupção perdida");
+        assertEquals(List.of(), failures, "uma etapa herdou a interrupção");
     }
 
     @Test
