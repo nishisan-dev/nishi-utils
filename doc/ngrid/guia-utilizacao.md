@@ -510,7 +510,7 @@ DistributedQueueConsumer<String> consumer = events.openConsumer("billing", "work
 consumer.peek();      // lê sem avançar o cursor
 consumer.poll();      // avança o cursor e retorna Optional<T>
 consumer.position();  // retorna o offset atual do cursor
-consumer.seek(0L);    // replay explícito desde o início
+consumer.seek(offset); // só avança (ver "Reler a fila")
 
 // Long-poll (bloqueia até nova mensagem ou timeout)
 Optional<String> msg = consumer.pollWhenAvailable(Duration.ofSeconds(5));
@@ -522,10 +522,25 @@ Optional<String> msg = consumer.pollWhenAvailable(Duration.ofSeconds(5));
 |---|---|---|
 | Identidade do cursor | Acoplada ao `NodeId` físico | `groupId` + `consumerId` (estável) |
 | Múltiplos consumidores por nó | Não | Sim (cada consumer tem seu cursor) |
-| Seek/replay | Não | Sim (`seek(offset)`) |
+| Seek | Não | Só para a frente (`seek(offset)`) |
+| Reler a fila | Não | Sim, com outro `consumerId` |
 | Posição actual | Não | Sim (`position()`) |
 
 > **API interna:** O cursor é implementado via `QueueConsumerCursor` e persiste offsets no mapa de offsets do cluster (`_ngrid-queue-offsets`) usando uma chave codificada `cg:<base64(groupId)>:<base64(consumerId)>`.
+
+#### Reler a fila
+
+O cursor pertence ao par `groupId` + `consumerId`. Dois `consumerId` do mesmo grupo não dividem os itens: cada um lê a fila inteira.
+
+**`seek()` para trás não tem efeito depois que o consumidor já leu.** O mapa de cursores do cluster só aceita posição maior que a gravada, e a chamada é ignorada sem erro. `position()` mostra a posição que vale. `seek()` para a frente funciona, mas além do fim da fila o consumidor recebe vazio até ela alcançar aquela posição.
+
+Para reler, abra um consumidor com um `consumerId` ainda não usado naquela fila e naquele grupo:
+
+```java
+DistributedQueueConsumer<String> replay = events.openConsumer("billing", "worker-1-replay");
+```
+
+Ele começa na posição 0. Se a retenção já descartou os primeiros registros, o primeiro `poll()` entrega o mais antigo que restou; os descartados não voltam. Para começar num ponto conhecido, chame `seek(offset)` antes do primeiro `poll()`.
 
 Exemplo de log distribuido com consumidores lógicos independentes:
 

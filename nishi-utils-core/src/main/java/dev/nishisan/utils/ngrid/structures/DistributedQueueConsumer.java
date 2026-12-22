@@ -83,10 +83,19 @@ public final class DistributedQueueConsumer<T> {
         return queue.peek(cursor);
     }
 
+    /** Returns the position of the next record to read; 0 for a consumer that never read. */
     public long position() {
         return queue.position(cursor);
     }
 
+    /**
+     * Moves the cursor forward. The cluster only accepts a position greater than the one it has for this
+     * {@code groupId}/{@code consumerId}: after the consumer has read, moving backwards is ignored without an
+     * error, and {@link #position()} still returns the previous position. To read the queue again, open a
+     * consumer with a {@code consumerId} never used, which starts at the oldest record kept by the retention.
+     *
+     * @param offset position of the next record to read
+     */
     public void seek(long offset) {
         queue.seek(cursor, offset);
     }

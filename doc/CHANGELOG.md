@@ -259,6 +259,9 @@ gravar.
 - **A garantia de entrega passa a estar escrita: best effort.** Um item pode chegar repetido (`offer` com resposta
   perdida) e pode ser pulado, no máximo 1 por chamada de `poll`. Os casos estão em "Garantia de entrega" no
   [guia de utilização](ngrid/guia-utilizacao.md).
+- **`seek()` para trás não tem efeito depois que o consumidor já leu** (correção de documentação, sem mudança de
+  comportamento). A documentação mostrava `seek(0L)` como forma de reler a fila. Para reler, abra um `consumerId` ainda
+  não usado: ver "Reler a fila" no guia de utilização.
 - **`poll()` de fila `DELETE_ON_CONSUME` num seguidor é sempre recusado** (correção de documentação, sem mudança de
   comportamento). A documentação dizia que ele era encaminhado ao líder.
 

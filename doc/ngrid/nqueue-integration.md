@@ -111,10 +111,11 @@ DistributedQueueConsumer<String> consumer = queue.openConsumer("billing", "worke
 consumer.peek();      // le sem avancar
 consumer.poll();      // avanca o cursor
 consumer.position();  // offset atual
-consumer.seek(0L);    // replay explicito
+consumer.seek(offset); // so avanca
 ```
 
 - `groupId` + `consumerId` identificam o cursor de leitura.
+- `seek()` para tras nao tem efeito depois que o consumidor ja leu. Para reler, abra um `consumerId` ainda nao usado: ele comeca no registro mais antigo que a retencao guardou.
 - O offset e persistido de forma independente do `NodeId` fisico.
 - `DistributedQueue.poll()` continua existindo como compatibilidade do modelo legado baseado no no local.
 - `openConsumer(...)` exige `TIME_BASED`; em `DELETE_ON_CONSUME` o comportamento recomendado continua sendo o caminho legado.

@@ -44,7 +44,7 @@ Coleção de utilitários em Java, com foco em:
 - **Replicação assíncrona pelo líder** (`RELAY_STREAM`): a escrita é confirmada depois de aplicada no op-log durável do líder, e os seguidores puxam o stream
 - API cliente transparente: qualquer nó pode encaminhar a operação ao líder
 - **Log Distribuído & Streaming**: retenção por tempo + consumo persistente por NodeId (offset)
-- **Consumer Lógico (3.6.5+)**: `openConsumer(groupId, consumerId)` com cursor independente, seek explícito e identidade desacoplada do NodeId físico
+- **Consumer Lógico (3.6.5+)**: `openConsumer(groupId, consumerId)` com cursor independente por `groupId` + `consumerId` e identidade desacoplada do NodeId físico
 - **Consistência de leitura** para mapas: forte, eventual ou limitada por lag
 - **Sincronização de estado (catch-up)** por snapshot em chunks para mapas **e filas**
 - **Reenvio de sequência** quando gaps são detectados (com fallback para snapshot)
@@ -388,7 +388,6 @@ public class NGridClusterExample {
       consumer.peek();      // lê sem avançar
       consumer.poll();      // avança o cursor
       consumer.position();  // offset atual
-      consumer.seek(0L);    // replay explícito
 
       DistributedMap<String, String> map = node2.map(String.class, String.class);
       map.put("k1", "v1");
@@ -485,8 +484,10 @@ DistributedQueueConsumer<String> consumer = queue.openConsumer("billing", "worke
 consumer.peek();      // lê sem avançar o cursor
 consumer.poll();      // avança o cursor
 consumer.position();  // retorna offset atual
-consumer.seek(0L);    // replay explícito do início
+consumer.seek(offset); // só avança: posição menor que a já gravada é ignorada
 ```
+
+> Para reler, abra um `consumerId` ainda não usado: ele começa no registro mais antigo que a retenção guardou. `seek()` para trás não tem efeito depois que o consumidor já leu.
 
 > O `poll()` legado via `DistributedQueue.poll()` continua existindo com semântica baseada no `NodeId` para compatibilidade.
 
