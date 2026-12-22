@@ -19,6 +19,8 @@ package dev.nishisan.utils.ngrid.replication;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -366,6 +368,48 @@ class ResendLogFileIoTest {
         assertReopenedContent(tempDir, 1_000, expected);
     }
 
+    /**
+     * O registro chega inteiro ao arquivo e o fsync falha: a gravação é recusada, o arquivo volta ao que
+     * era e o corte, que também precisa de fsync, fica pendente enquanto o arquivo não sincronizar.
+     */
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    @DisplayName("Registro cujo fsync falha é recusado e não volta depois de reabrir")
+    void registroCujoFsyncFalhaERecusadoENaoVolta() throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (ResendLog log = open(tempDir, 1_000, true)) {
+            appendExpecting(log, expected, 1L, 40);
+            Path file = onlySegment(tempDir);
+            Object segment = activeSegment(log);
+            long bytesBefore = log.totalBytes();
+            replaceFile(segment, new UnsyncableFile(file));
+
+            assertFalse(log.append(2L, TIMESTAMP, frame(2L, 400)), "gravação aceita sem fsync");
+            assertEquals(bytesBefore, log.totalBytes(), "a gravação recusada não pode contar bytes");
+            assertFileHoldsExactly(file, expected);
+            assertContent(log, expected);
+            assertTrue(segmentField("refusedTail").getBoolean(segment), "o corte valeu sem fsync");
+
+            replaceFile(segment, new RandomAccessFile(file.toFile(), "rw"));
+            appendExpecting(log, expected, 2L, 0);
+            assertFileHoldsExactly(file, expected);
+        }
+        assertReopenedContent(tempDir, 1_000, expected);
+    }
+
+    @Test
+    @DisplayName("Segmento novo não herda o conteúdo de um arquivo que já existia")
+    void segmentoNovoNaoHerdaConteudoDeArquivoExistente() throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (ResendLog log = open(tempDir, 1_000, false)) {
+            // Aparece depois da abertura, com o nome do primeiro segmento que o log vai criar.
+            Files.write(tempDir.resolve("seg-0000000000.dat"), new byte[4_096]);
+            appendExpecting(log, expected, 1L, 40);
+            assertFileHoldsExactly(onlySegment(tempDir), expected);
+        }
+        assertReopenedContent(tempDir, 1_000, expected);
+    }
+
     @ParameterizedTest(name = "cauda rasgada={0}")
     @ValueSource(booleans = {false, true})
     @DisplayName("A primeira gravação depois de reabrir se posiciona, com ou sem cauda rasgada")
@@ -565,6 +609,54 @@ class ResendLogFileIoTest {
                 throw new IOException("falha simulada no corte");
             }
             super.setLength(newLength);
+        }
+    }
+
+    /**
+     * Arquivo de segmento que grava e corta de verdade, mas cujo fsync sempre falha: o descritor que o log
+     * sincroniza é o de {@code /dev/null}, que o Linux recusa sincronizar.
+     */
+    private static final class UnsyncableFile extends RandomAccessFile {
+
+        private final RandomAccessFile target;
+
+        UnsyncableFile(Path file) throws IOException {
+            super("/dev/null", "rw");
+            this.target = new RandomAccessFile(file.toFile(), "rw");
+        }
+
+        @Override
+        public void write(byte[] bytes) throws IOException {
+            target.write(bytes);
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            return target.read(bytes, offset, length);
+        }
+
+        @Override
+        public void seek(long position) throws IOException {
+            target.seek(position);
+        }
+
+        @Override
+        public long getFilePointer() throws IOException {
+            return target.getFilePointer();
+        }
+
+        @Override
+        public void setLength(long newLength) throws IOException {
+            target.setLength(newLength);
+        }
+
+        @Override
+        public void close() throws IOException {
+            try {
+                super.close();
+            } finally {
+                target.close();
+            }
         }
     }
 
