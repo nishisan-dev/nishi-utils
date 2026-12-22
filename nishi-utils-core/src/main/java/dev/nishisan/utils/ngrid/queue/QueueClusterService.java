@@ -318,9 +318,10 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     private Optional<T> pollCursor(QueueConsumerCursor cursor, Long hintOffset) throws IOException {
         String consumerKey = cursor.offsetStoreKey();
         long storedOffset = getCurrentOffset(consumerKey);
+        long generation = layoutGeneration();
         Optional<dev.nishisan.utils.queue.NQueueReadResult> result = readUndelivered(consumerKey, storedOffset);
         if (result.isEmpty()) {
-            result = resolveReadResult(cursor, hintOffset, true);
+            result = resolveReadResult(cursor, hintOffset, true, generation);
         }
         if (result.isEmpty()) {
             return Optional.empty();
@@ -342,7 +343,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         // The offset only moves forward, so repeating the write is harmless.
         repeatWhileInterrupted(() -> safeUpdateOffset(consumerKey, index + 1));
         undelivered.remove(consumerKey);
-        cacheReadPosition(consumerKey, index + 1, result.get().getNextOffset());
+        cacheReadPosition(consumerKey, index + 1, result.get().getNextOffset(), generation);
         return item;
     }
 
@@ -428,10 +429,11 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         try {
             // The record the next poll delivers, which may be one that a failed poll left behind.
             String consumerKey = cursor.offsetStoreKey();
+            long generation = layoutGeneration();
             Optional<dev.nishisan.utils.queue.NQueueReadResult> result = readUndelivered(consumerKey,
                     getCurrentOffset(consumerKey));
             if (result.isEmpty()) {
-                result = resolveReadResult(cursor, null, true);
+                result = resolveReadResult(cursor, null, true, generation);
             }
             if (result.isEmpty()) {
                 return Optional.empty();
@@ -992,7 +994,8 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     private Optional<dev.nishisan.utils.queue.NQueueReadResult> resolveReadResult(
             QueueConsumerCursor cursor,
             Long hintOffset,
-            boolean allowFastForward) throws IOException {
+            boolean allowFastForward,
+            long generation) throws IOException {
         String consumerKey = cursor.offsetStoreKey();
         long storedOffset = getCurrentOffset(consumerKey);
         long nextIndex = storedOffset;
@@ -1004,10 +1007,11 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
 
         long requestedIndex = nextIndex;
         Optional<dev.nishisan.utils.queue.NQueueReadResult> result =
-                readRecordAtCachedPosition(consumerKey, requestedIndex);
+                readRecordAtCachedPosition(consumerKey, requestedIndex, generation);
         if (result.isEmpty()) {
             result = queue.readRecordAtIndex(requestedIndex);
-            result.ifPresent(read -> cacheReadPosition(consumerKey, requestedIndex, read.getOffset()));
+            result.ifPresent(read -> cacheReadPosition(consumerKey, requestedIndex, read.getOffset(),
+                    generation));
         }
         if (result.isPresent() || !allowFastForward) {
             return result;
@@ -1021,37 +1025,60 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
                 LOGGER.fine(() -> "Consumer " + consumerKey + " offset " + requestedOffset
                         + " is behind/invalid. Fast-forwarding to " + oldestIndex);
                 Optional<dev.nishisan.utils.queue.NQueueReadResult> fastForwarded = queue.readRecordAtIndex(oldestIndex);
-                fastForwarded.ifPresent(read -> cacheReadPosition(consumerKey, oldestIndex, read.getOffset()));
+                fastForwarded.ifPresent(read -> cacheReadPosition(consumerKey, oldestIndex, read.getOffset(),
+                        generation));
                 return fastForwarded;
             }
         }
         return Optional.empty();
     }
 
+    /**
+     * Identifies the current layout of the log: a compaction or a truncation moves the records and changes it.
+     * Taken before a read, so that a position found while the layout was changing is stored as an old one.
+     */
+    private long layoutGeneration() {
+        return queue.openIndexCursor().generation();
+    }
+
+    /**
+     * Reads the record at the position where the consumer is expected to go on, or empty when that position
+     * does not hold {@code index} any more; the caller then searches by index. A compaction may still move the
+     * records after {@code generation} was taken, and the position would point into the middle of a record, so
+     * a failed read only discards the position. If the record itself is unreadable, the search fails too.
+     */
     private Optional<dev.nishisan.utils.queue.NQueueReadResult> readRecordAtCachedPosition(
             String consumerKey,
-            long index) throws IOException {
+            long index,
+            long generation) {
         CachedReadPosition cached = readPositionCache.get(consumerKey);
-        if (cached == null || cached.index() != index || cached.offset() < 0) {
+        if (cached == null || cached.index() != index) {
             return Optional.empty();
         }
-        Optional<dev.nishisan.utils.queue.NQueueReadResult> result = queue.readRecordAt(cached.offset());
-        if (result.isPresent() && result.get().getRecord().meta().getIndex() == index) {
-            return result;
+        if (cached.generation() == generation) {
+            try {
+                Optional<dev.nishisan.utils.queue.NQueueReadResult> result = queue.readRecordAt(cached.offset());
+                if (result.isPresent() && result.get().getRecord().meta().getIndex() == index) {
+                    return result;
+                }
+            } catch (IOException e) {
+                LOGGER.log(Level.FINE, "Could not read queue " + queueName + " at the cached position of "
+                        + consumerKey + "; searching by index", e);
+            }
         }
         readPositionCache.remove(consumerKey, cached);
         return Optional.empty();
     }
 
-    private void cacheReadPosition(String consumerKey, long index, long offset) {
+    private void cacheReadPosition(String consumerKey, long index, long offset, long generation) {
         if (offset >= 0) {
-            readPositionCache.put(consumerKey, new CachedReadPosition(index, offset));
+            readPositionCache.put(consumerKey, new CachedReadPosition(index, offset, generation));
         } else {
             readPositionCache.remove(consumerKey);
         }
     }
 
-    private record CachedReadPosition(long index, long offset) {
+    private record CachedReadPosition(long index, long offset, long generation) {
     }
 
     /** Record {@code index}, read when the stored offset of the consumer was {@code storedOffset}. */

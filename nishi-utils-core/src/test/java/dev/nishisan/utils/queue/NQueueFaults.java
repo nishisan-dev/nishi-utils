@@ -24,6 +24,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
@@ -59,7 +60,25 @@ public final class NQueueFaults {
         queue.testSetIoHook(fail(QueueIoProbe.Step.META_WRITE, false, 1));
     }
 
-    /** Desfaz {@link #failDataWrites}. */
+    /** Faz as {@code times} próximas leituras de dados falharem. */
+    public static void failDataReads(NQueue<?> queue, int times) {
+        queue.testSetIoHook(fail(QueueIoProbe.Step.DATA_READ, false, times));
+    }
+
+    /** Segura a próxima compactação antes de ela copiar, sem o lock da fila, até {@code release} abrir. */
+    public static void holdCompaction(NQueue<?> queue, CountDownLatch release) {
+        queue.testSetIoHook((step, completed) -> {
+            if (step == QueueIoProbe.Step.COMPACTION_COPY && !completed) {
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new IOException(e);
+                }
+            }
+        });
+    }
+
+    /** Desfaz qualquer das falhas instaladas por esta classe. */
     public static void clear(NQueue<?> queue) {
         queue.testSetIoHook(null);
     }

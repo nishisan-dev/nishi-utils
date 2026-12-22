@@ -237,6 +237,9 @@ gravar.
 - **Fila distribuída:** `openConsumer().poll()` não pula mais o item quando a gravação do cursor falha ou é
   interrompida, nem trava com muitos produtores ao mesmo tempo. O `poll()` destrutivo não perde mais o item quando é
   interrompido ou estoura o prazo.
+- **Consumidor parado depois da compactação:** o líder guarda a posição no arquivo de onde cada consumidor continua. A
+  compactação desloca os registros, e a posição antiga podia cair no meio de um deles: todo `poll` daquele consumidor
+  passava a lançar. Agora a posição é descartada quando o arquivo muda, e o registro é procurado pelo índice.
 - **POLL replicado:** não bloqueia mais a fila quando a encontra vazia, e remove só o primeiro registro. Com
   `expireAfterWrite`, um seguidor atrasado podia remover também um item que ninguém consumiu.
 - **Como recuperar uma fila atingida em versão anterior:** ver "Recuperacao depois de uma falha" em

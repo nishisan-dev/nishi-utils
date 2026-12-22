@@ -19,6 +19,7 @@ package dev.nishisan.utils.queue;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 
 /**
@@ -122,8 +123,13 @@ final class RecordReader {
             readFully(file, offset + loadedLength, loaded, loadedLength, headerSize - loadedLength);
             loadedLength = headerSize;
         }
-        NQueueRecordMetaData meta = NQueueRecordMetaData
-                .parseHeader(ByteBuffer.wrap(loaded, prefixSize, headerLength), headerLength);
+        NQueueRecordMetaData meta;
+        try {
+            meta = NQueueRecordMetaData.parseHeader(ByteBuffer.wrap(loaded, prefixSize, headerLength), headerLength);
+        } catch (BufferUnderflowException e) {
+            throw new CorruptRecordException("Header fields at offset " + offset + " go past HEADER_LEN "
+                    + headerLength, e);
+        }
         if (meta.getPayloadLen() < 0) {
             throw new CorruptRecordException("Invalid PAYLOAD_LEN at offset " + offset + ": " + meta.getPayloadLen());
         }
