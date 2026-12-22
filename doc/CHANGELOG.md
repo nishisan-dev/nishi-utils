@@ -217,17 +217,26 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   condução interrompida deixa a série em migração nele, e quem decide é o próximo líder.
 - **Fechamento do nó durante um voto do registrador de época:** a interrupção podia deixar o registrador do nó em falha
   até a próxima subida, sem perder voto confirmado. A gravação em curso agora termina. O registrador é novo da 8.16.
-- **Tempo de fechamento do nó:** os seis componentes fechados sem interrupção recebem o sinal de parada juntos e dividem
-  um prazo de 10 s, em vez de somar 5 s cada um. As outras etapas do fechamento mantêm os próprios limites. Mesmo assim, um
-  fechamento com trabalho em curso pode levar mais tempo que na 8.15, porque espera o que antes interrompia: até 5 s com um
-  componente preso e até 10 s com dois ou mais, e parte dessas etapas antes saía na hora. A espera por outro nó é cancelada, mas uma
-  gravação em disco, uma leitura forte ou uma escrita do catálogo já em curso não são. Confira se o prazo de parada do
-  gerenciador de processos comporta essa espera. Desde o início do fechamento, o nó já recusa conduzir migração e conceder
-  época.
+- **Fechamento do nó durante o relatório de status:** o relatório periódico também fecha séries ociosas e autocura
+  migrações, com gravação no volume e no journal de lifecycle. Passados 5 s, o fechamento interrompia essa thread, com o
+  mesmo efeito dos casos acima. Agora ela para na próxima checagem, sem interrupção, e nenhum status novo é publicado
+  depois do início do fechamento. O listener de métricas do cliente, que roda nessa thread, também deixa de ser
+  interrompido. O defeito já existia na 8.15.
+- **Tempo de fechamento do nó:** os sete componentes fechados sem interrupção recebem o sinal de parada juntos e dividem
+  um prazo de 10 s, em vez de somar 5 s cada um. As outras etapas mantêm os próprios limites. **A soma nominal com tudo
+  preso passa de 45 s na 8.15.0 para 80 s**, porque o fechamento espera o que antes interrompia. Ela não inclui o
+  checkpoint final das séries abertas (até 40 s para cada uma com o `force` preso) nem o fechamento do NGrid. Confira o
+  prazo de parada do gerenciador de processos: recomendamos 300 s, no mínimo 180 s, e os padrões do systemd, do Kubernetes
+  e do Docker são menores. O guia de operação explica o ajuste e o que se perde se o processo for morto antes. A espera por
+  outro nó é cancelada, mas uma gravação em disco, uma leitura forte ou uma escrita do catálogo já em curso não são. Desde
+  o início do fechamento, o nó já recusa conduzir migração e conceder época.
 - **Chamadas de fechamento concorrentes ou com a thread interrompida:** uma segunda chamada de `close()` do nó, vinda de
-  outra thread, espera a primeira terminar (até 2 min), em vez de fechar journal e volume enquanto a primeira ainda espera
-  uma gravação. A interrupção da thread que fecha não encurta mais essas esperas: é guardada, com aviso no log, e devolvida
-  no fim. A falha ao sinalizar a parada de um componente não impede o fechamento dos demais.
+  outra thread, espera a primeira terminar, em vez de fechar journal e volume enquanto a primeira ainda espera uma gravação.
+  A espera vai **até 2 min**: depois disso a segunda chamada volta com um log `SEVERE`, sem exceção, e **o nó pode ainda
+  não estar fechado**. Os 2 min passam da soma nominal acima, mas não de todo fechamento, porque ela não inclui as séries
+  presas nem o NGrid. A interrupção da thread que fecha é guardada, com aviso no log, e devolvida no fim: não encurta mais
+  as esperas por quem grava no journal, nem a do último commit de vínculos de definição, que fazia os pendentes falharem.
+  A falha ao sinalizar a parada de um componente não impede o fechamento dos demais.
 - **`forget-node` de um nó que ainda é dono de série em migração:** o líder só conferia as séries `ACTIVE` do nó e as
   migrações de entrada, e aceitava esquecer um nó com séries em `MIGRATING`. Agora recusa, diz quantas são, dá um exemplo
   e indica a saída. O registro só anda quando um nó assume a liderança; o procedimento está no guia de operação, em
@@ -236,7 +245,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   Isso não mudou, mas o líder agora emite `NGRRD_NODE_DRAINED_MIGRATING` em `WARNING`, uma vez por promoção, com a
   quantidade e um exemplo: um nó nessa situação não pode ser desligado ainda.
 - **O que estas correções não cobrem:** o fechamento ainda interrompe o serviço de geometria, o rebalanceador, o
-  reconciliador de custódia, o relatório de status (só depois de 5 s) e os pedidos de outros nós em atendimento.
+  reconciliador de custódia, o checkpoint local, a publicação do status (só depois de 5 s) e os pedidos de outros nós em
+  atendimento. Uma interrupção de quem fecha que chegue no meio de uma dessas etapas, do fechamento das séries ou do NGrid
+  ainda pode encurtá-la.
 
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the

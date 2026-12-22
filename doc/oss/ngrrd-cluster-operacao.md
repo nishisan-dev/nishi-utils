@@ -502,6 +502,46 @@ Com três storage nodes, a queda de um permite manter a maioria de coordenação
 um único indisponível já impede essa maioria. Isso se refere à coordenação: mesmo havendo
 líder, as séries de um storage caído continuam indisponíveis até a recuperação do seu dono.
 
+### Prazo de parada do processo
+
+O `NgrrdStorageNodeMain` fecha o nó ao receber `SIGTERM`. Dê a ele tempo para terminar: o fechamento espera quem está
+gravando em disco, faz o checkpoint final das séries abertas e para o NGrid. Sem trabalho em curso as esperas voltam na
+hora; os números abaixo são os limites nominais, somados do código, e não medições:
+
+| Parte do fechamento | Limite nominal |
+|---|---|
+| Esperas do nó com tudo preso | 80 s, ou 70 s com o checkpoint local desligado (o padrão). Na 8.15.0, 45 s e 35 s |
+| Séries abertas, uma por vez | sem teto: o tempo de um checkpoint por série aberta, e até 40 s por série com o `force` preso |
+| NGrid | cerca de 1 min com replicação e mapas do catálogo presos |
+
+**Configure pelo menos 180 s, e de preferência 300 s**, no gerenciador do processo. Os padrões usuais são menores:
+
+| Gerenciador | Ajuste | Padrão usual |
+|---|---|---|
+| systemd | `TimeoutStopSec=300` na unidade | 90 s |
+| Kubernetes | `terminationGracePeriodSeconds: 300` no pod | 30 s |
+| Docker | `docker stop -t 300`, ou `stop_grace_period: 300s` no Compose | 10 s |
+
+Com muitas séries abertas ou disco lento, meça o seu caso: o tempo entre o log `NGRRD_STORAGE_NODE_STOPPING` e o fim do
+processo. Aumente o prazo se ele passar da metade do configurado.
+
+**Se o processo for morto antes do fim** (`SIGKILL` do gerenciador), o efeito é o de uma queda:
+
+- amostras confirmadas sem checkpoint desde o último `fsync` da série podem se perder;
+- os vínculos de definição que esperavam o próximo commit em grupo se perdem. O nó não reabre essas séries sozinho; o
+  cliente as reabre com a definição dele;
+- falta a marca de parada limpa do NGrid, gravada quase no fim. Na subida seguinte o nó refaz a réplica do catálogo a
+  partir de um snapshot do líder, e só depois volta a ser elegível a líder;
+- se o nó era o líder, a última escrita do catálogo pode não ter chegado aos seguidores, e uma migração que ele conduzia
+  fica em `MIGRATING` até o próximo líder assumir;
+- uma exclusão em curso é retomada depois.
+
+O journal e o volume reabrem do que já estava gravado em disco.
+
+Quem embute o nó e chama `NgrrdStorageNode.close()` de duas threads: a segunda chamada espera a primeira por até 2 min.
+Se o fechamento passar disso, ela volta com um log `SEVERE` e **o nó pode ainda estar aberto**. Os 2 min cobrem as esperas
+do nó (80 s), mas nem sempre as séries e o NGrid.
+
 ## 8. Acompanhar e diagnosticar
 
 `status` mostra a visão do líder. A coluna `SERIES` usa o último relatório do volume de
@@ -1555,8 +1595,8 @@ A proteção do hold de tópico (seção [Hold de tópico do NGrid](#hold-de-tó
 4. O **líder corrente por último**, com parada graciosa. Antes, confira que o sucessor tem `CAT_LAG 0` e não está
    em bootstrap.
 
-Por nó, um de cada vez: pare o processo (`SIGTERM`), troque o jar, suba de novo e espere
-`NGRRD_STORAGE_NODE_STARTED`.
+Por nó, um de cada vez: pare o processo (`SIGTERM`, com o [prazo de parada](#prazo-de-parada-do-processo) ajustado),
+troque o jar, suba de novo e espere `NGRRD_STORAGE_NODE_STARTED`.
 
 - **Manutenção no rolling.** `maintenance` é atendido pelo **líder** e exige dele a capacidade `node.maintenance`;
   o efeito no cliente (retenção sem `WARNING` e prazo estendido) só existe em cliente 8.16. Neste rolling, com o
