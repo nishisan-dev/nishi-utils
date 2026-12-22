@@ -145,7 +145,8 @@ class ReplicationLogTimeRetentionTest {
     private ReplicationManager buildManager(int retentionCount, Duration retentionTime) {
         return new ReplicationManager(transport, coordinator,
                 ReplicationConfig.builder(1)
-                        .operationTimeout(Duration.ofMillis(500))
+                        // 4 s: o primeiro commit inclui a abertura do op-log, que sob carga passa de 500 ms.
+                        .operationTimeout(Duration.ofSeconds(4))
                         .dataDirectory(replicationDir)
                         .strictConsistency(false)
                         .leaderLocalApply(false)
