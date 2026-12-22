@@ -329,7 +329,7 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             return;
         }
         catchUpLogged = true;
-        LOGGER.warning("NGRRD_NODES_CATCHUP_PENDING recusados=" + catchUpRefused.getAndSet(0) + " lider=" + self.value());
+        LOGGER.warning(EmptyNodesMapWarning.MARKER + " recusados=" + catchUpRefused.getAndSet(0) + " lider=" + self.value());
     }
 
     private AdminNodeStatusResponse nodesCatchUpInProgress() {

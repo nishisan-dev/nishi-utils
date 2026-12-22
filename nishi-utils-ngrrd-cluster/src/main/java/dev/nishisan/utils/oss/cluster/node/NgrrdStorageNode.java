@@ -478,6 +478,8 @@ public final class NgrrdStorageNode implements Closeable {
                 adminHandler.writerEpochAllocator(writerEpochHandler.allocator(), cfg.requestTimeout());
                 rebalancer.nodesCatchUp(nodesFence);
                 statusReporter.leaderReporting(rpc);
+                statusReporter.leaderCheck(new EmptyNodesMapWarning(cfg.nodeId(), node.coordinator()::isLeader,
+                        nodesFence, () -> catalog.nodesLocal().isEmpty(), System::nanoTime)::check);
                 statusReporter.dynamicCapabilities(dynamicCapabilities(cfg.definitions(), writerEpochHandler::capabilities));
                 statusReporter.writerEpochMetrics(writerEpochHandler::metrics);
                 statusReporter.custodyMetrics(() -> {

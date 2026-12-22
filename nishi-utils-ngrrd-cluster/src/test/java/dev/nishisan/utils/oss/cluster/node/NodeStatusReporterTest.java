@@ -357,6 +357,24 @@ class NodeStatusReporterTest {
         }
     }
 
+    /** A verificação do líder não depende de pedido, e uma falha nela não para os ticks seguintes. */
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void cadaTickFazAVerificacaoDoLiderMesmoDepoisDeUmaFalha() throws InterruptedException {
+        CountDownLatch checks = new CountDownLatch(3);
+        NodeStatusReporter reporter = reporterWithFakeCatalog(new CatalogViewFake(), Duration.ofMillis(30));
+        reporter.leaderCheck(() -> {
+            checks.countDown();
+            throw new IllegalStateException("falha da verificação");
+        });
+        try {
+            reporter.start();
+            assertTrue(checks.await(5, TimeUnit.SECONDS), "a verificação não foi repetida");
+        } finally {
+            reporter.close();
+        }
+    }
+
     // ---------------------------------------------------------------- MÉDIO-3: leitura forte antes de publicar
 
     @Test

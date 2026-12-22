@@ -1314,7 +1314,11 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
   sem líder para confirmar o dono, a reabertura responde `NOT_OPEN`; `reopen.ownerRefused`).
 - **Líder:** `NGRRD_NODES_CATCHUP_PENDING recusados= lider=` (`WARNING`, no máximo um por minuto: `drain`,
   `activate`, `maintenance` e o relatório de status dos nós recusados enquanto o líder recém-eleito ainda sincroniza
-  `ngrrd.nodes`) e `NGRRD_MAINTENANCE_LOST nó= motivo=` (`WARNING`).
+  `ngrrd.nodes`). Com o mapa do líder **vazio** por mais de 15 s, o mesmo marcador sai como
+  `NGRRD_NODES_CATCHUP_PENDING criacao=parada lider= paradoMs=` (`WARNING`, no máximo um por minuto, verificado a cada
+  `statusReportInterval`, sem depender de um pedido): a criação de séries está parada em todo o cluster; veja a
+  [saída](ngrrd-cluster-operacao.md#limitações-e-acompanhamentos-conhecidos). A volta sai uma vez, em `INFO`, com
+  `fim=mapa-preenchido|em-dia|nao-lider`. E `NGRRD_MAINTENANCE_LOST nó= motivo=` (`WARNING`).
 - **Relatório de status:** `NGRRD_STATUS_REPORT_STALLED nodeId= paradoMs= registrado= motivo=` (`WARNING`, no máximo um
   por minuto: o relatório do nó não é aceito há mais de 3 `statusReportInterval`; `registrado=false` = nenhum aceito
   desde a subida) e `NGRRD_STATUS_REPORT_RESUMED nodeId= paradoMs=` (`INFO`, uma linha quando volta).

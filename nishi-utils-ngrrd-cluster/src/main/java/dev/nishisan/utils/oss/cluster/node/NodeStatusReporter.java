@@ -222,6 +222,14 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
         this.writerEpochCeiling = supplier;
     }
 
+    /** Verificação do líder feita a cada tick ({@link EmptyNodesMapWarning}, 8.16.0); {@code null} = nenhuma. */
+    private volatile Runnable leaderCheck;
+
+    /** Configura a verificação do líder feita a cada tick (ver {@link #leaderCheck}). */
+    void leaderCheck(Runnable check) {
+        this.leaderCheck = check;
+    }
+
     /** Configura as capacidades dinâmicas (ver {@link #dynamicCapabilities}). */
     public void dynamicCapabilities(Supplier<Set<String>> supplier) {
         this.dynamicCapabilities = supplier;
@@ -383,6 +391,14 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      */
     private void tick() {
         triggerPublish(reportGeneration.incrementAndGet());
+        Runnable check = leaderCheck;
+        if (check != null) {
+            try {
+                check.run();
+            } catch (Throwable e) {
+                LOGGER.log(Level.SEVERE, "Falha ao verificar o mapa de nós do líder " + nodeId, e);
+            }
+        }
         try {
             registry.closeIdle();
         } catch (Throwable e) {
