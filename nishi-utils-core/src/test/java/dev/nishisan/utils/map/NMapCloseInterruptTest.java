@@ -40,7 +40,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -176,107 +175,7 @@ class NMapCloseInterruptTest {
         assertEquals(state, load());
     }
 
-    @Test
-    void prazoVencidoContinuaLancandoComOSinalPreservado() throws Exception {
-        Map<String, Serializable> state = new ConcurrentHashMap<>();
-        NMapPersistence<String, Serializable> persistence =
-                new NMapPersistence<>(config(NMapPersistenceMode.ASYNC_NO_FSYNC), state, directory, "map");
-        persistence.start();
-        persistence.appendAsync(NMapOperationType.PUT, "gated", new GatedValue());
-        assertTrue(GatedValue.entered.await(10, TimeUnit.SECONDS));
-        persistence.closeJoinTimeoutMillis(500);
-
-        Thread.currentThread().interrupt();
-        // A wait restarted by each interrupt would last longer than the interrupts, 4 s.
-        try (Interrupter interrupter = new Interrupter(Thread.currentThread(), 40)) {
-            long start = System.nanoTime();
-            IOException failure = assertThrows(IOException.class, persistence::close);
-            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-            assertTrue(Thread.currentThread().isInterrupted());
-            assertTrue(failure.getMessage().contains("did not terminate"), failure.getMessage());
-            assertTrue(elapsedMillis >= 490 && elapsedMillis < 3_000, elapsedMillis + " ms");
-        }
-        assertTrue(persistence.walOpen(), "a gravadora viva continua dona do WAL");
-
-        GatedValue.release.countDown();
-        persistence.closeJoinTimeoutMillis(10_000);
-        persistence.close();
-        assertFalse(persistence.walOpen());
-    }
-
-    @Test
-    void umSoPrazoLimitaAEsperaPelaGravadoraEPeloCheckpoint() throws Exception {
-        Map<String, Serializable> state = new ConcurrentHashMap<>(Map.of("key", "v"));
-        NMapPersistence<String, Serializable> persistence =
-                new NMapPersistence<>(config(NMapPersistenceMode.ASYNC_NO_FSYNC), state, directory, "map");
-        persistence.start();
-        CountDownLatch entered = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        holdSnapshot(persistence, entered, release);
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        Thread checkpointer = checkpointOn(persistence, failure);
-        try {
-            assertTrue(entered.await(10, TimeUnit.SECONDS));
-            persistence.appendAsync(NMapOperationType.PUT, "gated", new GatedValue());
-            assertTrue(GatedValue.entered.await(10, TimeUnit.SECONDS));
-            persistence.closeJoinTimeoutMillis(4_000);
-            later(2_000, GatedValue.release::countDown); // the writer uses half of the bound
-
-            Thread.currentThread().interrupt();
-            try (Interrupter interrupter = new Interrupter(Thread.currentThread(), 80)) {
-                long start = System.nanoTime();
-                IOException timeout = assertThrows(IOException.class, persistence::close);
-                long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-                assertTrue(Thread.currentThread().isInterrupted());
-                assertTrue(timeout.getMessage().contains("checkpoint did not terminate"), timeout.getMessage());
-                // A second full bound for the checkpoint would take at least 6000 ms.
-                assertTrue(elapsedMillis >= 3_990 && elapsedMillis < 5_900, elapsedMillis + " ms");
-            }
-        } finally {
-            release.countDown();
-        }
-        checkpointer.join(10_000);
-        assertNull(failure.get());
-        persistence.closeJoinTimeoutMillis(10_000);
-        persistence.close();
-    }
-
-    /** Interrupts a thread every 100 ms, up to a number of times, until closed by that thread. */
-    private static final class Interrupter implements AutoCloseable {
-        private final AtomicBoolean stopped = new AtomicBoolean();
-        private final Thread thread;
-
-        Interrupter(Thread target, int times) {
-            thread = new Thread(() -> {
-                for (int i = 0; i < times && !stopped.get(); i++) {
-                    target.interrupt();
-                    try {
-                        Thread.sleep(100);
-                    } catch (InterruptedException e) {
-                        return;
-                    }
-                }
-            });
-            thread.setDaemon(true);
-            thread.start();
-        }
-
-        /** Leaves the interrupt status of the caller clear. */
-        @Override
-        public void close() {
-            stopped.set(true);
-            while (thread.isAlive()) {
-                try {
-                    thread.join();
-                } catch (InterruptedException e) {
-                    // Expected: a last interrupt may still arrive.
-                }
-            }
-            Thread.interrupted();
-        }
-    }
-
-    private static void holdSnapshot(NMapPersistence<?, ?> persistence, CountDownLatch entered,
+    static void holdSnapshot(NMapPersistence<?, ?> persistence, CountDownLatch entered,
             CountDownLatch release) {
         persistence.checkpointFaultInjector(path -> {
             if (path.getFileName().toString().equals("snapshot.dat.tmp")) {
@@ -290,7 +189,7 @@ class NMapCloseInterruptTest {
         });
     }
 
-    private static Thread checkpointOn(NMapPersistence<?, ?> persistence, AtomicReference<Throwable> failure) {
+    static Thread checkpointOn(NMapPersistence<?, ?> persistence, AtomicReference<Throwable> failure) {
         Thread thread = new Thread(() -> {
             try {
                 persistence.forceSnapshot();
@@ -312,11 +211,11 @@ class NMapCloseInterruptTest {
     }
 
     /** A value whose serialization, on the writer thread, waits for the test. */
-    private static final class GatedValue implements Serializable {
+    static final class GatedValue implements Serializable {
         @Serial
         private static final long serialVersionUID = 1L;
-        private static volatile CountDownLatch entered;
-        private static volatile CountDownLatch release;
+        static volatile CountDownLatch entered;
+        static volatile CountDownLatch release;
 
         @Serial
         private void writeObject(ObjectOutputStream out) throws IOException {

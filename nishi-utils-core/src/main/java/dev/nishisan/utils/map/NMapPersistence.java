@@ -53,6 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.Condition;
+import java.util.function.LongSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -117,6 +118,8 @@ public final class NMapPersistence<K, V> implements Closeable {
     private final AtomicBoolean running = new AtomicBoolean();
     /** Bound of the writer join in {@link #close()}; package-visible setter for tests. */
     private volatile long closeJoinTimeoutMillis = TimeUnit.SECONDS.toMillis(10);
+    /** Clock of that bound; package-visible setter for tests. */
+    private volatile LongSupplier nanoClock = System::nanoTime;
     private final AtomicLong lastMutationTimeMillis = new AtomicLong();
     private final ReentrantLock walLock = new ReentrantLock();
     private final ReentrantLock queueLock = new ReentrantLock();
@@ -386,7 +389,7 @@ public final class NMapPersistence<K, V> implements Closeable {
         running.set(false);
         signalWriter();
         // One deadline bounds both waits.
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(closeJoinTimeoutMillis);
+        long deadline = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(closeJoinTimeoutMillis);
         boolean interrupted = Thread.interrupted();
         try {
             Thread writer = writerThread;
@@ -419,9 +422,9 @@ public final class NMapPersistence<K, V> implements Closeable {
      *
      * @return whether the caller was interrupted meanwhile; its interrupt status is left clear
      */
-    private static boolean joinUntil(Thread thread, long deadline) {
+    private boolean joinUntil(Thread thread, long deadline) {
         boolean interrupted = false;
-        for (long left; thread.isAlive() && (left = deadline - System.nanoTime()) > 0; ) {
+        for (long left; thread.isAlive() && (left = deadline - nanoClock.getAsLong()) > 0; ) {
             try { TimeUnit.NANOSECONDS.timedJoin(thread, left); }
             catch (InterruptedException e) { interrupted = true; }
         }
@@ -429,10 +432,10 @@ public final class NMapPersistence<K, V> implements Closeable {
     }
 
     /** Same as {@link #joinUntil} for a lock; the caller checks whether it was acquired. */
-    private static boolean lockUntil(ReentrantLock lock, long deadline) {
+    private boolean lockUntil(ReentrantLock lock, long deadline) {
         boolean interrupted = false;
         while (true) {
-            long left = deadline - System.nanoTime();
+            long left = deadline - nanoClock.getAsLong();
             try {
                 // The untimed form neither waits nor throws: it is the last chance at the deadline.
                 if (left <= 0 ? lock.tryLock() : lock.tryLock(left, TimeUnit.NANOSECONDS)) return interrupted;
@@ -450,6 +453,16 @@ public final class NMapPersistence<K, V> implements Closeable {
     /** Overrides the writer join bound of {@link #close()} (tests only). */
     void closeJoinTimeoutMillis(long millis) {
         this.closeJoinTimeoutMillis = millis;
+    }
+
+    /** Overrides the clock that measures the bound of {@link #close()} (tests only). */
+    void nanoClock(LongSupplier clock) {
+        this.nanoClock = Objects.requireNonNull(clock, "clock");
+    }
+
+    /** Whether some thread is waiting for a running checkpoint to end (tests only). */
+    boolean checkpointHasWaiters() {
+        return checkpointLock.hasQueuedThreads();
     }
 
     /**
