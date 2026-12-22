@@ -140,6 +140,7 @@ class AdminRequestHandlerTest {
         adminService = new AdminService(catalog, rebalancer, Clock.systemUTC());
         handler = new AdminRequestHandler(node.transport(), SELF, leaderView, catalog, () -> localSnapshot, rpc,
                 rebalancer, adminService, coordinator);
+        handler.leaderStatusWriter(LeaderStatusWriter.of(node));
     }
 
     @AfterEach
@@ -463,6 +464,55 @@ class AdminRequestHandlerTest {
         assertTrue(catalog.nodeStatusLocal("storage-a").isEmpty());
     }
 
+    /**
+     * A liderança muda depois da conferência e antes da gravação da mescla. O catálogo do teste faz o papel do
+     * mapa do líder novo, onde o operador drena o nó.
+     */
+    @Test
+    void statusReportComLiderancaPerdidaAntesDeGravarRespondeNotLeaderEPreservaODrain() throws Exception {
+        leaderView.leader = true;
+        leaderView.leaderId = Optional.of(SELF.value());
+        catalog.putNodeStatus(capable(NodeState.ACTIVE, 1));
+        CountDownLatch reached = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        handler.leaderStatusWriter(status -> {
+            reached.countDown();
+            try {
+                assertTrue(proceed.await(30, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            throw new LeaderStatusWriter.NotLeaderException(status.nodeId(), null);
+        });
+        var response = java.util.concurrent.CompletableFuture.supplyAsync(() -> (AdminNodeStatusResponse)
+                handler.handle(Commands.NODE_STATUS_REPORT, report("storage-a", 9), CLIENT));
+        assertTrue(reached.await(30, TimeUnit.SECONDS), "a mescla passou da conferência da liderança");
+        StorageNodeStatus drained = capable(NodeState.DRAINING, 1);
+        leaderView.leader = false;
+        leaderView.leaderId = Optional.of("storage-b");
+        catalog.putNodeStatus(drained);
+        proceed.countDown();
+
+        AdminNodeStatusResponse refused = response.get(30, TimeUnit.SECONDS);
+        assertEquals(SeriesStatus.NOT_LEADER, refused.status());
+        assertEquals("storage-b", refused.leaderNodeId(), "a resposta aponta o líder novo");
+        assertNull(refused.nodeStatus());
+        assertEquals(drained, catalog.nodeStatusLocal("storage-a").orElseThrow(), "o drain do operador permanece");
+    }
+
+    @Test
+    void statusReportSemGravacaoDeLiderConfiguradaRespondeErrorENaoGrava() {
+        leaderView.leader = true;
+        AdminRequestHandler unwired = new AdminRequestHandler(node.transport(), SELF, leaderView, catalog,
+                () -> localSnapshot, rpc, rebalancer, adminService, coordinator);
+
+        AdminNodeStatusResponse response = (AdminNodeStatusResponse) unwired.handle(Commands.NODE_STATUS_REPORT,
+                report("storage-a", 9), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(catalog.nodeStatusLocal("storage-a").isEmpty());
+    }
+
     @Test
     void liderComNodesAtrasadoNaoAtendeMergeNemAdminNemForget() {
         leaderView.leader = true;
@@ -631,8 +681,10 @@ class AdminRequestHandlerTest {
 
     private AdminRequestHandler forgetHandler(List<String> decommissioned) {
         Predicate<String> decommissioner = nodeId -> decommissioned.add(nodeId);
-        return new AdminRequestHandler(node.transport(), SELF, leaderView, catalog, () -> localSnapshot, rpc,
-                rebalancer, adminService, coordinator, PlacementRules.NONE, decommissioner);
+        AdminRequestHandler forgetting = new AdminRequestHandler(node.transport(), SELF, leaderView, catalog,
+                () -> localSnapshot, rpc, rebalancer, adminService, coordinator, PlacementRules.NONE, decommissioner);
+        forgetting.leaderStatusWriter(LeaderStatusWriter.of(node));
+        return forgetting;
     }
 
     private static AdminNodeRequest forget(String nodeId, boolean forwarded) {
@@ -1155,8 +1207,8 @@ class AdminRequestHandlerTest {
     }
 
     private static final class LeaderViewFake implements PlacementRequestHandler.LeaderView {
-        private boolean leader;
-        private Optional<String> leaderId = Optional.empty();
+        private volatile boolean leader;
+        private volatile Optional<String> leaderId = Optional.empty();
         private final Set<String> reachable = ConcurrentHashMap.newKeySet();
 
         @Override

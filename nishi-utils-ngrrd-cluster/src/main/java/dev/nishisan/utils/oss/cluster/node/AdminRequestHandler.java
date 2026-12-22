@@ -91,7 +91,8 @@ import java.util.stream.Collectors;
  * {@code drain}/{@code activate}/{@code forget}, só são atendidos depois do catch-up de {@code ngrrd.nodes}
  * ({@link #nodesCatchUp}) e gravam o {@link StorageNodeStatus} sob {@code catalog.nodeStatusLock(nodeId)}.
  * {@code NODE_STATUS_REPORT} mescla os campos medidos pelo nó preservando {@code state} e manutenção, que
- * pertencem ao admin.</p>
+ * pertencem ao admin, e grava só como líder ({@link LeaderStatusWriter}): se a liderança muda durante a mescla, nada
+ * vai para o líder novo e a resposta é {@code NOT_LEADER}, como na recusa da entrada.</p>
  *
  * <p>{@code ADMIN_FORGET} (revisão #178, B9; desde a 8.8.0): sem {@link AdminNodeRequest#forwarded()},
  * só o líder responde — recusa ({@code ERROR}) se o nó ainda é o próprio líder, ainda está alcançável ou
@@ -140,6 +141,8 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
      * status velho e apagaria um {@code state}/manutenção já gravado. Padrão: sempre pronto (testes).
      */
     private volatile BooleanSupplier nodesCaughtUp = () -> true;
+    /** Gravação do status mesclado, só como líder (8.16.0); {@code null} = {@code NODE_STATUS_REPORT} responde ERROR. */
+    private volatile LeaderStatusWriter leaderStatusWriter;
     /** Alocador de época do escritor deste nó (8.16.0); {@code null} = sem registrador (testes). */
     private volatile WriterEpochAllocator writerEpochAllocator;
     /** Espera máxima pelo lock do alocador (uma rodada em curso). */
@@ -206,6 +209,11 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
     /** Liga {@code ngrrd.admin.ngridLineage} à porta do NGrid deste nó (8.16.0). */
     public void ngridLineage(NgridLineagePort port) {
         this.ngridLineage = Objects.requireNonNull(port, "port");
+    }
+
+    /** Liga a gravação do {@code NODE_STATUS_REPORT} mesclado, feita só como líder. */
+    void leaderStatusWriter(LeaderStatusWriter writer) {
+        this.leaderStatusWriter = Objects.requireNonNull(writer, "writer");
     }
 
     /** Configura a fonte do catch-up de {@code ngrrd.nodes} do líder (ver {@link #nodesCaughtUp}). */
@@ -276,6 +284,10 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
      * {@link Commands#NODE_STATUS_REPORT}: mescla os campos medidos pelo nó ao status do catálogo, sob o
      * lock do nó, preservando {@code state} e manutenção (M8). Lê da réplica local, que no líder é a
      * autoritativa depois do catch-up.
+     *
+     * <p>A mescla parte da cópia local, por isso só vale se este nó ainda for o líder ao gravar: encaminhada ao
+     * líder novo, desfaria um drain ou uma manutenção gravados nele depois da leitura. Recusada, responde
+     * {@code NOT_LEADER} com o líder conhecido e sem status; o nó mede de novo e reporta ao líder atual.</p>
      */
     private AdminNodeStatusResponse handleStatusReport(NodeStatusReport report) {
         if (!leaderView.isLeader()) {
@@ -284,10 +296,18 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
         if (!nodesCaughtUp.getAsBoolean()) {
             return nodesCatchUpInProgress();
         }
+        LeaderStatusWriter writer = leaderStatusWriter;
+        if (writer == null) {
+            return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null,
+                    "ngrrd.node.statusReport não suportado por " + self.value());
+        }
         try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(report.nodeId()))) {
             StorageNodeStatus merged = report.mergeInto(catalog.nodeStatusLocal(report.nodeId()));
-            catalog.putNodeStatus(merged);
+            writer.putNodeStatusAsLeader(merged);
             return new AdminNodeStatusResponse(SeriesStatus.OK, self.value(), merged, null);
+        } catch (LeaderStatusWriter.NotLeaderException e) {
+            return new AdminNodeStatusResponse(SeriesStatus.NOT_LEADER, leaderView.leaderId().orElse(null), null,
+                    e.getMessage());
         } catch (RuntimeException e) {
             return new AdminNodeStatusResponse(SeriesStatus.ERROR, self.value(), null, e.getMessage());
         }

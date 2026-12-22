@@ -20,9 +20,18 @@ package dev.nishisan.utils.oss.cluster.node;
 import dev.nishisan.utils.ngrid.structures.NGrid;
 import dev.nishisan.utils.ngrid.structures.NGridCluster;
 import dev.nishisan.utils.ngrid.structures.NGridNode;
+import dev.nishisan.utils.oss.cluster.admin.AdminService;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
+import dev.nishisan.utils.oss.cluster.protocol.AdminNodeStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.NodeStatusReport;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.rebalance.MigrationCoordinator;
+import dev.nishisan.utils.oss.cluster.rebalance.RebalanceSettings;
+import dev.nishisan.utils.oss.cluster.rebalance.Rebalancer;
+import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -33,6 +42,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -117,6 +127,36 @@ class LeaderStatusWriterClusterTest {
         writer.proceed.countDown();
         environment.clearMirror(Set.of());
         assertTrue(leaderCatalog.nodeStatusLocal(TARGET).isEmpty(), "o nó esquecido não reaparece");
+    }
+
+    /** A mescla do relatório periódico, pelo handler do nó deposto. */
+    @Test
+    void drainNoLiderNovoPermaneceComORelatorioEmMesclaNoLiderDeposto() throws Exception {
+        GatedWriter writer = new GatedWriter(LeaderStatusWriter.of(deposed));
+        StaleLeaderView view = new StaleLeaderView(deposed.transport().local().nodeId().value());
+        ClusterRpc rpc = new MigrationCommitDurabilityTest.NoRpc();
+        MigrationCoordinator coordinator = new MigrationCoordinator(deposedCatalog, rpc, view, 1,
+                Duration.ofMillis(10), REQUEST_TIMEOUT, Clock.systemUTC());
+        try (Rebalancer rebalancer = new Rebalancer(deposedCatalog, view, coordinator,
+                new RebalanceSettings(50L, 0.10, 50), false, Duration.ofSeconds(60), REQUEST_TIMEOUT,
+                Clock.systemUTC())) {
+            AdminRequestHandler handler = new AdminRequestHandler(deposed.transport(),
+                    deposed.transport().local().nodeId(), view, deposedCatalog, () -> null, rpc, rebalancer,
+                    new AdminService(deposedCatalog, rebalancer, Clock.systemUTC()), coordinator);
+            handler.leaderStatusWriter(writer);
+            NodeStatusReport report = NodeStatusReport.from(SEED.withLoad(9L, 90L, 100L, 3_000L));
+            CompletableFuture<AdminNodeStatusResponse> response = CompletableFuture.supplyAsync(() ->
+                    (AdminNodeStatusResponse) handler.handle(Commands.NODE_STATUS_REPORT, report,
+                            deposed.transport().local().nodeId()));
+            writer.awaitReached();
+            StorageNodeStatus drained = SEED.withState(NodeState.DRAINING, 2_000L);
+            leaderCatalog.putNodeStatus(drained);
+            writer.proceed.countDown();
+            assertEquals(SeriesStatus.NOT_LEADER, response.get(60, TimeUnit.SECONDS).status());
+            assertEquals(drained, leaderCatalog.nodeStatusLocal(TARGET).orElseThrow(), "o drain do operador permanece");
+        } finally {
+            coordinator.close();
+        }
     }
 
     /** O espelho de produção no nó deposto, com a conferência da liderança ainda respondendo "líder". */

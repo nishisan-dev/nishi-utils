@@ -659,6 +659,61 @@ class NodeStatusReporterTest {
         }
     }
 
+    /**
+     * Recusa por troca de líder: a retentativa mede de novo e vai ao líder atual, não ao que recusou nem com o status
+     * que ele recusou.
+     */
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void recusaPorTrocaDeLiderMedeDeNovoEReportaAoLiderAtual() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        for (String leader : List.of("storage-old", "storage-new")) {
+            catalog.nodeStatuses.put(leader, new StorageNodeStatus(leader, NodeState.ACTIVE, 0, 0, 0, 500L,
+                    dev.nishisan.utils.oss.cluster.placement.DistributionMode.COUNT, 1, 0, StorageCapabilities.ALL));
+        }
+        List<NodeId> targets = new CopyOnWriteArrayList<>();
+        List<NodeStatusReport> reports = new CopyOnWriteArrayList<>();
+        ClusterRpc rpc = new ClusterRpc() {
+            private volatile String leader = "storage-old";
+
+            @Override
+            public <R> R call(NodeId target, String command, Object body, Class<R> responseType) {
+                reports.add((NodeStatusReport) body);
+                targets.add(target);
+                if (targets.size() > 1) {
+                    return responseType.cast(new AdminNodeStatusResponse(SeriesStatus.OK, leader, null, null));
+                }
+                // O volume muda entre as duas tentativas: a segunda tem de levar a medida nova.
+                NgrrdHandle handle = registry.open("series-1", yaml, Ngrrd.OpenOptions.defaults());
+                handle.write("in_octets", new Sample(1_700_000_000_000L, 1_000d));
+                handle.checkpoint();
+                leader = "storage-new";
+                return responseType.cast(new AdminNodeStatusResponse(SeriesStatus.NOT_LEADER, leader, null, null));
+            }
+
+            @Override
+            public NodeId localId() {
+                return NodeId.of("storage-real");
+            }
+
+            @Override
+            public Optional<NodeId> leaderId() {
+                return Optional.of(NodeId.of(leader));
+            }
+        };
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofSeconds(30));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("o report recusado deveria ser refeito", () -> targets.size() >= 2);
+            assertEquals(List.of(NodeId.of("storage-old"), NodeId.of("storage-new")), targets);
+            assertEquals(List.of(0L, 1L), reports.stream().map(NodeStatusReport::seriesCount).toList());
+            assertTrue(catalog.published.isEmpty(), "sem put do nó: " + catalog.published);
+        } finally {
+            reporter.close();
+        }
+    }
+
     /** {@link ClusterRpc} fake do líder: recusa as primeiras {@code refusals} chamadas e aceita as seguintes. */
     private static final class LeaderRpcFake implements ClusterRpc {
         final String leader;
