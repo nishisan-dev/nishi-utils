@@ -19,6 +19,7 @@ package dev.nishisan.utils.ngrid.replication;
 import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinator;
 import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinatorConfig;
 import dev.nishisan.utils.ngrid.common.ClusterMessage;
+import dev.nishisan.utils.ngrid.common.HandbackRequestPayload;
 import dev.nishisan.utils.ngrid.common.HeartbeatPayload;
 import dev.nishisan.utils.ngrid.common.MessageType;
 import dev.nishisan.utils.ngrid.common.NodeId;
@@ -48,6 +49,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -75,39 +77,40 @@ final class LeaderApplyTestNode implements AutoCloseable {
     private volatile ScheduledFuture<?> rivalHeartbeats;
 
     private LeaderApplyTestNode(Path data, Duration operationTimeout, boolean leaderLocalApply,
-            boolean handback, Map<String, GatedHandler> handlers) {
+            UnaryOperator<ReplicationConfig.Builder> settings, Map<String, GatedHandler> handlers) {
         this.handlers = handlers;
         this.transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1, Set.of(), 50), List.of());
         this.coordinator = new ClusterCoordinator(transport,
                 ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(5),
                         Duration.ofSeconds(60), 1, null).withPairMode(true), scheduler);
         this.manager = new ReplicationManager(transport, coordinator,
-                ReplicationConfig.builder(1).strictConsistency(false).leaderLocalApply(leaderLocalApply)
+                settings.apply(ReplicationConfig.builder(1).strictConsistency(false)
+                        .leaderLocalApply(leaderLocalApply)
                         .followerIngestMode(FollowerIngestMode.RELAY_STREAM)
-                        .affinityHandbackMode(handback)
-                        .operationTimeout(operationTimeout).dataDirectory(data).build());
+                        .operationTimeout(operationTimeout).dataDirectory(data)).build());
         handlers.forEach(manager::registerHandler);
     }
 
     /** Sobe o nó com um handler por tópico e espera ele liderar e aceitar escritas. */
     static LeaderApplyTestNode start(Path data, Duration operationTimeout, boolean leaderLocalApply,
             String... topics) throws InterruptedException {
-        return start(data, operationTimeout, leaderLocalApply, false, topics);
+        return start(data, operationTimeout, leaderLocalApply, UnaryOperator.identity(), topics);
     }
 
     /** Como {@link #start(Path, Duration, String...)}, com o handback por afinidade ligado. */
     static LeaderApplyTestNode startWithHandback(Path data, Duration operationTimeout, String... topics)
             throws InterruptedException {
-        return start(data, operationTimeout, true, true, topics);
+        return start(data, operationTimeout, true, builder -> builder.affinityHandbackMode(true), topics);
     }
 
-    private static LeaderApplyTestNode start(Path data, Duration operationTimeout, boolean leaderLocalApply,
-            boolean handback, String... topics) throws InterruptedException {
+    /** Sobe o nó com ajustes próprios na configuração de replicação. */
+    static LeaderApplyTestNode start(Path data, Duration operationTimeout, boolean leaderLocalApply,
+            UnaryOperator<ReplicationConfig.Builder> settings, String... topics) throws InterruptedException {
         Map<String, GatedHandler> handlers = new ConcurrentHashMap<>();
         for (String topic : topics) {
             handlers.put(topic, new GatedHandler());
         }
-        LeaderApplyTestNode node = new LeaderApplyTestNode(data, operationTimeout, leaderLocalApply, handback,
+        LeaderApplyTestNode node = new LeaderApplyTestNode(data, operationTimeout, leaderLocalApply, settings,
                 handlers);
         node.manager.start();
         node.coordinator.start();
@@ -163,6 +166,15 @@ final class LeaderApplyTestNode implements AutoCloseable {
         TopicHoldTestSupport.awaitCondition(coordinator::isLeader, 20_000, "o nó sozinho deve voltar a liderar");
     }
 
+    /** O rival pede o handback até o nó congelar a produção. */
+    void requestHandbackUntilFrozen() throws InterruptedException {
+        TopicHoldTestSupport.awaitCondition(() -> {
+            transport.deliver(ClusterMessage.request(MessageType.HANDBACK_REQUEST, "handback", RIVAL, LOCAL,
+                    new HandbackRequestPayload(RIVAL, 0L, 0L)));
+            return manager.isHandoverFreezing();
+        }, 10_000, "o pedido de handback deve congelar a produção");
+    }
+
     /** Entrega um lote do stream do rival com as sequências {@code first..last} do tópico. */
     void deliverRivalFrames(String topic, int first, int last, String prefix) {
         transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", RIVAL, LOCAL,
@@ -196,6 +208,18 @@ final class LeaderApplyTestNode implements AutoCloseable {
         TopicHoldTestSupport.awaitCondition(
                 () -> !transport.sentOfType(MessageType.SYNC_RESPONSE).isEmpty(), 5_000, "snapshot não servido");
         return transport.sentOfType(MessageType.SYNC_RESPONSE).get(0).payload(SyncResponsePayload.class).sequence();
+    }
+
+    /** Pista de aplicação do tópico. */
+    @SuppressWarnings("unchecked")
+    TopicApplyLane lane(String topic) {
+        try {
+            Field field = ReplicationManager.class.getDeclaredField("applyLanes");
+            field.setAccessible(true);
+            return ((Map<String, TopicApplyLane>) field.get(manager)).get(topic);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     /** Se alguma aplicação local do líder está registrada como em voo. */

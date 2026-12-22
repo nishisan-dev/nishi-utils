@@ -244,6 +244,21 @@ public class ReplicationManager
      * before the follower-ahead signal is handled. {@code null} in production. Package-visible for tests.
      */
     static volatile Runnable BEFORE_FOLLOWER_AHEAD_SIGNAL_FOR_TEST;
+    /** Points of {@link #replicate} where a test can stop a write (8.16.0). */
+    enum WriteStage {
+        /** Passed the first check, with no reservation in the apply lane yet. */
+        CHECKED,
+        /** Has the reservation; the second check comes next. */
+        RESERVED,
+        /** Passed the second check; still out of {@code pending} and of the op-log. */
+        ACCEPTED
+    }
+
+    /**
+     * Test hook (8.16.0): runs in {@code replicate} at each {@link WriteStage}, in the thread that writes and with no
+     * lock held. {@code null} in production. Package-visible for tests.
+     */
+    static volatile java.util.function.Consumer<WriteStage> AT_WRITE_STAGE_FOR_TEST;
     /** 8.16.0: hold reason of an idle batch with {@code leaderHighWatermark == 0} (logged once, in WARNING). */
     private static final String REASON_IDLE_LEADER = "idleLeader";
     /** 8.16.0: minimum spacing of two {@code NGRID_HANDBACK_BLOCKED} lines per leader. */
@@ -762,16 +777,9 @@ public class ReplicationManager
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(APPLY_LANE_DRAIN_TIMEOUT_MS);
         boolean drained = true;
         try {
-            for (Map.Entry<String, TopicApplyLane> lane : applyLanes.entrySet()) {
-                // A write admitted before the close may still be between the op-log and the lane. Passing through the
-                // emission lock waits for it; the ones that come later are refused.
-                ReentrantLock emissionLock = leaderEmissionLock(lane.getKey());
-                if (emissionLock.tryLock(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
-                    emissionLock.unlock();
-                } else {
-                    drained = false;
-                }
-                drained &= lane.getValue().awaitDrained(deadline);
+            for (TopicApplyLane lane : applyLanes.values()) {
+                // Waits for the writes that reserved their place before the close; the later ones are refused.
+                drained &= lane.awaitDrained(deadline);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -852,6 +860,7 @@ public class ReplicationManager
     }
 
     public void registerHandler(String topic, ReplicationHandler handler) {
+        applyLane(topic); // before the handler is visible, so no reader of the lanes misses a topic that takes writes
         handlers.put(topic, handler);
         if (isStreamMode()) {
             markPendingBootstrapIfNeeded(topic);
@@ -1224,6 +1233,61 @@ public class ReplicationManager
      */
     public CompletableFuture<ReplicationResult> replicate(String topic, Object wirePayload,
             Object localApplyPayload, Integer quorumOverride) {
+        long epoch = coordinator.getLeaderEpoch(); // the leadership this write is for
+        checkAcceptsWrites();
+        if (!handlers.containsKey(topic)) {
+            throw new IllegalArgumentException("No replication handler registered for topic: " + topic);
+        }
+        reachWriteStage(WriteStage.CHECKED);
+        // Closed in every outcome: whatever does not reach the lane gives its place back.
+        try (TopicApplyLane.Reservation reservation = reserveApplyLane(topic)) {
+            reachWriteStage(WriteStage.RESERVED);
+            checkAcceptsWrites();
+            if (coordinator.getLeaderEpoch() != epoch) {
+                // Leadership lost and won back since the first check, or a new term adopted meanwhile.
+                throw new LeaderSyncingException("Leadership changed while the write was starting, write rejected");
+            }
+            reachWriteStage(WriteStage.ACCEPTED);
+            UUID operationId = UUID.randomUUID();
+            PendingOperation operation = new PendingOperation(operationId, topic, wirePayload, localApplyPayload,
+                    epoch, requiredQuorum(quorumOverride));
+            pending.put(operationId, operation);
+            log.put(operationId, new ReplicatedRecord(operationId, topic, wirePayload, OperationStatus.PENDING));
+
+            // Local node acknowledges receipt, but defers application until quorum
+            operation.ack(transport.local().nodeId());
+
+            replicateToFollowers(operation, reservation);
+            return operation.future();
+        }
+    }
+
+    private static void reachWriteStage(WriteStage stage) {
+        java.util.function.Consumer<WriteStage> hook = AT_WRITE_STAGE_FOR_TEST;
+        if (hook != null) {
+            hook.accept(stage);
+        }
+    }
+
+    /**
+     * Refuses the write when this node cannot take one now. {@link #replicate} calls it before and after reserving a
+     * place in the apply lane of the topic (8.16.0).
+     *
+     * <p><b>Invariant.</b> The writer reserves and then reads the state of the node. Whoever takes the right to write
+     * away (demotion, handback freeze, stop) changes that state and then reads the reservations. One of the two always
+     * sees the other: a write either is refused, or is waited for by the relay drain, the relay fetch, the handback
+     * grant, the snapshot install and the shutdown. This holds because every reservation is written and read under the
+     * lane lock, and every signal read here is volatile: {@code stopped}, {@code leaderSyncing},
+     * {@code joinQuiescing}, {@code reclaimQuiescing} and {@code handoverFreezing} in this class, and the leader, the
+     * epoch and the lease in {@link ClusterCoordinator}. A plain field on either side would break it.
+     *
+     * <p>The epoch covers a leadership lost and won back between the two checks: the coordinator raises it on every
+     * demotion, before any later promotion.
+     *
+     * <p>The first check keeps a caller that insists on a node that refuses writes from taking reservations. The
+     * reservation is taken with no lock held, and who waits for one holds no lock the writer needs.
+     */
+    private void checkAcceptsWrites() {
         if (stopped) {
             throw new IllegalStateException("ReplicationManager is shutting down; write rejected");
         }
@@ -1262,21 +1326,6 @@ public class ReplicationManager
         if (!coordinator.hasValidLease()) {
             throw new LeaseExpiredException("Leader lease expired, write rejected to prevent data divergence");
         }
-        ReplicationHandler handler = handlers.get(topic);
-        if (handler == null) {
-            throw new IllegalArgumentException("No replication handler registered for topic: " + topic);
-        }
-        UUID operationId = UUID.randomUUID();
-        PendingOperation operation = new PendingOperation(operationId, topic, wirePayload, localApplyPayload,
-                coordinator.getLeaderEpoch(), requiredQuorum(quorumOverride));
-        pending.put(operationId, operation);
-        log.put(operationId, new ReplicatedRecord(operationId, topic, wirePayload, OperationStatus.PENDING));
-
-        // Local node acknowledges receipt, but defers application until quorum
-        operation.ack(transport.local().nodeId());
-
-        replicateToFollowers(operation);
-        return operation.future();
     }
 
     private int requiredQuorum(Integer override) {
@@ -1300,11 +1349,10 @@ public class ReplicationManager
         return Math.max(1, Math.min(requested, members));
     }
 
-    private void replicateToFollowers(PendingOperation operation) {
+    private void replicateToFollowers(PendingOperation operation, TopicApplyLane.Reservation reservation) {
         ReentrantLock emissionLock = leaderEmissionLock(operation.topic);
         emissionLock.lock();
         try {
-            admitToApplyLane(operation);
             globalSequence.incrementAndGet();
             producedSinceElection.incrementAndGet();
             long seq = nextSequenceForTopic(operation.topic);
@@ -1334,7 +1382,7 @@ public class ReplicationManager
             if (config.leaderLocalApply()) {
                 // Only the emission enqueues, still under its lock: that is what makes the lane order the sequence
                 // order. The lane commits the operation when it applies it.
-                enqueueLocalApply(operation, handlers.get(operation.topic));
+                enqueueLocalApply(operation, handlers.get(operation.topic), reservation);
             }
             operation.markEmitted();
             checkCompletion(operation);
@@ -1390,7 +1438,8 @@ public class ReplicationManager
 
     /**
      * Whether some operation already accepted by this leader still lacks its local apply (8.10.1): one
-     * still pending (not completed, not applied) or one whose asynchronous apply is queued or running.
+     * still pending (not completed, not applied) or one whose asynchronous apply is queued or running. A write that
+     * reserved its place in a lane counts too (8.16.0), since it may already have passed every check.
      */
     private boolean hasPendingLocalApplies() {
         for (PendingOperation operation : pending.values()) {
@@ -1400,6 +1449,11 @@ public class ReplicationManager
         }
         for (java.util.NavigableSet<Long> inFlight : localAppliesInFlightByTopic.values()) {
             if (!inFlight.isEmpty()) {
+                return true;
+            }
+        }
+        for (TopicApplyLane lane : applyLanes.values()) {
+            if (lane.hasPending()) {
                 return true;
             }
         }
@@ -1473,46 +1527,45 @@ public class ReplicationManager
     }
 
     /**
-     * Refuses the operation, before it gets a sequence, when its lane cannot take it (8.16.0). Called under the
-     * topic's emission lock. Nothing of a refused operation remains: no sequence, no op-log record, no pending entry.
-     * The refusal is of this topic only: it never raises {@code leaderSyncing}.
+     * Reserves the place of a write in the apply lane of the topic, or refuses the write when the lane cannot take it
+     * (8.16.0). Nothing of a refused write remains: no sequence, no op-log record, no pending entry. The refusal is of
+     * this topic only: it never raises {@code leaderSyncing}. See {@link #checkAcceptsWrites()} for what the
+     * reservation protects.
+     *
+     * @return the reservation, or {@code null} without {@code leaderLocalApply}, where there is no local apply to order
      */
-    private void admitToApplyLane(PendingOperation operation) {
+    private TopicApplyLane.Reservation reserveApplyLane(String topic) {
         if (!config.leaderLocalApply()) {
-            return;
+            return null;
         }
-        boolean admitted = false;
-        try {
-            TopicApplyLane lane = applyLane(operation.topic);
-            if (stopped) {
-                lane.close(); // created, or about to be used, after stop() went through the lanes
-            }
-            switch (lane.admit()) {
-                case ACCEPTED -> admitted = true;
-                case CLOSED -> throw new IllegalStateException(
-                        "ReplicationManager is shutting down; write rejected");
-                case STALLED -> {
-                    TopicApplyLane.Stall stall = lane.status().lastStall();
-                    throw new LeaderSyncingException("Leader cannot apply sequence " + stall.sequence()
-                            + " of topic " + operation.topic
-                            + " because of a storage failure and is retrying, write rejected", stall.cause());
-                }
-                case FULL -> throw new LeaderSyncingException("Leader has too many writes of topic "
-                        + operation.topic + " waiting to be applied, write rejected");
-            }
-        } finally {
-            if (!admitted) {
-                pending.remove(operation.operationId, operation);
-                log.remove(operation.operationId);
-            }
+        TopicApplyLane lane = applyLane(topic);
+        if (stopped) {
+            lane.close(); // created, or about to be used, after stop() went through the lanes
         }
+        TopicApplyLane.Reservation reservation = lane.reserve();
+        switch (reservation.admission()) {
+            case ACCEPTED -> {
+            }
+            case CLOSED -> throw new IllegalStateException("ReplicationManager is shutting down; write rejected");
+            case STALLED -> {
+                TopicApplyLane.Stall stall = lane.status().lastStall();
+                throw new LeaderSyncingException("Leader cannot apply sequence " + stall.sequence() + " of topic "
+                        + topic + " because of a storage failure and is retrying, write rejected", stall.cause());
+            }
+            case FULL -> throw new LeaderSyncingException("Leader has too many writes of topic " + topic
+                    + " waiting to be applied, write rejected");
+        }
+        return reservation;
     }
 
     private TopicApplyLane applyLane(String topic) {
         return applyLanes.computeIfAbsent(topic, TopicApplyLane::new);
     }
 
-    /** Whether operations this node accepted as leader of the topic still wait for their local apply. */
+    /**
+     * Whether operations this node accepted as leader of the topic still wait for their local apply, or a write is on
+     * its way to the op-log. Ask it only after seeing that this node does not lead: see {@link #checkAcceptsWrites()}.
+     */
     private boolean hasPendingLaneApplies(String topic) {
         TopicApplyLane lane = applyLanes.get(topic);
         return lane != null && lane.hasPending();
@@ -1534,11 +1587,12 @@ public class ReplicationManager
      * emission lock, so the lane order is the sequence order. The sequence is tracked until the apply returns, even if the
      * operation times out and leaves {@code pending} meanwhile: the apply still happens, in its turn (8.10.1).
      */
-    private void enqueueLocalApply(PendingOperation operation, ReplicationHandler handler) {
+    private void enqueueLocalApply(PendingOperation operation, ReplicationHandler handler,
+            TopicApplyLane.Reservation reservation) {
         java.util.NavigableSet<Long> inFlight = localAppliesInFlight(operation.topic);
         inFlight.add(operation.sequence);
-        if (!applyLane(operation.topic).enqueue(new LeaderLocalApply(operation, handler, inFlight))) {
-            // Closed between the admission and here: the op-log has the operation and this node will not apply it. The
+        if (!reservation.enqueue(new LeaderLocalApply(operation, handler, inFlight))) {
+            // The stop gave up on the lane meanwhile: the op-log has the operation and this node will not apply it. The
             // sequence stays tracked, so the shutdown is not declared clean.
             failOperation(operation, new RejectedExecutionException("ReplicationManager stopped before the local"
                     + " apply of sequence " + operation.sequence + " of topic " + operation.topic));
@@ -1900,8 +1954,8 @@ public class ReplicationManager
                         TopicApplyLane lane = applyLane(topic);
                         if (!lane.suspend(System.nanoTime()
                                 + TimeUnit.MILLISECONDS.toNanos(APPLY_LANE_DRAIN_TIMEOUT_MS))) {
-                            LOGGER.warning(() -> "Snapshot of " + topic + " not installed: a local apply is still"
-                                    + " running; the request will be repeated");
+                            LOGGER.warning(() -> "Snapshot of " + topic + " not installed: a local write or apply is"
+                                    + " still running; the request will be repeated");
                             snapshotLifecycleLock.lock();
                             try {
                                 if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);

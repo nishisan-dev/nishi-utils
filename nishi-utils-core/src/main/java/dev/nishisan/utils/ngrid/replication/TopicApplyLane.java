@@ -40,6 +40,10 @@ import java.util.logging.Logger;
  * its own FIFO queue and its own thread: the caller enqueues under the topic's emission lock, right after the op-log
  * accepted the operation, so the queue order is the sequence order, and a slow topic only delays itself.
  *
+ * <p>A write first {@link #reserve() reserves} its place and only then decides whether it may go on. From that instant
+ * until the operation is applied, or the reservation is given back, the lane {@link #hasPending() has something
+ * pending}, so whoever waits for it cannot miss a write that is on its way to the op-log.
+ *
  * <p>A storage failure does not skip the operation: the op-log has it and the followers apply it. The lane repeats the
  * same operation, in its turn and with no limit of attempts, and refuses new operations until it goes through. Any
  * other error fails the operation and the lane moves on.
@@ -85,7 +89,7 @@ final class TopicApplyLane {
     record Status(long runningSequence, long runningNanos, int queued, long refused, Stall stall, Stall lastStall) {
     }
 
-    /** Answer of {@link #admit()}. */
+    /** Answer of {@link #reserve()}. */
     enum Admission {
         ACCEPTED,
         /** The node is stopping. */
@@ -122,6 +126,8 @@ final class TopicApplyLane {
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition changed = lock.newCondition();
     private final ArrayDeque<Operation> queued = new ArrayDeque<>();
+    /** Reservations taken and neither used nor given back. */
+    private int reserved;
     /** The operation taken from the queue, until its last callback returned. */
     private Operation running;
     /** Whether an attempt of {@link #running}, or the callback that ends it, is executing right now. */
@@ -151,53 +157,105 @@ final class TopicApplyLane {
     }
 
     /**
-     * Whether the lane takes a new operation, starting its thread on first use. Asked before the op-log write, so a
-     * lane that cannot run anything refuses while the write can still be refused without a trace.
+     * A place in the lane for one operation. It belongs to the thread that took it, which must close it in every
+     * outcome. Closing gives the place back, unless {@link #enqueue} already used it.
      */
-    Admission admit() {
+    final class Reservation implements AutoCloseable {
+        private final Admission admission;
+        /** Whether the place still counts as reserved. Guarded by the lane lock. */
+        private boolean held;
+
+        private Reservation(Admission admission) {
+            this.admission = admission;
+            this.held = admission == Admission.ACCEPTED;
+        }
+
+        /** Whether the lane gave the place, and if not, why. */
+        Admission admission() {
+            return admission;
+        }
+
+        /**
+         * Appends the operation to the lane, using up the reservation. Never waits for an apply. The lane takes it even
+         * if it stalled, filled up or started closing after the reservation: by now the op-log has the operation.
+         *
+         * @return {@code false} when the lane was shut down or dropped an earlier operation while closing; the
+         *         operation will not run
+         */
+        boolean enqueue(Operation operation) {
+            lock.lock();
+            try {
+                if (!held) {
+                    throw new IllegalStateException("No reservation in the apply lane of topic " + topic);
+                }
+                giveBack();
+                if (forced || incomplete) {
+                    return false;
+                }
+                queued.addLast(operation);
+                return true;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /** Gives the place back, if it was not used. */
+        @Override
+        public void close() {
+            lock.lock();
+            try {
+                if (held) {
+                    giveBack();
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void giveBack() {
+            held = false;
+            reserved--;
+            changed.signalAll();
+        }
+    }
+
+    /**
+     * Reserves a place for one operation, starting the thread of the lane on first use. Asked before the op-log write,
+     * so a lane that cannot run anything refuses while the write can still be refused without a trace.
+     */
+    Reservation reserve() {
         lock.lock();
         try {
-            if (closed) {
-                return Admission.CLOSED;
+            Reservation reservation = new Reservation(admit());
+            if (reservation.held) {
+                reserved++;
             }
-            if (stall != null) {
-                refused++;
-                return Admission.STALLED;
-            }
-            if (queued.size() >= maxQueued) {
-                refused++;
-                return Admission.FULL;
-            }
-            if (thread == null) {
-                Thread starting = new Thread(this::run, "ngrid-apply-" + topic);
-                starting.setDaemon(true);
-                starting.start();
-                thread = starting;
-            }
-            return Admission.ACCEPTED;
+            return reservation;
         } finally {
             lock.unlock();
         }
     }
 
-    /**
-     * Appends an admitted operation. Never waits for an apply. Takes it even if the lane stalled or filled up after
-     * the admission: by now the op-log has the operation.
-     *
-     * @return {@code false} when the lane closed after {@link #admit()}; the operation will not run
-     */
-    boolean enqueue(Operation operation) {
-        lock.lock();
-        try {
-            if (closed) {
-                return false;
-            }
-            queued.addLast(operation);
-            changed.signalAll();
-            return true;
-        } finally {
-            lock.unlock();
+    /** Whether the lane takes another reservation. Called under the lane lock. */
+    private Admission admit() {
+        if (closed) {
+            return Admission.CLOSED;
         }
+        if (stall != null) {
+            refused++;
+            return Admission.STALLED;
+        }
+        if (queued.size() + reserved >= maxQueued) {
+            refused++;
+            return Admission.FULL;
+        }
+        if (thread == null) {
+            Thread starting = new Thread(this::run, "ngrid-apply-" + topic);
+            starting.setDaemon(true);
+            starting.start();
+            thread = starting;
+        }
+        return Admission.ACCEPTED;
     }
 
     Status status() {
@@ -211,19 +269,20 @@ final class TopicApplyLane {
         }
     }
 
-    /** Whether some operation is queued, being applied or being retried. */
+    /** Whether some operation is on its way with a reservation, queued, being applied or being retried. */
     boolean hasPending() {
         lock.lock();
         try {
-            return running != null || !queued.isEmpty();
+            return running != null || !queued.isEmpty() || reserved > 0;
         } finally {
             lock.unlock();
         }
     }
 
     /**
-     * Keeps the lane from starting another attempt and waits for the one in progress, up to {@code deadlineNanos}
-     * ({@link System#nanoTime()}). Nothing is dropped. The caller must {@link #resume()} a suspended lane.
+     * Keeps the lane from starting another attempt and waits for the one in progress and for the reservations, up to
+     * {@code deadlineNanos} ({@link System#nanoTime()}). Nothing is dropped. The caller must {@link #resume()} a
+     * suspended lane.
      *
      * @return whether the lane is suspended; on {@code false} it goes on as before
      */
@@ -232,7 +291,7 @@ final class TopicApplyLane {
         boolean idle = false;
         try {
             suspended = true;
-            while (attempting) {
+            while (attempting || reserved > 0) {
                 long remaining = deadlineNanos - System.nanoTime();
                 if (remaining <= 0L) {
                     return false;
@@ -290,8 +349,9 @@ final class TopicApplyLane {
     }
 
     /**
-     * Refuses new operations. The ones already enqueued are still applied, and then the thread ends. An operation
-     * failing on storage gets one more attempt; if that fails too, the lane drops it and the rest.
+     * Refuses new reservations. The operations already enqueued, or with a reservation, are still applied, and then the
+     * thread ends. An operation failing on storage gets one more attempt; if that fails too, the lane drops it and the
+     * rest.
      */
     void close() {
         lock.lock();
@@ -311,7 +371,7 @@ final class TopicApplyLane {
     boolean awaitDrained(long deadlineNanos) throws InterruptedException {
         lock.lockInterruptibly();
         try {
-            while (running != null || !queued.isEmpty()) {
+            while (running != null || !queued.isEmpty() || reserved > 0) {
                 long remaining = deadlineNanos - System.nanoTime();
                 if (remaining <= 0L) {
                     return false;
@@ -529,7 +589,7 @@ final class TopicApplyLane {
         lock.lock();
         try {
             while (queued.isEmpty()) {
-                if (closed) {
+                if (closed && (reserved == 0 || forced)) {
                     return null;
                 }
                 changed.awaitUninterruptibly();

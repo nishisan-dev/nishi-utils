@@ -239,6 +239,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   tópico por aplicar, ele não aplica nem busca o stream desse tópico. Um snapshot do tópico substitui o que ainda não foi
   aplicado e nunca se mistura com ele. Se a aplicação está parada por disco, só esse tópico para, inclusive se o nó voltar
   a liderar, e o pedido de handback é recusado sem congelar a produção.
+- **Troca de liderança com escrita em andamento:** uma escrita que já passou nas conferências do líder é esperada pelo
+  rebaixamento, pelo handback, pelo snapshot e pela parada, ou é recusada se a mudança veio antes. Se a liderança mudou
+  enquanto a escrita começava, mesmo que o nó já lidere de novo, ela é recusada com `LeaderSyncingException` e pode ser
+  repetida. Vale com `leaderLocalApply` ligado, que é o padrão.
 - **A parada do líder espera a aplicação do que já está no op-log**, por até 5 s. Se sobrar operação por aplicar, o
   marcador de parada limpa não é gravado e o próximo start refaz os tópicos pelo líder.
 

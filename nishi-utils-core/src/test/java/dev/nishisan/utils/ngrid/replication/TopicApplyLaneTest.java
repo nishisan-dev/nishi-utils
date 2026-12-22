@@ -100,9 +100,71 @@ class TopicApplyLaneTest {
         assertEquals(List.of("applied"), waiting.outcomes);
     }
 
+    @Test
+    void reservaContaComoPendenteAteSerUsadaOuDevolvida() throws Exception {
+        TopicApplyLane.Reservation returned = lane.reserve();
+        assertTrue(lane.hasPending());
+        assertFalse(lane.suspend(deadline(50)), "a suspensão espera a escrita que já reservou");
+        returned.close();
+        returned.close();
+        assertFalse(lane.hasPending(), "devolver duas vezes não conta duas vezes");
+
+        RecordingOperation operation = new RecordingOperation(1L);
+        try (TopicApplyLane.Reservation used = lane.reserve()) {
+            assertTrue(used.enqueue(operation));
+        }
+        assertTrue(operation.ended.await(10, TimeUnit.SECONDS));
+        lane.close();
+        assertTrue(lane.awaitDrained(deadline(10_000)));
+        assertFalse(lane.hasPending());
+    }
+
+    @Test
+    void pistaFechadaAindaAplicaQuemReservouAntes() throws Exception {
+        RecordingOperation operation = new RecordingOperation(1L);
+        try (TopicApplyLane.Reservation reservation = lane.reserve()) {
+            lane.close();
+            assertEquals(TopicApplyLane.Admission.CLOSED, lane.reserve().admission());
+            assertFalse(lane.awaitDrained(deadline(50)), "o fechamento espera a reserva");
+            assertTrue(reservation.enqueue(operation));
+        }
+        assertTrue(lane.awaitDrained(deadline(10_000)));
+        assertEquals(List.of("applied"), operation.outcomes);
+    }
+
+    @Test
+    void pistaDerrubadaRecusaAOperacaoComReserva() throws Exception {
+        RecordingOperation operation = new RecordingOperation(1L);
+        try (TopicApplyLane.Reservation reservation = lane.reserve()) {
+            lane.shutdownNow();
+            assertTrue(lane.awaitTermination(deadline(10_000)), "a reserva não segura a thread de uma pista derrubada");
+            assertFalse(reservation.enqueue(operation));
+        }
+        assertFalse(lane.hasPending());
+        assertEquals(List.of(), operation.outcomes);
+    }
+
+    @Test
+    void reservaOcupaLugarNaFila() {
+        int limit = TopicApplyLane.maxQueued;
+        TopicApplyLane.maxQueued = 1;
+        try (TopicApplyLane.Reservation first = lane.reserve()) {
+            assertEquals(TopicApplyLane.Admission.ACCEPTED, first.admission());
+            TopicApplyLane.Reservation refused = lane.reserve();
+            assertEquals(TopicApplyLane.Admission.FULL, refused.admission());
+            refused.close();
+            assertEquals(TopicApplyLane.Admission.FULL, lane.reserve().admission(),
+                    "fechar uma recusa não libera o lugar de outra escrita");
+        } finally {
+            TopicApplyLane.maxQueued = limit;
+        }
+    }
+
     private void submit(RecordingOperation operation) {
-        assertEquals(TopicApplyLane.Admission.ACCEPTED, lane.admit());
-        assertTrue(lane.enqueue(operation));
+        try (TopicApplyLane.Reservation reservation = lane.reserve()) {
+            assertEquals(TopicApplyLane.Admission.ACCEPTED, reservation.admission());
+            assertTrue(reservation.enqueue(operation));
+        }
     }
 
     private static long deadline(long millis) {
