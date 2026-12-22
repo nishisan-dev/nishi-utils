@@ -279,6 +279,45 @@ class NQueueCompactionSwapTest {
 
     // ── Reconstrução ──────────────────────────────────────────────────────
 
+    /** O log trocado antes da queda vem primeiro, e o meta reconstruído também é uma troca a tornar durável. */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void reconstrucaoSincronizaODiretorioAntesEDepoisDeTrocarOMeta(boolean fsync) throws Exception {
+        filled(fsync).close();
+        Path meta = tempDir.resolve(NAME).resolve("queue.meta");
+        Files.delete(meta);
+        List<Boolean> metaExists = new ArrayList<>();
+        QueueIoProbe probe = new QueueIoProbe();
+        probe.install((step, completed) -> {
+            if (step == QueueIoProbe.Step.DIRECTORY_SYNC && !completed) {
+                metaExists.add(Files.exists(meta));
+            }
+        });
+        try (NQueue<String> queue = NQueue.open(tempDir, NAME, options(fsync), probe)) {
+            assertEquals(List.of(false, true), metaExists);
+            assertEquals(ALL, NQueueFaults.drain(queue));
+        }
+        metaExists.clear();
+        NQueue.open(tempDir, NAME, options(fsync), probe).close();
+        assertEquals(List.of(true), metaExists, "sem reconstrução, só a sincronização da abertura");
+    }
+
+    @Test
+    void falhaAoSincronizarOMetaReconstruidoImpedeAAbertura() throws Exception {
+        filled(true).close();
+        Files.delete(tempDir.resolve(NAME).resolve("queue.meta"));
+        QueueIoProbe probe = new QueueIoProbe();
+        AtomicBoolean opened = new AtomicBoolean();
+        probe.install((step, completed) -> {
+            // A primeira sincronização é aceita; a segunda, depois de trocar o meta, falha.
+            if (step == QueueIoProbe.Step.DIRECTORY_SYNC && !completed && !opened.compareAndSet(false, true)) {
+                throw new IOException("falha simulada");
+            }
+        });
+        assertThrows(IOException.class, () -> NQueue.open(tempDir, NAME, options(true), probe));
+        assertEquals(ALL, NQueueFaults.reopenAndDrain(tempDir, NAME));
+    }
+
     @Test
     void resetOnRestartIgnoraANumeracaoDoMeta() throws Exception {
         Path dir = emptyLogWithMeta(0, 100, 1, 9);

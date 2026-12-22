@@ -412,8 +412,10 @@ public class NQueue<T> implements Closeable {
         Path metaPath = qDir.resolve(META_FILE);
         QueueFile dataFile = QueueFile.open(qDir.resolve(DATA_FILE), QueueFile.READ_WRITE);
         try {
+            // Before the recovery: a log swapped right before a crash becomes durable here, ahead of the
+            // metadata rebuilt from it.
             boolean directorySyncSupported = tryDirectorySync(qDir, ioProbe);
-            QueueState state = loadOrRebuildState(dataFile, metaPath, options, ioProbe);
+            QueueState state = loadOrRebuildState(dataFile, metaPath, options, ioProbe, directorySyncSupported);
             if (dataFile.length() > state.producerOffset) {
                 dataFile.truncate(state.producerOffset);
                 dataFile.sync();
@@ -1534,10 +1536,10 @@ public class NQueue<T> implements Closeable {
     // ── Recovery ─────────────────────────────────────────────────────────────
 
     private static QueueState loadOrRebuildState(QueueFile dataFile, Path metaPath, Options options,
-            QueueIoProbe ioProbe) throws IOException {
+            QueueIoProbe ioProbe, boolean directorySyncSupported) throws IOException {
         if (options.resetOnRestart) {
             QueueState s = rebuildStateFromLog(dataFile, ioProbe);
-            NQueueQueueMeta.write(metaPath, s.consumerOffset, s.producerOffset, s.recordCount, s.lastIndex);
+            replaceMeta(metaPath, s, ioProbe, directorySyncSupported);
             return s;
         }
         long previousLastIndex = -1;
@@ -1560,8 +1562,19 @@ public class NQueue<T> implements Closeable {
             // crashed before writing its metadata would make the indexes start over.
             s = new QueueState(s.consumerOffset, s.producerOffset, 0, previousLastIndex);
         }
-        NQueueQueueMeta.write(metaPath, s.consumerOffset, s.producerOffset, s.recordCount, s.lastIndex);
+        replaceMeta(metaPath, s, ioProbe, directorySyncSupported);
         return s;
+    }
+
+    /**
+     * Replaces {@code queue.meta} with rebuilt metadata, already durable on return like the log it was rebuilt
+     * from, whatever the fsync option: the queue goes on writing to the new file in place.
+     */
+    private static void replaceMeta(Path metaPath, QueueState s, QueueIoProbe ioProbe, boolean directorySyncSupported)
+            throws IOException {
+        NQueueQueueMeta.write(metaPath, s.consumerOffset, s.producerOffset, s.recordCount, s.lastIndex);
+        if (directorySyncSupported)
+            syncDirectory(metaPath.getParent(), ioProbe);
     }
 
     /**
