@@ -192,6 +192,8 @@ public class NQueue<T> implements Closeable {
      * opened with offsets that do not belong to it. Guarded by {@code lock}; see {@link #writeMetaLocked}.
      */
     private boolean directoryDirty;
+    /** Whether the file system accepted the directory sync made when opening; see {@link #tryDirectorySync}. */
+    private final boolean directorySyncSupported;
     /** When the last failure outside an operation was logged, and how many were not since; guarded by {@code lock}. */
     private long lastSideFailureLogNanos, unloggedSideFailures;
     /** Bumped whenever byte offsets are invalidated (compaction, truncation); guarded by {@code lock}. */
@@ -217,7 +219,7 @@ public class NQueue<T> implements Closeable {
      * restoring the persisted state and applying the chosen options.
      */
     private NQueue(Path queueDir, QueueFile dataFile, QueueFile metaFile, QueueState state, Options options,
-            QueueIoProbe ioProbe) {
+            QueueIoProbe ioProbe, boolean directorySyncSupported) {
 
         this.dataPath = queueDir.resolve(DATA_FILE);
         this.metaPath = queueDir.resolve(META_FILE);
@@ -225,6 +227,7 @@ public class NQueue<T> implements Closeable {
         this.dataFile = dataFile;
         this.metaFile = metaFile;
         this.ioProbe = ioProbe;
+        this.directorySyncSupported = directorySyncSupported;
         this.recordReader = new RecordReader(ioProbe);
         this.recordAppender = new RecordAppender(ioProbe);
 
@@ -409,12 +412,14 @@ public class NQueue<T> implements Closeable {
         Path metaPath = qDir.resolve(META_FILE);
         QueueFile dataFile = QueueFile.open(qDir.resolve(DATA_FILE), QueueFile.READ_WRITE);
         try {
+            boolean directorySyncSupported = tryDirectorySync(qDir, ioProbe);
             QueueState state = loadOrRebuildState(dataFile, metaPath, options, ioProbe);
             if (dataFile.length() > state.producerOffset) {
                 dataFile.truncate(state.producerOffset);
                 dataFile.sync();
             }
-            return new NQueue<>(qDir, dataFile, openMetaFile(metaPath, options), state, options, ioProbe);
+            return new NQueue<>(qDir, dataFile, openMetaFile(metaPath, options), state, options, ioProbe,
+                    directorySyncSupported);
         } catch (IOException | RuntimeException e) {
             try {
                 dataFile.close();
@@ -423,6 +428,29 @@ public class NQueue<T> implements Closeable {
             }
             throw e;
         }
+    }
+
+    /**
+     * Syncs the queue directory once, to find out whether the file system accepts it. Some refuse to sync a
+     * directory, and requiring it there would make every operation fail for good after the first compaction.
+     * Only a refusal here turns the sync off: once the directory accepted one, a later failure is a disk
+     * failure and reaches the caller.
+     */
+    private static boolean tryDirectorySync(Path queueDir, QueueIoProbe ioProbe) {
+        try {
+            syncDirectory(queueDir, ioProbe);
+            return true;
+        } catch (IOException e) {
+            LOGGER.log(Level.WARNING, "The file system refused to sync the directory " + queueDir + "; the queue works"
+                    + " without it, and a power loss right after a compaction may bring the previous log back", e);
+            return false;
+        }
+    }
+
+    private static void syncDirectory(Path queueDir, QueueIoProbe ioProbe) throws IOException {
+        ioProbe.before(QueueIoProbe.Step.DIRECTORY_SYNC);
+        QueueFile.syncDirectory(queueDir);
+        ioProbe.after(QueueIoProbe.Step.DIRECTORY_SYNC);
     }
 
     /** With fsync on, each write of the metadata returns already durable: a single sync per operation. */
@@ -1498,9 +1526,8 @@ public class NQueue<T> implements Closeable {
     }
 
     private void syncDirectoryLocked() throws IOException {
-        ioProbe.before(QueueIoProbe.Step.DIRECTORY_SYNC);
-        QueueFile.syncDirectory(dataPath.getParent());
-        ioProbe.after(QueueIoProbe.Step.DIRECTORY_SYNC);
+        if (directorySyncSupported)
+            syncDirectory(dataPath.getParent(), ioProbe);
         directoryDirty = false;
     }
 

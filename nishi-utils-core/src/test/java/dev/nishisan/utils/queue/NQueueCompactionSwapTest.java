@@ -216,6 +216,27 @@ class NQueueCompactionSwapTest {
         assertEquals(REMAINING, NQueueFaults.reopenAndDrain(tempDir, NAME));
     }
 
+    // ── Sistema de arquivos que não sincroniza diretório ──────────────────
+
+    /** Recusado na abertura, o diretório não é exigido depois: a fila funciona como antes de existir a regra. */
+    @Test
+    void diretorioQueRecusaSincronizacaoNaoParaAFilaDepoisDeCompactar() throws Exception {
+        QueueIoProbe probe = new QueueIoProbe();
+        probe.install(record(NQueueFaults.fail(QueueIoProbe.Step.DIRECTORY_SYNC, false, Integer.MAX_VALUE)));
+        try (NQueue<String> queue = NQueue.open(tempDir, NAME,
+                options(true).withCompactionWasteThreshold(0.5d), probe)) {
+            for (String item : ALL) {
+                queue.offer(item);
+            }
+            compact(queue);
+            assertTrue(steps.contains("DATA_SWAP"), "a compactação trocou o arquivo: " + steps);
+            queue.offer("item-x");
+            queue.sync();
+            assertEquals(plus(REMAINING, "item-x"), NQueueFaults.drain(queue));
+            assertEquals(1, Collections.frequency(steps, "DIRECTORY_SYNC"), "só a tentativa da abertura");
+        }
+    }
+
     // ── Queda ─────────────────────────────────────────────────────────────
 
     @ParameterizedTest
