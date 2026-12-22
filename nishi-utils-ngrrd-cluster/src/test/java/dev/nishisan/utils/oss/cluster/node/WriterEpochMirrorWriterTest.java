@@ -722,7 +722,7 @@ class WriterEpochMirrorWriterTest {
         WriterEpochLeader.Environment environment = productionEnvironment(catalog, new SwitchableLeader());
         List<LogRecord> warnings = warningsDuring(() -> environment.clearMirror(List.of("A", "B")));
         assertEquals(1, warnings.size(), "um aviso, do nó que falhou");
-        assertTrue(warnings.getFirst().getMessage().contains("não gravado para A"), warnings.getFirst().getMessage());
+        assertTrue(warnings.getFirst().getMessage().contains("não confirmado para A"), warnings.getFirst().getMessage());
         assertEquals(List.of("A", "B"), catalog.puts);
         assertFalse(catalog.nodes.get("B").writerEpochVoter(), "a marca do outro nó saiu");
     }
@@ -827,8 +827,8 @@ class WriterEpochMirrorWriterTest {
         assertTrue(catalog.newLeaderNodes.get("A").writerEpochVoter(), "a marca continua no catálogo");
         assertEquals(1, warnings.get().size());
         String message = warnings.get().getFirst().getMessage();
-        assertTrue(message.contains("não gravado para A: este nó não é mais o líder"), message);
-        assertTrue(message.contains("a marca de votante continua no catálogo"), message);
+        assertTrue(message.contains("não confirmado para A: este nó não é mais o líder"), message);
+        assertTrue(message.contains("a marca de votante pode continuar no catálogo"), message);
     }
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);

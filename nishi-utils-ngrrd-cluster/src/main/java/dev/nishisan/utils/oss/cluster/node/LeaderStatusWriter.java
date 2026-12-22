@@ -41,7 +41,7 @@ import java.util.concurrent.TimeoutException;
  * <p>{@code CatalogService.putNodeStatus} usa {@code DistributedMap.put}, que, num nó que deixou de liderar,
  * encaminha o status ao líder novo. Para quem lê o status na réplica local, muda um campo e grava o registro inteiro,
  * isso desfaz o que o líder novo gravou depois da leitura (drain, activate, manutenção, {@code forget-node}). Aqui o
- * nó que não lidera recusa a gravação com {@link NotLeaderException}, e nada sai dele.</p>
+ * nó que não lidera recusa a gravação com {@link NotLeaderException}, e nada é encaminhado.</p>
  *
  * <p>Quem chama lê o status e grava sob {@code CatalogView.nodeStatusLock} do nó, como nos outros escritores.</p>
  */
@@ -51,18 +51,22 @@ interface LeaderStatusWriter {
     /**
      * Grava {@code status} no mapa replicado e espera a confirmação até o prazo de replicação do NGrid.
      *
-     * @throws NotLeaderException    se este nó não é o líder, antes da gravação ou enquanto esperava a confirmação
+     * @throws NotLeaderException    se este nó não é o líder: antes da gravação, e nada foi gravado, ou enquanto
+     *                               esperava a confirmação, e a gravação pode já estar no op-log e ainda valer
      * @throws IllegalStateException se o NGrid recusou a gravação por outro motivo, ou se ela não foi confirmada no
      *                               prazo (pode ainda valer)
      */
     void putNodeStatusAsLeader(StorageNodeStatus status);
 
-    /** Este nó não é o líder: a gravação não foi encaminhada a ninguém. */
+    /**
+     * Este nó não é o líder: a gravação não foi encaminhada a ninguém, mas também não se sabe se vale. Se a liderança
+     * se perdeu durante a espera, ela pode já estar no op-log deste nó e ter chegado a um seguidor.
+     */
     final class NotLeaderException extends IllegalStateException {
         private static final long serialVersionUID = 1L;
 
         NotLeaderException(String nodeId, Throwable cause) {
-            super("status de " + nodeId + " não gravado: este nó não é o líder", cause);
+            super("status de " + nodeId + " não confirmado: este nó não é o líder", cause);
         }
     }
 

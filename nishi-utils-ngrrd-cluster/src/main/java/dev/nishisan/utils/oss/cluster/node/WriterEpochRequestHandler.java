@@ -224,9 +224,9 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                             .ifPresent(status -> statusWriter.putNodeStatusAsLeader(
                                     status.withWriterEpochVoterSince(voter ? clock.millis() : null)));
                 } catch (RuntimeException e) {
-                    LOGGER.log(failureLevel, "Espelho do votante de época não gravado para " + node
+                    LOGGER.log(failureLevel, "Espelho do votante de época não confirmado para " + node
                             + (e instanceof LeaderStatusWriter.NotLeaderException ? ": este nó não é mais o líder" : "")
-                            + (voter ? "" : "; a marca de votante continua no catálogo"), e);
+                            + (voter ? "" : "; a marca de votante pode continuar no catálogo"), e);
                 }
             }
 
