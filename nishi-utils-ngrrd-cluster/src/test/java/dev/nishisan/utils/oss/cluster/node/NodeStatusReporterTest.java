@@ -28,6 +28,8 @@ import dev.nishisan.utils.oss.api.Sample;
 import dev.nishisan.utils.oss.blob.BlobVolume;
 import dev.nishisan.utils.oss.blob.BlobVolumeRegistry;
 import dev.nishisan.utils.oss.blob.NgrrdBlob;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
@@ -66,6 +68,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -74,6 +77,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -714,6 +718,304 @@ class NodeStatusReporterTest {
         }
     }
 
+    // ---------------------------------------------------------------- 8.16.0: quando o registro inteiro é regravado
+
+    /** Status de {@code nodeId} como o de um nó 8.16 ({@code merges}) ou 8.15. */
+    private static StorageNodeStatus leaderStatus(String nodeId, boolean merges) {
+        return new StorageNodeStatus(nodeId, NodeState.ACTIVE, 0, 0, 0, 500L,
+                dev.nishisan.utils.oss.cluster.placement.DistributionMode.COUNT, 1, 0,
+                merges ? StorageCapabilities.ALL : Set.of(StorageCapabilities.CATALOG_LOOKUP));
+    }
+
+    /** Sem líder, nada é gravado, e um nó ainda não admitido repete além do teto da rodada, sem esperar o tick. */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void semLiderConhecidoNadaEGravadoEONoSeRegistraQuandoHaLider() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        catalog.nodeStatuses.put("storage-leader", leaderStatus("storage-leader", true));
+        ScriptedLeaderRpc rpc = new ScriptedLeaderRpc(null, ScriptedLeaderRpc.merging(catalog));
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMinutes(10));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("a rodada segue além de 3 tentativas", () -> rpc.leaderLookups.get() >= 4);
+            assertTrue(catalog.published.isEmpty(), "sem líder, o nó não regrava o status: " + catalog.published);
+            assertTrue(rpc.targets.isEmpty());
+            rpc.leader = NodeId.of("storage-leader");
+            awaitTrue("o nó se registra", () -> catalog.nodeStatuses.containsKey("storage-real"));
+            assertEquals(List.of(NodeId.of("storage-leader")), rpc.targets);
+            assertTrue(catalog.published.isEmpty());
+        } finally {
+            reporter.close();
+        }
+    }
+
+    /**
+     * O líder cai logo após um drain, que ainda está no relay do líder novo quando a leitura forte chega: regravar o
+     * registro lido desfaria o drain assim que ele fosse aplicado.
+     */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void drainPermaneceQuandoOLiderCaiAntesDeOSucessorAplicaLo() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        StorageNodeStatus active = new StorageNodeStatus("storage-real", NodeState.ACTIVE, 1, 0, 0, 500L);
+        catalog.nodeStatuses.put("storage-real", active);
+        catalog.nodeStatuses.put("storage-leader", leaderStatus("storage-leader", true));
+        Runnable applyDrain = () -> catalog.nodeStatuses.put("storage-real",
+                active.withState(NodeState.DRAINING, 600L));
+        catalog.afterStrongReadOfReportingNode = applyDrain;
+        ScriptedLeaderRpc rpc = new ScriptedLeaderRpc(null, ScriptedLeaderRpc.merging(catalog));
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMinutes(10));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("o nó tentou relatar sem líder",
+                    () -> rpc.leaderLookups.get() >= 2 || !catalog.published.isEmpty());
+            applyDrainIfPending(catalog, applyDrain);
+            rpc.leader = NodeId.of("storage-leader");
+            awaitTrue("o nó relatou ao líder novo", () -> !rpc.reports.isEmpty() || !catalog.published.isEmpty());
+            awaitTrue("o líder novo gravou o relatório",
+                    () -> catalog.nodeStatuses.get("storage-real").reportedAtEpochMs() > 600L);
+            assertEquals(NodeState.DRAINING, catalog.nodeStatuses.get("storage-real").state());
+        } finally {
+            reporter.close();
+        }
+    }
+
+    /** O sucessor termina de aplicar o relay, se a leitura forte ainda não o fez no teste. */
+    private static void applyDrainIfPending(CatalogViewFake catalog, Runnable applyDrain) {
+        if (catalog.published.isEmpty()) {
+            applyDrain.run();
+        }
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void noQueELiderSemStatusAlgumSeRegistraPelaMesclaLocal() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        ScriptedLeaderRpc rpc = new ScriptedLeaderRpc("storage-real", ScriptedLeaderRpc.merging(catalog));
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMinutes(10));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("o líder se registra", () -> catalog.nodeStatuses.containsKey("storage-real"));
+            assertEquals(List.of(NodeId.of("storage-real")), rpc.targets);
+            assertEquals(0, catalog.strongReads.get(), "o próprio líder não consulta ninguém");
+            assertTrue(catalog.published.isEmpty(), "sem put do registro inteiro: " + catalog.published);
+        } finally {
+            reporter.close();
+        }
+    }
+
+    /** Líder 8.16 ainda sem status nenhum: o relatório não depende de ele se registrar antes. */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void liderSemStatusVisivelRecebeORelatorioENadaERegravado() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        ScriptedLeaderRpc rpc = new ScriptedLeaderRpc("storage-leader", ScriptedLeaderRpc.merging(catalog));
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMinutes(10));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("o nó se registra", () -> catalog.nodeStatuses.containsKey("storage-real"));
+            assertEquals(List.of(NodeId.of("storage-leader")), rpc.targets);
+            assertTrue(catalog.published.isEmpty(), "sem put do registro inteiro: " + catalog.published);
+        } finally {
+            reporter.close();
+        }
+    }
+
+    /**
+     * Atualização nó a nó: o líder 8.15 sem status ignora o comando, e o silêncio não vira regravação; com o status
+     * dele visível, o nó se registra pelo caminho antigo; quando ele passa para a 8.16, só pela mescla.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void rollingComLider815EDepois816TerminaRegistradoEmCadaPasso() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        ScriptedLeaderRpc rpc = new ScriptedLeaderRpc("storage-leader", ScriptedLeaderRpc.SILENT);
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMinutes(10));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("sem resposta, o nó repete", () -> rpc.targets.size() >= 2);
+            assertTrue(catalog.published.isEmpty(), "silêncio não é 8.15: " + catalog.published);
+
+            catalog.nodeStatuses.put("storage-leader", leaderStatus("storage-leader", false));
+            awaitTrue("o nó se registra pelo caminho antigo", () -> catalog.published.size() == 1);
+
+            int commandsTo815 = rpc.targets.size();
+            catalog.nodeStatuses.computeIfPresent("storage-real",
+                    (id, status) -> status.withState(NodeState.DRAINING, 600L));
+            catalog.nodeStatuses.put("storage-leader", leaderStatus("storage-leader", true));
+            rpc.handler = ScriptedLeaderRpc.merging(catalog);
+            reporter.onLeaderChanged(NodeId.of("storage-leader"));
+            awaitTrue("o líder 8.16 mescla o relatório",
+                    () -> catalog.nodeStatuses.get("storage-real").reportedAtEpochMs() > 600L);
+            assertEquals(commandsTo815 + 1, rpc.targets.size());
+            assertEquals(1, catalog.published.size(), "nenhuma regravação com o líder 8.16");
+            assertEquals(NodeState.DRAINING, catalog.nodeStatuses.get("storage-real").state());
+        } finally {
+            reporter.close();
+        }
+    }
+
+    /** Réplica local segurada, sem o status do líder: a resposta do próprio líder decide, e o nó se registra. */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void replicaLocalSemOLider815ConfirmaNoLiderEUsaOCaminhoAntigo() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        catalog.nodeStatuses.put("storage-leader", leaderStatus("storage-leader", false));
+        catalog.hiddenFromReplica.add("storage-leader");
+        ScriptedLeaderRpc rpc = new ScriptedLeaderRpc("storage-leader", ScriptedLeaderRpc.SILENT);
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMinutes(10));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("o nó se registra", () -> !catalog.published.isEmpty());
+            assertTrue(rpc.targets.isEmpty(), "o status no líder já diz que ele é 8.15");
+        } finally {
+            reporter.close();
+        }
+    }
+
+    /** Réplica local com o status que o líder tinha na 8.15: não prende o nó ao caminho antigo. */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void replicaLocalComStatusVelhoDoLiderConfirmaNoLiderEUsaAMescla() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        catalog.nodeStatuses.put("storage-leader", leaderStatus("storage-leader", true));
+        catalog.staleInReplica.put("storage-leader", leaderStatus("storage-leader", false));
+        ScriptedLeaderRpc rpc = new ScriptedLeaderRpc("storage-leader", ScriptedLeaderRpc.merging(catalog));
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMinutes(10));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("o nó se registra", () -> catalog.nodeStatuses.containsKey("storage-real"));
+            assertEquals(List.of(NodeId.of("storage-leader")), rpc.targets);
+            assertTrue(catalog.published.isEmpty(), "sem put do registro inteiro: " + catalog.published);
+        } finally {
+            reporter.close();
+        }
+    }
+
+    /** Líder que voltou à 8.15, com a réplica local ainda mostrando a 8.16: o silêncio leva a perguntar a ele. */
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void liderQueVoltouA815ComReplicaLocalAtrasadaNaoPrendeONoAoComando() throws InterruptedException {
+        CatalogViewFake catalog = new CatalogViewFake();
+        catalog.nodeStatuses.put("storage-leader", leaderStatus("storage-leader", false));
+        catalog.staleInReplica.put("storage-leader", leaderStatus("storage-leader", true));
+        ScriptedLeaderRpc rpc = new ScriptedLeaderRpc("storage-leader", ScriptedLeaderRpc.SILENT);
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMinutes(10));
+        reporter.leaderReporting(rpc);
+        try {
+            reporter.start();
+            awaitTrue("o nó se registra", () -> !catalog.published.isEmpty());
+            assertEquals(1, rpc.targets.size(), "um relatório sem resposta basta para perguntar ao líder");
+        } finally {
+            reporter.close();
+        }
+    }
+
+    @Test
+    void rodadaSoDesisteDepoisDoPrimeiroRelatorioAceito() {
+        assertEquals(OptionalLong.of(200L), NodeStatusReporter.retryDelayMs(1, true));
+        assertEquals(OptionalLong.of(400L), NodeStatusReporter.retryDelayMs(2, true));
+        assertEquals(OptionalLong.empty(), NodeStatusReporter.retryDelayMs(3, true));
+        assertEquals(OptionalLong.of(800L), NodeStatusReporter.retryDelayMs(3, false));
+        assertEquals(OptionalLong.of(2_000L), NodeStatusReporter.retryDelayMs(5, false));
+        assertEquals(OptionalLong.of(2_000L), NodeStatusReporter.retryDelayMs(1_000, false));
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void relatorioParadoAvisaComOMotivoEAvisaAVolta() throws InterruptedException {
+        List<LogRecord> records = new CopyOnWriteArrayList<>();
+        Logger logger = Logger.getLogger(StatusReportStallLog.class.getName());
+        Handler capture = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                records.add(record);
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        CatalogViewFake catalog = new CatalogViewFake();
+        ScriptedLeaderRpc rpc = new ScriptedLeaderRpc(null, ScriptedLeaderRpc.merging(catalog));
+        NodeStatusReporter reporter = reporterWithFakeCatalog(catalog, Duration.ofMillis(20));
+        reporter.leaderReporting(rpc);
+        logger.addHandler(capture);
+        try {
+            reporter.start();
+            awaitTrue("o relatório parado é avisado", () -> !records.isEmpty());
+            assertEquals(Level.WARNING, records.getFirst().getLevel());
+            assertTrue(records.getFirst().getMessage().startsWith("NGRRD_STATUS_REPORT_STALLED nodeId=storage-real "),
+                    records.getFirst().getMessage());
+            assertTrue(records.getFirst().getMessage().contains("sem líder conhecido"),
+                    records.getFirst().getMessage());
+            rpc.leader = NodeId.of("storage-real");
+            awaitTrue("a volta é avisada", () -> records.size() >= 2);
+            assertEquals(Level.INFO, records.get(1).getLevel());
+            assertTrue(records.get(1).getMessage().startsWith("NGRRD_STATUS_REPORT_RESUMED nodeId=storage-real "),
+                    records.get(1).getMessage());
+        } finally {
+            logger.removeHandler(capture);
+            reporter.close();
+        }
+    }
+
+    /** Líder de roteiro: quem ele é e como responde ao relatório mudam durante o teste. */
+    private static final class ScriptedLeaderRpc implements ClusterRpc {
+        /** Um líder 8.15 não conhece o comando e não responde. */
+        static final Function<NodeStatusReport, AdminNodeStatusResponse> SILENT = report -> {
+            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "sem resposta (simulado)");
+        };
+
+        final AtomicInteger leaderLookups = new AtomicInteger();
+        final List<NodeId> targets = new CopyOnWriteArrayList<>();
+        final List<NodeStatusReport> reports = new CopyOnWriteArrayList<>();
+        volatile NodeId leader;
+        volatile Function<NodeStatusReport, AdminNodeStatusResponse> handler;
+
+        ScriptedLeaderRpc(String leader, Function<NodeStatusReport, AdminNodeStatusResponse> handler) {
+            this.leader = leader != null ? NodeId.of(leader) : null;
+            this.handler = handler;
+        }
+
+        /** A mescla do líder 8.16, sobre o catálogo dele. */
+        static Function<NodeStatusReport, AdminNodeStatusResponse> merging(CatalogViewFake catalog) {
+            return report -> new AdminNodeStatusResponse(SeriesStatus.OK, "storage-leader",
+                    catalog.nodeStatuses.compute(report.nodeId(),
+                            (id, current) -> report.mergeInto(Optional.ofNullable(current))), null);
+        }
+
+        @Override
+        public <R> R call(NodeId target, String command, Object body, Class<R> responseType) {
+            assertEquals(Commands.NODE_STATUS_REPORT, command);
+            targets.add(target);
+            reports.add((NodeStatusReport) body);
+            return responseType.cast(handler.apply((NodeStatusReport) body));
+        }
+
+        @Override
+        public NodeId localId() {
+            return NodeId.of("storage-real");
+        }
+
+        @Override
+        public Optional<NodeId> leaderId() {
+            leaderLookups.incrementAndGet();
+            return Optional.ofNullable(leader);
+        }
+    }
+
     /** {@link ClusterRpc} fake do líder: recusa as primeiras {@code refusals} chamadas e aceita as seguintes. */
     private static final class LeaderRpcFake implements ClusterRpc {
         final String leader;
@@ -786,6 +1088,13 @@ class NodeStatusReporterTest {
         final AtomicInteger nodeStatusStrongFailuresRemaining = new AtomicInteger(0);
         /** MÉDIO-B: {@link #putNodeStatus} bloqueia até este latch contar — simula um put preso sem líder. */
         volatile CountDownLatch putBlocksUntil;
+        final AtomicInteger strongReads = new AtomicInteger();
+        /** Nós que a réplica local ainda não mostra. */
+        final Set<String> hiddenFromReplica = ConcurrentHashMap.newKeySet();
+        /** Status atrasados na réplica local. */
+        final Map<String, StorageNodeStatus> staleInReplica = new ConcurrentHashMap<>();
+        /** Roda uma vez, logo depois da leitura forte do nó que relata. */
+        volatile Runnable afterStrongReadOfReportingNode;
 
         @Override
         public Optional<SeriesPlacement> placementStrong(String seriesKey) {
@@ -801,12 +1110,22 @@ class NodeStatusReporterTest {
                 nodeStatusStrongFailuresRemaining.decrementAndGet();
                 throw new IllegalStateException("leitura forte falhou (simulado, transitório)");
             }
-            return Optional.ofNullable(nodeStatuses.get(nodeId));
+            strongReads.incrementAndGet();
+            Optional<StorageNodeStatus> status = Optional.ofNullable(nodeStatuses.get(nodeId));
+            Runnable hook = afterStrongReadOfReportingNode;
+            if (hook != null && nodeId.equals("storage-real")) {
+                afterStrongReadOfReportingNode = null;
+                hook.run();
+            }
+            return status;
         }
 
         @Override
         public Collection<StorageNodeStatus> nodesLocal() {
-            return List.copyOf(nodeStatuses.values());
+            return nodeStatuses.values().stream()
+                    .filter(status -> !hiddenFromReplica.contains(status.nodeId()))
+                    .map(status -> staleInReplica.getOrDefault(status.nodeId(), status))
+                    .toList();
         }
 
         @Override
@@ -829,6 +1148,7 @@ class NodeStatusReporterTest {
                     Thread.currentThread().interrupt();
                 }
             }
+            nodeStatuses.put(status.nodeId(), status);
             published.add(status);
         }
     }

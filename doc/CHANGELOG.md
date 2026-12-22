@@ -144,6 +144,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   - `NGRRD_CLIENT_SPILL_FULL` mostra em `vivo=` o vivo da regra do teto (com os registros do NQueue), com os bytes de
     dado em `vivoDados=` e a reserva da rotação em `reserva=`.
 
+#### Relatório de status dos nós
+- O nó envia ao líder só o que mede, e o líder mescla, preservando `state` e manutenção. Sem líder conhecido nada é
+  gravado: o relatório é repetido até haver um. O nó só regrava o próprio registro inteiro com um líder 8.15; com
+  líder 8.16, o relatório não desfaz mais um `drain` ou uma manutenção numa troca de líder.
+- Um nó ainda não admitido repete o relatório com espera de até 2 s, sem aguardar o `statusReportInterval`.
+- `NGRRD_STATUS_REPORT_STALLED` (`WARNING`, com o motivo, no máximo um por minuto) quando o relatório não é aceito por
+  mais de 3 intervalos, e `NGRRD_STATUS_REPORT_RESUMED` (`INFO`) quando volta.
+
 #### Persistência de definição de série
 - Vínculo de definição e época do escritor persistidos no journal; repositório local de definições com coleta de
   lixo (`definitions/`). O nó reabre as séries sozinho depois de um restart, confirmando o dono no líder. A
@@ -182,7 +190,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `NGRRD_DRAIN_BLOCKED_CUSTODY`, `NGRRD_MIGRATE_COMMIT_*`, `NGRRD_SERIES_KEY_SLASH`.
 - Época: `NGRRD_WRITER_EPOCH_*`. Cerca: `NGRRD_WRITER_UNFENCED`. Definições: `NGRRD_DEFINITION_*`,
   `NGRRD_DEFINITIONS_FULL`, `NGRRD_BINDING_COMMIT_FAILED`. Manutenção: `NGRRD_CLIENT_NODE_MAINTENANCE*`,
-  `NGRRD_MAINTENANCE_LOST`, `NGRRD_NODES_CATCHUP_PENDING`. Spill: `NGRRD_CLIENT_SPILL_*`. Exclusão:
+  `NGRRD_MAINTENANCE_LOST`, `NGRRD_NODES_CATCHUP_PENDING`. Status dos nós: `NGRRD_STATUS_REPORT_STALLED`,
+  `NGRRD_STATUS_REPORT_RESUMED`. Spill: `NGRRD_CLIENT_SPILL_*`. Exclusão:
   `NGRRD_DELETE_PARTICIPANT_ABSENT`, `NGRRD_DELETE_STUCK`. NGrid: `NGRRD_NGRID_LINEAGE`.
 
 ### nishi-utils-core (NGrid)
@@ -236,6 +245,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   espelho de votantes e a mescla do relatório periódico já só gravam como líder. Se o líder trocou perto de um
   desses comandos, confira o `status` e repita o comando se preciso. Um líder deposto que ainda não sabe disso
   continua aceitando gravações na própria réplica, como em qualquer mapa do NGrid.
+- Durante o rolling a partir da 8.15, o relatório de status ainda pode desfazer um `drain`, um `activate` ou uma
+  manutenção gravados ao mesmo tempo: com um líder 8.15, todo nó lê o próprio registro e o regrava inteiro, e um nó
+  8.15 faz isso com qualquer líder. Vale também para o líder que acabou de passar para a 8.16, até o primeiro
+  relatório dele mesmo. Evite esses comandos durante o rolling, ou confira o `status` depois deles.
 - Releitura antes do corte da migração sem métrica própria (prazo `placementInspectTimeout`, 2 s).
 - Sem comando para "vale a cópia do seguidor" no hold de tópico: a saída é trocar o líder.
 - Séries sem marca de custódia continuam expostas à regressão do catálogo depois de uma troca de líder (a marca só

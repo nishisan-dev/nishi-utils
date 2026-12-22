@@ -80,7 +80,9 @@ record StorageNodeStatus(String nodeId, NodeState state /* ACTIVE | DRAINING | D
   `MIGRATING` exige `targetNodeId`/`migrationId` não nulos; `ACTIVE` exige ambos nulos — não há
   caminho para construir uma instância inconsistente.
 - `ngrrd.nodes: DistributedMap<nodeId, StorageNodeStatus>` — último status conhecido de cada
-  storage node, publicado pelo próprio nó a cada `statusReportInterval` (via `NodeStatusReporter`).
+  storage node, relatado pelo próprio nó a cada `statusReportInterval` (via `NodeStatusReporter`). Desde a 8.16.0 o
+  nó envia ao líder só o que mede (`ngrrd.node.statusReport`), e o líder mescla, preservando `state` e manutenção;
+  sem líder conhecido, nada é gravado e o nó repete. Só com um líder 8.15 o nó ainda lê e regrava o registro inteiro.
 - **Escrita sempre pelo líder.** Placement é decidido e gravado só pelo `PlacementRequestHandler`,
   no líder. Storage nodes leem sua **cópia local** do catálogo (consistência **eventual** — a
   mesma do `DistributedMap` do NGrid); ao decidir algo que depende de uma verdade mais recente
@@ -1313,6 +1315,9 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
 - **Líder:** `NGRRD_NODES_CATCHUP_PENDING recusados= lider=` (`WARNING`, no máximo um por minuto: `drain`,
   `activate`, `maintenance` e o relatório de status dos nós recusados enquanto o líder recém-eleito ainda sincroniza
   `ngrrd.nodes`) e `NGRRD_MAINTENANCE_LOST nó= motivo=` (`WARNING`).
+- **Relatório de status:** `NGRRD_STATUS_REPORT_STALLED nodeId= paradoMs= registrado= motivo=` (`WARNING`, no máximo um
+  por minuto: o relatório do nó não é aceito há mais de 3 `statusReportInterval`; `registrado=false` = nenhum aceito
+  desde a subida) e `NGRRD_STATUS_REPORT_RESUMED nodeId= paradoMs=` (`INFO`, uma linha quando volta).
 - **Chave de série:** `NGRRD_SERIES_KEY_SLASH série= comando=OPEN|PLACE motivo=leading|trailing|emptySegment`
   (`WARNING`, no máximo um por minuto; `seriesKey.slashEdge`): só detecção, a 9.0 vai recusar a chave.
 - **Cliente:** `NGRRD_WRITER_UNFENCED nó= série= epoch= via=OPEN|WRITE_BATCH|REDIRECT requireFencing= suprimidos=`

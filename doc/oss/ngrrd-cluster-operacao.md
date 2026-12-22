@@ -1902,6 +1902,19 @@ líder. Marcadores e métricas `custody.*` na [seção 10](ngrrd-cluster.md#10-m
   uma gravação da marca que estourou o prazo é aplicada depois da limpeza. O `writer-epoch-init` seguinte recusa e cita
   os nós ("espelho indica registrador formado em ..."). A saída é sempre a mesma: repita o `writer-epoch-reset` no líder
   atual antes do `writer-epoch-init`, só com nós alcançáveis no `--expect`; ele limpa também a marca dos inalcançáveis.
+- **`drain`, `activate`, `maintenance` e a promoção a `DRAINED` ainda gravam o status inteiro do nó**, e a gravação
+  segue para o líder novo se a liderança mudar durante o comando: ela pode desfazer o que foi gravado nele no
+  intervalo. Se o líder trocou perto de um desses comandos, confira o `status` e repita o comando se preciso; antes de
+  desligar um nó, confira `DRAINED`.
+- **Relatório de status durante o rolling a partir da 8.15.** Com um líder 8.15, todo nó ainda lê e regrava o próprio
+  registro inteiro, e um nó 8.15 faz isso com qualquer líder: um relatório simultâneo pode desfazer um `drain`, um
+  `activate` ou uma manutenção. Como o líder corrente é o último a ser atualizado, a janela dura quase todo o rolling;
+  ela acaba com todos os nós na 8.16 e o líder já com um relatório próprio. Evite esses comandos no rolling, ou confira
+  o `status` depois deles.
+- **Relatório de status parado** (`NGRRD_STATUS_REPORT_STALLED ... motivo=`). O nó segue no ar, mas o líder não aceita
+  o status dele, e depois de `nodeStatusStaleAfter` ele deixa de receber séries novas. `sem líder conhecido`: veja a
+  eleição. `líder ainda sincronizando ngrrd.nodes`: o líder está atrás de outro nó nesse mapa; se não passar sozinho,
+  veja o hold de tópico (`ngridHeld=`): a saída é trocar o líder ou aceitar a linhagem dele.
 - **Prévia do aceite de linhagem** não mostra quantas vezes o líder já respondeu rótulo 0: num `BOOTSTRAP_PENDING`
   de motivo não confiável ela só avisa que o aceite depende de o líder recusar com rótulo 0.
 - **Sem comando para "vale a cópia do seguidor"** no hold de tópico: a saída é trocar o líder.

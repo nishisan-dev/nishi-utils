@@ -20,6 +20,8 @@ package dev.nishisan.utils.oss.cluster.node;
 import dev.nishisan.utils.ngrid.cluster.coordination.LeadershipListener;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.blob.BlobVolume;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogReplicaStatus;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
@@ -46,6 +48,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -73,6 +76,11 @@ import java.util.logging.Logger;
  * F2 do Debugger). Falha ao publicar não espera o próximo tick: retenta com
  * backoff curto (200 ms → 2 s).</p>
  *
+ * <p>Desde a 8.16.0 o nó envia ao líder só o que mede, e o líder mescla. O registro inteiro só é regravado pelo
+ * próprio nó com um líder 8.15 ({@link #publish}). Sem líder conhecido, nada é gravado: o relatório falha e é
+ * repetido. Um nó que não consegue relatar por mais de alguns intervalos avisa no log
+ * ({@link StatusReportStallLog}).</p>
+ *
  * <p>M2: a cada tick, também monta um {@link NodeMetricsSnapshot} completo (via
  * {@link #metricsSnapshot()} — reaproveitado tanto aqui quanto por
  * {@code ngrrd.admin.metrics} para uma consulta pontual), loga a linha de marcador
@@ -87,8 +95,8 @@ import java.util.logging.Logger;
  * {@code catalog.putNodeStatus} preso (ver limitação abaixo) travaria também a manutenção. A flag
  * {@link #publishing} garante que nenhuma publicação sobreponha outra em curso. <b>Limitação
  * pré-existente do core, fora do controle deste módulo:</b> {@code DistributedMap.put} (usado por
- * {@code putNodeStatus}) pode bloquear a thread chamadora por até {@code 5 × requestTimeout} quando não
- * há líder eleito — é exatamente esse risco que justifica o executor dedicado.</p>
+ * {@code putNodeStatus}) e a leitura forte podem bloquear a thread chamadora por até {@code 5 × requestTimeout}
+ * quando o líder some no meio da chamada — é exatamente esse risco que justifica o executor dedicado.</p>
  */
 public final class NodeStatusReporter implements Closeable, LeadershipListener {
 
@@ -101,6 +109,11 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      * (a cada {@code interval}) tenta de novo, em vez de manter uma cadeia de retentativas viva.
      */
     private static final int MAX_REPORT_ATTEMPTS = 3;
+    /**
+     * Prazo do relatório a um líder sem status no catálogo: um líder 8.15 ignora o comando, sem resposta. Curto para a
+     * tentativa seguinte já achar o status que ele grava ao subir.
+     */
+    private static final Duration UNREGISTERED_LEADER_TIMEOUT = Duration.ofSeconds(2);
     /** M3: prazo após o qual entradas terminais de {@link MigrationExecutor} são varridas a cada tick. */
     private static final Duration MIGRATION_STATE_TTL = Duration.ofMinutes(10);
     /**
@@ -151,13 +164,13 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      */
     private volatile Supplier<CatalogReplicaStatus> catalogReplication;
 
-    /** Canal até o líder para o {@code NODE_STATUS_REPORT}; {@code null} = só o caminho antigo (testes). */
+    /** Canal até o líder para o {@code NODE_STATUS_REPORT}; {@code null} = só o caminho antigo (só em testes). */
     private volatile ClusterRpc leaderRpc;
 
     /**
      * Liga o envio do status medido ao líder ({@code ngrrd.node.statusReport}), que o mescla ao catálogo
-     * preservando {@code state} e manutenção. Sem isto, ou com um líder que não anuncia
-     * {@link StorageCapabilities#NODE_STATUS_REPORT}, o reporter usa o caminho antigo (leitura forte + put).
+     * preservando {@code state} e manutenção. Ver em {@link #publish} quando o caminho antigo (leitura forte + put)
+     * ainda é usado.
      */
     public void leaderReporting(ClusterRpc rpc) {
         this.leaderRpc = rpc;
@@ -291,6 +304,13 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      * sem convergir.</p>
      */
     private final AtomicLong reportGeneration = new AtomicLong();
+    /** Aviso de relatório parado; só acessado pela thread do {@link #publisherExecutor}. */
+    private final StatusReportStallLog stallLog;
+    /**
+     * O último relatório a um líder que anunciava a mescla ficou sem resposta: a tentativa seguinte pergunta ao líder.
+     * Só a thread de publicação o usa.
+     */
+    private boolean leaderSilent;
 
     /**
      * Taxa de {@code samples/s} do log marker é calculada ENTRE ticks — só {@link #tick()} (sempre
@@ -336,6 +356,7 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
         this.migrationExecutor = migrationExecutor;
         this.migrationTimeout = Objects.requireNonNull(migrationTimeout, "migrationTimeout");
         this.localReconciler = localReconciler;
+        this.stallLog = new StatusReportStallLog(nodeId, interval, System::nanoTime);
         this.scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "ngrrd-status-reporter");
             thread.setDaemon(true);
@@ -586,10 +607,11 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      * tick regular — uma falha de publicação não deve deixar o líder sem um
      * status fresco deste nó por até {@code interval} inteiro.
      *
-     * <p>A rodada desiste ao atingir {@value #MAX_REPORT_ATTEMPTS} tentativas, e qualquer tentativa
-     * de uma geração superada por um tick (ou troca de líder) mais recente sai sem publicar: no
-     * máximo UMA cadeia de retentativas fica viva por vez. Ver {@link #reportGeneration} para a
-     * realimentação positiva que isso corrige.</p>
+     * <p>A rodada desiste ao atingir {@value #MAX_REPORT_ATTEMPTS} tentativas, salvo enquanto nenhum relatório
+     * deste processo foi aceito: um nó ainda não admitido repete até ser, sem esperar o próximo tick
+     * ({@link #retryDelayMs}). Qualquer tentativa de uma geração superada por um tick (ou troca de líder) mais
+     * recente sai sem publicar: no máximo UMA cadeia de retentativas fica viva por vez. Ver
+     * {@link #reportGeneration} para a realimentação positiva que isso corrige.</p>
      */
     private void reportWithRetry(int attempt, long generation) {
         if (generation != reportGeneration.get()) {
@@ -598,17 +620,21 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
             return;
         }
         try {
-            report();
+            if (report()) {
+                stallLog.accepted();
+            }
         } catch (Throwable e) {
-            if (attempt >= MAX_REPORT_ATTEMPTS) {
+            stallLog.failed(e);
+            OptionalLong delay = retryDelayMs(attempt, stallLog.everAccepted());
+            if (delay.isEmpty()) {
                 // MÉDIO-B do Refuter: sem líder eleito é um estado transitório esperado (bootstrap,
                 // handoff, partição curta) — FINE, não WARNING; o próximo tick periódico tenta de novo
-                // com um status mais fresco.
+                // com um status mais fresco. Se durar, quem avisa é o StatusReportStallLog.
                 LOGGER.log(Level.FINE, () -> "Status do nó " + nodeId + " não publicado após "
                         + attempt + " tentativas (" + e + "); nova tentativa no próximo tick");
                 return;
             }
-            long backoffMs = Math.min(RETRY_BACKOFF_MIN_MS << Math.min(attempt - 1, 4), RETRY_BACKOFF_MAX_MS);
+            long backoffMs = delay.getAsLong();
             LOGGER.log(Level.FINE, "Falha ao reportar status do nó " + nodeId + " (tentativa " + attempt
                     + "); retentando em " + backoffMs + " ms", e);
             try {
@@ -619,6 +645,19 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
                         + " após falha; executor de publicação provavelmente já foi encerrado", scheduleFailure);
             }
         }
+    }
+
+    /**
+     * Espera antes da tentativa seguinte à de número {@code attempt} (200 ms, dobrando até 2 s); vazio = a rodada
+     * desiste e o próximo tick recomeça. Antes do primeiro relatório aceito a rodada não desiste: a admissão do nó não
+     * fica à espera do {@code interval}. Continua a haver uma só cadeia viva (ver {@link #reportGeneration}), e sem
+     * líder conhecido a tentativa não sai do nó. Visível ao pacote para teste.
+     */
+    static OptionalLong retryDelayMs(int attempt, boolean everAccepted) {
+        if (everAccepted && attempt >= MAX_REPORT_ATTEMPTS) {
+            return OptionalLong.empty();
+        }
+        return OptionalLong.of(Math.min(RETRY_BACKOFF_MIN_MS << Math.min(attempt - 1, 4), RETRY_BACKOFF_MAX_MS));
     }
 
     /**
@@ -643,75 +682,141 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     }
 
     /**
-     * MÉDIO-3 do M4 (achado do Refuter): o estado ({@code ACTIVE}/{@code DRAINING}/{@code DRAINED})
-     * publicado aqui vem SEMPRE de uma leitura FORTE ({@link CatalogView#nodeStatusStrong}, round-trip
-     * ao líder) — nunca da réplica local (eventual, pode estar atrasada logo após um restart ou uma
-     * transição de estado feita pelo {@code AdminService} noutro nó) nem de um {@code orElse(ACTIVE)}
-     * sobre ela.
+     * Mede o nó e publica o status ({@link #publish}). O estado ({@code ACTIVE}/{@code DRAINING}/{@code DRAINED}) e a
+     * manutenção nunca vêm da réplica local deste nó, que pode estar atrasada logo após um restart ou uma transição
+     * feita pelo {@code AdminService} noutro nó: quem os preserva é o líder, na mescla, ou, com um líder 8.15, a
+     * leitura FORTE ({@link CatalogView#nodeStatusStrong}, round-trip ao líder).
      *
-     * <p>MÉDIO-B do Refuter: uma falha na leitura forte (tipicamente sem líder eleito) agora
-     * <b>propaga</b> — não é mais capturada aqui — para que {@link #reportWithRetry} acione o backoff
-     * de {@value #MAX_REPORT_ATTEMPTS} tentativas (e um {@link #onLeaderChanged} disparado logo em
-     * seguida continue funcionando normalmente, gerando uma nova rodada independente via
-     * {@link #reportGeneration}). Só desiste de vez (log FINE) depois de esgotar as tentativas; o
-     * próximo tick regular tenta de novo. {@link #publishing} garante que nenhuma publicação (desta
-     * rodada ou de uma retentativa) sobreponha outra ainda em curso.</p>
+     * <p>MÉDIO-B do Refuter: uma falha (tipicamente sem líder eleito) <b>propaga</b>, para que
+     * {@link #reportWithRetry} acione o backoff (e um {@link #onLeaderChanged} disparado logo em seguida continue
+     * funcionando normalmente, gerando uma nova rodada independente via {@link #reportGeneration}).
+     * {@link #publishing} garante que nenhuma publicação (desta rodada ou de uma retentativa) sobreponha outra ainda
+     * em curso.</p>
+     *
+     * @return {@code false} se outra publicação estava em curso e esta não foi feita
      */
-    private void report() {
+    private boolean report() {
         if (!publishing.compareAndSet(false, true)) {
             LOGGER.log(Level.FINE, "Publicação de status do nó " + nodeId + " já em andamento — pulando esta chamada");
-            return;
+            return false;
         }
         try {
             long now = clock.millis();
             BlobVolumeStats stats = volume.stats();
             long seriesCount = stats.catalogEntryCount();
             long usedBytes = sum(stats.shardUsedBytes());
-            StorageNodeStatus measured = new StorageNodeStatus(nodeId, NodeState.ACTIVE, seriesCount, usedBytes,
+            publish(new StorageNodeStatus(nodeId, NodeState.ACTIVE, seriesCount, usedBytes,
                     capacityBytes, now, distributionMode, weight, volume.storage().reservedBytes(),
                     currentCapabilities(), safeCatalogReplica(), quotaMaxSeries, quotaMaxBytes, placementRulesHash)
-                    .withWriterEpochCeiling(currentWriterEpochCeiling());
-            if (reportToLeader(measured)) {
-                return;
-            }
-            // Caminho antigo (líder sem node.statusReport, ainda 8.15 no meio do rolling): leitura forte +
-            // put herdando o que pertence ao admin — state E manutenção. Nesta janela a corrida com o admin
-            // continua possível; ela se fecha quando o líder passa para a 8.16.
-            Optional<StorageNodeStatus> strong = catalog.nodeStatusStrong(nodeId);
-            // Vazio de verdade (nó nunca reportou nada, nem no líder) é o único caso legítimo de
-            // assumir ACTIVE por omissão — não é "a réplica", é a confirmação forte de que não há
-            // histórico algum.
-            catalog.putNodeStatus(NodeStatusReport.from(measured).mergeInto(strong));
+                    .withWriterEpochCeiling(currentWriterEpochCeiling()));
+            return true;
         } finally {
             publishing.set(false);
         }
     }
 
+    /** O que se sabe do líder quanto ao {@link StorageCapabilities#NODE_STATUS_REPORT}. */
+    private enum LeaderSupport {
+        /** Mescla o relatório: é este nó, ou o status dele anuncia a capacidade. */
+        MERGES,
+        /** O status dele não anuncia a capacidade: líder 8.15. */
+        LEGACY,
+        /** Sem status nem no catálogo do próprio líder: ainda não se registrou. */
+        UNREGISTERED
+    }
+
     /**
-     * Envia ao líder o {@code NODE_STATUS_REPORT} com os campos medidos, para ele mesclar sob o lock do nó
-     * (8.16.0, §4.3.2). Devolve {@code false} — e o chamador cai no caminho antigo — quando o envio não está
-     * configurado ({@link #leaderReporting}), não há líder conhecido ou o líder não anuncia
-     * {@link StorageCapabilities#NODE_STATUS_REPORT} na réplica local de {@code ngrrd.nodes} (líder 8.15 ou
-     * status dele ainda não visto). Uma recusa do líder (catch-up de {@code ngrrd.nodes}, troca de líder)
-     * <b>propaga</b> para o backoff de {@link #reportWithRetry}.
+     * Escolhe como publicar {@code measured} (8.16.0):
+     *
+     * <ul>
+     *   <li>sem líder conhecido: falha, sem gravar nada. Ler e regravar o registro inteiro nessa janela desfaria um
+     *       drain ou uma manutenção que o líder novo ainda não aplicou;</li>
+     *   <li>este nó é o líder, ou o líder anuncia {@code NODE_STATUS_REPORT}: envia só os campos medidos, e o líder
+     *       os mescla sob o lock do nó. No próprio líder o despacho é local, com a mesma mescla;</li>
+     *   <li>líder sem status no catálogo: envia o mesmo comando, com prazo curto. Um líder 8.16 responde mesmo antes
+     *       de se registrar. Um 8.15 ignora o comando, e o silêncio não basta para tratá-lo como 8.15: o relatório
+     *       falha e é repetido, até o status que ele grava ao subir aparecer;</li>
+     *   <li>líder cujo status não anuncia a capacidade (8.15, no meio do rolling): caminho antigo, leitura forte e put
+     *       do registro inteiro, herdando {@code state} e manutenção. Só aqui a corrida com o admin continua possível.
+     *       Um líder que acabou de passar para a 8.16 cai neste caso até o primeiro relatório dele mesmo.</li>
+     * </ul>
+     *
+     * <p>Uma recusa do líder (catch-up de {@code ngrrd.nodes}, troca de líder) <b>propaga</b> para o backoff de
+     * {@link #reportWithRetry}.</p>
      */
-    private boolean reportToLeader(StorageNodeStatus measured) {
+    private void publish(StorageNodeStatus measured) {
         ClusterRpc rpc = leaderRpc;
         if (rpc == null) {
-            return false;
+            republishWholeStatus(measured);
+            return;
         }
-        Optional<NodeId> leader = rpc.leaderId();
-        if (leader.isEmpty() || !catalog.nodeStatusLocal(leader.get().value())
-                .map(status -> status.advertises(StorageCapabilities.NODE_STATUS_REPORT)).orElse(false)) {
-            return false;
+        NodeId leader = rpc.leaderId().orElseThrow(() -> new IllegalStateException("sem líder conhecido"));
+        switch (leaderSupport(rpc, leader)) {
+            case MERGES -> requireAccepted(reportToMergingLeader(rpc, leader, measured));
+            case UNREGISTERED -> requireAccepted(reportToUnregisteredLeader(rpc, leader, measured));
+            case LEGACY -> republishWholeStatus(measured);
         }
-        AdminNodeStatusResponse response = rpc.call(leader.get(), Commands.NODE_STATUS_REPORT,
-                NodeStatusReport.from(measured), AdminNodeStatusResponse.class);
+    }
+
+    /**
+     * A réplica local só serve para confirmar que o líder mescla; sem essa confirmação, a resposta vem do próprio líder
+     * (leitura forte). Assim, uma réplica local atrasada ou segurada não deixa o nó sem registro nem o prende ao
+     * caminho antigo. O mesmo vale depois de um relatório sem resposta: o líder pode ter voltado à 8.15 sem que a
+     * réplica local mostre.
+     */
+    private LeaderSupport leaderSupport(ClusterRpc rpc, NodeId leader) {
+        if (leader.equals(rpc.localId()) || !leaderSilent && catalog.nodeStatusLocal(leader.value())
+                .map(NodeStatusReporter::mergesReports).orElse(false)) {
+            return LeaderSupport.MERGES;
+        }
+        return catalog.nodeStatusStrong(leader.value())
+                .map(status -> mergesReports(status) ? LeaderSupport.MERGES : LeaderSupport.LEGACY)
+                .orElse(LeaderSupport.UNREGISTERED);
+    }
+
+    private static boolean mergesReports(StorageNodeStatus leaderStatus) {
+        return leaderStatus.advertises(StorageCapabilities.NODE_STATUS_REPORT);
+    }
+
+    private AdminNodeStatusResponse reportToMergingLeader(ClusterRpc rpc, NodeId leader, StorageNodeStatus measured) {
+        try {
+            AdminNodeStatusResponse response = rpc.call(leader, Commands.NODE_STATUS_REPORT,
+                    NodeStatusReport.from(measured), AdminNodeStatusResponse.class);
+            leaderSilent = false;
+            return response;
+        } catch (NgrrdClusterException e) {
+            leaderSilent = e.code() == ErrorCode.TIMEOUT;
+            throw e;
+        }
+    }
+
+    private static AdminNodeStatusResponse reportToUnregisteredLeader(ClusterRpc rpc, NodeId leader,
+            StorageNodeStatus measured) {
+        try {
+            return rpc.call(leader, Commands.NODE_STATUS_REPORT, NodeStatusReport.from(measured),
+                    AdminNodeStatusResponse.class, UNREGISTERED_LEADER_TIMEOUT);
+        } catch (NgrrdClusterException e) {
+            if (e.code() == ErrorCode.TIMEOUT) {
+                throw new IllegalStateException("líder " + leader.value() + " sem status no catálogo e sem resposta ao"
+                        + " relatório", e);
+            }
+            throw e;
+        }
+    }
+
+    private static void requireAccepted(AdminNodeStatusResponse response) {
         if (response.status() != SeriesStatus.OK) {
             throw new IllegalStateException("ngrrd.node.statusReport respondeu " + response.status()
                     + (response.message() != null ? " (" + response.message() + ")" : ""));
         }
-        return true;
+    }
+
+    /** Caminho antigo: leitura forte + put do registro inteiro, herdando o que pertence ao admin. */
+    private void republishWholeStatus(StorageNodeStatus measured) {
+        // Vazio de verdade (nó nunca reportou nada, nem no líder) é o único caso legítimo de assumir ACTIVE por
+        // omissão — não é "a réplica", é a confirmação forte de que não há histórico algum.
+        Optional<StorageNodeStatus> strong = catalog.nodeStatusStrong(nodeId);
+        catalog.putNodeStatus(NodeStatusReport.from(measured).mergeInto(strong));
     }
 
     /**
