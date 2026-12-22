@@ -64,6 +64,14 @@ class CloseBudgetTest {
         return executor;
     }
 
+    private static Handler capture(List<String> messages) {
+        return new Handler() {
+            @Override public void publish(LogRecord record) { messages.add(record.getMessage()); }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+    }
+
     private static Duration timed(Runnable action) {
         long startedAt = System.nanoTime();
         action.run();
@@ -91,11 +99,7 @@ class CloseBudgetTest {
     void oAvisoDizQueOPrazoComumAcabouEmVezDeZeroMilissegundos() throws Exception {
         CloseBudget budget = new CloseBudget(Duration.ofMillis(50));
         List<String> warnings = new CopyOnWriteArrayList<>();
-        Handler capture = new Handler() {
-            @Override public void publish(LogRecord record) { warnings.add(record.getMessage()); }
-            @Override public void flush() { }
-            @Override public void close() { }
-        };
+        Handler capture = capture(warnings);
         LOG.addHandler(capture);
         try {
             budget.await(blocked(), Duration.ofSeconds(30), LOG, "primeiro");
@@ -142,8 +146,9 @@ class CloseBudgetTest {
     }
 
     /**
-     * Os seis componentes com uma thread presa em disco: todos recebem o sinal antes de a primeira espera acabar, e o
-     * fechamento gasta o prazo comum (10 s), não a soma dos limites (30 s).
+     * Os sete componentes com uma thread presa em disco: todos recebem o sinal antes de a primeira espera acabar, e o
+     * fechamento gasta o prazo comum (10 s), não a soma dos limites (35 s). Os dois primeiros o esgotam; se um deles, ou
+     * qualquer dos outros, esperasse com prazo próprio, os avisos seriam outros.
      */
     @Test
     void noComTodosOsComponentesPresosFechaDentroDoPrazoComum(@TempDir Path base) throws Exception {
@@ -154,6 +159,7 @@ class CloseBudgetTest {
                 .bootDiscoveryWindow(Duration.ZERO).build());
         Map<String, ExecutorService> components = new LinkedHashMap<>();
         components.put("deleteHandler", executor(node, "deleteHandler", "recovery"));
+        components.put("statusReporter", executor(node, "statusReporter", "scheduler"));
         components.put("localReconciler", executor(node, "localReconciler", "scheduler"));
         components.put("migrationCoordinator", executor(node, "migrationCoordinator", "pool"));
         components.put("custodyWorker", executor(node, "custodyWorker", "executor"));
@@ -163,15 +169,28 @@ class CloseBudgetTest {
             block(component);
         }
 
-        long startedAt = System.nanoTime();
-        Thread closer = ThreadGate.closing(node::close);
-        Duration signalled = Duration.ofNanos(System.nanoTime() - startedAt);
-        components.forEach((name, component) -> assertTrue(component.isShutdown(), name + " sem sinal"));
-        assertTrue(signalled.compareTo(Duration.ofSeconds(4)) < 0, "o sinal levou " + signalled);
-        closer.join(Duration.ofSeconds(60));
-        Duration spent = Duration.ofNanos(System.nanoTime() - startedAt);
+        List<String> messages = new CopyOnWriteArrayList<>();
+        Handler capture = capture(messages);
+        Logger module = Logger.getLogger("dev.nishisan.utils.oss.cluster"); // pai dos loggers dos componentes
+        module.addHandler(capture);
+        Duration spent;
+        try {
+            long startedAt = System.nanoTime();
+            Thread closer = ThreadGate.closing(node::close);
+            Duration signalled = Duration.ofNanos(System.nanoTime() - startedAt);
+            components.forEach((name, component) -> assertTrue(component.isShutdown(), name + " sem sinal"));
+            assertTrue(signalled.compareTo(Duration.ofSeconds(4)) < 0, "o sinal levou " + signalled);
+            closer.join(Duration.ofSeconds(60));
+            spent = Duration.ofNanos(System.nanoTime() - startedAt);
+            assertFalse(closer.isAlive(), "o fechamento não terminou");
+        } finally {
+            module.removeHandler(capture);
+        }
 
-        assertFalse(closer.isAlive(), "o fechamento não terminou");
+        List<String> waited = messages.stream().filter(message -> message.contains(" ms de fechamento;")).toList();
+        List<String> exhausted = messages.stream().filter(message -> message.contains("com o prazo comum")).toList();
+        assertEquals(2, waited.size(), "só os dois primeiros esperam: " + waited);
+        assertEquals(components.size() - 2, exhausted.size(), "os demais acham o prazo esgotado: " + exhausted);
         assertTrue(spent.compareTo(Duration.ofSeconds(18)) < 0, "gastou " + spent);
     }
 

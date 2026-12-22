@@ -37,7 +37,6 @@ import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.metrics.BlobVolumeMetrics;
 import dev.nishisan.utils.oss.metrics.BlobVolumeStats;
 
-import java.io.Closeable;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.HashSet;
@@ -89,8 +88,14 @@ import java.util.logging.Logger;
  * pré-existente do core, fora do controle deste módulo:</b> {@code DistributedMap.put} (usado por
  * {@code putNodeStatus}) pode bloquear a thread chamadora por até {@code 5 × requestTimeout} quando não
  * há líder eleito — é exatamente esse risco que justifica o executor dedicado.</p>
+ *
+ * <p>Fechamento: o tick grava em disco (fecha handles ociosos, no volume, e autocura migrações, no volume e no journal de
+ * lifecycle), então o {@link #scheduler} não é interrompido ({@link StagedClose}); isso inclui o listener de métricas do
+ * cliente, que roda nele. Depois do sinal, o tick para na próxima checagem e nenhum status novo é publicado. Só a
+ * publicação, que fala com o líder e não abre canal do volume nem do journal de lifecycle, é interrompida ao passar do
+ * limite.</p>
  */
-public final class NodeStatusReporter implements Closeable, LeadershipListener {
+public final class NodeStatusReporter implements StagedClose, LeadershipListener {
 
     private static final Logger LOGGER = Logger.getLogger(NodeStatusReporter.class.getName());
     private static final long RETRY_BACKOFF_MIN_MS = 200L;
@@ -101,6 +106,10 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      * (a cada {@code interval}) tenta de novo, em vez de manter uma cadeia de retentativas viva.
      */
     private static final int MAX_REPORT_ATTEMPTS = 3;
+    /** Limite da espera pelo tick em curso no {@link #closeWithin(CloseBudget)}. */
+    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
+    /** Espera pela publicação em curso antes de interrompê-la; fora do prazo comum do fechamento. */
+    private static final Duration PUBLISHER_CLOSE_TIMEOUT = Duration.ofSeconds(5);
     /** M3: prazo após o qual entradas terminais de {@link MigrationExecutor} são varridas a cada tick. */
     private static final Duration MIGRATION_STATE_TTL = Duration.ofMinutes(10);
     /**
@@ -266,6 +275,10 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     /** MÉDIO-B: publicação (leitura forte + put) isolada num executor próprio — ver Javadoc da classe. */
     private final ScheduledExecutorService publisherExecutor;
 
+    /** Parada sinalizada ({@link #signalClose()}): conferida entre as etapas do tick e antes de cada publicação. */
+    private volatile boolean closed;
+    /** Se a espera do {@link #closeWithin(CloseBudget)} já foi feita. */
+    private volatile boolean closeAwaited;
     private volatile ScheduledFuture<?> task;
     /** Retentativa de publicação em voo (backoff), separada de {@link #task} — o tick periódico continua existindo. */
     private volatile ScheduledFuture<?> pendingRetry;
@@ -361,24 +374,32 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      * scheduler silenciosamente.
      */
     private void tick() {
+        if (closed) {
+            return;
+        }
         triggerPublish(reportGeneration.incrementAndGet());
         try {
-            registry.closeIdle();
+            registry.closeIdle(() -> closed);
         } catch (Throwable e) {
             LOGGER.log(Level.SEVERE, "Falha ao fechar handles ociosos do nó " + nodeId, e);
         }
-        if (migrationExecutor != null) {
+        if (migrationExecutor != null && !closed) {
             try {
                 migrationExecutor.expireReservations(migrationTimeout);
                 migrationExecutor.sweepExpiredStates(MIGRATION_STATE_TTL);
             } catch (Throwable e) {
                 LOGGER.log(Level.SEVERE, "Falha ao varrer migrações expiradas do nó " + nodeId, e);
             }
+        }
+        if (migrationExecutor != null && !closed) {
             try {
                 migrationExecutor.healStuckMigrations(migrationTimeout);
             } catch (Throwable e) {
                 LOGGER.log(Level.SEVERE, "Falha ao autocurar migrações presas do nó " + nodeId, e);
             }
+        }
+        if (closed) {
+            return;
         }
         try {
             publishMetrics();
@@ -592,6 +613,9 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      * realimentação positiva que isso corrige.</p>
      */
     private void reportWithRetry(int attempt, long generation) {
+        if (closed) {
+            return;
+        }
         if (generation != reportGeneration.get()) {
             // Superada por um tick periódico ou uma troca de líder mais recente: aquela rodada
             // publica o status mais novo, republicar o antigo aqui só somaria pressão no líder.
@@ -627,6 +651,9 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
      * Best-effort: se o executor já estiver encerrado (nó fechando), a exceção é apenas logada.
      */
     private void triggerPublish(long generation) {
+        if (closed) {
+            return;
+        }
         try {
             publisherExecutor.execute(() -> reportWithRetry(1, generation));
         } catch (RuntimeException e) {
@@ -767,7 +794,11 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
     }
 
     @Override
-    public void close() {
+    public void signalClose() {
+        if (closed) {
+            return;
+        }
+        closed = true;
         ScheduledFuture<?> current = task;
         if (current != null) {
             current.cancel(false);
@@ -776,36 +807,54 @@ public final class NodeStatusReporter implements Closeable, LeadershipListener {
         if (retry != null) {
             retry.cancel(false);
         }
-        // (Refuter r2, BAIXO) shutdown() graciosa, não shutdownNow(): um tick em andamento nesta thread
-        // pode estar no meio de uma operação de I/O sobre o BlobVolume (ex.: registry.closeIdle() ou
-        // publishMetrics() tocando um FileChannel) — interrompê-la à força fecha esse canal por baixo
-        // (ClosedByInterruptException) e loga SEVERE, mesmo o volume ainda sendo perfeitamente válido
-        // (NgrrdStorageNode.close() chama isto ANTES de fechar o volume, de propósito — ver seu
-        // Javadoc). Esperar o tick terminar sozinho evita o barulho; só recorre a shutdownNow() como
-        // último caso, se a espera graciosa estourar o prazo.
         scheduler.shutdown();
-        try {
-            if (!scheduler.awaitTermination(5, TimeUnit.SECONDS)) {
-                LOGGER.log(Level.WARNING, "Scheduler do status reporter do nó " + nodeId + " não parou em 5s "
-                        + "de forma graciosa — forçando");
-                scheduler.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        // MÉDIO-B: o executor de publicação é encerrado separadamente — pode estar bloqueado dentro de
-        // catalog.putNodeStatus (ver Javadoc da classe: até 5×requestTimeout sem líder, limitação do
-        // core) mais tempo do que o scheduler de manutenção jamais ficaria; mesmo protocolo gracioso
-        // antes de forçar.
         publisherExecutor.shutdown();
-        try {
-            if (!publisherExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
-                LOGGER.log(Level.WARNING, "Executor de publicação de status do nó " + nodeId + " não parou em 5s "
-                        + "de forma graciosa — forçando");
-                publisherExecutor.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    }
+
+    /**
+     * Espera o tick em curso, sem interrompê-lo, dentro de {@code budget}; depois, até {@link #PUBLISHER_CLOSE_TIMEOUT}
+     * próprios, a publicação em curso, que pode estar presa em {@code catalog.putNodeStatus} sem líder (ver Javadoc da
+     * classe) e só então é interrompida. Roda antes de o nó fechar o volume.
+     */
+    @Override
+    public void closeWithin(CloseBudget budget) {
+        if (closeAwaited) {
+            return;
         }
+        closeAwaited = true;
+        signalClose();
+        budget.await(scheduler, CLOSE_TIMEOUT, LOGGER, "Relatório de status do nó " + nodeId);
+        if (!awaitPublisher()) {
+            LOGGER.log(Level.WARNING, "Executor de publicação de status do nó " + nodeId + " não parou em "
+                    + PUBLISHER_CLOSE_TIMEOUT.toSeconds() + "s de forma graciosa — forçando");
+            publisherExecutor.shutdownNow();
+        }
+    }
+
+    /**
+     * Espera a publicação em curso até o limite. Uma interrupção de quem fecha não encurta a espera; a flag volta ligada na
+     * saída.
+     */
+    private boolean awaitPublisher() {
+        long deadline = System.nanoTime() + PUBLISHER_CLOSE_TIMEOUT.toNanos();
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    return publisherExecutor.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    @Override
+    public void close() {
+        closeWithin(new CloseBudget(CLOSE_TIMEOUT));
     }
 }

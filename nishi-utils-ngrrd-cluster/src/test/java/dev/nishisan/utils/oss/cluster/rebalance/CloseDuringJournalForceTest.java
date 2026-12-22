@@ -5,9 +5,11 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.node.DefinitionBinding;
+import dev.nishisan.utils.oss.cluster.node.NodeStatusReporter;
 import dev.nishisan.utils.oss.cluster.node.NodeTestHooks;
 import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.MigrateResponse;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateStatus;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -15,9 +17,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static dev.nishisan.utils.oss.cluster.rebalance.CustodyHarness.image;
 import static org.junit.jupiter.api.Assertions.*;
@@ -119,6 +123,72 @@ class CloseDuringJournalForceTest {
                 () -> assertTrue(reopened.entry("k").marked(), "a marca em voo ficou durável: A não aceita mais"),
                 () -> assertEquals(MigrateStatus.COMMITTED, h.status("b", "k", "x").status(),
                         "com a marca durável, o commit sai"));
+    }
+
+    /**
+     * O relatório de status de A autocura uma migração sem {@code MIGRATE_FINISH} e zera a reivindicação de A no journal, na
+     * thread do tick. Volta com ela presa no {@code force}.
+     */
+    private NodeStatusReporter reporterHealingInForce() throws Exception {
+        h.add("c");
+        h.seed("k", "b", image(6_000, 1));
+        assertEquals(MigrateStatus.COMMITTED, h.migrate("k", "b", "a", "x"));
+        h.complete("k", "b", "x");
+        // Sem custódia no par, A não marca a série como cedida: a autocura é que tira a reivindicação dela.
+        h.rpc.rewriter = (command, response) -> Commands.MIGRATE_PREPARE.equals(command)
+                ? new MigrateResponse(((MigrateResponse) response).status(), null, 0L) : response;
+        assertEquals(MigrateStatus.COMMITTED, h.migrate("k", "a", "c", "y"));
+        h.catalog.put("k", SeriesPlacement.completed(h.catalog.placementStrong("k").orElseThrow(), 2L));
+
+        var a = h.side("a");
+        assertNotEquals(0L, a.entry("k").custody().inTag());
+        NodeTestHooks.beforeJournalForce(a.journal, gate);
+        var handlerMetrics = a.storageHandler().metricsSnapshot();
+        NodeStatusReporter reporter = new NodeStatusReporter(h.catalog, a.volume, a.registry, "a", 1L << 30,
+                Duration.ofMillis(20), Clock.systemUTC(), () -> handlerMetrics, () -> false, null, a.executor,
+                Duration.ZERO);
+        reporter.start();
+        assertEquals("ngrrd-status-reporter", gate.awaitHolder().getName(), "a autocura está no force");
+        return reporter;
+    }
+
+    @Test
+    void fecharORelatorioDeStatusDuranteOForceNaoDerrubaOJournalNemPerdeVinculo() throws Exception {
+        SeriesPlacement other = h.seed("other", "a", image(6_000, 2));
+        NodeStatusReporter reporter = reporterHealingInForce();
+        var a = h.side("a");
+        CompletableFuture<Void> pending = submitBinding(a, "other", other);
+        reporter.close(); // o limite de 5 s vence com a gravação no force
+        gate.open();
+
+        assertDurable(pending);
+        boolean journalFailed = a.journal.isFailed();
+        var reopened = h.restart("a");
+        assertAll(
+                () -> assertFalse(gate.wasInterrupted(), "o fechamento interrompeu quem gravava"),
+                () -> assertFalse(journalFailed, "journal em falha até o restart"),
+                () -> assertEquals(BINDING, reopened.entry("other").definition(), "vínculo perdido depois de reabrir"),
+                () -> assertEquals(0L, reopened.entry("k").custody().inTag(), "a gravação em voo ficou durável"));
+    }
+
+    @Test
+    void interrupcaoDeQuemFechaNaoEncurtaAEsperaPeloRelatorioDeStatus() throws Exception {
+        NodeStatusReporter reporter = reporterHealingInForce();
+        AtomicBoolean released = new AtomicBoolean();
+        AtomicBoolean releasedOnReturn = new AtomicBoolean();
+        AtomicBoolean flag = new AtomicBoolean();
+        Thread closer = ThreadGate.closing(() -> {
+            reporter.close();
+            releasedOnReturn.set(released.get());
+            flag.set(Thread.currentThread().isInterrupted());
+        });
+        closer.interrupt();
+        closer.join(Duration.ofMillis(500)); // folga para um fechamento encurtado voltar; bem abaixo do limite de 5 s
+        released.set(true);
+        gate.open();
+        ThreadGate.join(closer);
+        assertTrue(releasedOnReturn.get(), "o fechamento voltou com a gravação ainda no force");
+        assertTrue(flag.get(), "flag de interrupção perdida");
     }
 
     private void closeWhileForcing(Runnable close) throws InterruptedException {

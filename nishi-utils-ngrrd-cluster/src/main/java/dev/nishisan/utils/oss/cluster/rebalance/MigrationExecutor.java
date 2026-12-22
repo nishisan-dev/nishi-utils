@@ -1523,12 +1523,17 @@ public final class MigrationExecutor extends RequestHandlerSupport implements St
      * Qualquer outro resultado ({@code MIGRATING}, ausente) não mexe: o desfecho real ainda não está
      * definido, agir seria um chute.</p>
      *
+     * <p>Com o fechamento sinalizado, a varredura para antes da próxima série; a resolução já começada termina.</p>
+     *
      * @return quantas séries presas foram resolvidas (nos dois sentidos combinados)
      */
     public int healStuckMigrations(Duration timeout) {
         long threshold = clock.millis() - timeout.toMillis();
         int healed = 0;
         for (Map.Entry<String, MigrationState> entry : states.entrySet()) {
+            if (closed) {
+                break;
+            }
             MigrationState state = entry.getValue();
             try (var guard = CoordinationLocks.acquire(seriesLock(state.seriesKey()))) {
                 if (states.get(entry.getKey()) != state) {
@@ -1545,6 +1550,9 @@ public final class MigrationExecutor extends RequestHandlerSupport implements St
                     continue;
                 }
                 Optional<SeriesPlacement> strong = catalog.placementStrong(seriesKey);
+                if (closed) {
+                    break; // a leitura forte pode demorar: nada de gravação nova depois do sinal
+                }
                 if (strong.isEmpty() || strong.get().state() != PlacementState.ACTIVE) {
                     // MIGRATING (ainda em curso de verdade, ou outra migração já a sucedeu) ou ausente: o
                     // desfecho real ainda não está definido — não é seguro agir.

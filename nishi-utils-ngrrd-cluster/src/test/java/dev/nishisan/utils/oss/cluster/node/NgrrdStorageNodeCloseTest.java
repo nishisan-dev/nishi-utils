@@ -139,9 +139,9 @@ class NgrrdStorageNodeCloseTest {
                     thrown.set(true);
                     throw new IllegalStateException("falha simulada no sinal");
                 }));
-        Map<String, String> executors = Map.of("deleteHandler", "recovery", "migrationCoordinator", "pool",
-                "custodyWorker", "executor", "migrationExecutor", "transferExecutor", "writerEpochHandler",
-                "fanOutExecutor");
+        Map<String, String> executors = Map.of("deleteHandler", "recovery", "statusReporter", "scheduler",
+                "migrationCoordinator", "pool", "custodyWorker", "executor", "migrationExecutor", "transferExecutor",
+                "writerEpochHandler", "fanOutExecutor");
         Map<String, ExecutorService> components = new HashMap<>();
         for (Map.Entry<String, String> entry : executors.entrySet()) {
             components.put(entry.getKey(), (ExecutorService) read(read(node, entry.getKey()), entry.getValue()));

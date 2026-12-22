@@ -55,6 +55,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -1780,10 +1781,21 @@ public final class SeriesHandleRegistry implements Closeable {
      * bloquear. Retorna quantos foram fechados de fato.
      */
     public int closeIdle() {
+        return closeIdle(() -> false);
+    }
+
+    /**
+     * Como {@link #closeIdle()}, mas para antes da próxima série quando {@code stop} passa a valer (nó fechando): uma série
+     * presa pode custar dezenas de segundos, e {@link #close()} fecha as que sobrarem.
+     */
+    int closeIdle(BooleanSupplier stop) {
         long now = clock.millis();
         long globalTtlMillis = idleTtl.toMillis();
         int closedCount = 0;
         for (AccessSnapshot candidate : snapshotByLastAccess()) {
+            if (stop.getAsBoolean()) {
+                break;
+            }
             String seriesKey = candidate.seriesKey();
             HandleEntry entry = candidate.entry();
             if (now - entry.lastAccessMs < entry.effectiveIdleTtlMs(globalTtlMillis)) {

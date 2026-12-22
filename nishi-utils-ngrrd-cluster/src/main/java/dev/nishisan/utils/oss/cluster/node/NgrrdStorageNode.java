@@ -180,7 +180,7 @@ public final class NgrrdStorageNode implements Closeable {
     private static final long FORCE_POOL_TERMINATION_SECONDS = 5L;
     /**
      * Prazo comum das esperas dos componentes que não são interrompidos no fechamento ({@link StagedClose}): recuperação de
-     * exclusões, reconciliador, coordenador e executor de migração, custódia e registrador de época.
+     * exclusões, relatório de status, reconciliador, coordenador e executor de migração, custódia e registrador de época.
      */
     private static final Duration STAGED_CLOSE_BUDGET = Duration.ofSeconds(10);
 
@@ -798,10 +798,10 @@ public final class NgrrdStorageNode implements Closeable {
     }
 
     /**
-     * Encerra na ordem: <b>statusReporter → localReconciler</b> (cada um espera, com timeout de 5 s,
-     * o(s) próprio(s) executor(es) pararem antes de devolver — {@code NodeStatusReporter} tem DOIS:
-     * o scheduler de manutenção e o executor de publicação dedicado, ver seu Javadoc — de propósito
-     * ANTES de qualquer coisa tocar o volume/registry, para que nenhum tick tardio de
+     * Sinaliza a parada a todos os {@link StagedClose} e encerra na ordem: <b>statusReporter → localReconciler</b> (cada um
+     * espera até 5 s, dentro do prazo comum ({@link #STAGED_CLOSE_BUDGET}), o próprio executor parar antes de devolver;
+     * {@code NodeStatusReporter} tem ainda o executor de publicação dedicado, com 5 s fora do prazo comum, ver seu Javadoc —
+     * de propósito ANTES de qualquer coisa tocar o volume/registry, para que nenhum tick tardio de
      * {@code publishMetrics}/reconciliação ainda em voo encontre o volume já fechado) → checkpoint local
      * (se ligado: para o agendamento e espera, com prazo, os checkpoints em voo — antes dos handlers e do
      * registry, que faz o checkpoint final de tudo) → rebalancer →
@@ -848,12 +848,12 @@ public final class NgrrdStorageNode implements Closeable {
 
     private void close(boolean abrupt) {
         // Todos param ao mesmo tempo; cada espera, na ordem abaixo, sai do mesmo prazo.
-        signalClose(config.nodeId(), deleteHandler, localReconciler, migrationCoordinator, custodyWorker,
+        signalClose(config.nodeId(), deleteHandler, statusReporter, localReconciler, migrationCoordinator, custodyWorker,
                 migrationExecutor, writerEpochHandler);
         CloseBudget budget = new CloseBudget(STAGED_CLOSE_BUDGET);
         safely("series deletion recovery", () -> deleteHandler.closeWithin(budget));
         safely("geometry service", geometryService::close);
-        safely("status reporter", statusReporter::close);
+        safely("status reporter", () -> statusReporter.closeWithin(budget));
         safely("local reconciler", () -> localReconciler.closeWithin(budget));
         if (localCheckpointer != null) {
             safely("local checkpointer", localCheckpointer::close);

@@ -33,7 +33,10 @@ import dev.nishisan.utils.oss.cluster.api.ClientMetricsSnapshot;
  */
 public interface NgrrdClusterMetricsListener {
 
-    /** Chamado a cada publicação periódica de status de um storage node. */
+    /**
+     * Chamado a cada publicação periódica de status de um storage node. O fechamento do nó espera uma chamada em curso por
+     * até 5 s e segue sem interrompê-la: não bloqueie aqui.
+     */
     default void onNodeMetrics(NodeMetricsSnapshot snapshot) {
     }
 
