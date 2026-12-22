@@ -44,6 +44,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -321,7 +322,11 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
         try {
             runCycle();
         } catch (RuntimeException e) {
-            LOGGER.log(Level.SEVERE, "Falha inesperada num ciclo de rebalanceamento", e);
+            if (e instanceof RejectedExecutionException && coordinator.isClosed()) {
+                LOGGER.log(Level.FINE, "Ciclo de rebalanceamento abandonado: o nó está fechando", e);
+            } else {
+                LOGGER.log(Level.SEVERE, "Falha inesperada num ciclo de rebalanceamento", e);
+            }
         } finally {
             running.set(false);
         }

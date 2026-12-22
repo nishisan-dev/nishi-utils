@@ -62,8 +62,10 @@ public final class CloseBudget {
                 }
             }
             if (!terminated) {
-                logger.warning(what + ": não parou em " + TimeUnit.NANOSECONDS.toMillis(allowed)
-                        + " ms de fechamento; segue sem interrupção: a etapa em curso termina e a próxima checagem a encerra");
+                String waited = allowed > 0L ? "não parou em " + TimeUnit.NANOSECONDS.toMillis(allowed)
+                        + " ms de fechamento" : "ainda em curso, com o prazo comum do fechamento já esgotado pelos anteriores";
+                logger.warning(what + ": " + waited
+                        + "; segue sem interrupção: a etapa em curso termina e a próxima checagem a encerra");
             }
         } finally {
             remainingNanos = Math.max(0L, remainingNanos - (System.nanoTime() - startedAt));

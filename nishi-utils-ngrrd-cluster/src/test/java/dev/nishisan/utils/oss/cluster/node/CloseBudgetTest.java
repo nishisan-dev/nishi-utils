@@ -15,9 +15,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -82,6 +85,27 @@ class CloseBudgetTest {
         ExecutorService stuck = blocked();
         Duration spent = timed(() -> budget.await(stuck, Duration.ofMillis(50), LOG, "preso"));
         assertTrue(spent.compareTo(Duration.ofSeconds(20)) < 0, "gastou " + spent);
+    }
+
+    @Test
+    void oAvisoDizQueOPrazoComumAcabouEmVezDeZeroMilissegundos() throws Exception {
+        CloseBudget budget = new CloseBudget(Duration.ofMillis(50));
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        Handler capture = new Handler() {
+            @Override public void publish(LogRecord record) { warnings.add(record.getMessage()); }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        LOG.addHandler(capture);
+        try {
+            budget.await(blocked(), Duration.ofSeconds(30), LOG, "primeiro");
+            budget.await(blocked(), Duration.ofSeconds(30), LOG, "segundo");
+        } finally {
+            LOG.removeHandler(capture);
+        }
+        assertEquals(2, warnings.size(), warnings.toString());
+        assertTrue(warnings.get(0).startsWith("primeiro: não parou em 50 ms"), warnings.get(0));
+        assertTrue(warnings.get(1).startsWith("segundo: ainda em curso, com o prazo comum"), warnings.get(1));
     }
 
     @Test

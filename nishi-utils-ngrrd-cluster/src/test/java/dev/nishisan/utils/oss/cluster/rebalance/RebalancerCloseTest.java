@@ -31,11 +31,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -57,6 +63,9 @@ class RebalancerCloseTest {
     /** Passagens completas ou em curso por {@code promoteDrainedNodes}: a fonte do catch-up é lida no começo de cada uma. */
     private final AtomicInteger promotionPasses = new AtomicInteger();
 
+    /** Roda a cada leitura dos nós alcançáveis, uma por plano de ciclo. */
+    private volatile Runnable readsOfReachable = () -> { };
+
     @BeforeEach
     void setUp() throws Exception {
         cluster = NGrid.local(1).map(CatalogService.CATALOG_MAP).map(CatalogService.NODES_MAP)
@@ -72,7 +81,10 @@ class RebalancerCloseTest {
         PlacementRequestHandler.LeaderView leader = new PlacementRequestHandler.LeaderView() {
             @Override public boolean isLeader() { return true; }
             @Override public Optional<String> leaderId() { return Optional.empty(); }
-            @Override public Set<String> reachableNodeIds() { return Set.of("storage-a", "storage-b"); }
+            @Override public Set<String> reachableNodeIds() {
+                readsOfReachable.run();
+                return Set.of("storage-a", "storage-b");
+            }
         };
         coordinator = new MigrationCoordinator(catalog, new HeldStartRpc(), leader, 2, Duration.ofMillis(20),
                 Duration.ofSeconds(30), Clock.systemUTC());
@@ -154,6 +166,30 @@ class RebalancerCloseTest {
         }
         ThreadGate.join(trigger);
         assertEquals(NodeState.DRAINING, state("storage-a"));
+    }
+
+    @Test
+    void cicloQuePlanejaDepoisDoFechamentoNaoLogaFalhaInesperada() throws Exception {
+        coordinator.close(); // a série segue ACTIVE no nó em drain: todo ciclo planeja e é recusado pelo pool
+        List<LogRecord> severe = new CopyOnWriteArrayList<>();
+        Handler capture = new Handler() {
+            @Override public void publish(LogRecord record) {
+                if (record.getLevel() == Level.SEVERE) severe.add(record);
+            }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        AtomicInteger cycles = new AtomicInteger();
+        readsOfReachable = cycles::incrementAndGet;
+        Logger logger = Logger.getLogger(Rebalancer.class.getName());
+        logger.addHandler(capture);
+        try {
+            rebalancer.onLeaderChanged(NodeId.of("storage-a"));
+            CustodyHarness.awaitTrue("três ciclos planejados", () -> cycles.get() >= 3);
+        } finally {
+            logger.removeHandler(capture);
+        }
+        assertEquals(List.of(), severe.stream().map(LogRecord::getMessage).toList());
     }
 
     @Test

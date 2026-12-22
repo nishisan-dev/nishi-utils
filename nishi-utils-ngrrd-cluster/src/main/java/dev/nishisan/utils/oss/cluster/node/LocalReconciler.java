@@ -646,10 +646,11 @@ public final class LocalReconciler implements StagedClose, LeadershipListener {
      * Encerra sem interromper gravação. O ciclo grava na própria thread: a quarentena vai ao journal de lifecycle e a
      * exclusão de uma órfã ao WAL do volume, e uma interrupção ali (ou pendente quando a gravação começa) fecha o canal para
      * o nó inteiro. Por isso não há {@code shutdownNow()}: sinaliza a parada, conferida antes de cada série e de cada
-     * gravação, acorda a espera de {@link #awaitCatalogStable} (MÉDIO-C: saída em bem menos de 1 s mesmo com a malha sem
-     * líder, em vez do {@link #STABLE_AWAIT_TIMEOUT} inteiro) e a espera por outro nó ({@link CancellableRpc}); o
-     * {@link #close()} espera o ciclo em curso até {@link #CLOSE_TIMEOUT}. Um ciclo que passe do limite sai na próxima
-     * checagem.
+     * exclusão, acorda a pausa de {@link #awaitCatalogStable} (MÉDIO-C: não espera o {@link #STABLE_AWAIT_TIMEOUT}
+     * inteiro) e a espera por outro nó ({@link CancellableRpc}). Uma leitura forte do catálogo já em curso não é
+     * cancelada: sem líder, ela segura o ciclo até o próprio timeout. A inspeção que já leu o catálogo ainda grava a
+     * quarentena depois do sinal, com o journal aberto, ou falha sem efeito se ele já fechou. O {@link #close()} espera o
+     * ciclo em curso até {@link #CLOSE_TIMEOUT}; um ciclo que passe do limite sai na próxima checagem.
      */
     @Override
     public void signalClose() {

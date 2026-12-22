@@ -399,10 +399,11 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
 
     /**
      * Encerra as ondas sem interromper gravação: o pedido ao próprio nó grava o registrador em disco na thread da onda, e
-     * uma interrupção ali o deixaria em {@link WriterEpochReply.Outcome#FAILED} até reiniciar, com o voto perdido. Acorda
-     * só a espera pelos pares ({@link CancellableRpc}) e recusa pedidos novos; o {@link #close()} espera os em curso até
-     * {@link #CLOSE_TIMEOUT}. Um pedido local que passe do limite termina a própria gravação, que é por arquivo temporário
-     * e rename. Os pedidos que chegam dos pares seguem atendidos até o nó remover o handler.
+     * uma interrupção ali o deixaria em {@link WriterEpochReply.Outcome#FAILED} até reiniciar, sem o voto em curso (nenhum
+     * voto já confirmado se perde). Acorda só a espera pelos pares ({@link CancellableRpc}) e recusa pedidos novos; o
+     * {@link #close()} espera os em curso até {@link #CLOSE_TIMEOUT}. Um pedido local que passe do limite termina a própria
+     * gravação, que é por arquivo temporário e rename. Os pedidos que chegam dos pares seguem atendidos até o nó remover o
+     * handler.
      */
     @Override
     public void signalClose() {

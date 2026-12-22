@@ -203,24 +203,33 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Fechamento do nó com gravação no journal em andamento:** o fechamento interrompia a thread do trabalho de custódia
   e a da transferência de migração. Se uma delas estivesse gravando no journal de lifecycle, a interrupção fechava o
   arquivo, o journal entrava em falha e os vínculos de definição ainda pendentes se perdiam no restart. Agora o
-  fechamento sinaliza a parada, acorda só as esperas por resposta de outro nó e aguarda até 5 s cada uma das duas
-  threads, com aviso no log se o prazo passar. Uma thread que sobreviva ao prazo para na próxima checagem; a etapa em que
-  ela já estava ainda termina, inclusive a exclusão do objeto cuja custódia acabou de ser revogada, com o mesmo efeito de
-  uma queda entre os dois passos. O defeito não existia na 8.15: a gravação no journal por essas duas threads é nova da
-  8.16.
+  fechamento sinaliza a parada, acorda só as esperas por resposta de outro nó e aguarda cada uma das duas threads por
+  até 5 s, dentro do prazo comum descrito adiante, com aviso no log se o prazo passar. Uma thread que sobreviva ao prazo
+  para na próxima checagem; a etapa em que ela já estava ainda termina, inclusive a exclusão do objeto cuja custódia
+  acabou de ser revogada, com o mesmo efeito de uma queda entre os dois passos. O defeito não existia na 8.15: a gravação
+  no journal por essas duas threads é nova da 8.16.
 - **Fechamento do nó durante exclusão, reconciliação ou migração conduzida pelo líder:** o fechamento também interrompia
   a recuperação de exclusões, o reconciliador local e o coordenador de migração, que gravam no journal de lifecycle e no
   WAL do volume. Com a interrupção, o journal ou o WAL parava de aceitar gravação até o nó subir de novo, vínculos de
   definição pendentes se perdiam e, se o processo caísse antes de terminar o fechamento, uma exclusão já confirmada podia
   voltar a aparecer. As três threads passam a ser fechadas sem interrupção. O defeito já existia na 8.15; só a perda de
-  vínculos de definição é própria da 8.16.
+  vínculos de definição é própria da 8.16. Um nó em drain também não é promovido a `DRAINED` enquanto o líder fecha: a
+  condução interrompida deixa a série em migração nele, e quem decide é o próximo líder.
 - **Fechamento do nó durante um voto do registrador de época:** a interrupção podia deixar o registrador do nó em falha
   até a próxima subida, sem perder voto confirmado. A gravação em curso agora termina. O registrador é novo da 8.16.
 - **Tempo de fechamento do nó:** os seis componentes fechados sem interrupção recebem o sinal de parada juntos e dividem
   um prazo de 10 s, em vez de somar 5 s cada um. As outras etapas do fechamento mantêm os próprios limites. Mesmo assim, um
-  fechamento com trabalho em curso pode levar mais tempo que na 8.15, porque espera o que antes interrompia: com a
-  confirmação de uma migração presa no líder, até 5 s onde antes saía na hora. Confira se o prazo de parada do gerenciador
-  de processos comporta essa espera. Desde o início do fechamento, o nó já recusa conduzir migração e conceder época.
+  fechamento com trabalho em curso pode levar mais tempo que na 8.15, porque espera o que antes interrompia: até 5 s com um
+  componente preso e até 10 s com dois ou mais, e parte dessas etapas antes saía na hora. A espera por outro nó é cancelada, mas uma
+  gravação em disco, uma leitura forte ou uma escrita do catálogo já em curso não são. Confira se o prazo de parada do
+  gerenciador de processos comporta essa espera. Desde o início do fechamento, o nó já recusa conduzir migração e conceder
+  época.
+- **Chamadas de fechamento concorrentes ou com a thread interrompida:** uma segunda chamada de `close()` do nó, vinda de
+  outra thread, espera a primeira terminar (até 2 min), em vez de fechar journal e volume enquanto a primeira ainda espera
+  uma gravação. A interrupção da thread que fecha não encurta mais essas esperas: é guardada, com aviso no log, e devolvida
+  no fim. A falha ao sinalizar a parada de um componente não impede o fechamento dos demais.
+- **O que estas correções não cobrem:** o fechamento ainda interrompe o serviço de geometria, o rebalanceador, o
+  reconciliador de custódia, o relatório de status (só depois de 5 s) e os pedidos de outros nós em atendimento.
 
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
