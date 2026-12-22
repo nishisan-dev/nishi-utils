@@ -905,13 +905,17 @@ mesma mensagem, sem a causa, e só sai depois das repetições automáticas. A e
 
 **Como reconhecer.** O log do líder traz o motivo; a exceção, não:
 
-- `NGRID_OPLOG_WRITES_REFUSED topic= file= position= refused= tail= cause=` (SEVERE), em qualquer recusa da gravação, no
+- `NGRID_OPLOG_WRITES_REFUSED topic= file= position= refused= tail= cause=` (SEVERE), quando uma gravação é recusada, no
   máximo uma vez a cada 60 s por tópico, mesmo que o disco oscile. `refused` conta as gravações recusadas desde a
   última linha de volta, inclusive as que não tiveram linha própria. `tail` diz o estado do arquivo naquela hora:
   - `tail=cut`: nada da escrita recusada ficou no arquivo, e a próxima é tentada normalmente (disco cheio, em geral);
   - `tail=pending`: o corte falhou, e o tópico recusa tudo até ele funcionar;
 - `NGRID_OPLOG_WRITES_RESUMED topic= file= position= refused=` (INFO), quando a primeira gravação é aceita depois de uma
   linha de recusa.
+
+Uma linha de volta recente não garante que o tópico está aceitando: se a recusa recomeça a menos de 60 s da última linha
+de recusa, ela só aparece na primeira tentativa depois desse prazo. A confirmação é o resultado das escritas: o tópico
+voltou quando `put`/`offer` retorna sem a exceção acima. Não há métrica de escritas recusadas.
 
 Se o op-log do tópico nem abrir, os marcadores não saem: cada escrita gera um WARNING `RELAY_STREAM op-log append failed`
 com o tópico e a causa.
@@ -924,8 +928,9 @@ parar de avançar.
 
 1. Confira o espaço livre, a saúde do disco e se o sistema de arquivos de `file` não passou a somente leitura.
 2. Corrija a causa. Em geral não é preciso reiniciar: a próxima escrita repete o corte e, se ele funcionar, o tópico
-   volta ao normal e sai o `NGRID_OPLOG_WRITES_RESUMED`. A exceção é o sistema de arquivos que passou a somente leitura:
-   pare o nó, verifique e remonte o sistema de arquivos e suba o nó de novo. O item 3 vale também aí.
+   volta ao normal. O `NGRID_OPLOG_WRITES_RESUMED` sai se a recusa teve linha própria. A exceção é o sistema de arquivos
+   que passou a somente leitura: pare o nó, verifique e remonte o sistema de arquivos e suba o nó de novo. O item 3 vale
+   também aí.
 3. Evite reiniciar o nó antes de corrigir a causa. O reinício não conserta o disco e pode mudar o que aconteceu com a
    última escrita que falhou na gravação:
    - se só um pedaço do registro chegou ao arquivo, ele é descartado na abertura e nada muda. Se nem na abertura der para

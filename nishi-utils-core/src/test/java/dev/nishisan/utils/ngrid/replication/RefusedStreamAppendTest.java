@@ -57,7 +57,8 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Recusa de escrita do op-log vista pelo {@link ReplicationManager}: quem chama recebe a falha, a escrita não
- * é aplicada e a sequência dela fica livre para a seguinte, sem buraco no que os seguidores buscam.
+ * é aplicada e a sequência dela fica livre para a seguinte, sem buraco no que os seguidores buscam. O
+ * comportamento já existia: estes testes só protegem contra regressão.
  */
 class RefusedStreamAppendTest {
 

@@ -522,7 +522,10 @@ class ResendLogFileIoTest {
         }
     }
 
-    /** Um {@link Error} não passa pelo tratamento da falha de E/S: quem corta a sobra é a gravação seguinte. */
+    /**
+     * Um {@link Error} não passa pelo tratamento da falha de E/S: quem corta a sobra é a gravação seguinte. Só protege
+     * contra regressão, e só a sobra no arquivo; não cobre a sequência que o {@link ReplicationManager} deu à escrita.
+     */
     @Test
     @DisplayName("Error no meio da gravação não deixa sobra atrás da seguinte")
     void errorNoMeioDaGravacaoNaoDeixaSobra() throws Exception {
@@ -543,7 +546,7 @@ class ResendLogFileIoTest {
         assertReopenedContent(tempDir, 1_000, expected);
     }
 
-    /** O truncate apaga o arquivo com a sobra, então a recusa acaba junto. */
+    /** O truncate apaga o arquivo com a sobra, então a recusa acaba junto. Só protege contra regressão. */
     @Test
     @DisplayName("Truncar o log com o corte pendente encerra a recusa")
     void truncateComCortePendenteEncerraARecusa() throws Exception {

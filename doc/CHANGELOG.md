@@ -215,12 +215,13 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   aceitar escritas com o resto no arquivo. Com `relayDurability(ALWAYS)`, reiniciar antes de o corte funcionar ainda
   pode trazer de volta o registro recusado. Vale para o que for gravado a partir desta versão: um arquivo deixado por uma
   versão anterior já com o registro recusado, ou com o resto dele, mantém o defeito antigo no reinício da atualização.
-- **Recusa de escrita do op-log com marcador próprio:** toda gravação recusada sai no log do líder como
-  `NGRID_OPLOG_WRITES_REFUSED`, com o tópico, o arquivo, a causa e, em `tail=`, se o registro recusado foi cortado do
-  arquivo; no máximo uma linha por minuto e por tópico. A volta sai como `NGRID_OPLOG_WRITES_RESUMED`. Antes saía um
-  aviso genérico por escrita, com stack trace. Confira o espaço e a saúde do disco; só é preciso reiniciar o nó se o
-  sistema de arquivos tiver passado a somente leitura. Ver "Tópico que recusa escritas por falha no op-log" no guia do
-  NGrid.
+- **Recusa de escrita do op-log com marcador próprio:** as gravações recusadas aparecem no log do líder como
+  `NGRID_OPLOG_WRITES_REFUSED`, no máximo uma linha por minuto e por tópico, com o arquivo, a causa e, em `tail=`, se o
+  registro recusado foi cortado do arquivo. `refused=` soma também as recusas que ficaram sem linha. A volta sai como
+  `NGRID_OPLOG_WRITES_RESUMED`, se a recusa teve linha. Antes saía um aviso genérico por escrita, com stack trace. Se o
+  op-log do tópico nem abre, continua saindo um WARNING por escrita. Confira o espaço e a saúde do disco; só é preciso
+  reiniciar o nó se o sistema de arquivos tiver passado a somente leitura. Ver "Tópico que recusa escritas por falha no
+  op-log" no guia do NGrid.
 - **Abertura do op-log que falha não deixa arquivos abertos:** a abertura é repetida a cada escrita e a cada busca de
   seguidor, e cada tentativa vazava os segmentos já lidos.
 - **`Replication operation interrupted` quer dizer resultado desconhecido, não recusa:** a escrita pode ter sido
