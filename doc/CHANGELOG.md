@@ -206,9 +206,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Escrita de thread interrompida no líder:** a gravação do op-log de um tópico não fecha mais o arquivo do segmento
   quando a thread que chama `put`/`offer` está interrompida. Antes, o líder recusava todas as escritas seguintes
   daquele tópico até o segmento rolar (5 min, por padrão) ou o nó reiniciar, e um registro recusado podia voltar
-  depois do restart. A escrita interrompida agora é gravada e replicada, embora quem chama ainda possa receber
-  `Replication operation interrupted` ao esperar a confirmação. O defeito vinha de versões anteriores. O formato em
-  disco não muda.
+  depois do restart. O defeito vinha de versões anteriores. O formato em disco não muda.
+- **`Replication operation interrupted` quer dizer resultado desconhecido, não recusa:** a escrita pode ter sido
+  gravada e replicada, e repeti-la grava de novo (numa fila, o item duplica). A ambiguidade não é nova: já acontecia
+  quando a interrupção chegava durante a espera da confirmação. Com a correção acima, vale também para a thread que já
+  chega interrompida, cuja escrita antes era recusada. Documentado no Javadoc de `put`/`offer` e no guia do NGrid.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
