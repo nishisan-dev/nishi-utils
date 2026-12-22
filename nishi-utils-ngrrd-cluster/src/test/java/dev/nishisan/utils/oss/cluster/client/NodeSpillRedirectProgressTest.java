@@ -225,6 +225,38 @@ class NodeSpillRedirectProgressTest {
                 () -> assertSweeps(1L, report));
     }
 
+    /**
+     * Faixa de B, parado, com muito de C, no ar e lento (um lote a cada 500 ms), e uma série de D, no ar, atrás. C tem
+     * uma entrega a cada espera, então nenhuma é longa, mas o total por destino é limitado: a série de D não espera
+     * tudo o que é de C passar, o que levaria mais de dois minutos.
+     */
+    @Test
+    void naVarreduraUmDestinoLentoNaoSeguraOsQueEstaoAtrasDele() throws Exception {
+        int blocks = 300;
+        SpillClusterModel model = new SpillClusterModel(blocks, 1.0, 3);
+        int last = (blocks - 1) * BATCH;
+        model.loadPlan = i -> i < 2 * BATCH ? 1 : i < last ? 2 : 3;
+        ModelNode nodeD = new ModelNode("storage-d");
+        model.nodes.add(nodeD);
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.stopped = true;
+        model.nodeC.period = 500;
+        // Até aqui, a principal já passou tudo para a faixa de B.
+        long redirect = 1_000L;
+        model.onStep = () -> {
+            if (model.steps == redirect) {
+                model.current.get(2).owner = model.nodeC;
+                model.current.get(3).owner = nodeD;
+            }
+        };
+        Report report = run(model, () -> model.steps > redirect && model.current.get(3).pending == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "série de D entregue: " + report),
+                () -> assertTrue(report.goalStep() <= redirect + 2_500L, "espera por C limitada: " + report),
+                () -> assertTrue(model.current.get(2).pending > 0L, "C segue no ritmo dele: " + report),
+                () -> assertSweeps(1L, report));
+    }
+
     /** A parado e uma série dele com geração nova: as amostras da antiga, atrás da cabeça presa, são descartadas. */
     @Test
     void comONoParadoAGeracaoTrocadaSaiDaPrincipal() throws Exception {

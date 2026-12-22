@@ -154,8 +154,11 @@ final class NodeSpill {
      * um oitavo do vivo, dentro da folga de 1,25 do teto {@code auto}.
      */
     private static final long OWNERLESS_SHARE = 8L;
-    /** Espera seguida de uma varredura por espaço num destino que não está parado. */
-    private static final long MAX_SWEEP_WAIT_MS = 1_000L;
+    /**
+     * Espera somada de uma varredura por espaço em cada destino que não está parado, se a varredura anterior da faixa
+     * não durou mais que isto; se durou, a duração dela ({@link LaneState#waitLimitMs}).
+     */
+    private static final long MIN_SWEEP_WAIT_MS = 1_000L;
     /** Intervalo entre duas consultas de {@link #sweepDue} da mesma faixa, que percorre as rotas dela. */
     private static final long SWEEP_CHECK_INTERVAL_MS = 100L;
 
@@ -313,7 +316,14 @@ final class NodeSpill {
         /** Tempo desta varredura esperando um destino vivo sem espaço; não conta na duração dela. */
         private long waitedMs;
         private long waitingSinceMs = Long.MIN_VALUE;
-        /** Destinos com amostra regravada nesta varredura por falta de espaço: ela não espera mais por eles. */
+        /** Destino da espera em curso. */
+        private String waitingFor;
+        /** Espera somada desta varredura por destino, e o limite dela para cada um. */
+        private final Map<String, Long> waitedByDestination = new HashMap<>();
+        private long waitLimitMs;
+        /** Duração da varredura anterior, sem as esperas. */
+        private long lastSweepWorkMs;
+        /** Destinos pelos quais esta varredura não espera mais: o que falta deles nela é regravado. */
         private final Set<String> passed = new HashSet<>();
     }
 
@@ -908,6 +918,8 @@ final class NodeSpill {
         state.sweepStartMs = clock.millis();
         state.waitedMs = 0L;
         state.waitingSinceMs = Long.MIN_VALUE;
+        state.waitedByDestination.clear();
+        state.waitLimitMs = Math.max(MIN_SWEEP_WAIT_MS, state.lastSweepWorkMs);
         state.passed.clear();
         state.passed.add(state.stuckOn);
         lane.startSweep();
@@ -949,10 +961,7 @@ final class NodeSpill {
                     return true;
                 }
                 moved = true;
-                if (state.waitingSinceMs != Long.MIN_VALUE) {
-                    state.waitedMs += clock.millis() - state.waitingSinceMs;
-                    state.waitingSinceMs = Long.MIN_VALUE;
-                }
+                endWait(state);
             }
             if (!rewriteKept(lane)) {
                 return true;
@@ -963,20 +972,32 @@ final class NodeSpill {
 
     /**
      * A varredura de uma faixa espera, com o bloco em mão, por espaço em {@code destination}, em vez de regravar e ler
-     * de novo o que é dele. Não espera pelo nó que prende a cabeça, por um parado, por um que já teve amostra regravada
-     * nesta varredura (a cabeça disputa com ela o espaço dele) nem por mais de {@value #MAX_SWEEP_WAIT_MS} ms seguidos.
+     * de novo o que é dele. Não espera pelo nó que prende a cabeça, por um parado nem por um que já teve amostra
+     * regravada nesta varredura (a cabeça disputa com ela o espaço dele). Por cada um dos outros, espera no máximo
+     * {@link LaneState#waitLimitMs} ao todo, com ou sem entregas no meio: sem isso, um destino lento seguraria as
+     * amostras dos que estão atrás dele pelo tempo de receber todas as suas.
      */
     private boolean waitsFor(String destination, LaneState state) {
-        long now = clock.millis();
+        endWait(state);
+        if (state.passed.contains(destination) || (destination != null && sink.stalled(destination))
+                || state.waitedByDestination.getOrDefault(destination, 0L) >= state.waitLimitMs) {
+            state.passed.add(destination);
+            return false;
+        }
+        state.waitingFor = destination;
+        state.waitingSinceMs = clock.millis();
+        return true;
+    }
+
+    /** Soma a espera em curso, se houver, à da varredura e à do destino dela. */
+    private void endWait(LaneState state) {
         if (state.waitingSinceMs == Long.MIN_VALUE) {
-            state.waitingSinceMs = now;
+            return;
         }
-        if (now - state.waitingSinceMs < MAX_SWEEP_WAIT_MS && (destination == null
-                || !(state.passed.contains(destination) || sink.stalled(destination)))) {
-            return true;
-        }
-        state.passed.add(destination);
-        return false;
+        long waited = Math.max(0L, clock.millis() - state.waitingSinceMs);
+        state.waitedMs += waited;
+        state.waitedByDestination.merge(state.waitingFor, waited, Long::sum);
+        state.waitingSinceMs = Long.MIN_VALUE;
     }
 
     /**
@@ -1002,6 +1023,7 @@ final class NodeSpill {
         long now = clock.millis();
         long elapsed = Math.max(0L, now - state.sweepStartMs - state.waitedMs);
         state.nextSweepMs = now + Math.max(MIN_SWEEP_PAUSE_MS, SWEEP_PAUSE_FACTOR * elapsed);
+        state.lastSweepWorkMs = elapsed;
         lastSweepMillis = elapsed;
         sweeps.incrementAndGet();
     }
