@@ -699,6 +699,10 @@ class AdminRequestHandlerTest {
                 .handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
         assertEquals(SeriesStatus.ERROR, inbound.status());
         assertTrue(inbound.message().contains("1 migração(ões) de entrada"), inbound.message());
+        assertFalse(inbound.message().contains("drene-o"), "drenar não tira migração de entrada: " + inbound.message());
+        assertTrue(inbound.message().contains("reinicie o líder")
+                && inbound.message().contains("\"Migração parada em MIGRATING\""), inbound.message());
+        assertFalse(inbound.message().contains("não há comando"), "tem saída, mesmo com o nó perdido: " + inbound.message());
         assertTrue(decommissioned.isEmpty());
     }
 
@@ -724,6 +728,73 @@ class AdminRequestHandlerTest {
         assertTrue(response.message().contains("reinicie o líder"), response.message());
         assertTrue(decommissioned.isEmpty());
         assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "o catálogo não é tocado numa recusa");
+    }
+
+    @Test
+    void forgetRecusaMandaAguardarQuandoOLiderConduzAMigracao() throws Exception {
+        leaderView.leader = true;
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINING, 1, 0, 0, 1_000L));
+        catalog.putNodeStatus(new StorageNodeStatus("storage-b", NodeState.ACTIVE, 0, 0, 0, 1_000L));
+        catalog.putPlacement("series-x", SeriesPlacement.active("storage-old", 1_000L)
+                .withGeometry(geometryId, true, 1_000L));
+        CountDownLatch releaseStart = new CountDownLatch(1);
+        BlockingMigrationRpc migrationRpc = new BlockingMigrationRpc(releaseStart);
+        MigrationCoordinator busyCoordinator = new MigrationCoordinator(catalog, migrationRpc, leaderView, 2,
+                Duration.ofMillis(20), Duration.ofSeconds(10), Clock.systemUTC());
+        Predicate<String> decommissioner = nodeId -> decommissioned.add(nodeId);
+        AdminRequestHandler busyHandler = new AdminRequestHandler(node.transport(), SELF, leaderView, catalog,
+                () -> localSnapshot, rpc, rebalancer, adminService, busyCoordinator, PlacementRules.NONE, decommissioner);
+        try {
+            busyCoordinator.migrate("series-x", "storage-old", "storage-b");
+            awaitTrue("a migração deveria ter chamado MIGRATE_START", () -> migrationRpc.startCalls.get() >= 1);
+
+            AdminForgetResponse response = (AdminForgetResponse) busyHandler.handle(Commands.ADMIN_FORGET,
+                    forget("storage-old", false), CLIENT);
+
+            assertEquals(SeriesStatus.ERROR, response.status());
+            assertTrue(response.message().contains("1 série(s) em MIGRATING (ex.: series-x -> storage-b)"),
+                    response.message());
+            assertTrue(response.message().contains("o líder está conduzindo") && response.message().contains("aguarde"),
+                    response.message());
+            assertFalse(response.message().contains("reinicie"), "nada parado: " + response.message());
+            assertFalse(response.message().contains("não há comando"), response.message());
+            assertTrue(decommissioned.isEmpty());
+            assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "o catálogo não é tocado numa recusa");
+        } finally {
+            releaseStart.countDown();
+            awaitTrue("a migração deveria resolver após liberar o latch",
+                    () -> busyCoordinator.activeMigrationCount() == 0);
+            busyCoordinator.close();
+        }
+    }
+
+    @Test
+    void forgetDeNoPerdidoComSerieDevolvidaAEleERecusadoEDizQueNaoHaComando() {
+        leaderView.leader = true;
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        // O nó não volta e o destino não confirmou a cópia: o líder novo desfez a migração (o mesmo registro do abort).
+        SeriesPlacement migrating = SeriesPlacement.migrating(
+                SeriesPlacement.active("storage-old", 1_000L), "storage-b", "m-1", 1_000L);
+        SeriesPlacement returned = SeriesPlacement.aborted(migrating, 2_000L);
+        catalog.putPlacement("series-1", returned);
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            AdminForgetResponse response = (AdminForgetResponse) forgetHandler(decommissioned)
+                    .handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
+
+            assertEquals(SeriesStatus.ERROR, response.status(), "repetir não muda a recusa");
+            assertTrue(response.message().contains("nó ainda tem 1 série(s)"), response.message());
+            assertTrue(response.message().contains("Nesta versão não há comando")
+                    && response.message().contains("repetir não resolve")
+                    && response.message().contains("\"Nó que não volta mais\""), response.message());
+            assertFalse(response.message().contains("reinicie o líder"), "trocar o líder não muda mais nada: "
+                    + response.message());
+        }
+        assertTrue(decommissioned.isEmpty());
+        assertTrue(catalog.nodeStatusLocal("storage-old").isPresent());
+        assertEquals(returned, catalog.placementStrong("series-1").orElseThrow());
     }
 
     @Test

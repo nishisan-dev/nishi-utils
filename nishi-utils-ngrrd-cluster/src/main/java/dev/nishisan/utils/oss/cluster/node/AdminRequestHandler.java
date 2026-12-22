@@ -380,28 +380,47 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
      * Texto da recusa de {@link #handleForget} para um nó que o catálogo ainda cita. Uma série {@code MIGRATING} dele
      * não aparece em {@code owned}, que só conta as {@code ACTIVE}, e esquecer o nó deixaria o registro apontando para um
      * dono que não existe. Se este líder não a conduz, nada no cluster a resolve até um nó assumir a liderança.
+     *
+     * <p>Cada motivo leva à própria saída: drenar só serve para série {@code ACTIVE}, e só com o nó no ar; uma migração de
+     * entrada não sai com o drain. Um nó que não volta mais e ainda é dono de série {@code ACTIVE} não tem saída por
+     * comando, e o texto diz isso em vez de mandar repetir.</p>
      */
     private String forgetRefusal(long owned, long inbound, OutboundMigrations outbound, boolean driving) {
         StringBuilder text = new StringBuilder();
         if (owned > 0 || inbound > 0) {
             text.append("nó ainda tem ").append(owned).append(" série(s) e ").append(inbound)
-                    .append(" migração(ões) de entrada no catálogo;")
-                    .append(" drene-o (ngrrd.admin.drain) e aguarde DRAINED antes de esquecê-lo");
+                    .append(" migração(ões) de entrada no catálogo.");
         }
-        if (outbound.isEmpty()) {
-            return text.toString();
+        if (owned > 0) {
+            text.append(" Suba-o de novo, drene-o (ngrrd.admin.drain) e aguarde DRAINED com SERIES 0 antes de pará-lo e")
+                    .append(" repetir.");
         }
-        if (!text.isEmpty()) {
-            text.append(". Além disso, o ");
+        if (inbound > 0) {
+            text.append(" Drenar não tira a migração de entrada: se o líder a conduz, ela termina sozinha; se a recusa")
+                    .append(" continuar, reinicie o líder (guia de operação, \"Migração parada em MIGRATING\").");
         }
-        text.append("nó ainda é dono de ").append(outbound.describe());
-        if (driving) {
-            return text.append(": o líder está conduzindo migração de saída dele; aguarde e repita o comando").toString();
+        boolean stranded = !outbound.isEmpty() && !driving;
+        if (!outbound.isEmpty()) {
+            text.append(text.isEmpty() ? "nó ainda é dono de " : " Além disso, o nó ainda é dono de ")
+                    .append(outbound.describe());
+            if (driving) {
+                text.append(": o líder está conduzindo migração de saída dele; aguarde e repita o comando.");
+            } else {
+                text.append(" que o líder ").append(self.value())
+                        .append(" não está conduzindo; não apague os dados do nó. Se o líder mudou há menos de 1 min,")
+                        .append(" aguarde e repita. Senão, suba o nó de novo, reinicie o líder atual, refaça o drain e só")
+                        .append(" então pare o nó e repita (guia de operação, \"Migração parada em MIGRATING\").");
+            }
         }
-        return text.append(" que o líder ").append(self.value()).append(" não está conduzindo; não apague os dados do nó.")
-                .append(" Se o líder mudou há menos de 1 min, aguarde e repita. Senão, suba o nó de novo, reinicie o líder")
-                .append(" atual, refaça o drain e só então pare o nó e repita (guia de operação, \"Migração parada em")
-                .append(" MIGRATING\")").toString();
+        if (stranded) {
+            text.append(" Se o nó não volta mais, reinicie só o líder, com o destino no ar: se o destino confirmar a cópia,")
+                    .append(" a série passa para ele; senão volta para este nó.");
+        }
+        if (owned > 0 || stranded) {
+            text.append(" Nesta versão não há comando que esqueça um nó perdido que ainda é dono de série ACTIVE, e repetir")
+                    .append(" não resolve (guia de operação, \"Nó que não volta mais\").");
+        }
+        return text.toString();
     }
 
     /** Propaga o esquecimento aos storages alcançáveis, esquece o peer localmente e tira o nó do catálogo. */
