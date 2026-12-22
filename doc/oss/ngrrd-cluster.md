@@ -1178,7 +1178,10 @@ ACTIVE(src) --[migrate()]--> catálogo := MIGRATING(owner=src, target=dst)
   sob outro id inflava a maioria de votantes para sempre. `forget-node` vai ao líder
   (`ngrrd.admin.forget`), que recusa enquanto o nó ainda estiver alcançável ou tiver séries/migrações
   de entrada no catálogo (drene e pare o processo antes) e, desde a 8.16.0, enquanto ele for dono de
-  série em `MIGRATING` ([saída](ngrrd-cluster-operacao.md#migração-parada-em-migrating)); senão propaga a ordem a todos os storages
+  série em `MIGRATING` ([saída](ngrrd-cluster-operacao.md#migração-parada-em-migrating)). Um nó perdido que ainda é dono
+  de série `ACTIVE` não tem saída por comando: a recusa se repete, a criação e a exclusão de séries ficam suspensas no
+  cluster, e ele segue contando na maioria
+  ([o que fazer](ngrrd-cluster-operacao.md#nó-que-não-volta-mais)). Sem recusa, propaga a ordem a todos os storages
   alcançáveis (cada um esquece o peer no transporte: `NGridNode.decommissionPeer`, tombstone de 24 h
   contra o gossip de quem ainda o lista), esquece-o localmente e remove o nó do catálogo. A CLI lista
   `esquecido em: <nó>` e, para os storages que não confirmaram (caídos no momento), devolve 1 com
@@ -1262,7 +1265,7 @@ catálogo, seção 3 — e `redirectConfirmations`/`redirectOverrides`/`redirect
 conjunto de destinos excluídos por lag do catálogo muda de um ciclo para o outro (issue #177),
 `NGRRD_NODE_DRAINED` quando o `Rebalancer`
 promove um nó a `DRAINED`, `NGRRD_NODE_DRAINED_MIGRATING` (`WARNING`, 8.16.0, uma vez por promoção, com `series=`,
-`exemplo=` e `destino=`) quando o nó promovido ainda é dono de série em `MIGRATING` que o líder não conduz, `NGRRD_RECONCILE`/`NGRRD_RECONCILE_ORPHAN_DELETED`/`RECONCILE_UNPLACED`
+`exemplo=` e `destino=`) quando o nó promovido ainda é dono de série em `MIGRATING` que o líder não conduz (um líder 8.15 não o emite: a falta dele não prova nada), `NGRRD_RECONCILE`/`NGRRD_RECONCILE_ORPHAN_DELETED`/`RECONCILE_UNPLACED`
 a cada ciclo do reconciliador (com `forgottenPruned`, marcas de série esquecida descartadas no
 ciclo), `NGRRD_OWNER_REDIRECT_OVERRIDE` (nível `FINE`, por série, quando o líder diverge da réplica
 local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (processo pronto, emitido por

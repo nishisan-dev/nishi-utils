@@ -399,7 +399,8 @@ catálogo é um mecanismo separado.
    - no log do líder, depois de `NGRRD_NODE_DRAINED nodeId=storage-4`, **não** há
      `NGRRD_NODE_DRAINED_MIGRATING nodeId=storage-4`. Se houver, siga
      [Migração parada em `MIGRATING`](#migração-parada-em-migrating). Se o líder trocou depois da
-     promoção, o aviso está no log do líder anterior.
+     promoção, o aviso está no log do líder anterior. A **falta** do aviso só diz algo se quem promoveu
+     foi um líder 8.16.0: o da 8.15 não o emite. `SERIES 0` vale nos dois casos.
 
    A CLI não lista os registros `MIGRATING` do catálogo. O `forget-node` confere o registro e recusa,
    mas só roda com o nó já parado.
@@ -428,7 +429,8 @@ ngrrd_admin status                 # storage-4 não aparece mais
 ```
 
 O líder recusa o comando enquanto `storage-4` ainda estiver alcançável ou tiver séries (ou
-migrações de entrada) no catálogo — drene e pare antes. Se algum storage estiver caído na hora, a
+migrações de entrada) no catálogo — drene e pare antes. Se ele se perdeu sem ter sido drenado, veja
+[Nó que não volta mais](#nó-que-não-volta-mais). Se algum storage estiver caído na hora, a
 CLI devolve `1` com `NAO confirmado em: <nó>`: repita o comando quando ele voltar, senão ele
 continua a contar `storage-4` na sua maioria. O id fica em tombstone por 24 h contra o gossip; subir
 de novo um nó com o **mesmo** id o readmite pelo handshake direto (o status volta a ser publicado).
@@ -453,24 +455,127 @@ resolve. Ele pergunta ao destino se a cópia foi confirmada; se foi, conclui a m
 não responde, devolve a série ao dono de origem. Logo depois de uma troca de líder, espere cerca de 1 min antes de
 concluir que o registro está parado.
 
-Não há comando para trocar o líder. A troca se faz reiniciando o processo dele:
+O que acontece depende de quem pode voltar:
 
-1. Suba de novo o nó de origem (`storage-4` no exemplo), com o **mesmo** id e os mesmos diretórios, se ele estiver
-   parado. Em `ngrrd_admin status`, confirme `REACHABLE=true` nele e no destino citado na mensagem. Sem o destino, a
-   migração é desfeita mesmo que ele já tenha a cópia; sem a origem, a série volta para um nó parado e fica
-   indisponível.
-2. Reinicie o nó que aparece em `LIDER:`. Isso serve mesmo que o mesmo nó volte a ser o líder. Se o líder for o
-   próprio `storage-4`, reinicie-o do mesmo jeito.
+| Origem (dona da série) | Destino | Depois que um nó assume a liderança |
+|---|---|---|
+| no ar ou não | no ar, com a cópia confirmada | A série passa ao destino, sem precisar da origem. |
+| volta | sem a cópia confirmada, ou fora do ar | A série volta `ACTIVE` à origem. Refaça o drain dela. |
+| não volta | sem a cópia confirmada, ou fora do ar | A série volta `ACTIVE` a um nó que não existe mais. O `forget-node` passa a recusar por isso, e trocar o líder de novo não muda nada: ver [Nó que não volta mais](#nó-que-não-volta-mais). |
+
+Se o destino está fora do ar mas pode voltar, **suba-o antes** de reiniciar o líder. Sem ele a migração é desfeita mesmo
+que ele já tenha a cópia, e com a origem perdida essa cópia pode ser a única.
+
+Não há comando para trocar o líder. A troca se faz reiniciando o processo dele. Num cluster de 3 com um nó já parado,
+isso deixa 1 de 3 no ar: não há líder até o nó reiniciado voltar. Faça com os outros dois saudáveis e fora do pico.
+
+1. Se o nó de origem (`storage-4` no exemplo) pode voltar, suba-o, com o **mesmo** id e os mesmos diretórios. Confira
+   `REACHABLE=true` nele em `ngrrd_admin status`. Suba também o destino citado na mensagem, se ele puder voltar.
+2. Confira que os outros storages têm `CAT_LAG 0`. Reinicie o nó que aparece em `LIDER:`. Isso serve mesmo que o mesmo
+   nó volte a ser o líder. Se o líder for o próprio `storage-4`, reinicie-o do mesmo jeito.
 3. Em `ngrrd_admin status`, veja o novo `LIDER:` e procure no log dele, para cada série,
    `resumeInFlight: retomando a migração de <série>`. A procura pelos registros leva até 40 s depois da eleição. Se a
    migração foi desfeita, sai também `Migração de <série> (<origem> -> <destino>) abortada: resumeInFlight: ...`, e a
    série continua no nó. A conclusão bem-sucedida não tem linha própria.
-4. Refaça `ngrrd_admin drain storage-4`, mesmo que ele esteja `DRAINED`: ele volta a `DRAINING` e o que foi devolvido
-   sai de novo. Faça as conferências do passo 4 da drenagem.
-5. Pare o nó. Se for retirá-lo de vez, repita o `forget-node`: o comando aceito é a confirmação de que não restou
-   registro. Se vier a mesma recusa, repita a partir do passo 1.
+4. Com a origem no ar, refaça `ngrrd_admin drain storage-4`, mesmo que ele esteja `DRAINED`: o rebalanceador só esvazia
+   nó em `DRAINING`. Faça as conferências do passo 4 da drenagem e pare o nó.
+5. Se for retirá-lo de vez, espere cerca de 1 min depois da eleição e rode o `forget-node`. O líder decide pelo catálogo
+   que ele tem: o comando aceito só confirma que não restou registro se a réplica dele estiver em dia. Por isso o
+   `CAT_LAG 0` antes do reinício e a espera depois.
 
-A mesma saída vale quando a recusa cita migrações de **entrada** que não terminam.
+Se o `forget-node` continuar recusando, leia o motivo antes de repetir:
+
+- **`MIGRATING` não conduzida, de novo:** o líder novo não resolveu o registro. Procure no log dele o erro dessa série e o
+  `NGRRD_RESUME_FENCE_TIMEOUT`, e corrija a causa antes de outro reinício.
+- **`N série(s)`, com a origem no ar:** falta refazer o drain (passo 4).
+- **`N série(s)`, com a origem perdida:** repetir não resolve. Ver [Nó que não volta mais](#nó-que-não-volta-mais).
+- **Só migrações de entrada:** drenar não as tira. O reinício do líder (passos 2 e 3) resolve, mesmo que o nó não volte:
+  ou a série fica na origem dela, ou passa para ele se ele estiver no ar com a cópia confirmada, e aí é preciso drená-lo.
+
+### Nó que não volta mais
+
+Se o nó se perdeu de vez e ainda é dono de série `ACTIVE`, **nesta versão não há comando que o esqueça**. O `forget-node`
+recusa sempre, porque o catálogo ainda aponta para ele. A recusa por série `ACTIVE` já existia na 8.15.0; a 8.16.0 não a
+criou.
+
+**O que não resolve:**
+
+- **`drain`:** é aceito com o nó fora do ar, mas não há de onde copiar. As séries continuam nele, e ele não chega a
+  `DRAINED`.
+- **`series-delete` (e `deleteSeries` / `deleteSeriesBatch`):** a exclusão exige resposta de **todos** os storages do
+  catálogo. Com o dono fora do ar ela termina em `ERROR`, a reserva é desfeita, e a série continua nele: não fica
+  pendente, e nenhuma opção a força. Uma série em `MIGRATING` é recusada (`REFUSED_MIGRATING`); depois da troca de líder
+  ela volta a `ACTIVE`, e a exclusão falha do mesmo jeito.
+- **Exclusão já confirmada quando o nó caiu:** esta fica pendente (`NGRRD_DELETE_PENDING`). O líder a repete sozinho, com
+  espera de até 60 s, enquanto o nó não responder. Até lá a série conta para o nó, e o `forget-node` recusa.
+
+**O que o nó causa enquanto continua no catálogo:**
+
+| Ponto | Efeito |
+|---|---|
+| Maioria do cluster | Ele conta. Num cluster de 3, os outros 2 mantêm o líder. **Se mais um cair, não há líder**: param criação, exclusão, migração, comandos de administração que dependem do líder e `acquireWriterEpoch`. Séries já abertas nos nós vivos seguem atendidas. |
+| Série nova | **A criação para no cluster inteiro**, mesmo com maioria: o líder só cria depois de consultar todos os storages, e responde `PLACEMENT_UNAVAILABLE` (log `NGRRD_PLACEMENT_UNAVAILABLE`). |
+| Exclusão | A de **qualquer** série falha com `ERROR`, não só as do nó. |
+| Séries do nó | Leitura indisponível. As escritas ficam no buffer do cliente, até o limite e a política dele. |
+| Placement e rebalanceamento | Não recebe série nova nem é destino. Se estiver `DRAINING`, cada ciclo tenta tirar séries dele e falha, com `WARNING` "abortada: falha ao iniciar migração na origem". `ngrrd_admin maintenance <nó>` para essas tentativas (nó 8.16.0). |
+| Época do escritor | Se ele é votante, conta na maioria da configuração: com 2 de 3 a alocação segue, e com mais um fora ela é recusada. Se o registrador nunca foi formado, `acquireWriterEpoch` já falha com o nó fora do ar. |
+| `status` | Continua listado com `REACHABLE=false` e os números do **último** relatório dele. `SERIES` ali não diz quantas séries o catálogo ainda lhe atribui; a recusa do `forget-node` diz. |
+
+**O que fazer, nesta ordem:**
+
+1. **Recuperar os dados do nó.** Traga o disco original ou o backup do volume e do journal, tirados juntos, e suba o nó
+   com o mesmo id. Num backup, apague antes o `writer-epoch.state` (regra O2 em
+   [Registrador de época](#registrador-de-época-do-escritor)). Depois drene, pare e esqueça o nó como de costume. É a única
+   saída que preserva as séries.
+2. **Manter os outros storages no ar.** Cada um deles faz falta para a maioria. Não reinicie dois ao mesmo tempo.
+3. **Voltar a alocar época de escrita**, se for só isso que falta: `writer-epoch-init --expect <vivos> --absent <nó>` forma
+   o registrador sem o nó. Se ele já estava formado e ficou sem maioria, rode antes
+   `writer-epoch-reset --expect <vivos>`. Isso vale **só para a época**: não tira o nó do catálogo nem da maioria do
+   cluster, não libera séries e não faz o `forget-node` passar.
+4. **Desistir dos dados**, com o procedimento abaixo.
+
+#### Último recurso: subir o nó vazio e excluir as séries
+
+> **Os dados das séries desse nó se perdem para sempre.** Este caminho foi conferido só no código e **não foi
+> executado**. Ensaie num ambiente de teste antes de usar.
+
+Um nó vazio com o mesmo id responde às exclusões. Os riscos, antes dos passos:
+
+- **A exclusão apaga todas as cópias da série**, inclusive a que uma migração interrompida tenha deixado no destino, que
+  pode ser a única boa. Guarde antes uma cópia do volume do destino, com ele parado; num cluster de 3 isso deixa o
+  cluster sem líder até ele voltar.
+- **Escrita durante o procedimento recria a série vazia, sem erro.** O catálogo diz que o dono é o nó, e ele aceita criar.
+  Com a série recriada ali, o destino ainda pode apagar a cópia dele como órfã. Pare **todos** os clientes que escrevem ou
+  abrem séries com criação.
+- **O nó entra no cluster com o catálogo vazio, conta voto e pode vir a ser líder.** Só faça isso com todos os outros
+  storages no ar e o líder estável, e não reinicie nenhum até ele sincronizar.
+- **Não deixe o disco antigo voltar com esse id** depois disso.
+
+Passos, com `storage-4` como o nó perdido:
+
+1. Pare os clientes que escrevem. Confira `REACHABLE=true` e `CAT_LAG 0` em todos os outros storages.
+2. Rode `ngrrd_admin maintenance storage-4 --reason "nó perdido"`. É aceito com o nó fora do ar. Assim ele não recebe
+   séries e o rebalanceador não mexe nas dele. Um nó anterior à 8.16.0 não aceita a marca: use `drain`, e repita a
+   exclusão que responder `REFUSED_MIGRATING`.
+3. Suba o `storage-4` com o mesmo id, a mesma configuração e os diretórios vazios. Espere `REACHABLE=true`, `CAT_LAG 0` e
+   `Sync completed` de todos os mapas no log dele. Se ele aparecer em `EPOCA PENDENTE DE ADMIT`, **não** o admita.
+4. Pegue a lista de séries no log dele: o reconciliador local escreve `MISSING_SERIES série=<série>` para cada série que o
+   catálogo lhe atribui, a cada ciclo (10 min por padrão). A CLI não tem essa lista. Compare a quantidade com a da recusa
+   do `forget-node`.
+5. Exclua cada uma, com o corte **no futuro**, depois do fim da hora corrente:
+
+   ```bash
+   ngrrd_admin series-delete '<série>' --last-write-before $(( ($(date +%s) + 7200) * 1000 ))
+   ```
+
+   Sem `--last-write-before`, ou com a hora atual, a resposta é sempre `REFUSED_RECENT_WRITE`: o nó vazio não tem
+   histórico e assume que recebeu dados na hora corrente. As 2 h valem para o intervalo de recebimento padrão, de 1 h
+   (`ngrrd.series.receiptIntervalMillis`). O corte no futuro também desliga a proteção contra apagar série com escrita
+   recente: use-o só nas séries dessa lista.
+6. Espere outro ciclo do reconciliador sem `MISSING_SERIES`. Pare o `storage-4` e rode `ngrrd_admin forget-node storage-4`
+   (com a regra do registrador de época, acima).
+7. Só então religue os clientes. As séries excluídas renascem vazias, nos outros storages, quando forem abertas com
+   criação.
 
 ### Reativar um nó drenado
 
@@ -493,7 +598,7 @@ funciona como cancelamento imediato das migrações em curso.
 |---|---|
 | Reinício curto, mantendo dados no nó | Pare e reinicie com o mesmo `node.id`, `node.dataDir` e volume/configuração. As séries desse dono ficam indisponíveis no intervalo. Aguarde o retorno e a redução do backlog antes de reiniciar outro nó. |
 | Queda sem drenagem | Restaure o processo, conectividade e volume originais. O cluster não transfere automaticamente séries de um nó caído para um nó vazio: elas não têm réplica. |
-| Disco/volume perdido | A recuperação depende de backup ou reprocessamento da fonte. Subir um nó vazio com o mesmo ID não recupera o histórico. |
+| Disco/volume perdido | A recuperação depende de backup ou reprocessamento da fonte. Subir um nó vazio com o mesmo ID não recupera o histórico. Sem backup, veja [Nó que não volta mais](#nó-que-não-volta-mais). |
 | Mudar host ou porta mantendo o storage | Pare a instância antiga, preserve os diretórios e a identidade, ajuste endereço e seed/peers e inicie a nova instância. O catálogo referencia o ID; o NGrid divulga o novo endereço. Não execute simultaneamente duas instâncias com o mesmo ID/volume. Atualize seeds de clientes que apontavam ao endereço antigo. |
 | Reinício de uma origem logo após concluir migrações | Sem procedimento especial. Enquanto a réplica local do catálogo do nó reiniciado ainda aponta para ele, um `open` com criação de uma série que já saiu dali é confirmado no líder e redirecionado ao novo dono — nada é recriado no nó reiniciado ([issue #174](#confirmação-do-dono-antes-de-criar-issue-174)). |
 | Líder cai durante migração | Restaure maioria e aguarde a nova eleição. Desde a 8.8.0 (issue #178) a eleição compara a fronteira do catálogo por tópico — o sobrevivente que tem o último flip do catálogo lidera — e o novo líder só retoma migrações depois do **fence do catálogo** (réplica local de `ngrrd.catalog` drenada e na fronteira dos peers; até 30 s, `NGRRD_RESUME_FENCE_TIMEOUT` se vencer). Ele então consulta o destino: confirma a troca se a cópia estiver commitada ou tenta reverter a migração. Acompanhe catálogo, erros e backlog; não remova cópias manualmente durante a resolução. |
