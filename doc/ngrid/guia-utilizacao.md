@@ -885,6 +885,12 @@ public class StatsUtilsExample {
   puxando o stream. `replicationFactor` e `strictConsistency` não mudam isso.
 - Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor recebê-la, e um líder
   novo pode assumir atrasado. Dados que exigem confirmação por maioria precisam desse quórum no nível da aplicação.
+- **Escrita interrompida tem resultado desconhecido.** Se a thread que chama `put`/`offer` no líder for interrompida
+  durante a espera da confirmação, a chamada lança `IllegalStateException("Replication operation interrupted")` e a
+  flag de interrupção continua ligada. Isso não quer dizer que a escrita foi recusada: ela pode já estar no op-log e,
+  nesse caso, é aplicada e replicada normalmente. Repetir a chamada pode gravar de novo: numa fila, o item duplica;
+  num mapa, a repetição pode sobrescrever um valor mais novo. Se a duplicata importa, leve um identificador próprio no
+  item e descarte repetidos no consumo.
 
 ### Persistência (fila)
 

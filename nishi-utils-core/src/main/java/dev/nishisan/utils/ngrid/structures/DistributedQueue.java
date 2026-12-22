@@ -137,6 +137,8 @@ public final class DistributedQueue<T>
      * Offers an element to the distributed queue without key or headers.
      *
      * @param value the element to offer
+     * @throws IllegalStateException if the write fails or its outcome is unknown, see
+     *                               {@link #offer(byte[], NQueueHeaders, Object)}
      */
     public void offer(T value) {
         offer(null, NQueueHeaders.empty(), value);
@@ -147,6 +149,8 @@ public final class DistributedQueue<T>
      *
      * @param key   optional routing/partitioning key
      * @param value the element to offer
+     * @throws IllegalStateException if the write fails or its outcome is unknown, see
+     *                               {@link #offer(byte[], NQueueHeaders, Object)}
      */
     public void offer(byte[] key, T value) {
         offer(key, NQueueHeaders.empty(), value);
@@ -154,10 +158,17 @@ public final class DistributedQueue<T>
 
     /**
      * Offers an element with a routing key and custom headers.
+     * <p>
+     * If the calling thread is interrupted while this node, as leader, waits for the write to be
+     * confirmed, this method throws {@code IllegalStateException("Replication operation interrupted")}
+     * and keeps the interrupt flag set. That means the outcome is <b>unknown</b>, not that the write was
+     * refused: it may already be recorded, and is then applied and replicated as usual. Offering again
+     * may enqueue a duplicate.
      *
      * @param key     optional routing/partitioning key
      * @param headers record headers
      * @param value   the element to offer
+     * @throws IllegalStateException if the write fails or its outcome is unknown
      */
     public void offer(byte[] key, NQueueHeaders headers, T value) {
         recordIngressWrite();

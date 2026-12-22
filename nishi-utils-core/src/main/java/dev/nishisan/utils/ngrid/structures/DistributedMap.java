@@ -178,6 +178,7 @@ public final class DistributedMap<K, V>
      * @param key   the key
      * @param value the value
      * @return the previous value, or {@code null}
+     * @throws IllegalStateException if the write fails or its outcome is unknown, see {@link #putOptional}
      */
     @Override
     public V put(K key, V value) {
@@ -186,10 +187,17 @@ public final class DistributedMap<K, V>
 
     /**
      * Puts a key-value pair into the distributed map.
+     * <p>
+     * If the calling thread is interrupted while this node, as leader, waits for the write to be
+     * confirmed, this method throws {@code IllegalStateException("Replication operation interrupted")}
+     * and keeps the interrupt flag set. That means the outcome is <b>unknown</b>, not that the write was
+     * refused: it may already be recorded, and is then applied and replicated as usual. Putting
+     * the same value again is a second write and may overwrite a newer value.
      *
      * @param key   the key
      * @param value the value
      * @return the previous value, or empty
+     * @throws IllegalStateException if the write fails or its outcome is unknown
      */
     @SuppressWarnings("unchecked")
     public Optional<V> putOptional(K key, V value) {
