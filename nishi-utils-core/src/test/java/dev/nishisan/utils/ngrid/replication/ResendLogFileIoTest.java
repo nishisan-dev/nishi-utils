@@ -461,6 +461,45 @@ class ResendLogFileIoTest {
         }
     }
 
+    /**
+     * Disco oscilando: recusas e aceites se alternam. Dentro do intervalo só o primeiro ciclo sai, com uma linha de
+     * recusa e uma de volta; as recusas caladas entram na contagem da próxima linha.
+     */
+    @ParameterizedTest(name = "o corte também falha={0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("Ciclos seguidos de recusa e volta respeitam o limite de frequência do log")
+    void ciclosDeRecusaRespeitamOLimiteDoLog(boolean cutFails) throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (LogCapture capture = LogCapture.attach(); ResendLog log = open(tempDir, 1_000, false)) {
+            appendExpecting(log, expected, 1L, 40);
+            FailingFile file = new FailingFile(onlySegment(tempDir));
+            replaceFile(activeSegment(log), file);
+
+            for (long cycle = 2L; cycle <= 4L; cycle++) {
+                refuse(log, file, cycle, cutFails);
+                refuse(log, file, cycle, cutFails);
+                file.failNextWrite = false;
+                file.failTruncate = false;
+                appendExpecting(log, expected, cycle, 40);
+                assertEquals(2, capture.records.size(), "ciclo " + cycle + ": " + capture.messages());
+            }
+            assertTrue(capture.messages().get(0).contains(" refused=1 "), capture.messages().get(0));
+            assertTrue(capture.messages().get(1).endsWith(" refused=2"), capture.messages().get(1));
+
+            expireLogInterval(log);
+            refuse(log, file, 5L, cutFails);
+            file.failNextWrite = false;
+            file.failTruncate = false;
+            appendExpecting(log, expected, 5L, 40);
+            assertEquals(4, capture.records.size(), capture.messages().toString());
+            assertTrue(capture.messages().get(2).startsWith("NGRID_OPLOG_WRITES_REFUSED"), capture.messages().get(2));
+            assertTrue(capture.messages().get(2).contains(" refused=5 "), capture.messages().get(2));
+            assertTrue(capture.messages().get(3).startsWith("NGRID_OPLOG_WRITES_RESUMED"), capture.messages().get(3));
+            assertTrue(capture.messages().get(3).endsWith(" refused=5"), capture.messages().get(3));
+            assertContent(log, expected);
+        }
+    }
+
     /** O corte pendente funciona e a gravação seguinte falha de novo: a linha não pode culpar o corte. */
     @Test
     @DisplayName("O marcador diz o estado do corte na hora em que sai")
@@ -876,6 +915,12 @@ class ResendLogFileIoTest {
         Field active = ResendLog.class.getDeclaredField("active");
         active.setAccessible(true);
         return active.get(log);
+    }
+
+    private static void refuse(ResendLog log, FailingFile file, long sequence, boolean cutFails) {
+        file.failNextWrite = true;
+        file.failTruncate = cutFails;
+        assertFalse(log.append(sequence, TIMESTAMP, frame(sequence, 40)));
     }
 
     /** Faz a última linha de recusa parecer mais velha que o intervalo, sem esperar por ele. */

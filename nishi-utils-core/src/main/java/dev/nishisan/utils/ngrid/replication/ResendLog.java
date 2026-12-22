@@ -125,11 +125,12 @@ final class ResendLog implements Closeable {
     private long totalEntries;
     private long nextSegmentId;
     private boolean closed;
-    /** Set when an append is refused; cleared by the next accepted one. */
-    private boolean refusingWrites;
-    /** Appends refused since {@link #refusingWrites} was set, the one that set it included. */
+    /** Whether a {@link #WRITES_REFUSED_MARKER} line went out and still lacks its {@link #WRITES_RESUMED_MARKER}. */
+    private boolean refusalLogged;
+    /** Appends refused since the last {@link #WRITES_RESUMED_MARKER} line, those with no line of their own included. */
     private long refusedAppends;
-    private long lastRefusedLogNanos;
+    /** Never moved back, so the interval also holds between one refusal and the next. */
+    private long lastRefusedLogNanos = System.nanoTime() - WRITES_REFUSED_LOG_INTERVAL_NANOS;
     /** Guards every field above; replaces the former instance monitor (see the class Javadoc). */
     private final ReentrantLock lock = new ReentrantLock();
 
@@ -227,7 +228,7 @@ final class ResendLog implements Closeable {
             active.append(sequence, timestamp, frame);
             totalEntries++;
             enforceRetention();
-            if (refusingWrites) {
+            if (refusalLogged) {
                 reportWritesResumed();
             }
             return true;
@@ -240,19 +241,15 @@ final class ResendLog implements Closeable {
         }
     }
 
-    /** Logs at once when the refusal starts and then at most once per interval, with the count so far. */
+    /** Logs at most once per interval, even when accepted and refused appends alternate, with the count so far. */
     private void reportWritesRefused(IOException cause) {
         long now = System.nanoTime();
-        if (!refusingWrites) {
-            refusingWrites = true;
-            refusedAppends = 0L;
-            lastRefusedLogNanos = now - WRITES_REFUSED_LOG_INTERVAL_NANOS;
-        }
         refusedAppends++;
         if (now - lastRefusedLogNanos < WRITES_REFUSED_LOG_INTERVAL_NANOS) {
             return;
         }
         lastRefusedLogNanos = now;
+        refusalLogged = true;
         boolean tailPending = active != null && active.refusedTail;
         LOGGER.log(Level.SEVERE, WRITES_REFUSED_MARKER + " topic=" + topic
                 + " file=" + (active == null ? dir : active.file)
@@ -267,9 +264,11 @@ final class ResendLog implements Closeable {
     }
 
     private void reportWritesResumed() {
-        refusingWrites = false;
+        long refused = refusedAppends;
+        refusalLogged = false;
+        refusedAppends = 0L;
         LOGGER.info(() -> WRITES_RESUMED_MARKER + " topic=" + topic + " file=" + active.file
-                + " position=" + active.writePosition + " refused=" + refusedAppends);
+                + " position=" + active.writePosition + " refused=" + refused);
     }
 
     private void rollSegment() throws IOException {
