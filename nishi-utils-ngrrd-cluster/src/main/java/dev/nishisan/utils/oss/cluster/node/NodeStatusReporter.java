@@ -76,10 +76,10 @@ import java.util.logging.Logger;
  * F2 do Debugger). Falha ao publicar não espera o próximo tick: retenta com
  * backoff curto (200 ms → 2 s).</p>
  *
- * <p>Desde a 8.16.0 o nó envia ao líder só o que mede, e o líder mescla. O registro inteiro só é regravado pelo
- * próprio nó com um líder 8.15 ({@link #publish}). Sem líder conhecido, nada é gravado: o relatório falha e é
- * repetido. Um nó que não consegue relatar por mais de alguns intervalos avisa no log
- * ({@link StatusReportStallLog}).</p>
+ * <p>Desde a 8.16.0 o nó envia ao líder só o que mede, e o líder mescla. Este nó só regrava o registro inteiro com um
+ * líder 8.15 ou recém-atualizado, até o primeiro relatório dele ({@link #publish}); um nó 8.15 o regrava com qualquer
+ * líder. Sem líder conhecido, nada é gravado: o relatório falha e é repetido. Um nó que não consegue relatar por mais
+ * de alguns intervalos avisa no log ({@link StatusReportStallLog}).</p>
  *
  * <p>M2: a cada tick, também monta um {@link NodeMetricsSnapshot} completo (via
  * {@link #metricsSnapshot()} — reaproveitado tanto aqui quanto por

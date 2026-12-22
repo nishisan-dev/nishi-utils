@@ -1547,6 +1547,8 @@ Sequência completa:
 - **Nó 8.16 → 8.15:** só subir a 8.15. A 8.15 lê o journal com os campos novos ignorados e não toca
   `definitions/`, `writer-epoch.state` nem `custody-fences.wal`. Abaixo da 8.15 o rollback **não é suportado**:
   os leitores anteriores rejeitam o carimbo `w`.
+- **Líder de volta à 8.15 com nós ainda na 8.16.** Ele loga `Dropping undecodable message` (`WARNING`) a cada tentativa
+  de relatório de um nó 8.16, até gravar o próprio status; é esperado e não exige ação.
 - **O que não atravessa o rollback:**
   - **Época de escritor.** A 8.15 regrava as entradas que toca sem o epoch. Na volta à 8.16, essas séries recomeçam
     o epoch em 0. **Suba o epoch de todos os escritores no próximo assign** (com `acquireWriterEpoch`, isso já
@@ -1805,7 +1807,8 @@ Resumo das decisões que valem para o operador:
   - **vale a cópia do nó preferido** (o líder é que está sem o tópico): pare o líder de forma graciosa. A eleição
     escolhe entre os nós que têm o tópico;
   - **vale a linhagem do líder** (o tópico deveria mesmo estar vazio): `ngrid-accept-leader-lineage` no nó
-    preferido. Instalado o snapshot do líder, o handback volta a acontecer.
+    preferido. Instalado o snapshot do líder, o handback volta a acontecer. **Não vale para `map:ngrrd.nodes`** vazio no
+    líder: nesse caso, [troque o líder](#limitações-e-acompanhamentos-conhecidos).
 - **D2, hold divergente (V2).** Um líder que começou o mandato sem o tópico nunca ordena o descarte dele, nem depois
   de produzir no tópico: o nó fica com `ngridHoldDiverged=1` (alerta crítico) e as escritas novas no tópico ficam só
   no líder até o operador decidir. As saídas são as mesmas da D1. O comando vale por nó.
@@ -1911,10 +1914,40 @@ líder. Marcadores e métricas `custody.*` na [seção 10](ngrrd-cluster.md#10-m
   `activate` ou uma manutenção. Como o líder corrente é o último a ser atualizado, a janela dura quase todo o rolling;
   ela acaba com todos os nós na 8.16 e o líder já com um relatório próprio. Evite esses comandos no rolling, ou confira
   o `status` depois deles.
-- **Relatório de status parado** (`NGRRD_STATUS_REPORT_STALLED ... motivo=`). O nó segue no ar, mas o líder não aceita
-  o status dele, e depois de `nodeStatusStaleAfter` ele deixa de receber séries novas. `sem líder conhecido`: veja a
-  eleição. `líder ainda sincronizando ngrrd.nodes`: o líder está atrás de outro nó nesse mapa; se não passar sozinho,
-  veja o hold de tópico (`ngridHeld=`): a saída é trocar o líder ou aceitar a linhagem dele.
+- **Relatório de status parado** (`NGRRD_STATUS_REPORT_STALLED ... motivo=`, no log do nó que não consegue relatar). O
+  nó segue no ar, mas o líder não aceita o status dele; se só ele parou, deixa de receber séries novas depois de
+  `nodeStatusStaleAfter`. Pelo motivo:
+  - `sem líder conhecido`: veja a eleição;
+  - `líder ainda sincronizando ngrrd.nodes`: o líder está atrás de outro nó nesse mapa, e o aviso sai em todos os nós,
+    com `NGRRD_NODES_CATCHUP_PENDING` no líder. Em geral passa sozinho: um líder que ainda não gravou nada cede ao nó
+    que está à frente, ou esse nó volta a copiar o mapa do líder, em cerca de 30 s, ou até uns 6 min se já tinha
+    copiado há pouco. Os prazos vêm da leitura do código, não de medição. A exceção é o item seguinte.
+- **Líder com `ngrrd.nodes` vazio e outro nó com o mapa preenchido: não passa sozinho.** Estado raro. O líder não aceita
+  relatórios porque outro nó tem registros que ele não tem, e o outro nó não troca o mapa preenchido pelo vazio.
+  - **Como reconhecer.** No **líder**: `NGRRD_NODES_CATCHUP_PENDING criacao=parada lider=`, repetido a cada minuto. No
+    **nó que tem o mapa**: `NGRID_LEADER_MISSING_TOPIC topic=map:ngrrd.nodes leader=<líder> ... action=hold`, às vezes
+    **uma única vez** (`reason=idleLeader`); nesse caso `ngridHeld=` fica em 0, e nos outros conta 1 no
+    `NGRRD_NODE_STATUS` dele. Em **todos os nós** 8.16: `NGRRD_STATUS_REPORT_STALLED`. O `status` da CLI não lista nenhum
+    nó.
+  - **O que para, no cluster inteiro.** Criação de séries (`NO_STORAGE_NODE_AVAILABLE`; o texto cita o líder e o
+    marcador), exclusão (`UNSUPPORTED_BY_NODE`, sem apagar nada), `drain`, `activate`, `maintenance`, `forget-node`, a
+    promoção a `DRAINED`, o rebalanceamento e a configuração do registrador de época. Um cliente que conecta nesse estado
+    também não confirma as capacidades dos nós: as aberturas que dependem delas (somente leitura, ou com
+    `WriterOptions`) e os comandos que as exigem falham com `UNSUPPORTED_BY_NODE`.
+  - **O que segue.** Leitura e escrita das séries existentes.
+  - **Saída: trocar o líder.**
+    1. No nó que tem o mapa, confira `catalogLag=0` e `ngridBootstrapPending=0` no `NGRRD_NODE_STATUS`. Se não estiverem
+       em 0, espere: o que só o líder tem no catálogo ficaria para trás na troca, e o antigo líder, ao voltar, poderia
+       retomar a liderança ainda sem o mapa.
+    2. Pare o líder (o `lider=` do aviso) de forma graciosa e espere o processo terminar: `kill -TERM <pid>`, **nunca**
+       `kill -KILL`.
+    3. Espere outro nó aparecer com `leader=true` no `NGRRD_NODE_STATUS` e com `NGRRD_STATUS_REPORT_RESUMED`. Confira no
+       `status` da CLI que os nós, o `drain` e a manutenção estão como antes.
+    4. Suba de novo o nó parado. Com a conferência do passo 1 feita, ele copia o mapa do líder novo antes de poder
+       liderar, mesmo sendo o preferencial. A criação de séries só volta com ele no ar: enquanto está fora, ela responde
+       `PLACEMENT_UNAVAILABLE`.
+  - **`ngrid-accept-leader-lineage` não é a saída.** Ele descartaria o mapa preenchido, com o `drain`, a manutenção e as
+    marcas de votante. Além disso é recusado nesse estado: o líder não encontra o nó no próprio mapa vazio.
 - **Prévia do aceite de linhagem** não mostra quantas vezes o líder já respondeu rótulo 0: num `BOOTSTRAP_PENDING`
   de motivo não confiável ela só avisa que o aceite depende de o líder recusar com rótulo 0.
 - **Sem comando para "vale a cópia do seguidor"** no hold de tópico: a saída é trocar o líder.

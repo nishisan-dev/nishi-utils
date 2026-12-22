@@ -146,11 +146,17 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 
 #### Relatório de status dos nós
 - O nó envia ao líder só o que mede, e o líder mescla, preservando `state` e manutenção. Sem líder conhecido nada é
-  gravado: o relatório é repetido até haver um. O nó só regrava o próprio registro inteiro com um líder 8.15; com
-  líder 8.16, o relatório não desfaz mais um `drain` ou uma manutenção numa troca de líder.
+  gravado: o relatório é repetido até haver um. Com todos os nós na 8.16 e o líder já com um relatório próprio, o
+  relatório não desfaz mais um `drain` ou uma manutenção numa troca de líder. Até lá o registro inteiro ainda é
+  regravado: com um líder 8.15, com um líder recém-atualizado até o primeiro relatório dele, e por um nó 8.15 com
+  qualquer líder.
 - Um nó ainda não admitido repete o relatório com espera de até 2 s, sem aguardar o `statusReportInterval`.
 - `NGRRD_STATUS_REPORT_STALLED` (`WARNING`, com o motivo, no máximo um por minuto) quando o relatório não é aceito por
   mais de 3 intervalos, e `NGRRD_STATUS_REPORT_RESUMED` (`INFO`) quando volta.
+- Com o mapa `ngrrd.nodes` do líder vazio e atrás do de outro nó por mais de 15 s, o líder avisa que a criação de
+  séries está parada, com a causa e a saída (`NGRRD_NODES_CATCHUP_PENDING criacao=parada`, `WARNING`, no máximo um por
+  minuto), e registra a volta. O texto do `NO_STORAGE_NODE_AVAILABLE` que o cliente recebe diz qual é o líder e que
+  marcador procurar; chega também a um cliente 8.15.
 
 #### Persistência de definição de série
 - Vínculo de definição e época do escritor persistidos no journal; repositório local de definições com coleta de
@@ -225,6 +231,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Replicação assíncrona do NGrid: escrita confirmada pode se perder numa queda abrupta do líder; é a raiz das
   ressalvas do `FENCED` e da regressão do catálogo forte. Séries sem marca de custódia seguem expostas a ela.
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
+- Estado raro que não passa sozinho: o líder com `ngrrd.nodes` vazio enquanto outro nó tem o mapa preenchido. Param a
+  criação e a exclusão de séries, o status, `drain`, `activate`, `maintenance` e o rebalanceamento, no cluster inteiro;
+  a leitura e a escrita das séries existentes seguem. A saída é parar o líder de forma graciosa, para um nó com o mapa
+  assumir, e subi-lo de novo; passos e conferências no guia de operação.
 - Falha intermitente de um teste de entrega com `closeOnNode` (issue #218), anterior à 8.16 e sem causa conhecida.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
 - A admissão no spill pela soma dos spills (`client.spill.maxBytesTotal`) lê o uso dos outros spills sem
