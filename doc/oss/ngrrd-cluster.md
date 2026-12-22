@@ -64,8 +64,8 @@ investir mais nessa direção — o desenho não presume onde o limite está.
 
 ## 3. Catálogo
 
-Dois `DistributedMap` do NGrid, replicados entre os storage nodes (o cliente também os registra,
-mas só lê):
+Dois `DistributedMap` do NGrid, replicados entre os storage nodes (desde a 8.17.0, o cliente registra
+só `ngrrd.nodes`, e só lê):
 
 ```java
 record SeriesPlacement(String ownerNodeId, String targetNodeId /* null fora de migração */,
@@ -233,10 +233,30 @@ retentativa transparente:
   orçamento de `close()`).
 - **`dataDir` herdado da 8.16.** O cliente 8.17 não apaga o que a 8.16 deixou no diretório. A réplica
   antiga do catálogo ocupa disco sem ser lida, e o cliente continua anunciando ao cluster a posição
-  antiga do tópico `map:ngrrd.catalog`. Para eliminar isso, pare o cliente e aponte-o para um `dataDir`
-  novo. O diretório antigo pode ser apagado depois de conferir que é mesmo o de um cliente: o conteúdo
-  de um storage node tem os mesmos nomes. Nele, o cliente só tinha cópias do que está nos storage
-  nodes, além do spill, que não sobrevive a um reinício em nenhum dos casos (seção 5.2).
+  antiga do tópico `map:ngrrd.catalog`. Para liberar o disco e eliminar isso:
+  1. **Esvazie o buffer e o spill.** O spill não sobrevive ao reinício (seção 5.2). Pare de escrever e
+     espere o resultado final do que já foi admitido: `mark()` e a conclusão da marca sem falhas
+     (`samplesFailed() == 0`), no modo `marks`, ou `flushAll()` sem exceção, no modo `barrier`.
+     `flushAll()` espera no máximo `closeTimeout` e lança `TIMEOUT` se não terminar; repita até concluir.
+     Em `metrics().bufferByNode()`, `bufferSamples()` e `spillSamples()` ficam em zero em todos os nós.
+     Só então chame `close()`. O que não foi confirmado, a aplicação reenvia.
+  2. **Aponte o cliente para um `dataDir` novo.** É o caminho recomendado; o diretório antigo pode ser
+     apagado depois. A alternativa é manter o mesmo diretório e, com o cliente parado, apagar dele à
+     mão, todos juntos: `replication/`, `leader-epoch.dat`, `maps/ngrrd.catalog/`,
+     `maps/ngrrd.geometries/`, `maps/ngrrd.nodes/`, `maps/_ngrid-queue-offsets/` e `queues/default/`.
+     Apagar só os mapas não basta: a posição do tópico está em `replication/`. O `spill/` pode ficar (o
+     cliente o administra), assim como todo arquivo da aplicação.
+  3. **Antes de apagar qualquer coisa, confira que o diretório não é o de um storage node**, comparando
+     com o `node.dataDir` de cada um. Os nomes são os mesmos, e lá o catálogo pode ser a única cópia.
+
+  O que se perde na troca é só estado do NGrid que o cliente refaz com o cluster: a cópia de
+  `ngrrd.nodes`, a posição de replicação dos tópicos e a última época de líder vista. A identidade do
+  cliente vem de `clientId`, na configuração. As marcas de escrita vivem só na memória, e a época do
+  escritor é a que a aplicação passa em `WriterOptions`; nenhuma das duas está no `dataDir`. O cliente
+  ngrrd não consome filas do NGrid, então não tem offset de fila próprio.
+
+  **Para voltar um cliente à 8.16, use também um diretório limpo.** No diretório antigo, ele partiria da
+  réplica do catálogo de antes da atualização.
 
 ### 5.1. Consultar existência e abrir sem criar
 

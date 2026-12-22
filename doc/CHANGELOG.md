@@ -19,10 +19,15 @@ Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`), em desenvolvimento. Espe
 - **Abertura a partir de uma entrada velha do cache.** Se o dono guardado não responde ao `OPEN`, o cliente confirma o
   dono no líder e segue para o nó novo, em vez de insistir no nó ausente até o fim do prazo. Se o dono responde que a
   geração foi apagada, um handle novo consulta o líder uma vez e abre a série recriada por outro cliente.
+- **Só o líder ou o dono encerra um handle por série apagada.** Uma geração diferente no cache leva a uma consulta ao
+  líder. Se ela falha, a operação repete dentro do prazo e o handle continua aberto.
+- **Escrita sem época em série com cerca guardada no cache vai ao nó**, que decide conforme
+  `ngrrd.fencing.unfencedWrites`. Um escritor de época cercada continua recusado no cliente.
 - **Exclusão de série.** A geração apagada fica marcada no cache antes de o handle ser encerrado, inclusive quando o
   handle aberto está numa geração diferente da do cache. Antes, a saída da rota de escrita podia devolvê-la ao cache.
 - **O `dataDir` do cliente vindo da 8.16 não é limpo.** O estado antigo do catálogo continua no disco, e o cliente segue
-  anunciando a posição antiga do tópico `map:ngrrd.catalog`. Para eliminá-lo, use um `dataDir` novo (seção 5 do guia).
+  anunciando a posição antiga do tópico `map:ngrrd.catalog`. A seção 5 do guia diz como liberar o disco: esvaziar o
+  spill, usar um `dataDir` novo ou apagar à mão os nomes listados. Para voltar um cliente à 8.16, use um diretório limpo.
 
 ### Documentação
 - O guia do cluster passa a dizer que amostras do spill de uma execução anterior não são entregues, e que o `dataDir`
