@@ -53,19 +53,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * cada nó tem uma memória com capacidade. A rota 0 é y; as demais são x.
  *
  * <p>A unidade de tempo é a passada da thread do spill ({@code afterProgress}, chamada uma vez por passada): em cada
- * uma o relógio anda 1 ms e cada nó no ar absorve um lote a cada {@code period} passadas. Depois da carga, tudo roda na
- * própria thread do spill, então a sequência de decisões não depende da máquina. O modelo não reproduz a pausa de x no
- * dono novo (ver {@code WriteDispatcher#releaseStuckSpillPauses}): um nó no ar absorve qualquer amostra da memória
- * dele.</p>
+ * uma o relógio anda 1 ms e cada nó no ar absorve um lote a cada {@code period} passadas. Depois da carga, tudo roda
+ * na própria thread do spill, sem espera entre as passadas, então nem a sequência de decisões nem o fim da execução
+ * dependem do ritmo da máquina. O modelo não reproduz a pausa de x no dono novo (ver
+ * {@code WriteDispatcher#releaseStuckSpillPauses}): um nó no ar absorve qualquer amostra da memória dele.</p>
  *
  * <p>Toda execução confere, por sequência, que cada rota sai em ordem, que entregues, descartadas pela troca de
- * geração, perdidas e ainda no spill somam as admitidas, e que os arquivos do spill cabem no teto em toda passada.</p>
+ * geração, perdidas e ainda no spill somam as admitidas, e que o uso do spill cabe no teto em toda passada. O uso é o
+ * contado pelo spill, conferido com o diretório a cada {@value #DISK_CHECK_STEPS} passadas e no fim.</p>
  */
 final class SpillClusterModel implements NodeSpill.Sink {
 
     static final int BATCH = 10;
     /** Passadas sem gravação que dão o trabalho pendente por terminado, depois do objetivo. */
     private static final long QUIET_STEPS = 50L;
+    /** Passadas entre duas conferências do uso contado com o diretório: percorrê-lo a cada uma dominaria o teste. */
+    private static final long DISK_CHECK_STEPS = 500L;
     private static final long REAL_WAIT_SECONDS = 60L;
 
     final ModelNode nodeA = new ModelNode("storage-a");
@@ -113,6 +116,8 @@ final class SpillClusterModel implements NodeSpill.Sink {
     private BooleanSupplier goal;
     /** Maior uso do disco no fim de uma passada. */
     long maxOnDisk;
+    /** Maior diferença entre o uso contado pelo spill e o do diretório, sem falha simulada. */
+    long maxMiscount;
     /** Maior diferença entre o uso físico e o vivo com os cabeçalhos: o que já foi lido e ainda ocupa o disco. */
     long maxWaste;
     long maxInMemory;
@@ -359,15 +364,27 @@ final class SpillClusterModel implements NodeSpill.Sink {
     }
 
     private void measure() {
-        try {
-            maxOnDisk = Math.max(maxOnDisk, SpillSizing.REAL_DISK.directoryBytes(dir));
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+        maxOnDisk = Math.max(maxOnDisk, spill.physicalBytes());
+        if (steps % DISK_CHECK_STEPS == 0L) {
+            checkDisk();
         }
         maxWaste = Math.max(maxWaste, spill.physicalBytes() - spill.recordedLiveBytes());
         maxInMemory = Math.max(maxInMemory, spill.samplesInMemory());
         maxLanes = Math.max(maxLanes, spill.laneCount());
         maxOpenFiles = Math.max(maxOpenFiles, spill.maxOpenFiles());
+    }
+
+    /** Uma falha simulada pode deixar o arquivo menor do que o contado; o uso real entra no máximo de todo jeito. */
+    private void checkDisk() {
+        try {
+            long onDisk = SpillSizing.REAL_DISK.directoryBytes(dir);
+            maxOnDisk = Math.max(maxOnDisk, onDisk);
+            if (disk.applied == 0) {
+                maxMiscount = Math.max(maxMiscount, Math.abs(onDisk - spill.physicalBytes()));
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private void finishIfDone() {
@@ -387,6 +404,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
         report = new Report(goalStep >= 0L, steps, goalStep, dataSamples, samplesWritten, spill.blocksWritten(),
                 ownDelivered, ownPending(), redirectedDelivered, redirectedPending(), maxOwnStall,
                 spill.sweeps(), usageAtLoad);
+        checkDisk();
         liveAtEnd = spill.liveSamples();
         held = true;
         finished.countDown();
@@ -448,7 +466,9 @@ final class SpillClusterModel implements NodeSpill.Sink {
     Report run(Path root, BooleanSupplier targetGoal) throws Exception {
         goal = targetGoal;
         dir = root.resolve("spill-" + System.nanoTime());
-        spill = new NodeSpill(nodeA.name, dir, lock, spaceAvailable, BATCH, 1L, clock, disk, this);
+        // Sem espera entre as passadas depois da carga; nela, quem dirige é a thread do teste.
+        spill = new NodeSpill(nodeA.name, dir, lock, spaceAvailable, BATCH, 1L, clock, disk, this,
+                waitMs -> held ? waitMs : 0L);
         spill.start();
         try {
             load();
@@ -464,6 +484,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
             assertEquals(0L, orderViolations, "ordem por série violada: " + report);
             assertEquals(0L, spill.ceilingViolations(), "conta do teto violada: " + report);
             assertTrue(maxOnDisk <= ceiling, "maior uso do disco: " + maxOnDisk + " " + report);
+            assertEquals(0L, maxMiscount, "uso contado diferente do diretório: " + report);
             assertAccounted();
             if (report.goalReached() && pending() == 0L) {
                 assertFalse(spill.isSweeping(), "varredura aberta com o spill vazio: " + report);

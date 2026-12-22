@@ -44,6 +44,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongUnaryOperator;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -212,6 +213,7 @@ final class NodeSpill {
     private final long batchMaxDelayMs;
     private final Clock clock;
     private final Sink sink;
+    private final LongUnaryOperator workWait;
     private final Thread thread;
 
     // ---- guardado por lock
@@ -263,6 +265,16 @@ final class NodeSpill {
 
     NodeSpill(String nodeId, Path dir, ReentrantLock lock, Condition spaceAvailable, int batchMaxSamples,
             long batchMaxDelayMs, Clock clock, SpillSizing.Disk disk, Sink sink) {
+        this(nodeId, dir, lock, spaceAvailable, batchMaxSamples, batchMaxDelayMs, clock, disk, sink,
+                LongUnaryOperator.identity());
+    }
+
+    /**
+     * Com {@code workWait}, que troca a espera por trabalho (em ms) depois de uma passada sem progresso — para testes
+     * que dirigem as passadas com um relógio próprio.
+     */
+    NodeSpill(String nodeId, Path dir, ReentrantLock lock, Condition spaceAvailable, int batchMaxSamples,
+            long batchMaxDelayMs, Clock clock, SpillSizing.Disk disk, Sink sink, LongUnaryOperator workWait) {
         this.nodeId = Objects.requireNonNull(nodeId, "nodeId");
         this.dir = Objects.requireNonNull(dir, "dir");
         this.lock = Objects.requireNonNull(lock, "lock");
@@ -272,6 +284,7 @@ final class NodeSpill {
         this.batchMaxDelayMs = batchMaxDelayMs;
         this.clock = Objects.requireNonNull(clock, "clock");
         this.sink = Objects.requireNonNull(sink, "sink");
+        this.workWait = Objects.requireNonNull(workWait, "workWait");
         this.store = new SpillChunkStore(dir, Objects.requireNonNull(disk, "disk"));
         this.main = newLane();
         this.mainState.stuckOn = nodeId;
@@ -536,8 +549,11 @@ final class NodeSpill {
             if (stopRequested) {
                 return;
             }
-            long waitMs = liveSamples.get() > 0 ? Math.max(1L, Math.min(batchMaxDelayMs, BUSY_WAIT_MS)) : IDLE_WAIT_MS;
-            work.await(waitMs, TimeUnit.MILLISECONDS);
+            long waitMs = workWait.applyAsLong(liveSamples.get() > 0
+                    ? Math.max(1L, Math.min(batchMaxDelayMs, BUSY_WAIT_MS)) : IDLE_WAIT_MS);
+            if (waitMs > 0L) {
+                work.await(waitMs, TimeUnit.MILLISECONDS);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             stopRequested = true;
