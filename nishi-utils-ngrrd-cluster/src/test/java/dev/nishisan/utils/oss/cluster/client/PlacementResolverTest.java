@@ -261,6 +261,7 @@ class PlacementResolverTest {
         NgrrdClusterException ex = assertThrows(NgrrdClusterException.class,
                 () -> resolver.resolve("series-1", "hash-1"));
         assertEquals(ErrorCode.NO_STORAGE_NODE_AVAILABLE, ex.code());
+        assertEquals("sem candidatos", ex.getMessage(), "o texto do líder chega ao chamador");
     }
 
     @Test

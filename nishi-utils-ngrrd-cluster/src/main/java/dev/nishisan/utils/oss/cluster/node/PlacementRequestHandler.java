@@ -471,6 +471,14 @@ public final class PlacementRequestHandler extends RequestHandlerSupport impleme
                 verdict.unavailableNodeIds());
     }
 
+    /** Causa e onde olhar quando não há candidato porque o líder não conhece nenhum storage node (8.16.0). */
+    private String emptyNodesMapHint() {
+        String leaderId = leaderView.leaderId().orElse("desconhecido");
+        return ": o mapa de nós (ngrrd.nodes) do líder " + leaderId + " está vazio. Num cluster novo isso passa com o"
+                + " primeiro relatório dos nós; se persistir, procure " + EmptyNodesMapWarning.MARKER + " no log do líder "
+                + leaderId;
+    }
+
     /** Escolhe o dono e grava o placement de uma série nova; chamado sob os locks de {@link #underAdmission}. */
     private PlaceResponse placeNew(PlaceRequest request) {
         if (needsAdmissionRebuild) {
@@ -492,7 +500,8 @@ public final class PlacementRequestHandler extends RequestHandlerSupport impleme
         Optional<String> chosen = policy.choose(ctx);
         if (chosen.isEmpty()) {
             return new PlaceResponse(SeriesStatus.NO_STORAGE_NODE_AVAILABLE, null,
-                    "nenhum storage node candidato disponível para a série " + request.seriesKey(), null);
+                    "nenhum storage node candidato disponível para a série " + request.seriesKey()
+                            + (nodes.isEmpty() ? emptyNodesMapHint() : ""), null);
         }
 
         // m4: re-checa de novo, o mais perto possível da escrita — decidir o placement (leitura do

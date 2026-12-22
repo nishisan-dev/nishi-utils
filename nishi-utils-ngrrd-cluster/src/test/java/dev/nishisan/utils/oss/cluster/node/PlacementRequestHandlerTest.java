@@ -79,7 +79,6 @@ import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -164,13 +163,30 @@ class PlacementRequestHandlerTest {
     @Test
     void semNoDisponivelRespondeNoStorageNodeAvailable() {
         leaderView.leader = true;
-        // Nenhum nó publicado no catálogo -> nenhum candidato.
+        leaderView.leaderId = Optional.of("node-self");
+        // Nenhum nó publicado no catálogo -> nenhum candidato, e a resposta manda olhar o log do líder.
 
         PlaceResponse response = (PlaceResponse) handler.handle(Commands.PLACE,
                 new PlaceRequest("series-1", "hash-1", null), NodeId.of("client"));
 
         assertEquals(SeriesStatus.NO_STORAGE_NODE_AVAILABLE, response.status());
-        assertNotNull(response.message());
+        assertTrue(response.message().contains("ngrrd.nodes) do líder node-self está vazio"), response.message());
+        assertTrue(response.message().contains("NGRRD_NODES_CATCHUP_PENDING no log do líder node-self"),
+                response.message());
+    }
+
+    @Test
+    void semCandidatoComNosConhecidosMantemOTextoSemMandarOlharOLider() {
+        leaderView.leader = true;
+        leaderView.leaderId = Optional.of("node-self");
+        putNode("node-a", 0, clock.millis());
+        leaderView.reachable.clear();
+
+        PlaceResponse response = (PlaceResponse) handler.handle(Commands.PLACE,
+                new PlaceRequest("series-1", "hash-1", null), NodeId.of("client"));
+
+        assertEquals(SeriesStatus.NO_STORAGE_NODE_AVAILABLE, response.status());
+        assertEquals("nenhum storage node candidato disponível para a série series-1", response.message());
     }
 
     @Test
