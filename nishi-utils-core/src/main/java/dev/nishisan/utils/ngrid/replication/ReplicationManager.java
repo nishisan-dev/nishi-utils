@@ -191,6 +191,12 @@ public class ReplicationManager
      * holds one waits for nothing else, so it may be taken under any other lock.
      */
     private final Map<String, ReentrantLock> opLogSeedLocks = new ConcurrentHashMap<>();
+    /** Topics whose op-log failed to open, until they have their numbers and nothing of a former leader to apply. */
+    private final Map<String, OpLogOpenFailure> opLogOpenFailures = new ConcurrentHashMap<>();
+    /** How long the relay loops wait before they try again to open an op-log; writes and fetches always try. */
+    private static final long OPLOG_OPEN_RETRY_NANOS = TimeUnit.SECONDS.toNanos(1);
+    /** Minimum spacing of two {@value #OPLOG_OPEN_FAILED_MARKER} lines of a topic. */
+    private static final long OPLOG_OPEN_FAILED_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(60);
     /** What the sequence state file said on start, before anything moved: applied frontier and produced counter. */
     private Map<String, Long> savedFrontierByTopic = Map.of();
     private Map<String, Long> savedCounterByTopic = Map.of();
@@ -421,6 +427,10 @@ public class ReplicationManager
     private volatile boolean handlersReady = true;
     /** Log marker of a topic whose op-log was ahead of the saved frontier on start (8.16.0). */
     static final String SEQUENCE_SEEDED_MARKER = "NGRID_SEQUENCE_SEEDED_FROM_OPLOG";
+    /** Log marker (SEVERE) of a topic that cannot be numbered because its op-log does not open (8.16.0). */
+    static final String OPLOG_OPEN_FAILED_MARKER = "NGRID_OPLOG_OPEN_FAILED";
+    /** Log marker (INFO) of the op-log of a topic opening after {@link #OPLOG_OPEN_FAILED_MARKER}. */
+    static final String OPLOG_OPEN_RECOVERED_MARKER = "NGRID_OPLOG_OPEN_RECOVERED";
     /** Log marker of a HANDBACK_COMPLETE vector entry that does not match the frozen frontier (8.11.2). */
     static final String HANDBACK_VECTOR_MISMATCH_MARKER = "NGRID_HANDBACK_VECTOR_MISMATCH";
     // INTERIM-LEADER production freeze: gates replicate() so nothing is produced above the frozen
@@ -687,7 +697,7 @@ public class ReplicationManager
             // Start consumers for any handler registered before start() (normal flow registers after), each one only
             // after its topic got its numbers from the op-log.
             for (String topic : handlers.keySet()) {
-                seedTopicFromOpLog(topic);
+                seedTopicFromOpLog(topic, true);
                 ensureRelayApplyLoop(topic);
                 ensureRelayFetchLoop(topic);
             }
@@ -899,7 +909,7 @@ public class ReplicationManager
         if (isStreamMode()) {
             // Also before the handler is visible: this node may lead already, and a write must not get a number the
             // op-log has. Before start() there is no op-log yet; start() does it.
-            seedTopicFromOpLog(topic);
+            seedTopicFromOpLog(topic, true);
         }
         handlers.put(topic, handler);
         if (isStreamMode()) {
@@ -1166,9 +1176,16 @@ public class ReplicationManager
      * <p>Runs once per topic, before its handler is visible (or, for a handler registered before {@link #start()},
      * before its relay loops), so the pull cursor of the topic is anchored on the new value.
      *
+     * <p><b>Invariant.</b> While the op-log does not open, the topic neither takes writes, nor answers a stream fetch
+     * or a snapshot request, nor fetches, nor applies its relay: every one of these paths asks here first, and so
+     * tries again. Only the topic stops: a node that leads releases it from the drain gate
+     * ({@link #maybeReleaseRelayDrainGate}) and refuses its writes on its own ({@link #refusalOfUnnumberedTopic}).
+     *
+     * @param retryNow whether to try even right after a failure; the relay loops, which come back several times a
+     *                 second, do not, because an attempt may read the whole op-log
      * @return whether the topic has its numbers; {@code false} when the op-log is not there or does not open
      */
-    private boolean seedTopicFromOpLog(String topic) {
+    private boolean seedTopicFromOpLog(String topic, boolean retryNow) {
         if (opLogSeededTopics.contains(topic)) {
             return true;
         }
@@ -1182,20 +1199,82 @@ public class ReplicationManager
             if (store == null) {
                 return false; // not started yet, or closed
             }
+            OpLogOpenFailure failure = opLogOpenFailures.get(topic);
+            if (!retryNow && failure != null
+                    && System.nanoTime() - failure.lastAttemptNanos < OPLOG_OPEN_RETRY_NANOS) {
+                return false;
+            }
             long newest;
             try {
                 newest = store.logFor(topic).newestSequence();
                 raiseSequencesTo(topic, newest);
             } catch (RuntimeException e) {
-                LOGGER.log(Level.WARNING, "Cannot read the op-log of topic " + topic + " to number its operations", e);
+                reportOpLogOpenFailure(topic, store.directoryOf(topic), e);
                 return false;
             }
             opLogSeededTopics.add(topic);
+            if (failure != null) {
+                LOGGER.info(OPLOG_OPEN_RECOVERED_MARKER + " topic=" + topic + " dir=" + store.directoryOf(topic)
+                        + " failures=" + failure.failures + " opLogNewest=" + newest);
+            }
             reportOperationsInDoubt(topic, newest);
             return true;
         } finally {
             seedLock.unlock();
         }
+    }
+
+    /** Failed attempts to open the op-log of a topic. Written under the topic's lock in {@link #opLogSeedLocks}. */
+    private static final class OpLogOpenFailure {
+        private long failures;
+        private long lastAttemptNanos;
+        private long lastLoggedNanos;
+    }
+
+    /** Logs at most once per interval per topic, with the failures so far. */
+    private void reportOpLogOpenFailure(String topic, Path directory, RuntimeException cause) {
+        OpLogOpenFailure failure = opLogOpenFailures.computeIfAbsent(topic, ignored -> new OpLogOpenFailure());
+        long now = System.nanoTime();
+        failure.failures++;
+        failure.lastAttemptNanos = now;
+        if (failure.failures > 1L && now - failure.lastLoggedNanos < OPLOG_OPEN_FAILED_LOG_INTERVAL_NANOS) {
+            return;
+        }
+        failure.lastLoggedNanos = now;
+        LOGGER.log(Level.SEVERE, OPLOG_OPEN_FAILED_MARKER + " topic=" + topic + " dir=" + directory + " failures="
+                + failure.failures + " cause=" + cause
+                + " action=refuse: writes to the topic are refused, fetches and snapshot requests of it are not answered"
+                + " and this node does not follow it until the op-log opens; retried on each write and each fetch."
+                + " Check the disk, the permissions and the files of that directory.", cause);
+    }
+
+    /**
+     * Why a write of the topic cannot take a sequence now, or {@code null} when it can (8.16.0). Called under the
+     * emission lock of the topic, before the sequence is taken.
+     *
+     * <p>A topic whose op-log did not open leaves the drain gate with its relay as it was. Once the op-log opens, its
+     * writes still wait for the relay loop to apply what the former leader left there.
+     */
+    private IllegalStateException refusalOfUnnumberedTopic(String topic) {
+        if (!isStreamMode() || (opLogSeededTopics.contains(topic) && !opLogOpenFailures.containsKey(topic))) {
+            return null;
+        }
+        if (!seedTopicFromOpLog(topic, true)) {
+            return new IllegalStateException("The op-log of topic " + topic + " does not open, write rejected");
+        }
+        if (opLogOpenFailures.containsKey(topic)) {
+            try {
+                if (relayFor(topic).peek().isPresent()) {
+                    return new LeaderSyncingException("Leader still applies what the former leader left of topic "
+                            + topic + ", write rejected");
+                }
+            } catch (IOException | RuntimeException e) {
+                return new LeaderSyncingException("Leader cannot read the relay of topic " + topic
+                        + ", write rejected", e);
+            }
+            opLogOpenFailures.remove(topic);
+        }
+        return null;
     }
 
     /** Raises, never lowers, the produced counter and the applied frontier of the topic to {@code sequence}. */
@@ -1489,6 +1568,11 @@ public class ReplicationManager
         ReentrantLock emissionLock = leaderEmissionLock(operation.topic);
         emissionLock.lock();
         try {
+            IllegalStateException refusal = refusalOfUnnumberedTopic(operation.topic);
+            if (refusal != null) {
+                failOperation(operation, refusal); // nothing of the write remains: no sequence, no op-log record
+                return;
+            }
             globalSequence.incrementAndGet();
             producedSinceElection.incrementAndGet();
             long seq = nextSequenceForTopic(operation.topic);
@@ -1987,6 +2071,9 @@ public class ReplicationManager
         String syncKey = message.source() + "::" + payload.topic();
         long seq;
         if (payload.chunkIndex() == 0) {
+            if (isStreamMode() && !seedTopicFromOpLog(payload.topic(), true)) {
+                return; // the label would be below the content, and whoever installs it would apply the rest twice
+            }
             seq = getSyncSequenceForTopic(payload.topic());
             activeSyncWatermark.put(syncKey, seq);
         } else {
@@ -3260,6 +3347,9 @@ public class ReplicationManager
         if (hasPendingLaneApplies(topic)) {
             return; // 8.16.0: the cursor still moves with the operations this node accepted as leader
         }
+        if (!seedTopicFromOpLog(topic, false)) {
+            return; // 8.16.0: the cursor would be anchored below what this node already has
+        }
         NodeId leaderId = coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null);
         if (leaderId == null) {
             return; // no leader known yet
@@ -3868,6 +3958,12 @@ public class ReplicationManager
             // would keep the write gate of every topic closed.
             return false;
         }
+        if (!seedTopicFromOpLog(topic, false)) {
+            // 8.16.0: without its numbers the topic cannot tell what it already applied. Nothing of it is, but a leader
+            // must not keep the other topics waiting.
+            maybeReleaseRelayDrainGate(topic);
+            return false;
+        }
 
         ReplicationHandler handler = handlers.get(topic);
         if (handler == null) {
@@ -4306,6 +4402,9 @@ public class ReplicationManager
         long from = Math.max(1L, request.fromSequence());
         int maxBatch = Math.min(Math.max(1, request.maxBatch()), config.resendLogReadBatchMax());
 
+        if (!seedTopicFromOpLog(topic, true)) {
+            return; // 8.16.0: the requester repeats the fetch; the reason is in the log
+        }
         ResendLog log = store.logFor(topic);
         long oldest = log.oldestSequence();
         long to = from + (long) maxBatch - 1L;
@@ -5036,6 +5135,9 @@ public class ReplicationManager
      * holds for a topic registered after the promotion, which never enters the gate: its batches reach the ingestion
      * only after the handler is there. The ingest lock is also taken under the coordinator lock, so nothing here may
      * wait for the coordinator while holding it.
+     *
+     * <p>A topic whose op-log does not open leaves the gate even with its relay not drained, because only that topic is
+     * to refuse writes: {@link #refusalOfUnnumberedTopic} holds them until the relay is drained.
      */
     private void maybeReleaseRelayDrainGate(String topic) throws IOException {
         Runnable beforeGate = BEFORE_RELAY_DRAIN_GATE_FOR_TEST;
@@ -5057,7 +5159,8 @@ public class ReplicationManager
         ReentrantLock ingest = relayIngestLock(topic);
         ingest.lock();
         try {
-            if (relayFor(topic).peek().isPresent() || !leaderSyncTopics.remove(topic)) {
+            boolean toDrain = opLogSeededTopics.contains(topic) && relayFor(topic).peek().isPresent();
+            if (toDrain || !leaderSyncTopics.remove(topic)) {
                 return; // a batch landed after the apply loop saw the relay empty: drain it first
             }
         } finally {
