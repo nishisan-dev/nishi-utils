@@ -66,8 +66,8 @@ import java.util.stream.Collectors;
  * antes da decisão seguinte. O lock de cada série no catálogo também coordena mudanças de geometria e
  * migrações, evitando atualizações concorrentes do mesmo registro.</p>
  *
- * <p>{@link Commands#CATALOG_LOOKUP} é leitura pura — confirma em lote, no líder, o placement de
- * séries que a réplica local do cliente não tinha (miss) — e por isso não disputa o
+ * <p>{@link Commands#CATALOG_LOOKUP} é leitura pura — responde em lote, no líder, o placement das séries
+ * que o cliente pergunta (desde a 8.17 ele não tem réplica do catálogo) — e por isso não disputa o
  * {@code admissionLock} do {@code PLACE}.</p>
  */
 public final class PlacementRequestHandler extends RequestHandlerSupport implements LeadershipListener {
@@ -557,8 +557,8 @@ public final class PlacementRequestHandler extends RequestHandlerSupport impleme
     }
 
     /**
-     * Atende {@link Commands#CATALOG_LOOKUP}: confirma em lote, no líder, o placement de séries que a
-     * réplica local do cliente não tinha (miss). Nunca cria placement — um miss aqui só pode virar
+     * Atende {@link Commands#CATALOG_LOOKUP}: responde em lote, no líder, o placement das séries que o
+     * cliente pergunta. Nunca cria placement — uma chave ausente aqui só pode virar
      * "não existe" definitivo do lado do cliente quando esta resposta é {@link SeriesStatus#OK} e a
      * chave está ausente de {@link CatalogLookupResponse#found()}. Havendo miss, responde
      * {@link SeriesStatus#NOT_LEADER} (com o hint do líder) enquanto a janela de graça pós-liderança não

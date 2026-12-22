@@ -39,11 +39,11 @@ import java.util.Objects;
 /**
  * Consulta o catálogo no líder em páginas sequenciais; nunca cria placement.
  *
- * <p>Usada por {@link PlacementResolver#resolveExisting} para confirmar com o líder, com autoridade,
- * séries ausentes (ou em {@code MIGRATING}) no cache local antes de reportar {@code SeriesNotFoundException}
- * — um consumidor (TEMS) que receba um "não existe" errado apaga a série do catálogo externo, então
- * qualquer falha ao consultar vira {@link NgrrdClusterException}, nunca resposta parcial nem ausência
- * silenciosa.</p>
+ * <p>O cliente não tem réplica do catálogo (8.17): é daqui que sai toda resposta sobre a existência de uma
+ * série, e o placement das que o cache de rotas não conhece ({@link PlacementResolver#resolveExisting}).
+ * Clientes/usuários que recebam um "não existe" errado podem apagar a série do catálogo externo deles,
+ * então qualquer falha ao consultar vira {@link NgrrdClusterException}, nunca resposta parcial nem
+ * ausência silenciosa.</p>
  */
 public final class CatalogLookupClient {
 

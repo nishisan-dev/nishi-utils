@@ -78,8 +78,9 @@ public interface PlacementLookup {
     /**
      * Placement existente de {@code seriesKey}, resolvendo com o líder ({@code ngrrd.catalog.lookup})
      * quando o cache de rotas não a conhece — nunca cria posicionamento novo (nunca dispara
-     * {@code ngrrd.place}). O dono que vem do cache pode estar velho de horas. Um miss verdadeiro (a série não existe) é diferente de uma
-     * falha ao consultar: só o primeiro caso vira {@code SeriesNotFoundException}.
+     * {@code ngrrd.place}). O dono que vem do cache pode estar velho de horas. Um miss verdadeiro (a
+     * série não existe) é diferente de uma falha ao consultar: só o primeiro caso vira
+     * {@code SeriesNotFoundException}.
      *
      * @throws dev.nishisan.utils.oss.api.SeriesNotFoundException se o líder confirmar que não há
      *         placement para {@code seriesKey}

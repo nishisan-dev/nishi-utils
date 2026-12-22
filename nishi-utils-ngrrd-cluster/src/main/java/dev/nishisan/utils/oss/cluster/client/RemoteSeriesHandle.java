@@ -1362,11 +1362,14 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
             return relocated;
         }
 
-        /** A abertura falhou sem alcançar o dono nem confirmá-lo no líder: a próxima não parte da mesma entrada. */
+        /**
+         * A abertura falhou sem alcançar o dono nem confirmá-lo no líder: a próxima não parte da mesma entrada. Se outra
+         * thread já gravou uma mais nova, ela fica.
+         */
         private void discardIfUnreachable(NgrrdClusterException failure) {
             if (!confirmed && TransportRetry.isTransportFailure(failure)
                     && !(failure instanceof OperationDeadline.ReopenDeferredException)) {
-                resolver.invalidate(seriesKey);
+                resolver.invalidateIfUnchanged(seriesKey, cached);
             }
         }
 

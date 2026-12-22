@@ -377,6 +377,23 @@ class BoundedRouteCacheTest {
         assertNull(cache.get(KEY));
     }
 
+    @Test
+    void descarteCondicionalSoTiraAEntradaQueFoiLida() {
+        RouteEntry current = leaderSays(cache, KEY, placement("n1", "g2", 60L));
+
+        cache.invalidateIfUnchanged(KEY, "n2", "g2", 60L);
+        cache.invalidateIfUnchanged(KEY, "n1", "g1", 60L);
+        cache.invalidateIfUnchanged(KEY, "n1", "g2", 59L);
+        assertSame(current, cache.get(KEY));
+
+        cache.invalidateIfUnchanged(KEY, "n1", "g2", 60L);
+        assertNull(cache.get(KEY));
+
+        cache.noteDeleted(KEY, "g2");
+        cache.invalidateIfUnchanged(KEY, null, "g2", 0L);
+        assertDeleted("g2");
+    }
+
     private void assertDeleted(String generation) {
         RouteEntry entry = cache.get(KEY);
         assertNotNull(entry);
