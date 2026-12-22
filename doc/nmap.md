@@ -201,6 +201,35 @@ agrupadas em um número fixo e pequeno de **segmentos append-only** (1..128).
 - **Durabilidade:** o `fsync` por append é derivado do `NMapPersistenceMode`
   (`ASYNC_WITH_FSYNC` força em cada escrita; os demais confiam no flush do SO).
 
+**Limite conhecido — registro ilegível no meio do log.** O replay para no
+primeiro registro que não consegue validar (`magic`, versão, tamanhos ou CRC),
+trata aquele ponto como fim do log e **corta o arquivo ali**. Ele não distingue a
+cauda rasgada por uma queda, que é o caso esperado, de um registro corrompido no
+meio. Neste segundo caso, os registros válidos que vêm depois são descartados em
+definitivo: chaves novas somem, atualizações voltam ao valor anterior e chaves
+removidas podem reaparecer. Só aquele segmento é afetado.
+
+- **Quando ocorre:** ao abrir o mapa sem um `.hint` válido, ou com um `.hint`
+  antigo, se o registro ilegível estiver depois do ponto que ele cobre. O `.hint`
+  é gravado no `close()` e na compactação; depois de uma queda, o que há é o da
+  última vez, se houver.
+- **Quando não ocorre:** se o `.hint` cobre o registro, ele não é relido na
+  abertura. Só a chave dele responde vazio. Erro de leitura do disco também não
+  corta o log: a abertura lança.
+
+O que fazer:
+
+- Feche o mapa com `close()` e não apague os arquivos `.hint`. Faça backup com o
+  mapa fechado, copiando `.log` e `.hint` juntos.
+- Depois de uma queda, ou se faltar algum `.hint`, copie o diretório
+  `segment-offload/` **antes** de reabrir o mapa. O corte é feito na abertura.
+- Procure no log da aplicação `Discarding N corrupt/truncated tail byte(s)`.
+  Depois de uma queda, poucos bytes são normais. Um valor grande indica perda:
+  feche o mapa e volte à cópia ou ao backup.
+- Se `containsKey` responde `true` e `get` responde vazio, o registro daquela
+  chave está ilegível. Grave a chave de novo, ou remova-a, e feche o mapa com
+  `close()`, para que o `.hint` passe a cobrir esse trecho.
+
 **Trade-off de memória:** o índice (chave → offset) reside todo em heap — é o
 custo do modelo Bitcask. Ele não guarda o value (só o offset), mas em
 cardinalidades muito altas (dezenas de milhões de chaves) exige heap dedicado.

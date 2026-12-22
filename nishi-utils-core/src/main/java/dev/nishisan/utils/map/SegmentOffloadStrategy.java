@@ -85,6 +85,21 @@ import java.util.zip.CRC32;
  * could not truncate. A record that was read but cannot be decoded is still reported
  * as an absent value.
  *
+ * <h2>Known limitation: unreadable record in the middle of a log</h2>
+ * Opening replays the log from the point covered by the hint file, or from the start
+ * without a valid hint. Replay takes the first record that fails validation as the end
+ * of the log and truncates the file there. That is right for a tail torn by a crash,
+ * but a corrupt record in the middle also discards, permanently, every valid record
+ * after it in that segment: later keys are lost, updates revert and removed keys may
+ * come back. Records covered by the hint are not validated on open, so there only the
+ * corrupt key itself reads as absent.
+ * <p>
+ * To reduce the exposure, close the map (which writes the hints), keep the
+ * {@code .hint} files with their logs, and copy the directory before reopening it after
+ * a crash or without a hint. A warning reports how many bytes were discarded; a large
+ * number means lost records. A key for which {@code containsKey} is {@code true} and
+ * {@code get} returns nothing should be written again or removed, and the map closed.
+ *
  * @param <K> the key type (must be {@link Serializable})
  * @param <V> the value type (must be {@link Serializable})
  */
