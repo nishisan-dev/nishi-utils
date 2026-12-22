@@ -204,8 +204,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   e a da transferência de migração. Se uma delas estivesse gravando no journal de lifecycle, a interrupção fechava o
   arquivo, o journal entrava em falha e os vínculos de definição ainda pendentes se perdiam no restart. Agora o
   fechamento sinaliza a parada, acorda só as esperas por resposta de outro nó e aguarda até 5 s cada uma das duas
-  threads, com aviso no log se o prazo passar. Uma thread que sobreviva ao prazo não começa gravação nova. O defeito não
-  existia na 8.15: a gravação no journal por essas duas threads é nova da 8.16.
+  threads, com aviso no log se o prazo passar. Uma thread que sobreviva ao prazo para na próxima checagem; a etapa em que
+  ela já estava ainda termina, inclusive a exclusão do objeto cuja custódia acabou de ser revogada, com o mesmo efeito de
+  uma queda entre os dois passos. O defeito não existia na 8.15: a gravação no journal por essas duas threads é nova da
+  8.16.
 
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the

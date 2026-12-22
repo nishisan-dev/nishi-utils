@@ -594,8 +594,10 @@ public final class CustodyWorker implements AutoCloseable {
     /**
      * Encerra sem interromper gravação: acorda só a espera por outro nó ({@link CancellableRpc}), descarta a fila e espera
      * a rodada em curso até {@link #CLOSE_TIMEOUT}. Uma thread que passe do limite (disco ou leitura forte presos) sai na
-     * próxima checagem de {@code closed}, antes de gravar; a gravação em que ela já estivesse termina antes do fechamento
-     * do journal, que toma o mesmo lock, ou falha no canal fechado. Idempotente: só a primeira chamada espera.
+     * próxima checagem de {@code closed}. A etapa em que ela já estivesse segue até o fim: uma gravação no journal termina
+     * antes do fechamento dele, que toma o mesmo lock, ou falha no canal fechado; na limpeza, o delete do objeto pode
+     * começar depois do {@code revokeIn}, como numa retomada após queda entre os dois passos. Idempotente: só a primeira
+     * chamada espera.
      */
     @Override
     public void close() {
@@ -606,7 +608,7 @@ public final class CustodyWorker implements AutoCloseable {
         try {
             if (!executor.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
                 LOGGER.warning("Trabalho de custódia do nó " + self + " não parou em " + closeTimeout.toMillis()
-                        + " ms; segue sem interrupção e não começa gravação nova");
+                        + " ms; segue sem interrupção e para na próxima checagem");
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
