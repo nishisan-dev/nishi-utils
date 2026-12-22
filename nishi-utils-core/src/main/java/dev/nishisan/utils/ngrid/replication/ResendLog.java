@@ -80,7 +80,9 @@ import java.util.logging.Logger;
  * thread closes the file: every later append to the active segment would fail, and a record already
  * written could be reported as refused. {@code RandomAccessFile} neither closes the file nor touches
  * the caller's interrupt flag. Its file pointer is shared, though, so every access runs under the
- * lock and seeks explicitly to its own position.
+ * lock and a read must never displace the next append. Reads always seek. An append reuses the
+ * pointer, saving a system call, only when it is known to be at the append position: right after
+ * another append that succeeded. Every read, failed write and truncation makes it unknown.
  */
 final class ResendLog implements Closeable {
 
@@ -396,6 +398,8 @@ final class ResendLog implements Closeable {
      */
     private static final class Segment {
 
+        private static final long UNKNOWN = -1L;
+
         private final Path file;
         private final RandomAccessFile raf;
         private final boolean fsync;
@@ -406,6 +410,8 @@ final class ResendLog implements Closeable {
         /** Record length (timestamp + frame) of each entry, parallel to {@link #sequences}. */
         private int[] recordLengths;
         private int count;
+        /** Where the file pointer is, or {@link #UNKNOWN} unless the last access was a whole append. */
+        private long filePointer = UNKNOWN;
         private long writePosition;
         private long minSequence = Long.MAX_VALUE;
         private long maxSequence = Long.MIN_VALUE;
@@ -424,12 +430,13 @@ final class ResendLog implements Closeable {
 
         static Segment create(Path file, boolean fsync) throws IOException {
             RandomAccessFile raf = new RandomAccessFile(file.toFile(), "rw");
+            Segment segment = new Segment(file, raf, fsync);
             if (raf.length() > 0L) {
                 // Only for leftovers: ext4 answers a truncate to zero, even of an empty file, by flushing
                 // the whole segment when it is closed, which stalls the append that drops it.
-                raf.setLength(0L);
+                segment.truncateFile(0L);
             }
-            return new Segment(file, raf, fsync);
+            return segment;
         }
 
         static Segment recover(Path file, boolean fsync) throws IOException {
@@ -439,7 +446,7 @@ final class ResendLog implements Closeable {
             long pos = 0;
             ByteBuffer lenBuf = ByteBuffer.allocate(LEN_PREFIX);
             while (pos + LEN_PREFIX <= size) {
-                if (!readFully(raf, lenBuf.array(), pos)) {
+                if (!segment.readFully(lenBuf.array(), pos)) {
                     break;
                 }
                 int recordLen = lenBuf.getInt(0);
@@ -447,7 +454,7 @@ final class ResendLog implements Closeable {
                     break; // torn tail
                 }
                 ByteBuffer record = ByteBuffer.allocate(recordLen);
-                if (!readFully(raf, record.array(), pos + LEN_PREFIX)) {
+                if (!segment.readFully(record.array(), pos + LEN_PREFIX)) {
                     break;
                 }
                 long timestamp = record.getLong();
@@ -458,7 +465,7 @@ final class ResendLog implements Closeable {
                 pos += LEN_PREFIX + recordLen;
             }
             if (pos < size) {
-                raf.setLength(pos); // drop the torn trailing record
+                segment.truncateFile(pos); // drop the torn trailing record
             }
             segment.writePosition = pos;
             return segment;
@@ -483,8 +490,7 @@ final class ResendLog implements Closeable {
             buf.putLong(timestamp);
             buf.put(frame);
             long startOffset = writePosition;
-            raf.seek(startOffset);
-            raf.write(buf.array());
+            write(buf.array(), startOffset);
             // Advances only over a whole record: after a write that failed halfway, the next append
             // starts at the same offset instead of leaving a partial record before a valid one.
             writePosition = startOffset + buf.capacity();
@@ -548,11 +554,42 @@ final class ResendLog implements Closeable {
             try {
                 // The frame alone, in one read: its length comes from the index, not from the prefix on disk.
                 byte[] frame = new byte[recordLengths[index] - TIMESTAMP_BYTES];
-                return readFully(raf, frame, offsets[index] + LEN_PREFIX + TIMESTAMP_BYTES) ? frame : null;
+                return readFully(frame, offsets[index] + LEN_PREFIX + TIMESTAMP_BYTES) ? frame : null;
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "ResendLog read failed for index " + index + " in " + file, e);
                 return null;
             }
+        }
+
+        /** Writes all of {@code bytes} at {@code position}, seeking unless the pointer is already there. */
+        private void write(byte[] bytes, long position) throws IOException {
+            boolean positioned = filePointer == position;
+            filePointer = UNKNOWN; // a write that fails halfway leaves it anywhere
+            if (!positioned) {
+                raf.seek(position);
+            }
+            raf.write(bytes);
+            filePointer = position + bytes.length;
+        }
+
+        /** Fills {@code bytes} from {@code position}, always seeking; false if EOF reached first. */
+        private boolean readFully(byte[] bytes, long position) throws IOException {
+            filePointer = UNKNOWN;
+            raf.seek(position);
+            int filled = 0;
+            while (filled < bytes.length) {
+                int read = raf.read(bytes, filled, bytes.length - filled);
+                if (read < 0) {
+                    return false;
+                }
+                filled += read;
+            }
+            return true;
+        }
+
+        private void truncateFile(long length) throws IOException {
+            filePointer = UNKNOWN;
+            raf.setLength(length);
         }
 
         void close() {
@@ -571,19 +608,5 @@ final class ResendLog implements Closeable {
                 LOGGER.log(Level.WARNING, "Failed to delete resend-log segment " + file, e);
             }
         }
-    }
-
-    /** Fills {@code bytes} from {@code position}, seeking there first; false if EOF reached first. */
-    private static boolean readFully(RandomAccessFile raf, byte[] bytes, long position) throws IOException {
-        raf.seek(position);
-        int filled = 0;
-        while (filled < bytes.length) {
-            int read = raf.read(bytes, filled, bytes.length - filled);
-            if (read < 0) {
-                return false;
-            }
-            filled += read;
-        }
-        return true;
     }
 }

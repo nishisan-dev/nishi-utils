@@ -25,7 +25,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -266,6 +268,73 @@ class ResendLogFileIoTest {
         assertReopenedContent(tempDir, 7, expected);
     }
 
+    /**
+     * Uma gravação que falha no meio deixa o ponteiro em qualquer lugar. A seguinte precisa voltar ao
+     * início do registro perdido, tanto depois de outra gravação (ponteiro reaproveitado) quanto depois
+     * de uma leitura.
+     */
+    @ParameterizedTest(name = "leitura antes da falha={0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("Gravação que falha no meio não desloca a seguinte")
+    void gravacaoQueFalhaNoMeioNaoDeslocaASeguinte(boolean readBeforeFailure) throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (ResendLog log = open(tempDir, 1_000, false)) {
+            appendExpecting(log, expected, 1L, 40);
+            Object segment = activeSegment(log);
+            FailingFile file = new FailingFile(onlySegment(tempDir));
+            RandomAccessFile original = (RandomAccessFile) segmentField("raf").get(segment);
+            file.seek(original.getFilePointer());
+            segmentField("raf").set(segment, file);
+            original.close();
+            appendExpecting(log, expected, 2L, 40);
+            if (readBeforeFailure) {
+                assertNotNull(log.get(1L));
+            }
+            long bytesBefore = log.totalBytes();
+
+            file.failNextWrite = true;
+            assertFalse(log.append(3L, TIMESTAMP, frame(3L, 400)));
+
+            assertEquals(bytesBefore, log.totalBytes(), "a gravação que falhou não pode contar bytes");
+            assertEquals(2L, log.size());
+            long pointerAfterFailure = segmentField("filePointer").getLong(segment);
+            // Sem leitura no meio: é a gravação seguinte que precisa reposicionar o ponteiro.
+            appendExpecting(log, expected, 3L, 400);
+            appendExpecting(log, expected, 4L, 40);
+            assertFileHoldsExactly(onlySegment(tempDir), expected);
+            assertContent(log, expected);
+            assertEquals(-1L, pointerAfterFailure, "a gravação que falhou deixa o ponteiro desconhecido");
+        }
+        assertReopenedContent(tempDir, 1_000, expected);
+    }
+
+    @ParameterizedTest(name = "cauda rasgada={0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("A primeira gravação depois de reabrir se posiciona, com ou sem cauda rasgada")
+    void primeiraGravacaoDepoisDeReabrirSePosiciona(boolean tornTail) throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (ResendLog log = open(tempDir, 1_000, false)) {
+            appendExpecting(log, expected, 1L, 40);
+            appendExpecting(log, expected, 2L, 40);
+        }
+        Path file = onlySegment(tempDir);
+        if (tornTail) {
+            Files.write(file, ByteBuffer.allocate(Integer.BYTES + 200).putInt(1 << 20).array(),
+                    StandardOpenOption.APPEND);
+        }
+        try (ResendLog log = open(tempDir, 1_000, false)) {
+            Object segment = activeSegment(log);
+            assertEquals(-1L, segmentField("filePointer").getLong(segment),
+                    "a varredura e o corte da cauda deixam o ponteiro desconhecido");
+            appendExpecting(log, expected, 3L, 0);
+            assertEquals(log.totalBytes(), segmentField("filePointer").getLong(segment),
+                    "a gravação inteira deixa o ponteiro na próxima posição de gravação");
+            appendExpecting(log, expected, 4L, 40);
+            assertFileHoldsExactly(file, expected);
+        }
+        assertReopenedContent(tempDir, 1_000, expected);
+    }
+
     @Test
     @DisplayName("Leituras e gravações concorrentes preservam cada byte")
     void leiturasEGravacoesConcorrentesPreservamCadaByte() throws Exception {
@@ -410,6 +479,38 @@ class ResendLogFileIoTest {
         assertEquals(3, segments(tempDir).size());
         assertDirectoryHoldsExactly(tempDir, expected);
         assertReopenedContent(tempDir, 5, expected);
+    }
+
+    /** Arquivo de segmento cuja próxima gravação, quando pedido, grava metade dos bytes e falha. */
+    private static final class FailingFile extends RandomAccessFile {
+
+        private boolean failNextWrite;
+
+        FailingFile(Path file) throws IOException {
+            super(file.toFile(), "rw");
+        }
+
+        @Override
+        public void write(byte[] bytes) throws IOException {
+            if (failNextWrite) {
+                failNextWrite = false;
+                super.write(bytes, 0, bytes.length / 2);
+                throw new IOException("falha simulada no meio da gravação");
+            }
+            super.write(bytes);
+        }
+    }
+
+    private static Object activeSegment(ResendLog log) throws ReflectiveOperationException {
+        Field active = ResendLog.class.getDeclaredField("active");
+        active.setAccessible(true);
+        return active.get(log);
+    }
+
+    private static Field segmentField(String name) throws ReflectiveOperationException {
+        Field field = Class.forName(ResendLog.class.getName() + "$Segment").getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
     }
 
     private static ResendLog open(Path dir, int segmentMaxEntries, boolean fsync) {
