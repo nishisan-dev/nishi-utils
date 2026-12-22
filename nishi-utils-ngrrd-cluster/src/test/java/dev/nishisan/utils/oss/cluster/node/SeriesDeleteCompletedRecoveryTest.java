@@ -33,6 +33,7 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
 import dev.nishisan.utils.oss.cluster.catalog.NodeState;
+import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesDeletion;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
@@ -799,6 +800,68 @@ class SeriesDeleteCompletedRecoveryTest {
         }
         assertEquals(3, rpc.count(Commands.SERIES_INSPECT, OWNER), "sem liderança, nem sonda");
         assertEquals(0, rpc.count(Commands.DELETE_APPLY, OWNER) + rpc.count(Commands.DELETE_APPLY, COPY));
+    }
+
+    /** O dono não responde a nada, como um nó parado para sempre; a cópia segue no ar. */
+    private void ownerNeverAnswers() {
+        rpc.beforeCall = (node, command) -> {
+            if (OWNER.equals(node)) throw new NgrrdClusterException(ErrorCode.TIMEOUT, command + " sem resposta");
+        };
+    }
+
+    @Test
+    void exclusaoComODonoForaDoArFalhaEDesfazAReserva() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        ownerNeverAnswers();
+
+        DeleteResult result = handler.delete(request());
+
+        assertEquals(DeleteStatus.ERROR, result.status());
+        assertEquals(ErrorCode.TIMEOUT, result.errorCode());
+        SeriesPlacement placement = catalog.placements.get(KEY);
+        assertNull(placement.deletion(), "a reserva sem commit é desfeita: a exclusão não fica pendente");
+        assertEquals(PlacementState.ACTIVE, placement.state());
+        assertTrue(placement.isOwnedBy(OWNER), "a série segue contando para o nó fora do ar");
+        cyclesEverySecond(handler, 3);
+        assertEquals(1, rpc.count(Commands.DELETE_PREPARE, OWNER), "nada a retomar: só um pedido novo tenta de novo");
+        assertEquals(0, metric(handler, "seriesDelete.pending"));
+
+        // Todo nó do catálogo participa: a série de um dono no ar também não é excluída.
+        catalog.placements.put("other", SeriesPlacement.active(COPY, NOW - HOUR));
+        assertEquals(DeleteStatus.ERROR, handler.delete(request("other", "op-other")).status());
+        assertNull(catalog.placements.get("other").deletion());
+    }
+
+    @Test
+    void exclusaoDeSerieMigrandoERecusadaSemChamarOsParticipantes() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        SeriesPlacement migrating = SeriesPlacement.migrating(original, COPY, "m-1", NOW);
+        catalog.placements.put(KEY, migrating);
+
+        assertEquals(DeleteStatus.REFUSED_MIGRATING, handler.delete(request()).status());
+
+        assertEquals(migrating, catalog.placements.get(KEY));
+        assertTrue(rpc.calls.isEmpty(), rpc.calls.toString());
+    }
+
+    @Test
+    void donoQueVoltaVazioSoAceitaAExclusaoComCorteDepoisDaHoraSeguinte() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        // O dono voltou com o mesmo id e o volume vazio: ACTIVE no catálogo, sem objeto e sem entrada no journal.
+        SeriesPlacement placement = SeriesPlacement.active(OWNER, NOW - HOUR);
+        catalog.placements.put(GHOST, placement);
+
+        DeleteResult refused = handler.delete(new DeleteRequest(GHOST, new DeletePrecondition(NOW), "op-now"));
+
+        assertEquals(DeleteStatus.REFUSED_RECENT_WRITE, refused.status(),
+                "sem histórico, a marca de recebimento vale o fim da hora corrente; NOW é o corte padrão da CLI");
+        assertNull(catalog.placements.get(GHOST).deletion());
+
+        DeleteResult deleted = handler.delete(new DeleteRequest(GHOST, new DeletePrecondition(NOW + 2 * HOUR), "op-later"));
+
+        assertEquals(DeleteStatus.DELETED, deleted.status());
+        assertNull(catalog.placements.get(GHOST), "a série deixa de contar para o nó");
+        assertEquals(FINISHED, ownerJournal.get(GHOST).phase());
     }
 
     @Test
