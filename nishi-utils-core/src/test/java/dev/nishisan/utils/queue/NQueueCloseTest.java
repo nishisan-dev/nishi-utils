@@ -36,6 +36,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -82,21 +83,31 @@ class NQueueCloseTest {
     void closeCancelaACompactacaoQueNaoTerminaATempo() throws Exception {
         List<String> steps = Collections.synchronizedList(new ArrayList<>());
         CountDownLatch copying = new CountDownLatch(1);
+        AtomicReference<NQueue<String>> opened = new AtomicReference<>();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicBoolean copyOver = new AtomicBoolean();
         NQueue<String> queue = compacting((step, completed) -> {
             if (step == QueueIoProbe.Step.COMPACTION_COPY && !completed) {
                 copying.countDown();
-                sleep(12_000);
+                // Sem depender do relógio: a cópia só anda depois do cancelamento, e ainda demora um pouco.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(40);
+                while (!cancelled.get() && System.nanoTime() < deadline) {
+                    sleep(20);
+                    cancelled.set(opened.get() != null && opened.get().testIsCompactionCancelled());
+                }
+                sleep(300);
+                copyOver.set(true);
             }
             if (step == QueueIoProbe.Step.DATA_SWAP) {
                 steps.add(step.name());
             }
         });
+        opened.set(queue);
         assertTrue(copying.await(10, TimeUnit.SECONDS));
 
-        long start = System.nanoTime();
         queue.close();
-        assertTrue(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start) >= 11,
-                "o close() espera a tarefa cancelada terminar");
+        assertTrue(cancelled.get(), "o close() desiste de esperar e cancela a compactação");
+        assertTrue(copyOver.get(), "o close() espera a tarefa cancelada terminar");
         assertEquals(List.of(), steps, "a troca é proibida depois do cancelamento");
         assertFalse(Files.exists(tempDir.resolve(NAME).resolve("data.log.compacting")));
         assertRemaining();

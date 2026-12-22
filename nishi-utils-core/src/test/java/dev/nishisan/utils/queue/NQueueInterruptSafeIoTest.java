@@ -40,6 +40,7 @@ import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -177,10 +178,12 @@ class NQueueInterruptSafeIoTest {
     void chamadorSempreInterrompidoAindaAgendaCompactacaoPorTempo() throws Exception {
         NQueue.Options options = NQueue.Options.defaults().withFsync(false).withShortCircuit(false)
                 .withRetentionPolicy(NQueue.Options.RetentionPolicy.TIME_BASED)
-                .withRetentionTime(Duration.ofSeconds(2)).withCompactionInterval(Duration.ZERO);
+                .withRetentionTime(Duration.ofHours(1)).withCompactionInterval(Duration.ZERO);
+        AtomicLong now = new AtomicLong(System.currentTimeMillis());
         try (NQueue<String> queue = NQueue.open(tempDir, "retention", options)) {
+            queue.testSetClock(now::get);
             queue.offer("velho");
-            Thread.sleep(2_100);
+            now.addAndGet(Duration.ofHours(2).toMillis());
             interrupted(() -> queue.offer("novo"));
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             while (queue.getRecordCount() != 1L && System.nanoTime() < deadline) {

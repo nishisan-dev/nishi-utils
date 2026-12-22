@@ -127,9 +127,10 @@ class NQueueIoFailureTest {
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
     void expiracaoQueFalhaNaoAvancaOCursor(boolean completed) throws Exception {
-        NQueue.Options options = options().withExpireAfterWrite(Duration.ofMillis(20));
+        NQueue.Options options = options().withExpireAfterWrite(Duration.ofHours(1));
         try (NQueue<String> queue = filled(options, "a", "b")) {
-            Thread.sleep(60);
+            long later = System.currentTimeMillis() + Duration.ofHours(2).toMillis();
+            queue.testSetClock(() -> later);
             queue.testSetIoHook(NQueueFaults.fail(QueueIoProbe.Step.META_WRITE, completed, 1));
             assertThrows(IOException.class, queue::flushExpired);
             assertEquals(2L, queue.size());

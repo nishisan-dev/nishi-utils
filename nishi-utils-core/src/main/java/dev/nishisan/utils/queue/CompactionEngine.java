@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 
 /**
  * Manages background compaction for {@link NQueue}.
@@ -90,6 +91,8 @@ class CompactionEngine {
     private final Path tempDataPath;
     private final ReentrantLock queueLock;
     private final QueueIoProbe ioProbe;
+    /** Epoch millis, the same clock that stamps the records. */
+    private final LongSupplier clock;
     private final StateSnapshotProvider snapshotProvider;
     private final OldestRecordTimestampSupplier oldestRecordTimestamp;
     private final SwapHandler swapHandler;
@@ -100,14 +103,18 @@ class CompactionEngine {
     private long lastCompactionTimeNanos = System.nanoTime();
 
     private final ExecutorService compactionExecutor;
-    /** Set, under the queue lock, once close() gave up waiting: from then on the file must not be swapped. */
-    private volatile boolean cancelled;
+    /**
+     * Set, under the queue lock, once close() gave up waiting: from then on the file must not be swapped.
+     * Package-private so NQueue can expose it for testing.
+     */
+    volatile boolean cancelled;
 
     /** The copy checks for cancellation between blocks of this size. */
     private static final long COPY_BLOCK_BYTES = 8L * 1024 * 1024;
 
     CompactionEngine(NQueue.Options options, Path dataPath, Path tempDataPath, ReentrantLock queueLock,
             QueueIoProbe ioProbe,
+            LongSupplier clock,
             StateSnapshotProvider snapshotProvider,
             OldestRecordTimestampSupplier oldestRecordTimestamp,
             SwapHandler swapHandler,
@@ -117,6 +124,7 @@ class CompactionEngine {
         this.tempDataPath = tempDataPath;
         this.queueLock = queueLock;
         this.ioProbe = ioProbe;
+        this.clock = clock;
         this.snapshotProvider = snapshotProvider;
         this.oldestRecordTimestamp = oldestRecordTimestamp;
         this.swapHandler = swapHandler;
@@ -146,7 +154,7 @@ class CompactionEngine {
                 // would fail under interruption and leave the queue without compaction.
                 try {
                     OptionalLong oldest = oldestRecordTimestamp.get();
-                    shouldCompact = oldest.isPresent() && System.currentTimeMillis()
+                    shouldCompact = oldest.isPresent() && clock.getAsLong()
                             - oldest.getAsLong() > TimeUnit.NANOSECONDS.toMillis(options.retentionTimeNanos);
                 } catch (IOException | RuntimeException ignored) {
                     // Only delays the compaction; the caller's operation has already completed.
@@ -335,7 +343,7 @@ class CompactionEngine {
     private long findTimeBasedCutoff(FileChannel dataChannel, long limitOffset) throws IOException {
         long offset = 0;
         long retentionMillis = TimeUnit.NANOSECONDS.toMillis(options.retentionTimeNanos);
-        long cutoffTime = System.currentTimeMillis() - retentionMillis;
+        long cutoffTime = clock.getAsLong() - retentionMillis;
 
         while (offset < limitOffset) {
             checkNotCancelled();

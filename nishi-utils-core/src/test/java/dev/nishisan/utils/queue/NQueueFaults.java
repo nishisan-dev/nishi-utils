@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 
 /** Falhas e quedas simuladas nos passos de disco da {@link NQueue}. */
@@ -76,6 +77,11 @@ public final class NQueueFaults {
                 }
             }
         });
+    }
+
+    /** Troca o relógio que carimba os registros e decide vencimento e retenção. */
+    public static void setClock(NQueue<?> queue, LongSupplier clock) {
+        queue.testSetClock(clock);
     }
 
     /** Desfaz qualquer das falhas instaladas por esta classe. */

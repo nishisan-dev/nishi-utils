@@ -43,6 +43,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -160,6 +161,8 @@ public class NQueue<T> implements Closeable {
     /** Written under {@code lock} and {@link #metaWriteLock}. */
     private volatile QueueFile metaFile;
     private final QueueIoProbe ioProbe;
+    /** Epoch millis of record timestamps, expiration and time-based retention; replaced by tests. */
+    private volatile LongSupplier clock = System::currentTimeMillis;
     private final RecordReader recordReader;
     private final RecordAppender recordAppender;
     private final ReentrantLock lock;
@@ -263,6 +266,7 @@ public class NQueue<T> implements Closeable {
                 this.tempDataPath,
                 this.lock,
                 this.ioProbe,
+                () -> clock.getAsLong(),
                 this::currentState,
                 this::oldestRecordTimestampLocked,
                 new CompactionSwapHandler(),
@@ -1137,6 +1141,7 @@ public class NQueue<T> implements Closeable {
         // Reinitialize CompactionEngine (fresh state, no pending compaction)
         this.compactionEngine = new CompactionEngine(
                 options, dataPath, tempDataPath, lock, ioProbe,
+                () -> clock.getAsLong(),
                 this::currentState,
                 this::oldestRecordTimestampLocked,
                 new CompactionSwapHandler(),
@@ -1283,7 +1288,7 @@ public class NQueue<T> implements Closeable {
                 recordDeliveryIndex(idx);
                 byte[] payload = toBytes(handoffItem.item());
                 NQueueRecord rec = new NQueueRecord(
-                        new NQueueRecordMetaData(idx, System.currentTimeMillis(), null,
+                        new NQueueRecordMetaData(idx, clock.getAsLong(), null,
                                 NQueueHeaders.empty(), payload.length,
                                 handoffItem.item().getClass().getCanonicalName()),
                         payload);
@@ -1329,7 +1334,7 @@ public class NQueue<T> implements Closeable {
 
             NQueueRecordMetaData meta = new NQueueRecordMetaData(
                     newLastIndex,
-                    System.currentTimeMillis(),
+                    clock.getAsLong(),
                     pending.key(),
                     pending.headers(),
                     payload.length,
@@ -1406,7 +1411,7 @@ public class NQueue<T> implements Closeable {
             return 0L;
 
         long expireMillis = TimeUnit.NANOSECONDS.toMillis(options.expireAfterWriteNanos);
-        long now = System.currentTimeMillis();
+        long now = clock.getAsLong();
         long discarded = 0, cursor = consumerOffset;
 
         while (discarded < recordCount) {
@@ -1730,6 +1735,20 @@ public class NQueue<T> implements Closeable {
      */
     void testSetIoHook(QueueIoProbe.Hook hook) {
         ioProbe.install(hook);
+    }
+
+    /**
+     * For testing only. Replaces the clock of timestamps, expiration and retention.
+     */
+    void testSetClock(LongSupplier newClock) {
+        clock = newClock;
+    }
+
+    /**
+     * For testing only. Tells whether close() gave up waiting for the running compaction.
+     */
+    boolean testIsCompactionCancelled() {
+        return compactionEngine.cancelled;
     }
 
     /**
