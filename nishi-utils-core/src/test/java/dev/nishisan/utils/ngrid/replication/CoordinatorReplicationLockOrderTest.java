@@ -240,6 +240,51 @@ class CoordinatorReplicationLockOrderTest {
 
     @Test
     @Timeout(30)
+    void chunkDeCadeiaInvalidadaNaoInstalaQuandoALiderancaVoltaAOrigemAntesDoAbandono() throws Exception {
+        // A liderança sai da origem do snapshot e volta a ela com o abandono ainda adiado: a cadeia antiga segue
+        // registrada e a origem é de novo o líder, então só a marca `invalidated` impede o último chunk dela de
+        // instalar e fazer o cutover.
+        respond(request(), 0, true, 40L);
+        awaitCondition(() -> handler.chunks.get() == 1 && physicalInstalls().containsKey(TOPIC)
+                && transport.sentOfType(MessageType.SYNC_REQUEST).size() == 2, 5_000);
+        Object stale = snapshotInstalls().get(TOPIC);
+
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch abandonDeferred = new CountDownLatch(1);
+        ReplicationManager.BEFORE_DEFERRED_ABANDON_FOR_TEST = () -> {
+            ReplicationManager.BEFORE_DEFERRED_ABANDON_FOR_TEST = null;
+            abandonDeferred.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        try {
+            runWhileLifecycleLockIsBusy(() -> coordinator.acceptHandbackWinner(OTHER, 7L));
+            assertTrue(abandonDeferred.await(5, TimeUnit.SECONDS), "o abandono deve ser adiado para o executor");
+            awaitCondition(() -> {
+                heartbeat();
+                coordinator.reevaluateLeadership();
+                return LEADER.equals(currentLeader());
+            }, 5_000);
+            assertSame(stale, snapshotInstalls().get(TOPIC), "a cadeia obsoleta ainda está registrada");
+
+            deliverAndAwaitInstallTask(() ->
+                    respond(transport.sentOfType(MessageType.SYNC_REQUEST).getLast(), 1, false, 40L));
+
+            assertEquals(1, handler.chunks.get(), "chunk de cadeia invalidada não pode ser instalado");
+            assertEquals(0, handler.installed.get(), "cadeia invalidada não chega ao checkpoint final");
+            assertEquals(0L, manager.appliedFrontiers().byTopic().getOrDefault(TOPIC, 0L), "sem cutover");
+        } finally {
+            release.countDown();
+        }
+        awaitCondition(() -> !snapshotInstalls().containsKey(TOPIC) && physicalInstalls().isEmpty()
+                && handler.aborted.get() == 1, 5_000);
+    }
+
+    @Test
+    @Timeout(30)
     void fimDoCutoverDoBootstrapNaoChamaCoordinatorSegurandoLockDoSnapshot() throws Exception {
         // B1: a promoção pós-bootstrap chama o coordinator só depois de soltar o lock do snapshot. Uma thread que
         // segura o lock do coordinator e pede o do snapshot (qualquer caminho L_C → L_S, presente ou futuro) não
@@ -332,6 +377,22 @@ class CoordinatorReplicationLockOrderTest {
     }
 
     // ------------------------------------------------------------------ apoio
+
+    /**
+     * Entrega um chunk e só retorna quando a tarefa de install dele terminou: com o lock do tópico preso, a tarefa
+     * entra na fila; solto o lock, ela o segura até o fim.
+     */
+    private void deliverAndAwaitInstallTask(Runnable delivery) throws Exception {
+        ReentrantLock installLock = installLocks().get(TOPIC);
+        assertTrue(installLock.tryLock(5, TimeUnit.SECONDS), "a tarefa do chunk anterior não terminou");
+        try {
+            delivery.run();
+            awaitCondition(installLock::hasQueuedThreads, 5_000);
+        } finally {
+            installLock.unlock();
+        }
+        awaitCondition(() -> !installLock.hasQueuedThreads() && installTaskLeft(), 5_000);
+    }
 
     /**
      * Na primeira passagem pela janela do cutover (lock do snapshot preso pela thread do install), dispara a ação
@@ -469,9 +530,10 @@ class CoordinatorReplicationLockOrderTest {
         fail("condição não se cumpriu em " + timeoutMs + " ms");
     }
 
-    /** Handler transacional que conta resets e instalações concluídas. */
+    /** Handler transacional que conta resets, chunks instalados, instalações concluídas e abortos. */
     private static final class CountingHandler implements ReplicationHandler {
         final AtomicInteger resets = new AtomicInteger();
+        final AtomicInteger chunks = new AtomicInteger();
         final AtomicInteger installed = new AtomicInteger();
         final AtomicInteger aborted = new AtomicInteger();
 
@@ -493,6 +555,11 @@ class CoordinatorReplicationLockOrderTest {
         @Override
         public void resetState() {
             resets.incrementAndGet();
+        }
+
+        @Override
+        public void installSnapshot(Object snapshot) {
+            chunks.incrementAndGet();
         }
 
         @Override
