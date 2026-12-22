@@ -107,11 +107,11 @@ import java.util.logging.Logger;
  * faixa.</p>
  *
  * <p>Só começa se há na faixa uma rota que ela possa soltar: de outro destino, não parado, ou sem dono (geração
- * trocada), que é descartada. Com o nó da cabeça no ar, as sem dono só contam a partir de um oitavo da faixa ({@link
- * #OWNERLESS_SHARE}): abaixo disso, saem quando a cabeça chega nelas. Na principal, soltar é entregar ou mudar para a
- * faixa do destino, com espaço nele ou não, então o que a varredura leu não pede outra. Entre duas da mesma faixa há
- * uma pausa de {@value #SWEEP_PAUSE_FACTOR} vezes a duração da anterior: varrer toma no máximo um quinto do tempo, dure
- * o que durar a lentidão.</p>
+ * trocada), que é descartada. Com o nó da cabeça no ar, as sem dono só contam a partir de um oitavo da faixa
+ * ({@link #OWNERLESS_SHARE}): abaixo disso, saem quando a cabeça chega nelas. Na principal, soltar é entregar ou mudar
+ * para a faixa do destino, com espaço nele ou não, então o que a varredura leu não pede outra. Entre duas da mesma
+ * faixa há uma pausa de {@value #SWEEP_PAUSE_FACTOR} vezes a duração da anterior: cada faixa passa no máximo um quinto
+ * do tempo em varredura, dure o que durar a lentidão. O limite é por faixa, não para a soma delas.</p>
  *
  * <p><strong>Teto</strong> (D29). Um registro de {@code b} bytes só é admitido em disco se
  * {@code físico + vivo + 2b ≤ teto} (do nó e da soma dos spills); senão, fica na memória e o spill é marcado
@@ -892,8 +892,8 @@ final class NodeSpill {
 
     /**
      * Há na faixa rota que valha uma varredura, entre as sem amostra já regravada na que está em curso: uma de um nó
-     * não parado que não é o da cabeça ou, sem dono, com o nó da cabeça parado ou a partir de 1/{@value
-     * #OWNERLESS_SHARE} das amostras da faixa.
+     * não parado que não é o da cabeça ou, sem dono, com o nó da cabeça parado ou a partir de um oitavo das amostras da
+     * faixa ({@link #OWNERLESS_SHARE}).
      */
     private boolean hasRouteToRelease(SpillLane lane, LaneState state) {
         long ownerless = 0L;

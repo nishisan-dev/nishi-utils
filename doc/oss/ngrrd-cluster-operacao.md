@@ -1788,13 +1788,21 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   último segundo, levaria mais de 10 s para esvaziar o que a faixa tem em disco). Se atrás dela há séries de outros
   destinos, que não estão parados, uma **varredura** relê a faixa, solta essas séries e regrava o resto na mesma ordem.
   Enquanto isso, a faixa continua saindo para o nó parado ou lento, no ritmo dele. A varredura não precisa de espaço
-  livre no teto e respeita uma pausa entre duas da mesma faixa: 4 vezes a duração da anterior, no mínimo 1 s. Assim ela
-  ocupa no máximo um quinto do tempo da thread do spill, mesmo com um nó lento por horas. A métrica `spillSweeps`
-  conta as terminadas.
+  livre no teto e respeita uma pausa entre duas da mesma faixa: 4 vezes a duração da anterior, no mínimo 1 s. Assim
+  cada faixa passa no máximo um quinto do tempo em varredura, mesmo com um nó lento por horas. O limite é por faixa, e
+  não para a soma delas: várias podem varrer ao mesmo tempo, na mesma thread do spill. A métrica `spillSweeps` conta
+  as terminadas.
 
   - Com mais de 32 destinos ao mesmo tempo num spill, alguns dividem uma faixa e podem esperar um pelo outro. A ordem
     de cada série não muda.
-  - Uma varredura também descarta as amostras de gerações já substituídas, que ocupariam o teto até o nó voltar.
+  - "Lento" depende do que há em disco: um nó saudável com mais de 10 s de dado no spill também conta. Aí, uma série que
+    mudou de dono faz a faixa ser relida e regravada uma vez.
+  - Uma varredura também descarta as amostras de gerações já substituídas. Com o nó parado, elas bastam para pedir uma.
+    Com o nó no ar, só a partir de um oitavo das amostras da faixa; abaixo disso, saem quando chega a vez delas.
+  - Se um destino no ar não tem espaço, a varredura espera por ele por um tempo limitado: ao todo, 1 s ou a duração da
+    varredura anterior da faixa, o que for maior. O que ele não recebeu fica para a próxima.
+  - Os blocos que a varredura regrava entram na média de `spillBytesPerSample` e costumam ser menores. Com as médias
+    descongeladas (nó no ar), a cobertura pode cair e o teto `auto` subir enquanto há varreduras.
 
   Se o uso físico passar do teto, sai `NGRRD_CLIENT_SPILL_CEILING_VIOLATION` (`SEVERE`), que indica defeito na conta.
 
@@ -1803,6 +1811,13 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   bloco por spill concorrente. Com blocos de ~880 B, o excesso medido antes da troca do armazenamento do spill foi de
   +186 a +640 B, sem o disco real passar do total; a medição não foi repetida depois da troca. A
   serialização da admissão contra o total fica para a próxima versão.
+
+  A varredura também pode levar a soma acima do `maxBytesTotal`, porque regravar não passa pela admissão nem espera
+  espaço: com o disco cheio, esperar prenderia as amostras que ela solta. No pior caso calculado, com a soma já no
+  limite da admissão e dezenas de spills varrendo juntos, o excesso é de cerca de 4% do total, mais dois pedaços
+  (`teto do nó / 512`) por spill: até uns 7% ao todo com 30 spills de teto igual à metade do total. Com esse teto, são
+  necessários mais de 14 spills varrendo ao mesmo tempo para passar do total. É cálculo, não medição. Num disco sem
+  folga, desconte essa margem do `maxBytesTotal`.
 
 - **O spill não sobrevive ao reinício do cliente.** Ele guarda amostras só enquanto o processo vive:
 
