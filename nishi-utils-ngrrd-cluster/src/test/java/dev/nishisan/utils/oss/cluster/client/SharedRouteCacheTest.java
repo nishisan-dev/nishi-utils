@@ -22,6 +22,8 @@ import dev.nishisan.utils.oss.api.Sample;
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig.WriteFailureReporting;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -142,6 +144,47 @@ class SharedRouteCacheTest {
         DefaultNgrrdClusterClient.failRemovedGenerations(resolver, handles, K, Set.of(), "ausente: ");
 
         assertFalse(resolver.masksDeletedGeneration(K));
+    }
+
+    // ------------------------------------------------------------ lápide que ficou para trás de um OPEN aceito
+
+    /** Handle aberto com a lápide da mesma geração no cache, já com a primeira rota retirada por ociosidade. */
+    private RemoteSeriesHandle reopenedOverTombstone() {
+        resolver.noteDeleted(K, GEN);
+        RemoteSeriesHandle handle = writingHandle();
+        awaitRouteRetired();
+        assertTrue(resolver.masksDeletedGeneration(K), "a lápide não cede à mesma geração");
+        return handle;
+    }
+
+    @Test
+    void lapideVelhaNaoEncerraOHandleReabertoQuandoARotaOciosaERecriada() {
+        RemoteSeriesHandle handle = reopenedOverTombstone();
+
+        handle.write("in", new Sample(2L, 2d));
+        handle.flush();
+
+        assertTrue(handle.isOpen());
+        assertEquals(Set.of(1L, 2L), fixture.nodes.acceptedEpochs(K).keySet());
+
+        awaitRouteRetired();
+        assertEquals(ErrorCode.SERIES_DELETED, assertThrows(NgrrdClusterException.class,
+                () -> fixture.write(new FakeWriterContext().unpinned(), K, 3L)).code(), "sem geração presa, recusa");
+    }
+
+    @Test
+    void geracaoApagadaDeVerdadeEncerraOHandlePelaRecusaDoNo() {
+        RemoteSeriesHandle handle = reopenedOverTombstone();
+        fixture.rpc.respondNext((command, body) ->
+                new WriteBatchResponse(Map.of(K, SeriesStatus.SERIES_DELETED), Map.of(), Map.of()));
+
+        handle.write("in", new Sample(2L, 2d));
+
+        Await.untilTrue("handle encerrado pela recusa do nó", AWAIT, () -> !handle.isOpen());
+        assertEquals(ErrorCode.SERIES_DELETED, assertThrows(NgrrdClusterException.class,
+                () -> handle.write("in", new Sample(3L, 3d))).code());
+        assertEquals(Set.of(1L), fixture.nodes.acceptedEpochs(K).keySet());
+        assertEquals(1L, fixture.markFailures(), "a amostra recusada é reportada");
     }
 
     // ------------------------------------------------------------ recusas guardadas

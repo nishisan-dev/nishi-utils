@@ -80,10 +80,11 @@ class DefaultNgrrdClusterClientMapsTest {
 
         try (DefaultNgrrdClusterClient client = DefaultNgrrdClusterClient.assemble(config, node, dataDir, false)) {
             // A lápide gravada pelo resolver recusa a escrita no dispatcher, sem rede: só vale se o cache for o mesmo.
+            // Contexto sem geração presa: a lápide do cache não recusa um handle aberto.
             client.resolver().noteDeleted("series-1", "g1");
             NgrrdClusterException refused = assertThrows(NgrrdClusterException.class,
                     () -> client.dispatcher().enqueue("storage-a", new SeriesWrite("series-1", "in", 1L, 1d, "g1"),
-                            new FakeWriterContext()));
+                            new FakeWriterContext().unpinned()));
 
             assertEquals(ErrorCode.SERIES_DELETED, refused.code());
             assertOnlyNodesMap(client.node());

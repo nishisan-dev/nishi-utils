@@ -230,10 +230,15 @@ class RouteRefusalRestoreTest {
     }
 
     @Test
-    void lapideDaGeracaoRecusaAAtivacaoSemCriarRota() {
+    void lapideDaGeracaoRecusaAEscritaDiretaSemCriarRotaENaoOHandleReaberto() {
         cache.tombstone(K, GEN);
-        assertEquals(ErrorCode.SERIES_DELETED, refusal(context, 1L));
+        assertEquals(ErrorCode.SERIES_DELETED, refusal(new FakeWriterContext().unpinned(), 1L));
         assertFalse(fixture.dispatcher.hasRoute(K));
+
+        // Um handle que ainda admite abriu a série depois da lápide.
+        fixture.write(context, K, 2L);
+        fixture.flush(K);
+        assertEquals(Map.of(2L, 5L), fixture.nodes.acceptedEpochs(K));
     }
 
     @Test

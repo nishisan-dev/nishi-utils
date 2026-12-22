@@ -1779,10 +1779,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * a que a rota recebeu do nó. Um contexto que prende a geração (um handle) não é recusado: ele se fecha no próprio
      * terminal, então, se ainda admite, a série foi aberta depois da quarentena e a recusa guardada está velha.</p>
      *
+     * <p>A lápide da geração segue a mesma regra: só recusa o contexto que não prende a geração. O cache não a troca por
+     * uma entrada da mesma geração, então ela pode ficar para trás de um {@code OPEN} que o dono aceitou. Se a geração
+     * foi mesmo apagada, o nó recusa o lote e o handle termina por ele.</p>
+     *
      * @throws RouteClosedException  se o contexto não admite mais
-     * @throws NgrrdClusterException {@link ErrorCode#CLOSED} com o dispatcher fechado; {@link ErrorCode#SERIES_DELETED}
-     *                               se o cache tem a lápide desta geração; {@link ErrorCode#QUARANTINED} se ele tem a
-     *                               quarentena dela
+     * @throws NgrrdClusterException {@link ErrorCode#CLOSED} com o dispatcher fechado; para um contexto que não prende a
+     *                               geração, {@link ErrorCode#SERIES_DELETED} se o cache tem a lápide dela e
+     *                               {@link ErrorCode#QUARANTINED} se ele tem a quarentena dela
      */
     SeriesRoute activate(String key, String owner, String generation, WriterContext context) {
         routeProbe.beforeActivation(key);
@@ -1807,7 +1811,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             if (entry != null && !Objects.equals(entry.generationId(), generation)) {
                 entry = null;
             }
-            if (entry != null && entry.state() == RouteEntry.State.DELETED) {
+            if (entry != null && entry.state() == RouteEntry.State.DELETED && !context.pinsGeneration()) {
                 refused[0] = new NgrrdClusterException(ErrorCode.SERIES_DELETED, "série apagada: " + key);
                 return previous;
             }
