@@ -1208,13 +1208,31 @@ public class NQueue<T> implements Closeable {
      *                     consumed and the next call returns the same one
      */
     public Optional<NQueueRecord> pollRecord() throws IOException {
+        return pollRecord(true);
+    }
+
+    /**
+     * {@link #pollRecord()} without the expiration sweep: removes the head, expired or not.
+     *
+     * <p><b>Internal:</b> used by the NGrid replication, where each replicated poll removes exactly one record;
+     * no compatibility guarantee.
+     *
+     * @return the removed record, or empty if the queue is empty
+     * @throws IOException as in {@link #pollRecord()}
+     */
+    public Optional<NQueueRecord> pollRecordIgnoringExpiration() throws IOException {
+        return pollRecord(false);
+    }
+
+    private Optional<NQueueRecord> pollRecord(boolean discardExpired) throws IOException {
         lock.lock();
         try {
             if (recordCount == 0 && handoffItem == null && enableMemoryBuffer) {
                 stager.drainSync();
             }
 
-            skipExpiredRecordsLocked();
+            if (discardExpired)
+                skipExpiredRecordsLocked();
 
             if (handoffItem != null) {
                 long idx = handoffItem.index();

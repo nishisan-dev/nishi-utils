@@ -584,8 +584,11 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
                 case OFFER -> queue.offer(command.key(), command.headers(), (T) command.value());
                 case POLL -> {
                     // Never the blocking poll(): waiting here, with operationLock held, would stop every
-                    // operation of the queue, including the offer that would end the wait.
-                    if (queue.pollRecord().isEmpty()) {
+                    // operation of the queue, including the offer that would end the wait. And always the head,
+                    // expired or not: the leader chose the item, and discarding expired ones first would make
+                    // this node remove a later one, that nobody consumed. What the leader discards when it
+                    // reads is not replicated; a follower keeps those records until the polls that follow.
+                    if (queue.pollRecordIgnoringExpiration().isEmpty()) {
                         warnPollOnEmptyQueue();
                     }
                 }

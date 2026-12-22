@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -35,6 +36,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 @Timeout(value = 20, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class QueueApplyPollTest {
 
+    private static final Duration TTL = Duration.ofSeconds(1);
+
     @TempDir
     Path tempDir;
 
@@ -43,9 +46,50 @@ class QueueApplyPollTest {
         QueueClusterService<String> service = service(NQueue.Options.defaults());
         apply(service, QueueReplicationCommand.poll("a"));
         apply(service, QueueReplicationCommand.poll("a"));
-        apply(service, QueueReplicationCommand.offer(null, NQueueHeaders.empty(), "b"));
+        apply(service, offer("b"));
         assertEquals(Optional.of("b"), service.peek(), "o POLL sem item não fica devendo uma remoção");
         service.close();
+    }
+
+    /** O item vence depois de ser lido no líder e antes de a remoção ser aplicada. */
+    @Test
+    void itemVencidoEntreALeituraEAAplicacaoNaoCustaOItemSeguinte() throws Exception {
+        QueueClusterService<String> service = service(expiring());
+        apply(service, offer("a"));
+        assertEquals(Optional.of("a"), service.peek());
+        Thread.sleep(TTL.toMillis() + 200);
+        apply(service, offer("b"));
+        apply(service, QueueReplicationCommand.poll("a"));
+        assertEquals(Optional.of("b"), service.peek());
+        service.close();
+    }
+
+    /**
+     * O líder descartou "a" e "b" por vencimento, sem replicar, e entregou "c". O seguidor atrasado aplica essa
+     * única remoção quando tudo já venceu nele: tira um registro só, e "d", que ninguém consumiu, continua lá.
+     */
+    @Test
+    void seguidorAtrasadoRemoveUmRegistroPorPoll() throws Exception {
+        QueueClusterService<String> follower = service(expiring());
+        apply(follower, offer("a"));
+        apply(follower, offer("b"));
+        Thread.sleep(TTL.toMillis() + 200);
+        apply(follower, offer("c"));
+        apply(follower, offer("d"));
+        apply(follower, QueueReplicationCommand.poll("c"));
+        assertEquals(3, follower.queue().getRecordCount());
+        // Promovido, ele descarta os vencidos ao ler e entrega "c" de novo: repetido, nunca perdido.
+        assertEquals(Optional.of("c"), follower.peek());
+        assertEquals(2, follower.queue().getRecordCount());
+        follower.close();
+    }
+
+    private static NQueue.Options expiring() {
+        return NQueue.Options.defaults().withExpireAfterWrite(TTL);
+    }
+
+    private static QueueReplicationCommand offer(String item) {
+        return QueueReplicationCommand.offer(null, NQueueHeaders.empty(), item);
     }
 
     private QueueClusterService<String> service(NQueue.Options options) {
