@@ -52,6 +52,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
@@ -73,6 +74,13 @@ class MaintenanceReopenPoolTest {
     private static final MaintenanceInfo INFO = new MaintenanceInfo(7_000L, "storage-leader", "upgrade");
     private static final RetryPolicy RETRY =
             new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(10), Duration.ofMillis(100));
+    /**
+     * Backoff da sonda de um dono fora do ar. O portão do dono garante uma sonda por intervalo de backoff: com os 10 ms
+     * de {@link #RETRY}, um host carregado não esvazia a fila do pool antes de a sonda seguinte ser permitida, e Y
+     * espera mais de uma. Com 2 s, a fila inteira passa dentro do intervalo.
+     */
+    private static final RetryPolicy PROBE_RETRY =
+            new RetryPolicy(Duration.ofSeconds(5), Duration.ofSeconds(2), Duration.ofSeconds(2));
     /** Prazo normal de uma reabertura de Y: bem abaixo do retryTimeout e do maintenanceTimeout. */
     private static final Duration Y_REOPEN_BUDGET = Duration.ofSeconds(3);
 
@@ -89,6 +97,8 @@ class MaintenanceReopenPoolTest {
     private volatile boolean initialOpen = true;
     /** O OPEN para um dono em manutenção segura até o prazo da tentativa (nó fora do ar sem resposta). */
     private volatile boolean holdOpenUntilTimeout;
+    /** Aberto (contagem zero) por padrão; fechado, segura as reaberturas novas (ver {@link #assertRetained}). */
+    private volatile CountDownLatch reopenGate = new CountDownLatch(0);
     private WriteDispatcher dispatcher;
 
     @AfterEach
@@ -110,10 +120,7 @@ class MaintenanceReopenPoolTest {
                 reopenParallelism);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                key -> {
-                    RemoteSeriesHandle handle = handles.get(key);
-                    return handle != null && handle.reopen();
-                }, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                this::reopen, (key, owner) -> { }, Clock.systemUTC(), null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, reopenParallelism);
         dispatcher.maintenanceView(maintenance.view());
         List<RemoteSeriesHandle> xHandles = new ArrayList<>();
@@ -143,10 +150,7 @@ class MaintenanceReopenPoolTest {
                 "a reabertura de Y esperou atrás de X em manutenção: " + elapsedMs + " ms");
         assertEquals(Y_SERIES, dispatcher.samplesSent(), "só as escritas de Y podem ter saído");
         assertEquals(0L, dispatcher.samplesFailed(), "nenhuma escrita dos donos em manutenção se perde");
-        for (String owner : inMaintenance) {
-            assertEquals((long) seriesPerOwner, dispatcher.bufferedSamples().get(owner),
-                    "as escritas de " + owner + " continuam retidas");
-        }
+        assertRetained(inMaintenance, seriesPerOwner);
         assertTrue(maxOpenInFlightPerSeries.get() <= 1, "nenhuma série com duas reaberturas ao mesmo tempo");
     }
 
@@ -159,10 +163,7 @@ class MaintenanceReopenPoolTest {
                 1);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                key -> {
-                    RemoteSeriesHandle handle = handles.get(key);
-                    return handle != null && handle.reopen();
-                }, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                this::reopen, (key, owner) -> { }, Clock.systemUTC(), null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, 1);
         dispatcher.maintenanceView(maintenance.view());
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
@@ -186,9 +187,10 @@ class MaintenanceReopenPoolTest {
             Await.untilTrue("estouro do modo degradado nas séries de x0", Duration.ofSeconds(15),
                     () -> maintenance.extendedOperations() >= extendedBefore + seriesPerOwner);
             assertEquals(extendedBefore + seriesPerOwner, maintenance.extendedOperations());
-            List<Throwable> expired = new ArrayList<>(log.thrown(Level.WARNING, "Falha ao reabrir a série x0-"));
-            expired.addAll(log.thrown(Level.FINE, "Falha ao reabrir a série x0-").stream()
-                    .filter(t -> t.getMessage().contains("esgotado")).toList());
+            // A métrica sobe antes do registro no log: espera os dois registros antes de conferir a contagem exata.
+            Await.untilTrue("D12 de cada série no log", Duration.ofSeconds(10),
+                    () -> expiredReopens(log).size() >= seriesPerOwner);
+            List<Throwable> expired = expiredReopens(log);
             assertEquals(seriesPerOwner, expired.size(), "um D12 por série e episódio");
             assertTrue(log.count(Level.WARNING, "Falha ao reabrir a série x0-") >= 1, "ao menos um WARNING");
             for (Throwable failure : expired) {
@@ -197,7 +199,7 @@ class MaintenanceReopenPoolTest {
                         failure.getMessage());
             }
             assertEquals(0L, dispatcher.samplesFailed(), "nenhuma escrita se perde no modo degradado");
-            assertEquals((long) seriesPerOwner, dispatcher.bufferedSamples().get("x0"), "as escritas seguem retidas");
+            assertRetained(Set.of("x0"), seriesPerOwner);
             Await.untilTrue("Y conclui no prazo normal", Duration.ofSeconds(3), () -> dispatcher.samplesSent() >= 1);
 
             // --off e o nó de volta: as séries de x0 reabrem e as escritas retidas saem.
@@ -226,15 +228,12 @@ class MaintenanceReopenPoolTest {
                 1);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                key -> {
-                    RemoteSeriesHandle handle = handles.get(key);
-                    return handle != null && handle.reopen();
-                }, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                this::reopen, (key, owner) -> { }, Clock.systemUTC(), null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, 1);
         dispatcher.maintenanceView(maintenance.view());
         List<RemoteSeriesHandle> xHandles = new ArrayList<>();
         for (int i = 0; i < xSeries; i++) {
-            xHandles.add(open("x0-" + i));
+            xHandles.add(open("x0-" + i, PROBE_RETRY));
         }
         List<RemoteSeriesHandle> yHandles = new ArrayList<>();
         for (int i = 0; i < Y_SERIES; i++) {
@@ -255,12 +254,56 @@ class MaintenanceReopenPoolTest {
         // Prazo normal: no máximo uma sonda de x0 (≤ requestTimeout = 1 s) na frente de Y, com folga.
         assertTrue(elapsedMs < 3_000, "Y esperou atrás das tentativas de x0: " + elapsedMs + " ms");
         assertEquals(0L, dispatcher.samplesFailed(), "nenhuma escrita de x0 se perde");
-        assertEquals((long) xSeries, dispatcher.bufferedSamples().get("x0"), "as escritas de x0 continuam retidas");
+        assertRetained(Set.of("x0"), xSeries);
+    }
+
+    /** Estouros do {@code maintenanceTimeout} registrados nas reaberturas das séries de x0. */
+    private static List<Throwable> expiredReopens(WriteDispatcherMaintenanceTest.LevelLog log) {
+        List<Throwable> expired = new ArrayList<>(log.thrown(Level.WARNING, "Falha ao reabrir a série x0-"));
+        expired.addAll(log.thrown(Level.FINE, "Falha ao reabrir a série x0-").stream()
+                .filter(t -> t.getMessage().contains("esgotado")).toList());
+        return expired;
+    }
+
+    /** Reabertura pedida pelo dispatcher; com {@link #reopenGate} fechado, espera antes de tentar. */
+    private boolean reopen(String key) {
+        try {
+            reopenGate.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        RemoteSeriesHandle handle = handles.get(key);
+        return handle != null && handle.reopen();
+    }
+
+    /**
+     * Confere que cada dono retém exatamente {@code samplesPerOwner} amostras. {@code bufferedSamples} não conta o lote
+     * em voo, e as séries em manutenção seguem no ciclo envio, {@code NOT_OPEN} e reabertura: uma leitura avulsa pode
+     * cair no meio de um envio. Com as reaberturas seguradas, cada série para na fila, pausada, no primeiro
+     * {@code NOT_OPEN}, e a contagem fica estável. Uma amostra perdida nunca voltaria a ela.
+     */
+    private void assertRetained(Set<String> owners, int samplesPerOwner) {
+        CountDownLatch gate = new CountDownLatch(1);
+        reopenGate = gate;
+        try {
+            for (String owner : owners) {
+                Await.untilTrue("as " + samplesPerOwner + " escritas de " + owner + " continuam retidas",
+                        Duration.ofSeconds(10), () -> dispatcher.bufferedSamples().get(owner) == samplesPerOwner);
+            }
+            assertEquals(0L, dispatcher.samplesFailed(), "nenhuma escrita retida falhou");
+        } finally {
+            gate.countDown();
+        }
     }
 
     private RemoteSeriesHandle open(String key) {
+        return open(key, RETRY);
+    }
+
+    private RemoteSeriesHandle open(String key, RetryPolicy retryPolicy) {
         RemoteSeriesHandle handle = new RemoteSeriesHandle(key, "yaml", "hash", Map.of(),
-                Ngrrd.OpenOptions.defaults(), new FixedPlacement(), new FakeRpc(), dispatcher, RETRY,
+                Ngrrd.OpenOptions.defaults(), new FixedPlacement(), new FakeRpc(), dispatcher, retryPolicy,
                 Duration.ofSeconds(1), Duration.ofSeconds(1), Clock.systemUTC(), (k, h) -> { },
                 CapabilityFixtures.advertisingAll(), () -> false, null, null, maintenance);
         handle.open();
