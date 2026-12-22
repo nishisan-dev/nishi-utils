@@ -196,9 +196,12 @@ class LeaderFailoverDuringMigrationClusterTest {
         awaitTrue("fechamento sinalizado ao coordenador", () -> leaderNode.migrationCoordinator().isClosed());
         hook.released.countDown();
         closed.get(AWAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        assertEquals(MigrationCoordinator.MigrationOutcome.FAILED,
-                migration.get(AWAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).outcome(),
+        MigrationCoordinator.MigrationResult result = migration.get(AWAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertEquals(MigrationCoordinator.MigrationOutcome.FAILED, result.outcome(),
                 "o líder em fechamento não deveria concluir a migração");
+        // Um abort também sai como FAILED: só a razão mostra que o líder antigo não resolveu nada e deixou para o próximo.
+        assertTrue(result.reason().contains("o próximo líder resolve"),
+                "o líder em fechamento resolveu a migração ele mesmo: " + result.reason());
     }
 
     /** Abre, escreve e faz checkpoint de uma série cujo dono NÃO é o líder atual (retenta com outra série se cair no líder). */
