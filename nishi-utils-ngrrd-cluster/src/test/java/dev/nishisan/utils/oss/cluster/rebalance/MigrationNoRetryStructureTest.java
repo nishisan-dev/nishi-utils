@@ -20,8 +20,9 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class MigrationNoRetryStructureTest {
     private static final Path MAIN = Path.of("src/main/java/dev/nishisan/utils/oss/cluster");
+    /** Envio por qualquer um dos campos: {@code rpc} (sem cancelamento) ou {@code cancellableRpc}. */
     private static final Pattern SEND = Pattern.compile(
-            "rpc\\.call\\([^;]*?Commands\\.MIGRATE_(START|PREPARE|CHUNK|PATCH|COMMIT)\\b", Pattern.DOTALL);
+            "[rR]pc\\.call\\([^;]*?Commands\\.MIGRATE_(START|PREPARE|CHUNK|PATCH|COMMIT)\\b", Pattern.DOTALL);
     private static final Pattern LOOP = Pattern.compile("\\b(for|while)\\s*\\(|\\bdo\\s*\\{");
     /** Laços legítimos: um envio por chunk e um envio por faixa de patch. */
     private static final List<Pattern> ALLOWED = List.of(
@@ -126,12 +127,12 @@ class MigrationNoRetryStructureTest {
     void cadaComandoQueInstalaXSaiDeUmPontoSoEOFinishEOUnicoComRetentativa() throws Exception {
         String executor = source("rebalance/MigrationExecutor.java");
         for (String command : List.of("MIGRATE_PREPARE", "MIGRATE_CHUNK", "MIGRATE_PATCH", "MIGRATE_COMMIT")) {
-            assertEquals(1, count(executor, Pattern.compile("rpc\\.call\\([^;]*?Commands\\." + command + "\\b",
+            assertEquals(1, count(executor, Pattern.compile("[rR]pc\\.call\\([^;]*?Commands\\." + command + "\\b",
                     Pattern.DOTALL)), command + ": um único ponto de envio no executor");
         }
         assertFalse(executor.contains("callWithRetries"), "o executor não tem retentativa");
         String coordinator = source("rebalance/MigrationCoordinator.java");
-        assertEquals(1, count(coordinator, Pattern.compile("rpc\\.call\\([^;]*?Commands\\.MIGRATE_START\\b",
+        assertEquals(1, count(coordinator, Pattern.compile("[rR]pc\\.call\\([^;]*?Commands\\.MIGRATE_START\\b",
                 Pattern.DOTALL)), "MIGRATE_START: um único ponto de envio");
         Matcher retries = Pattern.compile("callWithRetries\\(([^;{]*?)\\);", Pattern.DOTALL).matcher(coordinator);
         List<String> retried = new ArrayList<>();
@@ -146,14 +147,16 @@ class MigrationNoRetryStructureTest {
                 + "r = rpc.call(t, Commands.MIGRATE_COMMIT, b, R.class); }"
                 + " void b() { while (r == null) { r = rpc.call(t, Commands.MIGRATE_PREPARE, b, R.class); } }"
                 + " void c() { do { r = rpc.call(t, Commands.MIGRATE_PATCH, b, R.class); } while (r == null); }"
+                + " void f() { while (r == null) { r = cancellableRpc.call(t, Commands.MIGRATE_CHUNK, b, R.class); } }"
                 + " void d() { for (int seq = 0; seq < total; seq++) { rpc.call(t, Commands.MIGRATE_CHUNK, b, R.class); } }"
                 + " void e() { String s = \"for (;;) rpc.call(t, Commands.MIGRATE_START\"; } }";
-        assertEquals(3, forbiddenLoops(stripCommentsAndLiterals(code)).size(), forbiddenLoops(code).toString());
+        assertEquals(4, forbiddenLoops(stripCommentsAndLiterals(code)).size(), forbiddenLoops(code).toString());
     }
 
     @Test
     void transporteDoClusterFazUmEnvioPorChamada() throws Exception {
         String rpc = source("rpc/TransportClusterRpc.java");
         assertFalse(rpc.matches("(?s).*for \\(int attempt.*sendAndAwait.*"), "sem laço de retentativa na RPC");
+        assertFalse(LOOP.matcher(source("rpc/CancellableRpc.java")).find(), "a RPC cancelável só repassa a chamada");
     }
 }

@@ -75,6 +75,29 @@ class CloseDuringJournalForceTest {
                 () -> assertFalse(reopened.entry("k").marked(), "a liberação em voo ficou durável"));
     }
 
+    @Test
+    void fecharOExecutorDeMigracaoDuranteOForceNaoDerrubaOJournalNemPerdeVinculo() throws Exception {
+        var a = h.side("a");
+        h.seed("k", "a", image(6_000, 1));
+        SeriesPlacement other = h.seed("other", "a", image(6_000, 2));
+
+        NodeTestHooks.beforeJournalForce(a.journal, gate);
+        assertEquals(MigrateStatus.OK, h.start("k", "a", "b", "x").status());
+        assertEquals("ngrrd-migration-src", gate.awaitHolder().getName(), "a marca \"cedida\" está no force");
+        CompletableFuture<Void> pending = submitBinding(a, "other", other);
+        closeWhileForcing(a.executor::close);
+
+        boolean journalFailed = a.journal.isFailed();
+        var reopened = h.restart("a");
+        assertAll(
+                () -> assertFalse(journalFailed, "journal em falha até o restart"),
+                () -> assertDurable(pending),
+                () -> assertEquals(BINDING, reopened.entry("other").definition(), "vínculo perdido depois de reabrir"),
+                () -> assertTrue(reopened.entry("k").marked(), "a marca em voo ficou durável: A não aceita mais"),
+                () -> assertEquals(MigrateStatus.COMMITTED, h.status("b", "k", "x").status(),
+                        "com a marca durável, o commit sai"));
+    }
+
     private void closeWhileForcing(Runnable close) throws InterruptedException {
         Thread closer = ThreadGate.closing(close);
         gate.open();

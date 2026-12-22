@@ -2,9 +2,13 @@ package dev.nishisan.utils.oss.cluster.rebalance;
 
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.node.CustodyWorker;
 import dev.nishisan.utils.oss.cluster.node.NodeTestHooks;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.MigratePrepareRequest;
+import dev.nishisan.utils.oss.cluster.protocol.MigrateResponse;
+import dev.nishisan.utils.oss.cluster.protocol.MigrateStartRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateStatus;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,6 +18,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -22,7 +27,8 @@ import static dev.nishisan.utils.oss.cluster.rebalance.CustodyHarness.image;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Cancelamento no {@code close()} do {@link CustodyWorker}: o que acorda na hora, o que sai da fila sem rodar e o que uma thread que passou do limite ainda pode fazer depois de o nó fechar.
+ * Cancelamento no {@code close()} do {@link CustodyWorker} e do {@link MigrationExecutor}: o que acorda na hora, o que sai
+ * da fila sem rodar e o que uma thread que passou do limite ainda pode fazer depois de o nó fechar.
  */
 @Timeout(value = 120, unit = TimeUnit.SECONDS)
 class CloseCancellationTest {
@@ -95,6 +101,34 @@ class CloseCancellationTest {
         assertTimeoutPreemptively(PROMPT, a.worker::close);
         assertTrue(a.entry("k").marked(), "sem resposta do destino, nada é liberado");
         assertFalse(a.journal.isFailed());
+    }
+
+    @Test
+    void fecharOExecutorDeMigracaoAcordaAEsperaDeRpcEALimitacaoDeBanda() throws Exception {
+        h.seed("k", "a", image(6_000, 1));
+        var a = h.side("a");
+        a.executor.closeTimeoutForTests(LONG);
+        CountDownLatch waiting = waitForeverOn(Commands.MIGRATE_CHUNK);
+        assertEquals(MigrateStatus.OK, h.start("k", "a", "b", "x").status());
+        await(waiting);
+        assertTimeoutPreemptively(PROMPT, a.executor::close);
+        assertFalse(a.entry("k").marked());
+
+        // 1 byte/s: o segundo chunk esperaria mais de uma hora pela banda.
+        h.rpc.interceptor = (target, command, body) -> { };
+        h.rpc.calls.clear();
+        h.seed("slow", "a", image(9_000, 2));
+        var slow = new MigrationExecutor(new CustodyHarness.FakeTransport(a.nodeId), a.registry, a.volume, h.rpc, h.catalog,
+                a.nodeId, "series", 4_096L, CustodyHarness.MAX_SERIES_BYTES, 1L, Clock.systemUTC());
+        slow.closeTimeoutForTests(LONG);
+        h.rpc.register(a.nodeId, slow);
+        h.catalog.put("slow", SeriesPlacement.migrating(
+                h.catalog.placementStrong("slow").orElseThrow(), "b", "y", 1L));
+        slow.handleLocal(Commands.MIGRATE_START,
+                new MigrateStartRequest("slow", "y", "b"));
+        CustodyHarness.awaitTrue("primeiro chunk", () -> h.rpc.count(Commands.MIGRATE_CHUNK) == 1L);
+        assertTimeoutPreemptively(PROMPT, slow::close);
+        assertEquals(1L, h.rpc.count(Commands.MIGRATE_CHUNK));
     }
 
     // ------------------------------------------------------------------ fila
@@ -175,16 +209,58 @@ class CloseCancellationTest {
         assertEquals(CustodyWorker.Outcome.RELEASED, reopened.worker.resolveOnce("k"), "a próxima subida decide com prova");
     }
 
+    @Test
+    void transferenciaQuePassaDoLimiteAntesDaMarcaNaoCedeDepoisDeONoFechar() throws Exception {
+        h.seed("k", "a", image(6_000, 1));
+        var a = h.side("a");
+        a.executor.closeTimeoutForTests(SHORT);
+        h.rpc.interceptor = (target, command, body) -> {
+            if (Commands.SERIES_CUSTODY.equals(command)) gate.run(); // a releitura do destino, logo antes da marca
+        };
+        assertEquals(MigrateStatus.OK, h.start("k", "a", "b", "x").status());
+        Thread survivor = gate.awaitHolder();
+        var reopened = h.restart("a");
+        byte[] before = journalFile("a");
+        gate.open();
+        ThreadGate.join(survivor);
+        assertArrayEquals(before, journalFile("a"), "nenhum byte depois do fechamento");
+        assertFalse(a.journal.isFailed(), "nem chegou a tentar");
+        assertFalse(reopened.entry("k").marked());
+        assertEquals(0L, h.rpc.count(Commands.MIGRATE_COMMIT), "sem marca durável, nenhum commit sai");
+    }
+
+    @Test
+    void transferenciaQuePassaDoLimiteComAMarcaDuravelDeixaUmSoAceitante() throws Exception {
+        h.seed("k", "a", image(6_000, 1));
+        var a = h.side("a");
+        a.executor.closeTimeoutForTests(SHORT);
+        a.executor.custodyHooks(new MigrationExecutor.CustodyHooks() {
+            @Override public void afterCede(String seriesKey, String migrationId) { gate.run(); }
+        });
+        assertEquals(MigrateStatus.OK, h.start("k", "a", "b", "x").status());
+        Thread survivor = gate.awaitHolder();
+        var reopened = h.restart("a");
+        byte[] before = journalFile("a");
+        gate.open();
+        ThreadGate.join(survivor);
+        assertArrayEquals(before, journalFile("a"), "a origem não grava depois do fechamento");
+        assertTrue(reopened.entry("k").marked(), "A segue recusando a série");
+        assertEquals(MigrateStatus.COMMITTED, h.status("b", "k", "x").status(), "B é o único aceitante");
+    }
+
     // ------------------------------------------------------------------ repetição e ociosidade
 
     @Test
     void fecharSemTrabalhoOuDeNovoNaoEspera() throws Exception {
         var a = h.side("a");
         NodeTestHooks.closeTimeout(a.worker, LONG);
+        a.executor.closeTimeoutForTests(LONG);
         a.worker.startFenceCollector(Duration.ofHours(1), Duration.ofHours(1));
         assertTimeoutPreemptively(PROMPT, () -> {
             a.worker.close();
             a.worker.close();
+            a.executor.close();
+            a.executor.close();
         });
     }
 
@@ -202,5 +278,43 @@ class CloseCancellationTest {
         a.worker.close();
         NodeTestHooks.closeTimeout(a.worker, LONG);
         assertTimeoutPreemptively(PROMPT, a.worker::close);
+    }
+
+    @Test
+    void reservasDeEntradaSaemNoFechamento() {
+        var b = h.side("b");
+        h.seed("k", "a", image(6_000, 1));
+        h.catalog.put("k", SeriesPlacement.migrating(
+                h.catalog.placementStrong("k").orElseThrow(), "b", "x", 1L));
+        var prepared = (MigrateResponse) b.executor.handleLocal(
+                Commands.MIGRATE_PREPARE, new MigratePrepareRequest("k", "x",
+                        CustodyHarness.objectKey("k"), 6_000L, true));
+        assertEquals(MigrateStatus.COPY_READY, prepared.status(), prepared.message());
+        assertTrue(b.volume.storage().reservedBytes() > 0L);
+        b.executor.close();
+        assertEquals(0L, b.volume.storage().reservedBytes());
+    }
+
+    @Test
+    void reservaAdmitidaDuranteAEsperaTambemSaiNoFechamento() throws Exception {
+        var a = h.side("a");
+        a.executor.closeTimeoutForTests(LONG);
+        h.seed("out", "a", image(6_000, 1));
+        h.seed("in", "b", image(6_000, 2));
+        a.executor.custodyHooks(new MigrationExecutor.CustodyHooks() {
+            @Override public void afterCede(String seriesKey, String migrationId) { gate.run(); }
+        });
+        assertEquals(MigrateStatus.OK, h.start("out", "a", "b", "x").status());
+        gate.awaitHolder();
+        Thread closer = ThreadGate.closing(a.executor::close);
+        h.catalog.put("in", SeriesPlacement.migrating(
+                h.catalog.placementStrong("in").orElseThrow(), "a", "y", 1L));
+        var prepared = (MigrateResponse) a.executor.handleLocal(
+                Commands.MIGRATE_PREPARE, new MigratePrepareRequest("in", "y",
+                        CustodyHarness.objectKey("in"), 6_000L, true));
+        assertEquals(MigrateStatus.COPY_READY, prepared.status(), prepared.message());
+        gate.open();
+        ThreadGate.join(closer);
+        assertEquals(0L, a.volume.storage().reservedBytes());
     }
 }

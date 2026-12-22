@@ -49,6 +49,7 @@ import dev.nishisan.utils.oss.cluster.protocol.MigratePrepareRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateStatus;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyResponse;
+import dev.nishisan.utils.oss.cluster.rpc.CancellableRpc;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.RequestHandlerSupport;
 
@@ -68,6 +69,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -92,6 +94,8 @@ import java.util.logging.Logger;
 public final class MigrationExecutor extends RequestHandlerSupport {
 
     private static final Logger LOGGER = Logger.getLogger(MigrationExecutor.class.getName());
+    /** Espera máxima do {@link #close()} pelas transferências em curso. */
+    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
 
     /** Papel deste nó numa migração específica. */
     public enum Role {
@@ -137,6 +141,8 @@ public final class MigrationExecutor extends RequestHandlerSupport {
     private final SeriesHandleRegistry registry;
     private final BlobVolume volume;
     private final ClusterRpc rpc;
+    /** RPCs da origem que o {@link #close()} pode acordar; o commit usa {@link #rpc} (ver {@link #transfer}). */
+    private final CancellableRpc cancellableRpc;
     private final CatalogView catalog;
     private final NodeId self;
     private final ObjectNaming objectNaming;
@@ -148,6 +154,8 @@ public final class MigrationExecutor extends RequestHandlerSupport {
     private final Clock clock;
     private final MigrationBandwidth bandwidth;
     private final ExecutorService transferExecutor;
+    private volatile Duration closeTimeout = CLOSE_TIMEOUT;
+    private volatile boolean closed;
 
     // Shared with OPEN and physical metadata inspection; transfers release it before network chunks.
     private Object seriesLock(String seriesKey) {
@@ -255,6 +263,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         this.registry = Objects.requireNonNull(registry, "registry");
         this.volume = Objects.requireNonNull(volume, "volume");
         this.rpc = Objects.requireNonNull(rpc, "rpc");
+        this.cancellableRpc = new CancellableRpc(rpc);
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.self = Objects.requireNonNull(self, "self");
         Objects.requireNonNull(seriesObjectPrefix, "seriesObjectPrefix");
@@ -401,7 +410,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         MigrateResponse prepared = null;
         String failure = null;
         try {
-            prepared = rpc.call(NodeId.of(request.targetNodeId()), Commands.MIGRATE_PREPARE,
+            prepared = cancellableRpc.call(NodeId.of(request.targetNodeId()), Commands.MIGRATE_PREPARE,
                     new MigratePrepareRequest(seriesKey, migrationId, storageKey, bytes.length, true), MigrateResponse.class);
             if (prepared.status() != MigrateStatus.COPY_READY) {
                 failure = "destination must support live copy: " + prepared.status() + " " + prepared.message();
@@ -477,7 +486,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
             byte[] chunk = Arrays.copyOfRange(bytes, start, end);
             MigrateResponse response;
             try {
-                response = rpc.call(target, Commands.MIGRATE_CHUNK,
+                response = cancellableRpc.call(target, Commands.MIGRATE_CHUNK,
                         new MigrateChunkRequest(seriesKey, migrationId, seq, total, chunk), MigrateResponse.class);
             } catch (NgrrdClusterException e) {
                 LOGGER.log(Level.WARNING, "Falha de transporte ao enviar o chunk " + seq + "/" + total
@@ -544,6 +553,8 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         custodyHooks.afterCede(seriesKey, migrationId);
         MigrateResponse commitResponse;
         try {
+            // Com a marca durável, o commit sai mesmo com o executor fechando: sem ele a série ficaria recusada nos dois
+            // nós até o resolvedor decidir na próxima subida. Por isso a espera dele não é cancelável.
             commitResponse = rpc.call(target, Commands.MIGRATE_COMMIT, commitRequest, MigrateResponse.class);
         } catch (NgrrdClusterException e) {
             LOGGER.log(Level.WARNING, "Falha de transporte no commit da série " + seriesKey
@@ -596,8 +607,8 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         if (withCustody) {
             SeriesCustodyResponse reread;
             try {
-                reread = rpc.call(target, Commands.SERIES_CUSTODY, new SeriesCustodyRequest(seriesKey, generationId, 0L),
-                        SeriesCustodyResponse.class, custodyReadTimeout);
+                reread = cancellableRpc.call(target, Commands.SERIES_CUSTODY,
+                        new SeriesCustodyRequest(seriesKey, generationId, 0L), SeriesCustodyResponse.class, custodyReadTimeout);
             } catch (RuntimeException e) {
                 updatePhase(migrationId, MigratePhase.FAILED, "releitura da custódia do destino falhou: " + describe(e));
                 return null;
@@ -735,7 +746,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
                 throw new IllegalStateException("migration ended while pacing patches");
             }
             byte[] changed = Arrays.copyOfRange(after, range.offset(), range.offset() + range.length());
-            MigrateResponse response = rpc.call(target, Commands.MIGRATE_PATCH,
+            MigrateResponse response = cancellableRpc.call(target, Commands.MIGRATE_PATCH,
                     new MigratePatchRequest(key, id, sequence++, range.offset(), changed), MigrateResponse.class);
             if (response.status() != MigrateStatus.OK) {
                 throw new IllegalStateException("patch refused: " + response.status() + " " + response.message());
@@ -1570,11 +1581,38 @@ public final class MigrationExecutor extends RequestHandlerSupport {
         return healed;
     }
 
-    /** Fecha o pool de transferência ({@code ngrrd-migration-src}). Não fecha o volume nem o registry. */
+    /**
+     * Encerra as transferências ({@code ngrrd-migration-src}) sem interromper gravação: a thread grava a marca "cedida" no
+     * journal, e uma interrupção ali fecharia o canal para o nó inteiro. Sinaliza o cancelamento, visto por
+     * {@link #transferActive} entre as etapas e dentro da espera de banda, acorda só a espera por outro nó
+     * ({@link CancellableRpc}) e espera até {@link #CLOSE_TIMEOUT}. Uma thread que passe do limite sai na próxima checagem,
+     * sem marca nova; a que já gravou a marca só envia o commit e atualiza o estado em memória.
+     *
+     * <p>As reservas de entrada são liberadas depois da espera: as transferências de saída não as usam, e assim as
+     * admitidas durante ela também saem. Não fecha o volume nem o registry. Idempotente: só a primeira chamada espera.</p>
+     */
     public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        cancellableRpc.cancel();
+        transferExecutor.shutdown();
+        try {
+            if (!transferExecutor.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
+                LOGGER.warning("Transferências de migração do nó " + self + " não pararam em " + closeTimeout.toMillis()
+                        + " ms; seguem sem interrupção e não começam marca nova");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         staging.keySet().forEach(volume.storage()::releaseReservation);
         staging.clear();
-        transferExecutor.shutdownNow();
+    }
+
+    /** Gancho de teste: teto da espera do {@link #close()}. */
+    void closeTimeoutForTests(Duration timeout) {
+        this.closeTimeout = Objects.requireNonNull(timeout, "timeout");
     }
 
     // ---------------------------------------------------------------- internos
@@ -1621,7 +1659,7 @@ public final class MigrationExecutor extends RequestHandlerSupport {
 
     private boolean transferActive(String migrationId) {
         MigrationState state = states.get(migrationId);
-        return !Thread.currentThread().isInterrupted() && state != null
+        return !closed && state != null
                 && state.role() == Role.SOURCE && !isTerminal(state.phase());
     }
 
