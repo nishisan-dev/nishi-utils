@@ -92,8 +92,14 @@ import java.util.logging.Logger;
  * <p>Fechamento: o tick grava em disco (fecha handles ociosos, no volume, e autocura migrações, no volume e no journal de
  * lifecycle), então o {@link #scheduler} não é interrompido ({@link StagedClose}); isso inclui o listener de métricas do
  * cliente, que roda nele. Depois do sinal, o tick para na próxima checagem e nenhum status novo é publicado. Só a
- * publicação, que fala com o líder e não abre canal do volume nem do journal de lifecycle, é interrompida ao passar do
- * limite.</p>
+ * publicação, que não abre canal do volume nem do journal de lifecycle, é interrompida ao passar do limite.</p>
+ *
+ * <p><b>Risco que resta:</b> no nó líder a publicação grava o status em processo, e essa gravação passa pelo op-log do
+ * NGrid ({@code ResendLog}), que usa um {@code FileChannel}. Uma interrupção que chegue nesse ponto, depois dos 5 s, pode
+ * fechar o canal do segmento em uso do tópico {@code ngrrd.nodes}. Daí em diante as gravações nesse tópico falham
+ * ({@code RELAY_STREAM op-log append failed}) e o conteúdo do segmento deixa de ser servido aos outros nós, até o op-log
+ * trocar de segmento ou o nó subir de novo. Os outros tópicos, entre eles o catálogo de séries, têm arquivos próprios. O
+ * risco sai quando o op-log deixar de usar um canal que a interrupção fecha.</p>
  */
 public final class NodeStatusReporter implements StagedClose, LeadershipListener {
 
@@ -814,7 +820,8 @@ public final class NodeStatusReporter implements StagedClose, LeadershipListener
     /**
      * Espera o tick em curso, sem interrompê-lo, dentro de {@code budget}; depois, até {@link #PUBLISHER_CLOSE_TIMEOUT}
      * próprios, a publicação em curso, que pode estar presa em {@code catalog.putNodeStatus} sem líder (ver Javadoc da
-     * classe) e só então é interrompida. Roda antes de o nó fechar o volume.
+     * classe) e só então é interrompida. Com este nó líder, essa interrupção pode fechar o canal do op-log do NGrid (ver
+     * "Risco que resta" no Javadoc da classe). Roda antes de o nó fechar o volume.
      */
     @Override
     public void closeWithin(CloseBudget budget) {
