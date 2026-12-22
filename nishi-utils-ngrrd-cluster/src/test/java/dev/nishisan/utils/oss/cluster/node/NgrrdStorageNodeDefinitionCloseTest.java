@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.node;
 
 import dev.nishisan.utils.oss.Ngrrd;
 import dev.nishisan.utils.oss.NgrrdHandle;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.writer.WriterAbandonedException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -90,9 +91,16 @@ class NgrrdStorageNodeDefinitionCloseTest {
         }
     }
 
-    private static void openBound(NgrrdStorageNode node) throws IOException {
+    private static void openBound(NgrrdStorageNode node) throws Exception {
         String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
-        node.registry().lifecycle().journal().put(KEY, new SeriesLifecycleJournal.Entry("g", 1L,
+        // Com placement e a mesma geração: sem ele, o reconciliador local poria a série em quarentena e o vínculo pendente
+        // seria descartado sempre que o fechamento demorasse mais que a primeira passada.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (!node.isLeader() && System.nanoTime() < deadline) Thread.sleep(10);
+        assertTrue(node.isLeader(), "o nó sozinho se elege líder, e só o líder grava placement");
+        SeriesPlacement placement = SeriesPlacement.active("storage-solo", 1L);
+        node.catalog().putPlacement(KEY, placement);
+        node.registry().lifecycle().journal().put(KEY, new SeriesLifecycleJournal.Entry(placement.generationId(), 1L,
                 SeriesLifecycleJournal.Phase.ACTIVE, null));
         node.registry().open(KEY, yaml, Ngrrd.OpenOptions.defaults());
         assertTrue(node.registry().bindDefinition(KEY, null).isEmpty(), "vínculo novo: assíncrono");
