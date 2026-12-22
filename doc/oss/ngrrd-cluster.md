@@ -234,20 +234,24 @@ retentativa transparente:
 - **`dataDir` herdado da 8.16.** O cliente 8.17 não apaga o que a 8.16 deixou no diretório. A réplica
   antiga do catálogo ocupa disco sem ser lida, e o cliente continua anunciando ao cluster a posição
   antiga do tópico `map:ngrrd.catalog`. Para liberar o disco e eliminar isso:
-  1. **Esvazie o buffer e o spill.** O spill não sobrevive ao reinício (seção 5.2). Pare de escrever e
+  1. **Confira que o diretório não é o de um storage node**, comparando com o `node.dataDir` de cada um.
+     Os nomes são os mesmos, e lá o catálogo pode ser a única cópia. Na dúvida, não apague nada.
+  2. **Esvazie o buffer e o spill.** O spill não sobrevive ao reinício (seção 5.2). Pare de escrever e
      espere o resultado final do que já foi admitido: `mark()` e a conclusão da marca sem falhas
      (`samplesFailed() == 0`), no modo `marks`, ou `flushAll()` sem exceção, no modo `barrier`.
-     `flushAll()` espera no máximo `closeTimeout` e lança `TIMEOUT` se não terminar; repita até concluir.
-     Em `metrics().bufferByNode()`, `bufferSamples()` e `spillSamples()` ficam em zero em todos os nós.
-     Só então chame `close()`. O que não foi confirmado, a aplicação reenvia.
-  2. **Aponte o cliente para um `dataDir` novo.** É o caminho recomendado; o diretório antigo pode ser
-     apagado depois. A alternativa é manter o mesmo diretório e, com o cliente parado, apagar dele à
-     mão, todos juntos: `replication/`, `leader-epoch.dat`, `maps/ngrrd.catalog/`,
-     `maps/ngrrd.geometries/`, `maps/ngrrd.nodes/`, `maps/_ngrid-queue-offsets/` e `queues/default/`.
-     Apagar só os mapas não basta: a posição do tópico está em `replication/`. O `spill/` pode ficar (o
-     cliente o administra), assim como todo arquivo da aplicação.
-  3. **Antes de apagar qualquer coisa, confira que o diretório não é o de um storage node**, comparando
-     com o `node.dataDir` de cada um. Os nomes são os mesmos, e lá o catálogo pode ser a única cópia.
+     `flushAll()` espera no máximo `closeTimeout`; se lançar `TIMEOUT`, repita até concluir. Se lançar
+     uma falha de escrita anterior, repetir não resolve: no modo `barrier` ele continua lançando até o
+     reinício do cliente, e pode lançar antes de as outras séries terminarem. Nesse caso, e quando a
+     marca traz falhas, a aplicação reenvia o que falhou. Confira em `metrics().bufferByNode()` que
+     `bufferSamples()` e `spillSamples()` estão em zero em todos os nós, e só então chame `close()`, que
+     ainda espera os lotes em voo até `closeTimeout`.
+  3. **Aponte o cliente para um `dataDir` novo.** É o caminho recomendado. O diretório antigo pode ser
+     apagado depois, salvo os arquivos que a aplicação guardar nele: mova-os antes. A alternativa é
+     manter o mesmo diretório e, com o cliente parado, apagar dele à mão, todos juntos: `replication/`,
+     `leader-epoch.dat`, `maps/ngrrd.catalog/`, `maps/ngrrd.geometries/`, `maps/ngrrd.nodes/`,
+     `maps/_ngrid-queue-offsets/` e `queues/default/`. Apagar só os mapas não basta: a posição do tópico
+     está em `replication/`. O `spill/` pode ficar (o cliente o administra), assim como todo arquivo da
+     aplicação.
 
   O que se perde na troca é só estado do NGrid que o cliente refaz com o cluster: a cópia de
   `ngrrd.nodes`, a posição de replicação dos tópicos e a última época de líder vista. A identidade do
