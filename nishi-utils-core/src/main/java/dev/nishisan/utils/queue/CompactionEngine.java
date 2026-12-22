@@ -166,11 +166,20 @@ class CompactionEngine {
         }
 
         if (shouldCompact) {
-            NQueue.QueueState snap = snapshotProvider.get();
-            state = NQueue.CompactionState.RUNNING;
+            submitCompaction();
             lastCompactionTimeNanos = now;
-            compactionExecutor.submit(() -> runCompactionTask(snap));
         }
+    }
+
+    /**
+     * The state changes only once the task was accepted: left in {@code RUNNING} by a refused one, the queue
+     * would never compact again. The task cannot finish in between, because it needs the queue lock, which
+     * the caller holds.
+     */
+    private void submitCompaction() {
+        NQueue.QueueState snap = snapshotProvider.get();
+        compactionExecutor.submit(() -> runCompactionTask(snap));
+        state = NQueue.CompactionState.RUNNING;
     }
 
     // ── Compaction Execution ─────────────────────────────────────────────────
@@ -387,9 +396,7 @@ class CompactionEngine {
             return false;
         }
         if (state == NQueue.CompactionState.IDLE && consumerOffset > 0) {
-            NQueue.QueueState snap = snapshotProvider.get();
-            state = NQueue.CompactionState.RUNNING;
-            compactionExecutor.submit(() -> runCompactionTask(snap));
+            submitCompaction();
             return true;
         }
         return false;

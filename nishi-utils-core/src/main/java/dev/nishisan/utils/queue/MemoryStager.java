@@ -221,7 +221,8 @@ class MemoryStager<T> {
     /**
      * Initiates an asynchronous drain from the staging buffer into durable storage
      * when necessary. A single drain worker is kept active at a time to preserve
-     * ordering.
+     * ordering. Never throws: the element that led here is already staged or written, and a failure would
+     * make the producer repeat it.
      */
     void triggerDrainIfNeeded() {
         if (!isEmpty() && drainingInProgress.compareAndSet(false, true)) {
@@ -230,10 +231,19 @@ class MemoryStager<T> {
                 drainExecutor.submit(this::drainAsync);
             } catch (RejectedExecutionException e) {
                 // Shut down: what is left belongs to the last drain, made by the closing thread.
-                drainingInProgress.set(false);
-                drainCompletionLatch.countDown();
+                drainNotStarted();
+            } catch (Throwable t) {
+                // The worker thread could not be created. The next offer tries again, and a poll or a flush
+                // drains on its own thread.
+                drainNotStarted();
+                LOGGER.log(Level.WARNING, "Could not start the drain of " + size() + " staged elements", t);
             }
         }
+    }
+
+    private void drainNotStarted() {
+        drainingInProgress.set(false);
+        drainCompletionLatch.countDown();
     }
 
     /**

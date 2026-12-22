@@ -151,6 +151,7 @@ public class NQueue<T> implements Closeable {
      * consumer, bypassing persistence and staging buffers.
      */
     public static final long OFFSET_HANDOFF = -2;
+    private static final long SIDE_FAILURE_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
 
     private final StatsUtils statsUtils = new StatsUtils();
     private final Path dataPath, metaPath, tempDataPath;
@@ -191,6 +192,8 @@ public class NQueue<T> implements Closeable {
      * opened with offsets that do not belong to it. Guarded by {@code lock}; see {@link #writeMetaLocked}.
      */
     private boolean directoryDirty;
+    /** When the last failure outside an operation was logged, and how many were not since; guarded by {@code lock}. */
+    private long lastSideFailureLogNanos, unloggedSideFailures;
     /** Bumped whenever byte offsets are invalidated (compaction, truncation); guarded by {@code lock}. */
     private long layoutGeneration;
     private long lastDeliveredIndex = -1;
@@ -491,7 +494,7 @@ public class NQueue<T> implements Closeable {
                         long seq = globalSequence.incrementAndGet();
                         handoffItem = new HandoffItem<>(object, seq);
                         notEmpty.signal();
-                        statsUtils.notifyHitCounter(NQueueMetrics.OFFERED_EVENT);
+                        notifyMetric(NQueueMetrics.OFFERED_EVENT);
                         return OFFSET_HANDOFF;
                     }
                     if (compactionEngine.getState() == CompactionState.RUNNING) {
@@ -517,7 +520,7 @@ public class NQueue<T> implements Closeable {
                     long seq = globalSequence.incrementAndGet();
                     handoffItem = new HandoffItem<>(object, seq);
                     notEmpty.signal();
-                    statsUtils.notifyHitCounter(NQueueMetrics.OFFERED_EVENT);
+                    notifyMetric(NQueueMetrics.OFFERED_EVENT);
                     return OFFSET_HANDOFF;
                 }
                 return offerDirectLocked(key, headers, object);
@@ -591,7 +594,7 @@ public class NQueue<T> implements Closeable {
             }
             return consumeNextRecordLocked().map(this::safeDeserialize);
         } finally {
-            statsUtils.notifyHitCounter(NQueueMetrics.POLL_EVENT);
+            notifyMetric(NQueueMetrics.POLL_EVENT);
             lock.unlock();
         }
     }
@@ -650,7 +653,7 @@ public class NQueue<T> implements Closeable {
             }
             return consumeNextRecordLocked().map(this::safeDeserialize);
         } finally {
-            statsUtils.notifyHitCounter(NQueueMetrics.POLL_EVENT);
+            notifyMetric(NQueueMetrics.POLL_EVENT);
             lock.unlock();
         }
     }
@@ -680,7 +683,7 @@ public class NQueue<T> implements Closeable {
 
             return Optional.empty();
         } finally {
-            statsUtils.notifyHitCounter(NQueueMetrics.PEEK_EVENT);
+            notifyMetric(NQueueMetrics.PEEK_EVENT);
             lock.unlock();
         }
     }
@@ -989,7 +992,11 @@ public class NQueue<T> implements Closeable {
                 drainBeforeCloseLocked();
             }
             settleBeforeCloseLocked();
-            compactionEngine.scheduleShutdownCompaction(consumerOffset);
+            try {
+                compactionEngine.scheduleShutdownCompaction(consumerOffset);
+            } catch (Throwable t) {
+                sideFailure("Could not start the shutdown compaction", t);
+            }
         } finally {
             lock.unlock();
         }
@@ -1252,7 +1259,7 @@ public class NQueue<T> implements Closeable {
 
             return consumeNextRecordLocked();
         } finally {
-            statsUtils.notifyHitCounter(NQueueMetrics.POLL_EVENT);
+            notifyMetric(NQueueMetrics.POLL_EVENT);
             lock.unlock();
         }
     }
@@ -1298,9 +1305,9 @@ public class NQueue<T> implements Closeable {
         globalSequence.set(newLastIndex);
         tailDirty = false;
         approximateSize.addAndGet(items.size());
-        compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
         notEmpty.signalAll();
-        statsUtils.notifyHitCounter(NQueueMetrics.OFFERED_EVENT);
+        compactIfNeededLocked();
+        notifyMetric(NQueueMetrics.OFFERED_EVENT);
         return firstStart;
     }
 
@@ -1337,7 +1344,7 @@ public class NQueue<T> implements Closeable {
                 lastIndex);
         recordDeliveryIndex(record.meta().getIndex());
         approximateSize.decrementAndGet();
-        compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
+        compactIfNeededLocked();
         return Optional.of(record);
     }
 
@@ -1387,10 +1394,52 @@ public class NQueue<T> implements Closeable {
             commitStateLocked(remaining == 0 ? producerOffset : cursor, producerOffset, remaining, lastIndex);
             approximateSize.addAndGet(-discarded);
             for (long i = 0; i < discarded; i++)
-                statsUtils.notifyHitCounter(NQueueMetrics.EXPIRED_EVENT);
-            compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
+                notifyMetric(NQueueMetrics.EXPIRED_EVENT);
+            compactIfNeededLocked();
         }
         return discarded;
+    }
+
+    /** Starts a compaction if one is due. Runs after the operation took effect; see {@link #sideFailure}. */
+    private void compactIfNeededLocked() {
+        try {
+            compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
+        } catch (Throwable t) {
+            sideFailure("Could not start the compaction", t);
+        }
+    }
+
+    /** Counts an event and calls the listeners of {@link #getStats()}; see {@link #sideFailure}. */
+    private void notifyMetric(String event) {
+        try {
+            statsUtils.notifyHitCounter(event);
+        } catch (Throwable t) {
+            sideFailure("Could not record the metric " + event, t);
+        }
+    }
+
+    /**
+     * Logs a failure in what follows an operation that already took effect, instead of throwing it. To the
+     * caller, an exception means that the operation did not happen: the memory buffer would write the batch
+     * again, a producer would repeat its element, and a polled element would never be delivered. That holds
+     * for an {@link Error} as well, and the likely one here, failing to create the compaction thread, leaves
+     * the queue intact; if the process is really out of memory, the next allocation says so. The log is
+     * limited to one entry per minute because a broken listener fails at every operation.
+     */
+    private void sideFailure(String what, Throwable failure) {
+        try {
+            long now = System.nanoTime();
+            if (lastSideFailureLogNanos != 0 && now - lastSideFailureLogNanos < SIDE_FAILURE_LOG_INTERVAL_NANOS) {
+                unloggedSideFailures++;
+                return;
+            }
+            LOGGER.log(Level.WARNING, what + " of the queue " + dataPath.getParent() + "; the operation itself was"
+                    + " completed (" + unloggedSideFailures + " similar failures not logged)", failure);
+            lastSideFailureLogNanos = now;
+            unloggedSideFailures = 0;
+        } catch (Throwable ignored) {
+            // Not even the log works; the operation is still completed.
+        }
     }
 
     /**
@@ -1566,7 +1615,7 @@ public class NQueue<T> implements Closeable {
         if (lastDeliveredIndex != -1 && seq <= lastDeliveredIndex) {
             if (seq != 0) {
                 outOfOrderCount++;
-                statsUtils.notifyHitCounter(NQueueMetrics.OUT_OF_ORDER);
+                notifyMetric(NQueueMetrics.OUT_OF_ORDER);
             }
         }
         lastDeliveredIndex = seq;
