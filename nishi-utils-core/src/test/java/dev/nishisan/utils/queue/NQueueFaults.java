@@ -54,6 +54,11 @@ public final class NQueueFaults {
         queue.testSetIoHook(fail(QueueIoProbe.Step.DATA_WRITE, false, 1));
     }
 
+    /** Faz só a próxima gravação dos metadados falhar. */
+    public static void failNextMetaWrite(NQueue<?> queue) {
+        queue.testSetIoHook(fail(QueueIoProbe.Step.META_WRITE, false, 1));
+    }
+
     /** Desfaz {@link #failDataWrites}. */
     public static void clear(NQueue<?> queue) {
         queue.testSetIoHook(null);

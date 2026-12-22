@@ -71,6 +71,13 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     /** Records whose poll failed while the offset was being written, by consumer. Lives only on the leader. */
     private final java.util.concurrent.ConcurrentMap<String, Undelivered> undelivered =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /** Removals replicated by the destructive polls of this node and not applied yet, by command instance. */
+    private final java.util.concurrent.ConcurrentMap<QueueReplicationCommand, CompletableFuture<Boolean>> removals =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** Destructive polls that failed without knowing whether the item was removed. Lives only on the leader. */
+    private final java.util.concurrent.ConcurrentLinkedDeque<UnresolvedPoll<T>> unresolvedPolls =
+            new java.util.concurrent.ConcurrentLinkedDeque<>();
+    private volatile int leadershipLosses;
 
     /**
      * Creates a queue cluster service with default options.
@@ -194,52 +201,109 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
 
     public Optional<T> poll(QueueConsumerCursor cursor, Long hintOffset) {
         ensureLeaderReady();
+        LOGGER.fine(() -> String.format("poll: consumer=%s, retentionPolicy=%s, queueName=%s",
+                cursor != null ? cursor.offsetStoreKey() : null, queue.getRetentionPolicy(), queueName));
+        ensureLogicalCursorSupported(cursor);
+        // A DELETE_ON_CONSUME queue ignores the legacy consumer and removes the item, as plain queues do.
+        if (cursor == null || queue.getRetentionPolicy() != NQueue.Options.RetentionPolicy.TIME_BASED) {
+            return pollDestructive();
+        }
         clientLock.lock();
         operationLock.lock();
         try {
-            // If consumerId is provided, we use the offset-based consumption (Log mode)
-            // BUT only if the queue is configured for TIME_BASED retention.
-            // If it is DELETE_ON_CONSUME, we ignore the consumerId and perform a
-            // destructive poll
-            // to maintain backward compatibility and expected Queue semantics.
-            LOGGER.fine(() -> String.format("poll: consumer=%s, retentionPolicy=%s, queueName=%s",
-                    cursor != null ? cursor.offsetStoreKey() : null, queue.getRetentionPolicy(), queueName));
-            ensureLogicalCursorSupported(cursor);
-            if (cursor != null && queue.getRetentionPolicy() == NQueue.Options.RetentionPolicy.TIME_BASED) {
-                return pollCursor(cursor, hintOffset);
-            }
-
-            // Legacy/Queue Mode (Destructive)
-            Optional<T> next = queue.peek();
-            if (next.isEmpty()) {
-                return Optional.empty();
-            }
-            QueueReplicationCommand command = QueueReplicationCommand.poll(next.get());
-            CompletableFuture<ReplicationResult> future = replicationManager.replicate(topic, command,
-                    replicationFactor);
-
-            // CRITICAL: Release BOTH locks before waiting to avoid deadlock
-            // The NQueue has its own internal lock - if we hold operationLock while
-            // waiting,
-            // and replication tries to apply() which needs operationLock to call
-            // queue.offer(),
-            // we get a classic deadlock
-            operationLock.unlock();
-            clientLock.unlock();
-
-            // Wait for replication OUTSIDE of locks
-            waitForReplication(future);
-            return next;
+            return pollCursor(cursor, hintOffset);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to read from queue", e);
         } finally {
             if (operationLock.isHeldByCurrentThread()) {
                 operationLock.unlock();
             }
-            if (clientLock.isHeldByCurrentThread()) {
+            clientLock.unlock();
+        }
+    }
+
+    /**
+     * Removes the head of the queue. An interrupt does not end the wait for the removal: the item is returned
+     * and the interrupt status restored. If the time runs out with the removal still under way, the poll fails
+     * and the item is kept for the next one, which delivers it once the removal is known to have happened.
+     */
+    private Optional<T> pollDestructive() {
+        boolean interrupted = Thread.interrupted();
+        try {
+            Optional<T> earlier = takeUnresolved();
+            if (earlier.isPresent()) {
+                return earlier;
+            }
+            int losses = leadershipLosses;
+            Optional<T> next;
+            QueueReplicationCommand command;
+            CompletableFuture<Boolean> removal = new CompletableFuture<>();
+            CompletableFuture<ReplicationResult> replication;
+            clientLock.lock();
+            operationLock.lock();
+            try {
+                next = queue.peek();
+                if (next.isEmpty()) {
+                    return Optional.empty();
+                }
+                command = QueueReplicationCommand.poll(next.get());
+                removals.put(command, removal);
+                try {
+                    replication = replicationManager.replicate(topic, command, replicationFactor);
+                } catch (RuntimeException e) {
+                    removals.remove(command);
+                    throw e;
+                }
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to read from queue", e);
+            } finally {
+                // Both are released before the wait: applying the removal takes operationLock.
+                operationLock.unlock();
                 clientLock.unlock();
             }
+            if (replication.isCompletedExceptionally()
+                    && !(replication.exceptionNow() instanceof TimeoutException)) {
+                // Refused before being logged, or applied already: no removal is still to come.
+                removals.remove(command);
+                removal.complete(false);
+            }
+            try {
+                repeatWhileInterrupted(() -> waitForReplication(replication));
+            } catch (RuntimeException e) {
+                if (removal.getNow(false)) {
+                    return next;
+                }
+                if (losses == leadershipLosses) {
+                    unresolvedPolls.add(new UnresolvedPoll<>(next.get(), removal));
+                }
+                throw e;
+            }
+            return next;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
+    }
+
+    /**
+     * The item of an earlier poll that failed without knowing whether it had removed it, if it did. Until that
+     * is known, no new poll starts another removal, so there is at most one of these per thread that was
+     * polling when the replication stalled.
+     *
+     * @throws IllegalStateException if it is still not known; nothing was removed by this call
+     */
+    private Optional<T> takeUnresolved() {
+        UnresolvedPoll<T> earlier;
+        while ((earlier = unresolvedPolls.peekFirst()) != null) {
+            CompletableFuture<Boolean> removal = earlier.removal();
+            repeatWhileInterrupted(() -> waitForReplication(removal));
+            // Of the threads waiting for the same one, a single one takes the item.
+            if (unresolvedPolls.remove(earlier) && removal.join()) {
+                return Optional.of(earlier.item());
+            }
+        }
+        return Optional.empty();
     }
 
     /**
@@ -275,7 +339,8 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         // would stop the node until the write times out. Nothing read above depends on it any more: the item
         // is in memory, and a cached position is checked against the index before being used.
         operationLock.unlock();
-        commitOffset(consumerKey, index + 1);
+        // The offset only moves forward, so repeating the write is harmless.
+        repeatWhileInterrupted(() -> safeUpdateOffset(consumerKey, index + 1));
         undelivered.remove(consumerKey);
         cacheReadPosition(consumerKey, index + 1, result.get().getNextOffset());
         return item;
@@ -309,17 +374,17 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     }
 
     /**
-     * Writes the offset, insisting while the calling thread is interrupted: the offset only moves forward, so
-     * repeating the write is harmless, and giving up halfway would leave its outcome unknown. The interrupt
-     * status is restored at the end.
+     * Runs an operation that can be repeated, insisting while the calling thread is interrupted, up to the
+     * operation timeout: giving up halfway would leave its outcome unknown. The interrupt status is restored at
+     * the end.
      */
-    private void commitOffset(String consumerKey, long offset) {
+    private void repeatWhileInterrupted(Runnable operation) {
         long start = System.nanoTime();
         boolean interrupted = Thread.interrupted();
         try {
             while (true) {
                 try {
-                    safeUpdateOffset(consumerKey, offset);
+                    operation.run();
                     return;
                 } catch (RuntimeException e) {
                     if (!Thread.interrupted()) {
@@ -340,10 +405,18 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
 
     /**
      * Forgets what only makes sense while this node leads. Called by the distributed queue when another node
-     * becomes the leader: the records left undelivered here are not known there.
+     * becomes the leader: the items left undelivered here are not known there.
+     *
+     * <p><b>Internal:</b> used by {@code DistributedQueue}; no compatibility guarantee.
      */
     public void onLeadershipLost() {
+        leadershipLosses++;
+        forgetUndelivered();
+    }
+
+    private void forgetUndelivered() {
         undelivered.clear();
+        unresolvedPolls.clear();
     }
 
     public Optional<T> peek(QueueConsumerCursor cursor) {
@@ -529,7 +602,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         pendingOffsetSync.set(failed);
     }
 
-    private void waitForReplication(CompletableFuture<ReplicationResult> future) {
+    private void waitForReplication(CompletableFuture<?> future) {
         long totalTimeoutMs = Math.max(1L, replicationManager.operationTimeout().toMillis());
         long windowMs = Math.min(1000L, totalTimeoutMs / 3); // Poll every 1s or 1/3 of timeout
         long elapsed = 0L;
@@ -588,7 +661,16 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
                     // expired or not: the leader chose the item, and discarding expired ones first would make
                     // this node remove a later one, that nobody consumed. What the leader discards when it
                     // reads is not replicated; a follower keeps those records until the polls that follow.
-                    if (queue.pollRecordIgnoringExpiration().isEmpty()) {
+                    CompletableFuture<Boolean> removal = removals.remove(command);
+                    boolean removed = false;
+                    try {
+                        removed = queue.pollRecordIgnoringExpiration().isPresent();
+                    } finally {
+                        if (removal != null) {
+                            removal.complete(removed);
+                        }
+                    }
+                    if (!removed) {
                         warnPollOnEmptyQueue();
                     }
                 }
@@ -733,7 +815,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             distributedOffsetStore.reset();
         }
         readPositionCache.clear();
-        undelivered.clear();
+        // What this node left undelivered is kept: it is only still here if no other node led in between.
     }
 
     @Override
@@ -753,7 +835,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         // Reset local consumer offsets so they align with the new snapshot indices.
         localOffsetStore.reset();
         readPositionCache.clear();
-        undelivered.clear();
+        forgetUndelivered();
         // Also clear the distributed offset store. After a snapshot install the
         // queue index counter restarts from 0 (or 1). Any stale per-consumer
         // offset that survives in the distributed map would cause the leader to
@@ -796,7 +878,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     /** {@inheritDoc} */
     @Override
     public void close() throws IOException {
-        undelivered.clear();
+        forgetUndelivered();
         queue.close();
     }
 
@@ -973,6 +1055,10 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
 
     /** Record {@code index}, read when the stored offset of the consumer was {@code storedOffset}. */
     private record Undelivered(long index, long storedOffset) {
+    }
+
+    /** {@code removal} completes with whether applying the poll removed a record. */
+    private record UnresolvedPoll<T>(T item, CompletableFuture<Boolean> removal) {
     }
 
     private Optional<T> deserialize(dev.nishisan.utils.queue.NQueueRecord record) {
