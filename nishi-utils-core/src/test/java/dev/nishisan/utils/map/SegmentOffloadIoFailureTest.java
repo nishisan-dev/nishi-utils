@@ -32,6 +32,9 @@ import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -365,6 +368,52 @@ class SegmentOffloadIoFailureTest {
             });
             assertSame(diskFull,
                     assertThrows(UncheckedIOException.class, () -> segments.put("a", "1")).getCause());
+        }
+    }
+
+    @Test
+    void closeInterrompidoNaoCancelaACompactacaoEmAndamento() throws Exception {
+        String value = "x".repeat(1_000);
+        SegmentOffloadStrategy<String, String> segments = open(1, 0.5);
+        CountDownLatch swapping = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean compactionInterrupted = new AtomicBoolean();
+        segments.ioFaultInjector((step, path) -> {
+            if (step == IoStep.SWAP) {
+                swapping.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    compactionInterrupted.set(true);
+                }
+            }
+        });
+        segments.put("k", value);
+        long recordLength = Files.size(file("seg-000.log"));
+        // The last of these appends crosses 64 KB and schedules the compaction.
+        long appends = (64 * 1024 + recordLength - 1) / recordLength;
+        for (long i = 1; i < appends; i++) {
+            segments.put("k", value);
+        }
+        assertTrue(swapping.await(10, TimeUnit.SECONDS));
+        Thread releaser = new Thread(() -> {
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            release.countDown();
+        });
+        releaser.start();
+
+        Thread.currentThread().interrupt();
+        segments.close();
+        assertTrue(Thread.interrupted(), "o sinal de interrupção deve permanecer");
+
+        assertFalse(compactionInterrupted.get());
+        assertEquals(recordLength, Files.size(file("seg-000.log")), "a compactação deve ter terminado");
+        try (SegmentOffloadStrategy<String, String> reopened = open(1, 0.5)) {
+            assertEquals(Map.of("k", value), contents(reopened));
         }
     }
 }

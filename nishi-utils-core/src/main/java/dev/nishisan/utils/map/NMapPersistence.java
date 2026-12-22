@@ -366,6 +366,9 @@ public final class NMapPersistence<K, V> implements Closeable {
 
     /**
      * Stops the writer thread after it drains the queued WAL entries, then closes the WAL channel.
+     * <p>
+     * Thread interruption does not shorten the wait: returning earlier would leave the writer
+     * owning a WAL that the caller may reopen. The interrupt status is still set on return.
      *
      * @throws IOException if a writer/checkpoint does not terminate within the close bound,
      *                     the final fsync fails, or this engine recorded a persistence failure.
@@ -379,43 +382,60 @@ public final class NMapPersistence<K, V> implements Closeable {
         closeRequested = true;
         running.set(false);
         signalWriter();
+        // One deadline bounds both waits.
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(closeJoinTimeoutMillis);
-        Thread t = writerThread;
-        if (t != null) {
-            try { t.join(closeJoinTimeoutMillis); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        }
-        if (t != null && t.isAlive()) {
-            throw new IOException("NMap persistence writer for " + mapDir.getFileName()
-                    + " did not terminate within " + closeJoinTimeoutMillis + " ms");
-        }
-        boolean acquired = false;
+        boolean interrupted = Thread.interrupted();
         try {
-            acquired = checkpointLock.tryLock(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-            if (!acquired) throw new IOException("Map checkpoint did not terminate within " + closeJoinTimeoutMillis + " ms");
-            walLock.lock();
-            try {
-                try { if (walChannel != null) forceWal(); }
-                finally { closeWalQuietly(); }
-            } finally { walLock.unlock(); }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            // A constructor abandoning a failed start must not leak its idle descriptor just
-            // because its caller is interrupted. Do not wait for or disturb an active owner.
-            if (checkpointLock.tryLock()) {
-                try {
-                    if (walLock.tryLock()) {
-                        try { closeWalQuietly(); }
-                        finally { walLock.unlock(); }
-                    }
-                } finally { checkpointLock.unlock(); }
+            Thread writer = writerThread;
+            if (writer != null) interrupted |= joinUntil(writer, deadline);
+            if (writer != null && writer.isAlive()) {
+                throw new IOException("NMap persistence writer for " + mapDir.getFileName()
+                        + " did not terminate within " + closeJoinTimeoutMillis + " ms");
             }
-            throw new IOException("Interrupted waiting for map checkpoint to terminate", e);
+            interrupted |= lockUntil(checkpointLock, deadline);
+            // Not held only while a checkpoint is still running: that one keeps its files.
+            if (!checkpointLock.isHeldByCurrentThread()) {
+                throw new IOException("Map checkpoint did not terminate within " + closeJoinTimeoutMillis + " ms");
+            }
+            try {
+                walLock.lock();
+                try {
+                    try { if (walChannel != null) forceWal(); }
+                    finally { closeWalQuietly(); }
+                } finally { walLock.unlock(); }
+            } finally { checkpointLock.unlock(); }
         } finally {
-            if (acquired) checkpointLock.unlock();
+            if (interrupted) Thread.currentThread().interrupt();
         }
         if (checkpointFailure != null) throw new IOException("Map checkpoint failed", checkpointFailure);
         if (failureCount.get() != 0) throw new IOException("Map persistence recorded " + failureCount.get() + " failure(s)");
+    }
+
+    /**
+     * Waits for the thread to end or for the deadline, whichever comes first, ignoring interrupts.
+     *
+     * @return whether the caller was interrupted meanwhile; its interrupt status is left clear
+     */
+    private static boolean joinUntil(Thread thread, long deadline) {
+        boolean interrupted = false;
+        for (long left; thread.isAlive() && (left = deadline - System.nanoTime()) > 0; ) {
+            try { TimeUnit.NANOSECONDS.timedJoin(thread, left); }
+            catch (InterruptedException e) { interrupted = true; }
+        }
+        return interrupted;
+    }
+
+    /** Same as {@link #joinUntil} for a lock; the caller checks whether it was acquired. */
+    private static boolean lockUntil(ReentrantLock lock, long deadline) {
+        boolean interrupted = false;
+        while (true) {
+            long left = deadline - System.nanoTime();
+            try {
+                // The untimed form neither waits nor throws: it is the last chance at the deadline.
+                if (left <= 0 ? lock.tryLock() : lock.tryLock(left, TimeUnit.NANOSECONDS)) return interrupted;
+                if (left <= 0) return interrupted;
+            } catch (InterruptedException e) { interrupted = true; }
+        }
     }
 
     /** Whether the WAL channel is open (tests only). */

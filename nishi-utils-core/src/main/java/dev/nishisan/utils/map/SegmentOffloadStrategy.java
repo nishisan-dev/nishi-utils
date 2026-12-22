@@ -482,14 +482,23 @@ public final class SegmentOffloadStrategy<K, V>
         }
     }
 
+    /** Interruption of the caller neither shortens the wait nor cancels a compaction. */
     private void shutdownCompaction() {
         compactionExecutor.shutdown();
-        try {
-            if (!compactionExecutor.awaitTermination(30, TimeUnit.SECONDS)) {
-                compactionExecutor.shutdownNow();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        boolean interrupted = false;
+        boolean terminated = false;
+        for (long left; !terminated && (left = deadline - System.nanoTime()) > 0; ) {
+            try {
+                terminated = compactionExecutor.awaitTermination(left, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
             }
-        } catch (InterruptedException e) {
+        }
+        if (!terminated) {
             compactionExecutor.shutdownNow();
+        }
+        if (interrupted) {
             Thread.currentThread().interrupt();
         }
     }
