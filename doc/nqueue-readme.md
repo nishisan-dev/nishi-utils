@@ -166,15 +166,20 @@ Caracteristicas e limites:
 - **Excecao quer dizer que nada aconteceu.** `offer` que lanca nao enfileirou, e pode ser repetido. `poll` que lanca nao
   consumiu, e o proximo `poll` traz o mesmo item. A unica excecao e a queda do processo logo depois de uma falha de
   sincronizacao: o disco pode ter ficado com o estado novo.
+- Uma falha ao gravar o cursor sai do `poll` como `IOException`. Ate a 8.15.0, saia dentro de uma `RuntimeException`.
 - **Buffer de memoria:** enquanto os itens em memoria nao puderem ser gravados, novos `offer` lancam `IOException`. Os
   ja aceitos continuam em memoria e sao tentados de novo.
 - **`close()`** lanca `IOException` se restarem itens que nao puderam ser gravados. Os arquivos sao fechados mesmo
   assim, e esses itens nao estao no disco.
+- **Ouvinte de estatistica que lanca** e compactacao que nao pode ser disparada nao afetam a operacao, que ja foi
+  concluida: sai um `WARNING`, no maximo um por minuto.
 
 ### Queda de energia
 
 - Com `withFsync(true)` (padrao), o que foi confirmado sobrevive a queda da maquina, exceto os itens ainda no buffer de
-  memoria.
+  memoria. A troca do arquivo na compactacao depende de sincronizar o diretorio. Se o sistema de arquivos recusar isso
+  na abertura da fila, sai um `WARNING`, e uma queda da maquina logo depois de uma compactacao pode trazer o log anterior
+  de volta com o cursor novo: itens consumidos voltam, e itens confirmados podem se perder.
 - Sem fsync nao ha garantia: a queda da maquina pode perder itens confirmados. A queda so do processo nao e afetada.
 
 ### Recuperacao depois de uma falha
@@ -192,7 +197,7 @@ Os itens dos `poll` que falharam nao voltam se o `close()` ja compactou o arquiv
 
 ## Short-circuit (handoff direto)
 
-Quando ativado (padrao), se a fila estiver vazia e houver consumidor aguardando em `poll`, um `offer` pode entregar diretamente para o consumidor sem gravar em disco. Isso reduz latencia, mas evita persistencia daquele item.
+Quando ativado (padrao), se a fila estiver vazia e houver consumidor aguardando em `poll`, um `offer` pode entregar diretamente para o consumidor sem gravar em disco. Isso reduz latencia, mas evita persistencia daquele item. O indice do item entregue assim nao e gravado: fica um buraco na numeracao, e o numero volta a ser usado depois de reabrir a fila.
 
 Para forcar persistencia antes da entrega:
 
@@ -210,6 +215,8 @@ Quando `withMemoryBuffer(true)`:
 - O tamanho e controlado por `withMemoryBufferSize(int)`.
 - Quando o buffer esta cheio, produtores podem bloquear ate haver espaco.
 - Quando os itens em memoria nao podem ser gravados, `offer` lanca `IOException` em vez de aceitar mais um.
+- Cada item em espera ocupa o objeto e os bytes serializados. Conte cerca do dobro de memoria por item em relacao a
+  8.15.0; o tamanho do buffer continua em numero de itens.
 
 ## Compactacao
 
@@ -219,6 +226,7 @@ Quando `withMemoryBuffer(true)`:
   - **intervalo de tempo** (`withCompactionInterval`).
 - Usa arquivo temporario `data.log.compacting` e faz troca atomica. Se a copia falha, o arquivo atual e mantido.
 - O `close()` espera a compactacao em andamento por ate 10 s; depois disso, ela e cancelada e o arquivo atual e mantido.
+  A espera pelo cancelamento nao tem prazo: se a E/S travar no sistema de arquivos, o `close()` nao volta.
 
 ```mermaid
 sequenceDiagram

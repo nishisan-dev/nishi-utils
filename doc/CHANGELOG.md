@@ -59,7 +59,9 @@ Nenhuma assinatura, formato de arquivo ou formato de fio muda. O comportamento m
 
 Além disso, `NQueue.poll()` que falha ao gravar o cursor lança `IOException`, como o Javadoc já dizia, e não mais uma
 `RuntimeException` com ela dentro. Numa fila fechada, `sync()` lança `ClosedChannelException` em vez de voltar sem
-gravar.
+gravar. Com o buffer em memória, cada item em espera ocupa o objeto e os bytes já serializados: a memória do buffer pode
+dobrar, e `withMemoryBufferSize` continua contando itens. O `close()` espera uma compactação de até 10 s, cancela a que
+passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no sistema de arquivos, ele não volta.
 
 #### Alertas, estados e sinais novos para o operador
 - Alertas do NGrid: `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL); `TOPIC_HELD_AGAINST_LEADER` (WARNING), que
@@ -233,7 +235,16 @@ gravar.
 - **Compactação:** uma cópia incompleta aborta a compactação, em vez de entrar no lugar do arquivo. Uma falha depois da
   troca não faz mais a fila gravar no arquivo antigo.
 - **Numeração dos registros:** o índice é dado na gravação. Antes, com o buffer em memória e vários produtores, podia
-  faltar um número ou a ordem se inverter, e quem lê por índice parava ali.
+  faltar um número ou a ordem se inverter, e quem lê por índice parava ali. A entrega direta (`withShortCircuit`, ligada
+  por padrão) fica de fora: o número dela não é gravado, deixa um buraco e volta a ser usado depois de reabrir.
+- **Falha depois da gravação:** um ouvinte de estatística que lança ou uma compactação que não pode ser disparada não
+  chega mais a quem chamou. Antes, o `offer` lançava com o item gravado e o `poll` lançava com o item consumido. Agora
+  sai um `WARNING`, no máximo um por minuto.
+- **Diretório que não pode ser sincronizado:** a abertura sincroniza o diretório da fila uma vez. Se o sistema de
+  arquivos recusa, sai um `WARNING` e a fila funciona sem a garantia da troca do arquivo contra queda de energia, como
+  na 8.15.0.
+- **Encerramento do nó do NGrid:** quando uma fila não fecha direito, o nó não marca mais o encerramento como limpo. O
+  próximo início busca o estado com o líder, em vez de seguir sem os itens que a fila não gravou.
 - **Fila distribuída:** `openConsumer().poll()` não pula mais o item quando a gravação do cursor falha ou é
   interrompida, nem trava com muitos produtores ao mesmo tempo. O `poll()` destrutivo não perde mais o item quando é
   interrompido ou estoura o prazo.
