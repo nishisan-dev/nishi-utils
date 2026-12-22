@@ -1765,9 +1765,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * {@code holders} aqui, na rota nova, ou na admissão, na que já existia.
      *
      * <p>A criação roda dentro de {@code routes.compute} e só com o contexto admissível (I3): ou o fechamento do contexto
-     * vê a rota no mapa e a drena, ou a admissão vê o contexto fechado. A cerca que o cache guarda da mesma geração volta
-     * para a rota nova ({@link #restoreFence}). Uma rota terminal por série apagada, sem nada em andamento, cede lugar a
-     * outra geração ({@link #supersededBy}). Nunca chamar sob {@code route.lock}.</p>
+     * vê a rota no mapa e a drena, ou a admissão vê o contexto fechado. Uma rota terminal por série apagada, sem nada em
+     * andamento, cede lugar a outra geração ({@link #supersededBy}). Nunca chamar sob {@code route.lock}.</p>
+     *
+     * <p>A cerca que o cache guarda da mesma geração volta para a rota nova ({@link #restoreFence}) só se o contexto tem
+     * época. Escrita sem época quem decide é o nó, conforme {@code ngrrd.fencing.unfencedWrites}: a cerca do cache não
+     * vence e recusaria aqui, sem prazo, o que ele pode aceitar. A entrada do cache continua com a cerca, para a próxima
+     * ativação com época.</p>
      *
      * <p>A quarentena é da cópia de um nó: a do cache só vale se a ativação é nesse mesmo dono. Ela vence, e quem conta o
      * prazo é o cache: ela recusa a ativação aqui, sem criar rota. Assim cada escrita a confere de novo, nenhuma rota a
@@ -1821,7 +1825,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 }
             }
             SeriesRoute created = new SeriesRoute(key, owner, generation, context, 0L, clock.millis());
-            if (entry != null && entry.refusalCode() == ErrorCode.FENCED) {
+            if (entry != null && entry.refusalCode() == ErrorCode.FENCED && context.writerEpoch() > 0) {
                 restoreFence(created, entry.refusalEpoch());
             }
             return created;

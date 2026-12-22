@@ -177,6 +177,37 @@ class SharedRouteCacheTest {
         assertEquals(0, fixture.nodes.batches.size(), "nada foi enviado");
     }
 
+    /**
+     * O nó aceita escrita sem época ({@code unfencedWrites=ACCEPT}, aqui um nó que ignora a época) depois de cercar o
+     * escritor 5. A rota ociosa sai e volta mais de uma vez: a recusa não pode aparecer em nenhuma recriação.
+     */
+    @Test
+    void cercaGuardadaNaoRecusaEscritorSemEpocaQuandoARotaOciosaERecriada() {
+        fixture.nodes.stored.put(K, 6L);
+        FakeWriterContext fenced = new FakeWriterContext().epoch(5L);
+        fixture.write(fenced, K, 1L);
+        Await.untilTrue("recusa do dono", AWAIT, () -> fixture.dispatcher.fenced() == 1L);
+        assertEquals(1L, fixture.markFailures());
+        awaitRouteRetired();
+        assertEquals(ErrorCode.FENCED, cache.get(K).refusalCode());
+        assertEquals(5L, cache.get(K).refusalEpoch());
+        fixture.nodes.legacy.add(A);
+
+        FakeWriterContext withoutEpoch = new FakeWriterContext();
+        for (long ts = 2L; ts < 5L; ts++) {
+            fixture.write(withoutEpoch, K, ts);
+            fixture.flush(K);
+            awaitRouteRetired();
+        }
+        assertEquals(Map.of(2L, 0L, 3L, 0L, 4L, 0L), fixture.nodes.acceptedEpochs(K));
+
+        // O par: a cerca segue no cache e recusa no cliente quem tem a época cercada, mesmo com o nó aceitando.
+        int batches = fixture.nodes.batches.size();
+        assertEquals(ErrorCode.FENCED, assertThrows(NgrrdClusterException.class,
+                () -> fixture.write(fenced, K, 5L)).code());
+        assertEquals(batches, fixture.nodes.batches.size(), "nada foi enviado");
+    }
+
     @Test
     void cercaGuardadaAdmiteEpocaMaiorMesmoDepoisDeTrocaDeDono() {
         cache.routeRetired(K, "storage-b", GEN, ErrorCode.FENCED, 7L);
