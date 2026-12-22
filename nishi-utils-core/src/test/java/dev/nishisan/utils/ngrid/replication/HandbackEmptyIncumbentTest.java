@@ -196,7 +196,10 @@ class HandbackEmptyIncumbentTest {
              Candidate c = new Candidate(Duration.ofSeconds(20), Duration.ofSeconds(2), false)) {
             c.grantWith(Map.of(TOPIC, 0L, OTHER, 5L));
             c.serve(LEADER, emptyLeaderFetch(true), emptyLeaderSync());
-            awaitCondition(() -> c.manager.isHandbackBlocked(), 15_000, "o GRANT com T = 0 bloqueia o handback");
+            // O bloqueio é publicado antes de o handback em andamento terminar; nesse intervalo o aceite da
+            // linhagem é recusado com HANDBACK_IN_PROGRESS. Por isso a espera cobre os dois.
+            awaitCondition(() -> c.manager.isHandbackBlocked() && !c.manager.isHandbackInProgress(), 15_000,
+                    "o GRANT com T = 0 bloqueia o handback");
             assertEquals(1, c.transport.sentOfType(MessageType.HANDBACK_REQUEST).size());
 
             // O operador aceita a linhagem da líder em T: T instala o rótulo 0 e o handback volta a ser pedido.
