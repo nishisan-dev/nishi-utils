@@ -38,6 +38,7 @@ import dev.nishisan.utils.oss.cluster.protocol.WriterEpochRegister;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochReply;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochResetRequest;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochSyncRequest;
+import dev.nishisan.utils.oss.cluster.rpc.CancellableRpc;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 import dev.nishisan.utils.oss.cluster.rpc.RequestHandlerSupport;
@@ -86,6 +87,8 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
     private static final Logger LOGGER = Logger.getLogger(WriterEpochRequestHandler.class.getName());
     /** Intervalo mínimo entre duas gravações do espelho de votantes. */
     static final Duration MIRROR_MIN_INTERVAL = Duration.ofSeconds(1);
+    /** Teto da espera do {@link #close()} pelos pedidos em curso. */
+    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
 
     /** Ganchos de teste dos pedidos aos pares; nenhum faz nada por padrão. Não é API estável. */
     interface PeerHooks {
@@ -100,11 +103,14 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
     private final NodeId self;
     private final WriterEpochState state;
     private final WriterEpochAllocator allocator;
-    private final ClusterRpc rpc;
+    private final CancellableRpc rpc;
     private final PlacementRequestHandler.LeaderView leaderView;
     private final Duration requestTimeout;
     private final ExecutorService fanOutExecutor = Executors.newVirtualThreadPerTaskExecutor();
     private volatile PeerHooks peerHooks = NO_PEER_HOOKS;
+    /** Ligado por {@link #close()}: nenhum pedido novo ao registrador local sai das ondas deste nó. */
+    private volatile boolean closed;
+    private volatile Duration closeTimeout = CLOSE_TIMEOUT;
 
     /**
      * @param transport      transporte do nó
@@ -126,8 +132,8 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
         if (requestTimeout.isNegative() || requestTimeout.isZero()) {
             throw new IllegalArgumentException("requestTimeout deve ser > 0");
         }
-        this.rpc = Objects.requireNonNull(rpc, "rpc");
-        this.allocator = new WriterEpochAllocator(new WriterEpochLeader(new RpcWaves(rpc),
+        this.rpc = new CancellableRpc(rpc);
+        this.allocator = new WriterEpochAllocator(new WriterEpochLeader(new RpcWaves(),
                 Objects.requireNonNull(environment, "environment"), Set.of()));
     }
 
@@ -295,7 +301,7 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
      * de cluster (o registrador não confia na liderança do NGrid). Quem chama fecha o alocador.
      */
     WriterEpochAllocator detachedAllocator(WriterEpochLeader.Environment environment) {
-        return new WriterEpochAllocator(new WriterEpochLeader(new RpcWaves(rpc), environment, Set.of()));
+        return new WriterEpochAllocator(new WriterEpochLeader(new RpcWaves(), environment, Set.of()));
     }
 
     /** Registrador local deste nó. */
@@ -389,10 +395,36 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
         }
     }
 
+    /**
+     * Encerra as ondas sem interromper gravação: o pedido ao próprio nó grava o registrador em disco na thread da onda, e
+     * uma interrupção ali o deixaria em {@link WriterEpochReply.Outcome#FAILED} até reiniciar, com o voto perdido. Acorda
+     * só a espera pelos pares ({@link CancellableRpc}), recusa pedidos novos e espera os em curso até
+     * {@link #CLOSE_TIMEOUT}. Um pedido local que passe do limite termina a própria gravação, que é por arquivo temporário
+     * e rename. Os pedidos que chegam dos pares seguem atendidos até o nó remover o handler. Idempotente: só a primeira
+     * chamada espera.
+     */
     @Override
     public void close() {
-        fanOutExecutor.shutdownNow();
+        if (closed) {
+            return;
+        }
+        closed = true;
+        rpc.cancel();
+        fanOutExecutor.shutdown();
         allocator.close();
+        try {
+            if (!fanOutExecutor.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
+                LOGGER.warning("Pedidos do registrador de época do nó " + self + " não terminaram em "
+                        + closeTimeout.toMillis() + " ms; seguem sem interrupção e nenhum novo começa");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Gancho de teste: teto da espera do {@link #close()}. */
+    void closeTimeoutForTests(Duration timeout) {
+        this.closeTimeout = Objects.requireNonNull(timeout, "timeout");
     }
 
     /**
@@ -400,12 +432,6 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
      * local), com prazo {@code requestTimeout} por onda. Resposta que chega depois do prazo é descartada.
      */
     private final class RpcWaves implements WriterEpochLeader.Waves {
-
-        private final ClusterRpc rpc;
-
-        RpcWaves(ClusterRpc rpc) {
-            this.rpc = rpc;
-        }
 
         @Override
         public Map<String, WriterEpochReply> send(Map<String, WriterEpochLeader.Call> calls,
@@ -469,6 +495,9 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
         private WriterEpochReply call(String target, WriterEpochLeader.Call call, Duration timeout) {
             peerHooks.beforePeerCall(call.command(), target);
             if (target.equals(self.value())) {
+                if (closed) {
+                    throw new NgrrdClusterException(ErrorCode.CLOSED, "registrador de época em fechamento");
+                }
                 return dispatch(call.command(), call.body());
             }
             WriterEpochReply reply = rpc.call(NodeId.of(target), call.command(), call.body(), WriterEpochReply.class,
