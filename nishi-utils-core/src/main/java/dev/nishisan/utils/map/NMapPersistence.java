@@ -861,44 +861,42 @@ public final class NMapPersistence<K, V> implements Closeable {
         if (!Files.exists(path)) {
             return;
         }
-        try (RandomAccessFile raf = new RandomAccessFile(path.toFile(), "rw");
-                FileChannel ch = raf.getChannel()) {
-            long size = ch.size();
+        // No channel here: an interrupted caller would fail to open a map that has a WAL.
+        try (RandomAccessFile raf = new RandomAccessFile(path.toFile(), "rw")) {
+            long size = raf.length();
             long offset = 0L;
             while (offset < size) {
-                ByteBuffer lenBuf = ByteBuffer.allocate(4);
-                int r = readFully(ch, lenBuf, offset);
+                byte[] lengthPrefix = new byte[4];
+                int r = readFully(raf, lengthPrefix, offset);
                 if (r <= 0) {
                     break;
                 }
                 if (r < 4) {
-                    ch.truncate(offset);
+                    raf.setLength(offset);
                     break;
                 }
-                lenBuf.flip();
-                int entryLen = lenBuf.getInt();
+                int entryLen = ByteBuffer.wrap(lengthPrefix).getInt();
                 if (entryLen <= 0 || entryLen > (64 * 1024 * 1024)) {
-                    ch.truncate(offset);
+                    raf.setLength(offset);
                     break;
                 }
                 long entryStart = offset + 4L;
                 long entryEnd = entryStart + entryLen;
                 if (entryEnd > size) {
-                    ch.truncate(offset);
+                    raf.setLength(offset);
                     break;
                 }
                 byte[] payload = new byte[entryLen];
-                ByteBuffer pb = ByteBuffer.wrap(payload);
-                int read = readFully(ch, pb, entryStart);
+                int read = readFully(raf, payload, entryStart);
                 if (read < entryLen) {
-                    ch.truncate(offset);
+                    raf.setLength(offset);
                     break;
                 }
                 try {
                     applyDecoded(payload);
                 } catch (Exception e) {
                     LOGGER.log(Level.WARNING, "Invalid WAL entry detected, truncating", e);
-                    ch.truncate(offset);
+                    raf.setLength(offset);
                     break;
                 }
                 offset = entryEnd;
@@ -1009,10 +1007,12 @@ public final class NMapPersistence<K, V> implements Closeable {
         walRaf.seek(walRaf.length());
     }
 
-    private int readFully(FileChannel channel, ByteBuffer buffer, long offset) throws IOException {
+    /** Returns how many bytes were read, fewer than requested only at the end of the file. */
+    private static int readFully(RandomAccessFile file, byte[] target, long offset) throws IOException {
+        file.seek(offset);
         int total = 0;
-        while (buffer.hasRemaining()) {
-            int read = channel.read(buffer, offset + total);
+        while (total < target.length) {
+            int read = file.read(target, total, target.length - total);
             if (read <= 0) {
                 break;
             }
