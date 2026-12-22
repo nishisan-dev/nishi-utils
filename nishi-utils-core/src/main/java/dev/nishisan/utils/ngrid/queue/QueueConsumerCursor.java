@@ -85,6 +85,26 @@ public final class QueueConsumerCursor {
         return legacy;
     }
 
+    /**
+     * Names the consumer for a log line. The cursor of a remote request only carries the encoded key, and the
+     * legacy one is the node that calls {@code poll()}.
+     */
+    String describe() {
+        String[] parts = offsetStoreKey.split(":");
+        if (parts.length == 3 && "cg".equals(parts[0])) {
+            try {
+                return "group=" + decode(parts[1]) + " consumer=" + decode(parts[2]);
+            } catch (IllegalArgumentException e) {
+                // Not a key of ours: shown as it is.
+            }
+        }
+        return "node=" + offsetStoreKey;
+    }
+
+    private static String decode(String encoded) {
+        return new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8);
+    }
+
     private static String requireNonBlank(String value, String field) {
         Objects.requireNonNull(value, field);
         if (value.isBlank()) {
