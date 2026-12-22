@@ -158,6 +158,8 @@ public class ReplicationManager
     // recoverable timeout (the operation aborts and is retried / re-synced) instead of parking the
     // whole replication pool forever and freezing the node (which then drops the cluster's leader).
     private static final long LOCK_ACQUIRE_TIMEOUT_MS = 15_000L;
+    /** 8.16.0: how long {@link #stop()} waits for the operations already in the op-log to be applied locally. */
+    private static final long APPLY_LANE_DRAIN_TIMEOUT_MS = 5_000L;
 
     // Leader-side replication log indexed by sequence (per topic) for resend
     // support. Values carry a leader-local index timestamp (TimedPayload) so the log can be
@@ -713,16 +715,17 @@ public class ReplicationManager
             }
         }
         relayApplyThreads.clear();
+        boolean localAppliesDrained = drainApplyLanes();
         // Frontier is now consistent (no in-flight apply). Persist it, then mark the shutdown clean ONLY
         // if every applier actually terminated AND the final flush landed on disk; otherwise leave no
         // marker so the next start bootstraps (the safe side — a clean marker over a stale frontier
         // would replay/skip ops on restart).
         boolean frontierFlushed = flushSequenceStateIfDirty();
-        cleanShutdownEligible = allAppliersTerminated && frontierFlushed && snapshotInstallsComplete
-                && !hasPendingLocalApplies();
+        cleanShutdownEligible = allAppliersTerminated && localAppliesDrained && frontierFlushed
+                && snapshotInstallsComplete && !hasPendingLocalApplies();
         if (!cleanShutdownEligible) {
             LOGGER.warning("Skipping clean-shutdown marker (appliersTerminated=" + allAppliersTerminated
-                    + ", frontierFlushed=" + frontierFlushed
+                    + ", localAppliesDrained=" + localAppliesDrained + ", frontierFlushed=" + frontierFlushed
                     + "); the next start bootstraps as a safety measure.");
         } else if (!cleanShutdownMarkerDeferred) {
             writeCleanShutdownMarker();
@@ -732,6 +735,34 @@ public class ReplicationManager
         transport.removeListener(this);
         coordinator.removeLeadershipListener(this);
         failAllPending("ReplicationManager stopped");
+    }
+
+    /**
+     * Closes the apply lanes and waits a bounded time for the operations already in the op-log to be applied (8.16.0).
+     *
+     * @return whether all of them were; if not, the shutdown must not be declared clean
+     */
+    private boolean drainApplyLanes() {
+        applyLanes.values().forEach(TopicApplyLane::close);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(APPLY_LANE_DRAIN_TIMEOUT_MS);
+        boolean drained = true;
+        try {
+            for (Map.Entry<String, TopicApplyLane> lane : applyLanes.entrySet()) {
+                // A write admitted before the close may still be between the op-log and the lane. Passing through the
+                // emission lock waits for it; the ones that come later are refused.
+                ReentrantLock emissionLock = leaderEmissionLock(lane.getKey());
+                if (emissionLock.tryLock(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                    emissionLock.unlock();
+                } else {
+                    drained = false;
+                }
+                drained &= lane.getValue().awaitDrained(deadline);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        return drained;
     }
 
     /**

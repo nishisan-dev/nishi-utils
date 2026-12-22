@@ -102,6 +102,8 @@ final class TopicApplyLane {
     private boolean forced;
     /** Whether a closed lane already used the one extra attempt it grants to a failing operation. */
     private boolean lastAttemptUsed;
+    /** Whether some operation was dropped without being applied. */
+    private boolean incomplete;
     /** Storage failure of the running operation, or {@code null} while the lane is not stalled. */
     private Throwable stallCause;
 
@@ -181,6 +183,27 @@ final class TopicApplyLane {
         }
     }
 
+    /**
+     * Waits until a closed lane has nothing left, up to {@code deadlineNanos} ({@link System#nanoTime()}).
+     *
+     * @return whether every operation was handled; {@code false} on timeout or when some were dropped unapplied
+     */
+    boolean awaitDrained(long deadlineNanos) throws InterruptedException {
+        lock.lockInterruptibly();
+        try {
+            while (running != null || !queued.isEmpty()) {
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0L) {
+                    return false;
+                }
+                changed.awaitNanos(remaining);
+            }
+            return !incomplete;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /** Closes the lane, drops what has not started and interrupts the apply in progress, if any. */
     void shutdownNow() {
         List<Operation> dropped;
@@ -190,6 +213,7 @@ final class TopicApplyLane {
             forced = true;
             dropped = new ArrayList<>(queued);
             queued.clear();
+            incomplete |= !dropped.isEmpty();
             if (thread != null) {
                 // Under the lock, with the queue already empty: takeNext cannot mistake it for a stray interrupt.
                 thread.interrupt();
@@ -324,6 +348,7 @@ final class TopicApplyLane {
         try {
             dropped = new ArrayList<>(queued);
             queued.clear();
+            incomplete = true;
         } finally {
             lock.unlock();
         }
