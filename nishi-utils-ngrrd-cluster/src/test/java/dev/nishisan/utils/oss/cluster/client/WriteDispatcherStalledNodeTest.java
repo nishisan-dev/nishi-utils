@@ -253,11 +253,15 @@ class WriteDispatcherStalledNodeTest {
         dispatcher.refreshStalledNodes();
         nextWindow();
         assertTrue(dispatcher.nodeStalled(B));
-        int next = cluster.calls(B) + 1;
-        cluster.hold(B, next);
-        // A amostra nova dispara o envio: o backoff já passou.
-        write("t", BATCH);
-        cluster.awaitHeld(B, next);
+        cluster.hold(B, FakeCluster.ANY_CALL);
+        // Cada amostra nova dispara um envio, depois do backoff. A primeira basta, a não ser que o envio que falhou
+        // ainda esteja terminando.
+        long next = BATCH;
+        do {
+            clock.advance(RETRY.backoffMax().toMillis());
+            write("t", next++);
+        } while (!cluster.isHeldWithin(B, FakeCluster.ANY_CALL, 1_000L) && next < 2 * BATCH);
+        assertTrue(buffered(B) < BATCH, "um lote em voo e menos de um esperando");
         nextWindow();
         assertTrue(dispatcher.nodeStalled(B), "o último lote em voo, ainda sem desfecho");
     }
@@ -413,6 +417,9 @@ class WriteDispatcherStalledNodeTest {
 
     /** Nós simulados, com as chamadas seguradas por {@code nó} e número. */
     private static final class FakeCluster {
+        /** Em {@link #hold}, todas as chamadas ao nó daí em diante. */
+        static final int ANY_CALL = 0;
+
         final Set<String> down = ConcurrentHashMap.newKeySet();
         /** Dono de cada série; sem valor, quem recebe é o dono. */
         final Map<String, String> owner = new ConcurrentHashMap<>();
@@ -434,6 +441,10 @@ class WriteDispatcherStalledNodeTest {
                     + " a " + node);
         }
 
+        boolean isHeldWithin(String node, int call, long millis) throws InterruptedException {
+            return entered.get(node + "#" + call).await(millis, TimeUnit.MILLISECONDS);
+        }
+
         void releaseAll() {
             gates.values().forEach(CountDownLatch::countDown);
         }
@@ -449,9 +460,10 @@ class WriteDispatcherStalledNodeTest {
 
         WriteBatchResponse respond(String node, WriteBatchRequest request) {
             int call = calls.computeIfAbsent(node, ignored -> new AtomicInteger()).incrementAndGet();
-            CountDownLatch gate = gates.get(node + "#" + call);
+            String held = gates.containsKey(node + "#" + ANY_CALL) ? node + "#" + ANY_CALL : node + "#" + call;
+            CountDownLatch gate = gates.get(held);
             if (gate != null) {
-                entered.get(node + "#" + call).countDown();
+                entered.get(held).countDown();
                 try {
                     gate.await(80, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
