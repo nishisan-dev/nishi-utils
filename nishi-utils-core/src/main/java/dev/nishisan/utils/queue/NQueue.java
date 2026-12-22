@@ -462,7 +462,7 @@ public class NQueue<T> implements Closeable {
      * <p>
      * Depending on configuration and current conditions, the record may be staged
      * in memory and durably appended later, or appended directly to the durable
-     * log.
+     * log. Once staged records cannot be written, new ones are refused until they are.
      *
      * @param key     optional routing/partitioning key ({@code null} = absent)
      * @param headers record headers; use {@link NQueueHeaders#empty()} when none
@@ -477,6 +477,7 @@ public class NQueue<T> implements Closeable {
         Objects.requireNonNull(headers);
 
         if (enableMemoryBuffer) {
+            stager.retryFailedDrain();
             if (stager.isMemoryModeActive())
                 return offerViaStager(key, headers, object, true);
             if (lock.tryLock()) {
@@ -528,12 +529,23 @@ public class NQueue<T> implements Closeable {
      * Routes an offer through the MemoryStager. When the stager returns a fallback
      * sentinel ({@code Long.MIN_VALUE}), we complete the direct offer inside this
      * method while still holding the stager's pre-check invariants.
+     * <p>
+     * The element is serialized here, before it is confirmed: failing in the drain would be too late to tell
+     * the producer, and would keep the elements behind it from ever being written.
      */
     private long offerViaStager(byte[] key, NQueueHeaders headers, T object, boolean revalidateIfFull)
             throws IOException {
+        byte[] payload = toBytes(object);
+        new NQueueRecordMetaData(0L, 0L, key, headers, payload.length, object.getClass().getCanonicalName());
         long seq = globalSequence.incrementAndGet();
-        PreIndexedItem<T> pItem = new PreIndexedItem<>(object, seq, key, headers);
-        long result = stager.offerToMemory(key, headers, pItem, revalidateIfFull);
+        PreIndexedItem<T> pItem = new PreIndexedItem<>(object, seq, key, headers, payload);
+        long result;
+        try {
+            result = stager.offerToMemory(key, headers, pItem, revalidateIfFull);
+        } catch (IOException | RuntimeException e) {
+            globalSequence.compareAndSet(seq, seq - 1);
+            throw e;
+        }
         if (result == Long.MIN_VALUE) {
             // Stager signalled: drain complete, fall through to direct offer.
             // Reuse the pre-indexed item so the already-allocated sequence is
@@ -903,28 +915,26 @@ public class NQueue<T> implements Closeable {
      * per-operation {@link Options#withFsync(boolean)} setting. This enables a
      * group-commit durability policy — run with {@code withFsync(false)} for speed and
      * call {@code sync()} periodically — bounding the crash loss window without paying an
-     * fsync on every {@code offer}.
+     * fsync on every {@code offer}. Records still staged in memory are not covered; call {@link #flush()}
+     * first when {@link Options#withMemoryBuffer(boolean)} is on.
      *
-     * @throws IOException if forcing the files fails
+     * @throws ClosedChannelException if the queue is closed; nothing was synced
+     * @throws IOException            if forcing the files fails
      */
     public void sync() throws IOException {
         lock.lock();
         try {
-            if (dataFile.isOpen()) {
-                settlePendingStateLocked();
-                syncDataLocked();
-                if (directoryDirty)
-                    syncDirectoryLocked();
-            }
+            settlePendingStateLocked();
+            syncDataLocked();
+            if (directoryDirty)
+                syncDirectoryLocked();
             // Still under the queue lock: a compaction in between would have its new offsets made durable
             // here before the file swap they belong to.
             metaWriteLock.lock();
             try {
-                if (metaFile.isOpen()) {
-                    ioProbe.before(QueueIoProbe.Step.META_SYNC);
-                    metaFile.sync();
-                    ioProbe.after(QueueIoProbe.Step.META_SYNC);
-                }
+                ioProbe.before(QueueIoProbe.Step.META_SYNC);
+                metaFile.sync();
+                ioProbe.after(QueueIoProbe.Step.META_SYNC);
             } finally {
                 metaWriteLock.unlock();
             }
@@ -1245,7 +1255,7 @@ public class NQueue<T> implements Closeable {
         recordAppender.begin(dataFile, firstStart);
         for (PreIndexedItem<T> pItem : items) {
             T obj = pItem.item();
-            byte[] payload = toBytes(obj);
+            byte[] payload = pItem.payload() != null ? pItem.payload() : toBytes(obj);
             newLastIndex = pItem.index();
 
             NQueueRecordMetaData meta = new NQueueRecordMetaData(
@@ -1649,11 +1659,15 @@ public class NQueue<T> implements Closeable {
     /**
      * Pre-indexed item combining an element with its sequence assignment.
      * Package-private to be shared with {@link MemoryStager} and
-     * {@link CompactionEngine}.
+     * {@link CompactionEngine}. A {@code null} payload means that the element was not serialized yet.
      */
-    static record PreIndexedItem<T>(T item, long index, byte[] key, NQueueHeaders headers)
+    static record PreIndexedItem<T>(T item, long index, byte[] key, NQueueHeaders headers, byte[] payload)
             implements Serializable {
         private static final long serialVersionUID = 1L;
+
+        PreIndexedItem(T item, long index, byte[] key, NQueueHeaders headers) {
+            this(item, index, key, headers, null);
+        }
     }
 
     /**
@@ -1666,13 +1680,19 @@ public class NQueue<T> implements Closeable {
         final long timestamp;
         final byte[] key;
         final NQueueHeaders headers;
+        final byte[] payload;
 
         MemoryBufferEntry(T item, long index, byte[] key, NQueueHeaders headers) {
+            this(item, index, key, headers, null);
+        }
+
+        MemoryBufferEntry(T item, long index, byte[] key, NQueueHeaders headers, byte[] payload) {
             this.item = item;
             this.index = index;
             this.timestamp = System.nanoTime();
             this.key = key;
             this.headers = headers != null ? headers : NQueueHeaders.empty();
+            this.payload = payload;
         }
     }
 

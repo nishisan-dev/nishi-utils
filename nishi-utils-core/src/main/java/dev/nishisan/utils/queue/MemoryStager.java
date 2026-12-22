@@ -34,6 +34,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Manages the optional in-memory staging buffer for {@link NQueue}.
@@ -48,7 +50,12 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 class MemoryStager<T> {
 
+    private static final Logger LOGGER = Logger.getLogger(MemoryStager.class.getName());
     private static final int MEMORY_DRAIN_BATCH_SIZE = 256;
+    private static final long DRAIN_RETRY_MIN_MILLIS = 5;
+    private static final long DRAIN_RETRY_MAX_MILLIS = 500;
+    /** How long a producer waits for room before checking whether the disk is failing. */
+    private static final long FULL_BUFFER_CHECK_MILLIS = 100;
 
     /**
      * Callback invoked by the drain worker to persist a batch to durable storage.
@@ -82,6 +89,8 @@ class MemoryStager<T> {
     private final AtomicBoolean switchBackRequested = new AtomicBoolean(false);
     private final AtomicBoolean revalidationScheduled = new AtomicBoolean(false);
     private volatile CountDownLatch drainCompletionLatch;
+    /** Set while the last drain failed; new elements are refused until one succeeds. */
+    private volatile boolean drainFailed;
 
     private final ExecutorService drainExecutor;
     private final ScheduledExecutorService revalidationExecutor;
@@ -123,7 +132,8 @@ class MemoryStager<T> {
      * Attempts to place a new element into the bounded in-memory staging buffer.
      * When the buffer is full and conditions allow, the queue may opportunistically
      * revert to a direct durable append for the current element. Producers block
-     * only when the buffer is at capacity and no immediate fallback is possible.
+     * only when the buffer is at capacity and no immediate fallback is possible, and
+     * not past the point where the disk starts failing.
      *
      * @param key              optional routing key
      * @param headers          record headers
@@ -131,7 +141,9 @@ class MemoryStager<T> {
      * @param revalidateIfFull whether to reassess staging mode when saturated
      * @return a sentinel indicating deferred durability, or the result of a
      *         fallback direct append (delegated back via callback)
-     * @throws IOException if a fallback durable append is attempted and fails
+     * @throws IOException if a fallback durable append is attempted and fails, or if
+     *                     there is no room and the staged elements cannot be written;
+     *                     the element was not staged
      */
     long offerToMemory(byte[] key, NQueueHeaders headers, NQueue.PreIndexedItem<T> item, boolean revalidateIfFull)
             throws IOException {
@@ -151,9 +163,14 @@ class MemoryStager<T> {
                 }
             }
             synchronized (this) {
-                NQueue.MemoryBufferEntry<T> e = new NQueue.MemoryBufferEntry<>(item.item(), item.index(), key, headers);
-                if (!memoryBuffer.offer(e))
-                    memoryBuffer.put(e);
+                NQueue.MemoryBufferEntry<T> e = new NQueue.MemoryBufferEntry<>(item.item(), item.index(), key, headers,
+                        item.payload());
+                // The timed offer refuses an interrupted thread even when there is room.
+                while (!memoryBuffer.offer(e)
+                        && !memoryBuffer.offer(e, FULL_BUFFER_CHECK_MILLIS, TimeUnit.MILLISECONDS)) {
+                    if (drainFailed)
+                        throw new IOException("Memory buffer is full and its elements cannot be written to disk");
+                }
             }
             triggerDrainIfNeeded();
             return -1L;
@@ -166,12 +183,30 @@ class MemoryStager<T> {
     // ── Drain ───────────────────────────────────────────────────────────────
 
     /**
+     * Retries, on the caller's thread, a drain that failed. Accepting more elements while the disk is failing
+     * would confirm what may never be written, so producers call this before staging anything.
+     *
+     * @throws IOException if the staged elements still cannot be written; they remain staged
+     */
+    void retryFailedDrain() throws IOException {
+        if (!drainFailed)
+            return;
+        queueLock.lock();
+        try {
+            if (drainFailed)
+                drainSync();
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+    /**
      * Initiates an asynchronous drain from the staging buffer into durable storage
      * when necessary. A single drain worker is kept active at a time to preserve
      * ordering.
      */
     void triggerDrainIfNeeded() {
-        if (!memoryBuffer.isEmpty() && drainingInProgress.compareAndSet(false, true)) {
+        if (!isEmpty() && drainingInProgress.compareAndSet(false, true)) {
             drainCompletionLatch = new CountDownLatch(1);
             drainExecutor.submit(this::drainAsync);
         }
@@ -179,26 +214,36 @@ class MemoryStager<T> {
 
     /**
      * Background worker that periodically acquires the necessary coordination to
-     * flush staged elements into durable storage in batches.
+     * flush staged elements into durable storage in batches. After a failure it
+     * waits longer at each attempt.
      */
     private void drainAsync() {
+        long failureDelay = DRAIN_RETRY_MIN_MILLIS;
         try {
-            while (!memoryBuffer.isEmpty() || !drainingQueue.isEmpty()) {
+            while (!isEmpty()) {
                 boolean ok = false;
+                long delay = DRAIN_RETRY_MIN_MILLIS;
                 try {
                     if (queueLock.tryLock(options.lockTryTimeoutNanos, TimeUnit.NANOSECONDS)) {
                         try {
                             drainSync();
                             ok = true;
+                            failureDelay = DRAIN_RETRY_MIN_MILLIS;
                         } finally {
                             queueLock.unlock();
                         }
                     }
-                } catch (Exception ignored) {
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (Throwable ignored) {
+                    // Already logged by drainSync(), which put the batch back.
+                    delay = failureDelay;
+                    failureDelay = Math.min(failureDelay * 2, DRAIN_RETRY_MAX_MILLIS);
                 }
                 if (!ok) {
                     try {
-                        Thread.sleep(5);
+                        Thread.sleep(delay);
                     } catch (InterruptedException ex) {
                         Thread.currentThread().interrupt();
                         break;
@@ -209,39 +254,48 @@ class MemoryStager<T> {
             drainingInProgress.set(false);
             if (drainCompletionLatch != null)
                 drainCompletionLatch.countDown();
-            if (!memoryBuffer.isEmpty())
-                triggerDrainIfNeeded();
+            triggerDrainIfNeeded();
         }
     }
 
     /**
      * Synchronously flushes staged elements into durable storage in FIFO order,
      * aggregating work into small batches. Must be called while the queue lock is
-     * held. Failures result in staged entries being retained for a later retry.
+     * held. Any failure leaves the staged entries, in order, for a later retry.
      *
      * @throws IOException if persistence fails
      */
     void drainSync() throws IOException {
         while (true) {
-            memoryBuffer.drainTo(drainingQueue, MEMORY_DRAIN_BATCH_SIZE);
+            // A batch that failed is retried alone: topping it up at each attempt would overflow the deque.
             if (drainingQueue.isEmpty())
+                memoryBuffer.drainTo(drainingQueue, Math.min(MEMORY_DRAIN_BATCH_SIZE, options.memoryBufferSize));
+            if (drainingQueue.isEmpty()) {
+                drainFailed = false;
                 break;
+            }
             List<NQueue.PreIndexedItem<T>> batch = new ArrayList<>();
             List<NQueue.MemoryBufferEntry<T>> entries = new ArrayList<>();
             for (int i = 0; i < MEMORY_DRAIN_BATCH_SIZE; i++) {
                 NQueue.MemoryBufferEntry<T> ent = drainingQueue.poll();
                 if (ent == null)
                     break;
-                batch.add(new NQueue.PreIndexedItem<>(ent.item, ent.index, ent.key, ent.headers));
+                batch.add(new NQueue.PreIndexedItem<>(ent.item, ent.index, ent.key, ent.headers, ent.payload));
                 entries.add(ent);
             }
             if (batch.isEmpty())
                 break;
             try {
                 flushCallback.flush(batch);
-            } catch (IOException ex) {
+                drainFailed = false;
+            } catch (IOException | RuntimeException | Error ex) {
                 for (int i = entries.size() - 1; i >= 0; i--)
                     drainingQueue.addFirst(entries.get(i));
+                if (!drainFailed) {
+                    drainFailed = true;
+                    LOGGER.log(Level.WARNING, "Could not write " + size() + " staged elements to disk; they remain in"
+                            + " memory, and new ones are refused until a retry succeeds", ex);
+                }
                 throw ex;
             }
         }
