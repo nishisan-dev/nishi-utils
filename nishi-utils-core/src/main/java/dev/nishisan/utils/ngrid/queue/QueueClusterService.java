@@ -64,6 +64,9 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             false);
     private final java.util.concurrent.ConcurrentMap<String, CachedReadPosition> readPositionCache =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long EMPTY_QUEUE_WARNING_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+    private long pollsOnEmptyQueue;
+    private long lastEmptyQueueWarning;
     private static final int MAX_UNDELIVERED = 1024;
     /** Records whose poll failed while the offset was being written, by consumer. Lives only on the leader. */
     private final java.util.concurrent.ConcurrentMap<String, Undelivered> undelivered =
@@ -580,10 +583,11 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             switch (command.type()) {
                 case OFFER -> queue.offer(command.key(), command.headers(), (T) command.value());
                 case POLL -> {
-                    // With sequencing guarantees from ReplicationManager, we can trust
-                    // that operations arrive in the correct order. No need for optimistic
-                    // validation.
-                    queue.poll();
+                    // Never the blocking poll(): waiting here, with operationLock held, would stop every
+                    // operation of the queue, including the offer that would end the wait.
+                    if (queue.pollRecord().isEmpty()) {
+                        warnPollOnEmptyQueue();
+                    }
                 }
             }
         } catch (IOException e) {
@@ -593,6 +597,18 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             long elapsedMs = (System.nanoTime() - start) / 1_000_000;
             LOGGER.fine(
                     () -> "Applied replication command " + command.type() + " in " + elapsedMs + "ms on " + queueName);
+        }
+    }
+
+    /** Called with {@code operationLock} held. */
+    private void warnPollOnEmptyQueue() {
+        pollsOnEmptyQueue++;
+        long now = System.nanoTime();
+        if (pollsOnEmptyQueue == 1 || now - lastEmptyQueueWarning >= EMPTY_QUEUE_WARNING_INTERVAL_NANOS) {
+            lastEmptyQueueWarning = now;
+            LOGGER.log(Level.WARNING, "Queue {0}: replicated POLL found the queue empty and was skipped ({1} so far)."
+                    + " Consumers polling at the same time may have taken the same item", new Object[] { queueName,
+                    pollsOnEmptyQueue });
         }
     }
 
