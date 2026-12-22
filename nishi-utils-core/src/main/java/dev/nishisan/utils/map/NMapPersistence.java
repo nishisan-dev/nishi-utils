@@ -24,12 +24,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.RandomAccessFile;
 import java.io.Serializable;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -77,6 +80,12 @@ public final class NMapPersistence<K, V> implements Closeable {
     private static final int ENTRY_VERSION = 1;
     private static final int META_VERSION = 2;
 
+    /**
+     * Bound of directory sync attempts. Each retry needs a new interrupt to land inside the
+     * previous attempt, so reaching it means the caller is being interrupted continuously.
+     */
+    private static final int MAX_DIRECTORY_FORCE_ATTEMPTS = 64;
+
     private final NMapConfig config;
     private final Map<K, V> data;
     private final NMapHealthListener healthListener;
@@ -115,6 +124,10 @@ public final class NMapPersistence<K, V> implements Closeable {
     private final ReentrantLock stateLock;
 
     private volatile RandomAccessFile walRaf;
+    /**
+     * Open/closed state of the WAL only. Never run I/O through it, not even position/size:
+     * channel I/O on an interrupted thread closes the descriptor shared with {@link #walRaf}.
+     */
     private volatile FileChannel walChannel;
     private volatile Thread writerThread;
 
@@ -242,7 +255,7 @@ public final class NMapPersistence<K, V> implements Closeable {
         try {
             createMapDirectories();
             openWalForAppend();
-            forceCheckpointChannel(requireWal(), walPath);
+            forceWal();
             forceDirectory();
             // load() may have created the hierarchy first. Remember actual creations there,
             // and sync only parents whose directory entries this engine changed.
@@ -459,8 +472,9 @@ public final class NMapPersistence<K, V> implements Closeable {
                 } finally { walLock.unlock(); }
                 maybeSnapshot();
             } catch (InterruptedException e) {
-                running.set(false);
-                Thread.interrupted();
+                // Only close() or a fail-stop ends the writer. Stopping here would leave later
+                // admissions queued with nobody to write them and no failure recorded.
+                LOGGER.log(Level.FINE, "Ignoring interrupt of the persistence writer", e);
             } catch (Exception e) {
                 LOGGER.log(Level.WARNING, "Unexpected error in persistence writer loop", e);
             }
@@ -529,6 +543,9 @@ public final class NMapPersistence<K, V> implements Closeable {
      * Durably checkpoints the complete map and removes the WAL entries covered by it.
      * Mutators must hold the shared mutation lock through mutation and WAL admission;
      * direct users of the original constructor must quiesce writes for an explicit checkpoint.
+     * <p>
+     * Thread interruption does not cancel or fail the checkpoint: it runs to completion and the
+     * interrupt status of the calling thread is still set on return.
      *
      * @throws IOException if writing, syncing or replacing the checkpoint fails
      * @since 8.11.0
@@ -596,7 +613,7 @@ public final class NMapPersistence<K, V> implements Closeable {
                 closeWalQuietly();
                 Files.move(walPath, oldWalPath); // never overwrite recovery evidence
                 openWalForAppend();
-                forceCheckpointChannel(requireWal(), walPath);
+                forceWal();
                 forceDirectory();
                 opsSinceSnapshot = 0;
                 return new Checkpoint(snapshot, timestamp);
@@ -641,13 +658,12 @@ public final class NMapPersistence<K, V> implements Closeable {
 
     private void writeSnapshotTemp(Map<K, V> snapshot) throws IOException {
         if (Files.exists(pendingSnapshotPath)) throw new IOException("Pending checkpoint temporary snapshot is immutable");
-        try (BufferedOutputStream bos = new BufferedOutputStream(Files.newOutputStream(tempSnapshotPath));
-                ObjectOutputStream oos = new ObjectOutputStream(bos)) {
+        // Sync the descriptor that wrote the file: reopening by path could create an empty one.
+        try (FileOutputStream file = new FileOutputStream(tempSnapshotPath.toFile());
+                ObjectOutputStream oos = new ObjectOutputStream(new BufferedOutputStream(file))) {
             oos.writeObject(snapshot);
             oos.flush();
-        }
-        try (FileChannel channel = FileChannel.open(tempSnapshotPath, StandardOpenOption.WRITE)) {
-            forceCheckpointChannel(channel, tempSnapshotPath);
+            forceCheckpointFile(file.getFD(), tempSnapshotPath);
         }
     }
 
@@ -656,15 +672,15 @@ public final class NMapPersistence<K, V> implements Closeable {
 
     private void writeCheckpointMarker(long size, byte[] digest) throws IOException {
         Path temporary = pendingSnapshotPath.resolveSibling("snapshot.pending.tmp");
-        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(temporary))) {
+        try (FileOutputStream file = new FileOutputStream(temporary.toFile());
+                DataOutputStream out = new DataOutputStream(file)) {
             out.writeInt(CHECKPOINT_MARKER_MAGIC);
             out.writeInt(CHECKPOINT_MARKER_VERSION);
             out.writeLong(size);
             out.write(digest);
-        }
-        try (FileChannel marker = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
+            out.flush();
             // Keep the existing named failure hook useful at the marker commit boundary.
-            forceCheckpointChannel(marker, pendingSnapshotPath);
+            forceCheckpointFile(file.getFD(), pendingSnapshotPath);
         }
         Files.move(temporary, pendingSnapshotPath, StandardCopyOption.ATOMIC_MOVE);
         forceDirectory();
@@ -731,12 +747,10 @@ public final class NMapPersistence<K, V> implements Closeable {
     private void consolidateRecoveredWal() throws IOException {
         if (!Files.exists(oldWalPath)) return;
         Path merged = mapDir.resolve("wal.recovery.tmp");
-        try (java.io.OutputStream out = Files.newOutputStream(merged)) {
+        try (FileOutputStream out = new FileOutputStream(merged.toFile())) {
             Files.copy(oldWalPath, out);
             if (Files.exists(walPath)) Files.copy(walPath, out);
-        }
-        try (FileChannel channel = FileChannel.open(merged, StandardOpenOption.WRITE)) {
-            forceCheckpointChannel(channel, merged);
+            forceCheckpointFile(out.getFD(), merged);
         }
         Files.move(merged, walPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         forceDirectory();
@@ -758,15 +772,33 @@ public final class NMapPersistence<K, V> implements Closeable {
 
     private void forceDirectory() throws IOException { forceDirectory(mapDir); }
 
+    /**
+     * Syncs a directory. Only a channel can open one, and an interrupt closes a channel that is
+     * blocked in I/O, so the interrupt status is cleared during the sync and restored at the end.
+     * An interrupt that lands inside an attempt closes that channel, and the sync is redone.
+     */
     private void forceDirectory(Path path) throws IOException {
-        try (FileChannel directory = FileChannel.open(path, StandardOpenOption.READ)) {
-            forceCheckpointChannel(directory, path);
+        checkpointFaultInjector.beforeForce(path);
+        boolean interrupted = false;
+        try {
+            for (int attempt = 1; ; attempt++) {
+                interrupted |= Thread.interrupted();
+                try (FileChannel directory = FileChannel.open(path, StandardOpenOption.READ)) {
+                    directory.force(true);
+                    return;
+                } catch (ClosedByInterruptException e) {
+                    if (attempt == MAX_DIRECTORY_FORCE_ATTEMPTS) throw e;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
-    private void forceCheckpointChannel(FileChannel channel, Path path) throws IOException {
+    // Descriptor sync does not react to thread interruption, unlike FileChannel.force.
+    private void forceCheckpointFile(FileDescriptor descriptor, Path path) throws IOException {
         checkpointFaultInjector.beforeForce(path);
-        channel.force(true);
+        descriptor.sync();
     }
 
     // Live WAL IO must finish even if a relay applier is interrupted during shutdown.
@@ -781,13 +813,11 @@ public final class NMapPersistence<K, V> implements Closeable {
 
     private void forceWal() throws IOException {
         requireWal();
-        checkpointFaultInjector.beforeForce(walPath);
-        walRaf.getFD().sync();
+        forceCheckpointFile(walRaf.getFD(), walPath);
     }
 
-    private FileChannel requireWal() throws IOException {
+    private void requireWal() throws IOException {
         if (walChannel == null || !walChannel.isOpen()) throw new IOException("Map WAL is unavailable");
-        return walChannel;
     }
 
     private void loadSnapshot() throws IOException {
@@ -956,7 +986,7 @@ public final class NMapPersistence<K, V> implements Closeable {
         createMapDirectories();
         walRaf = new RandomAccessFile(walPath.toFile(), "rw");
         walChannel = walRaf.getChannel();
-        walChannel.position(walChannel.size());
+        walRaf.seek(walRaf.length());
     }
 
     private int readFully(FileChannel channel, ByteBuffer buffer, long offset) throws IOException {
@@ -1034,16 +1064,14 @@ public final class NMapPersistence<K, V> implements Closeable {
     // ── Metadata ────────────────────────────────────────────────────────
 
     private void writeMeta(NMapMetadata meta) throws IOException {
-        try (DataOutputStream out = new DataOutputStream(
-                new BufferedOutputStream(Files.newOutputStream(metaPath)))) {
+        try (FileOutputStream file = new FileOutputStream(metaPath.toFile());
+                DataOutputStream out = new DataOutputStream(new BufferedOutputStream(file))) {
             out.writeInt(meta.version());
             out.writeLong(meta.lastSnapshotOffset());
             out.writeLong(meta.lastSnapshotTimestamp());
             out.writeLong(meta.lastMutationTimestamp());
             out.flush();
-        }
-        try (FileChannel metadata = FileChannel.open(metaPath, StandardOpenOption.WRITE)) {
-            forceCheckpointChannel(metadata, metaPath);
+            forceCheckpointFile(file.getFD(), metaPath);
         }
         forceDirectory();
     }
