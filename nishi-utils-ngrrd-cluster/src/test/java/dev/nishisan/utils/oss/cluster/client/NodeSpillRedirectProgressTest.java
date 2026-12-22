@@ -414,7 +414,7 @@ class NodeSpillRedirectProgressTest {
         Report report = run(model, () -> model.steps >= 12L * cycle && model.pending() == 0L);
         assertAll(
                 () -> assertTrue(report.goalReached(), "x e y entregues: " + report),
-                () -> assertTrue(report.sweeps() >= 3L, "varreduras: " + report),
+                () -> assertTrue(report.sweeps() >= 5L, "varreduras: " + report),
                 () -> assertWasteBounded(model, model.maxLanes, report));
     }
 
@@ -650,8 +650,11 @@ class NodeSpillRedirectProgressTest {
 
     /**
      * Faixa dividida por um destino parado e um que volta a andar: as amostras do vivo, inclusive as admitidas depois,
-     * atrás da cabeça presa, saem por varredura, dentro da pausa entre duas, e o trabalho fica limitado por ela. Uma
-     * varredura pode bastar, se alcançar as que entram durante ela.
+     * atrás da cabeça presa, saem por varredura, dentro da pausa entre duas, e o trabalho fica limitado por ela.
+     *
+     * <p>O mínimo de varreduras é 1, e não 2: ela segue pelo que foi gravado enquanto lia ({@code extendSweep}), então
+     * a primeira pode alcançar o destino vivo, e daí em diante as amostras dele nem passam pelo spill. O que o mínimo
+     * de 2 mostrava, que as admitidas durante o cenário também chegam, é conferido pela contagem do destino.</p>
      */
     @Test
     void naFaixaDivididaODestinoVivoNaoEsperaOParado() throws Exception {
@@ -679,6 +682,8 @@ class NodeSpillRedirectProgressTest {
         assertAll(
                 () -> assertTrue(report.goalReached(), "destino vivo entregue: " + report),
                 () -> assertTrue(live.maxWait <= 1_500L, "espera do destino vivo: " + live.maxWait + " " + report),
+                () -> assertEquals(liveRoutes.stream().mapToLong(id -> model.routes.get(id).admitted).sum(),
+                        live.received, "recebidas pelo destino vivo: " + report),
                 () -> assertTrue(report.sweeps() >= 1L && report.sweeps() <= 6L, "varreduras: " + report),
                 () -> assertTrue(report.redirectedLeft() > 0L, "os parados continuam no spill: " + report));
     }
@@ -748,9 +753,12 @@ class NodeSpillRedirectProgressTest {
                 + report);
     }
 
-    /** Dois pedaços lidos em parte por faixa, o da cabeça e o da varredura, contando a principal como faixa. */
+    /**
+     * Dois pedaços lidos em parte por faixa, o da cabeça e o da varredura, contando a principal como faixa. Quando a
+     * varredura era interrompida, eram um por faixa e dois da varredura: agora as duas leituras correm juntas.
+     */
     private static void assertWasteBounded(SpillClusterModel model, int lanes, Report report) {
-        long largestChunk = SpillChunkStore.chunkBytes(model.ceiling) + 1_024L;
+        long largestChunk = SpillChunkStore.chunkBytes(model.ceiling) + SpillClusterModel.MAX_RECORD_BYTES;
         assertTrue(model.maxWaste <= 2L * (lanes + 1) * largestChunk, "desperdício " + model.maxWaste + ": " + report);
     }
 

@@ -59,17 +59,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code WriteDispatcher#releaseStuckSpillPauses}): um nó no ar absorve qualquer amostra da memória dele.</p>
  *
  * <p>Toda execução confere, por sequência, que cada rota sai em ordem, que entregues, descartadas pela troca de
- * geração, perdidas e ainda no spill somam as admitidas, e que o uso do spill cabe no teto em toda passada. O uso é o
- * contado pelo spill, conferido com o diretório a cada {@value #DISK_CHECK_STEPS} passadas e no fim.</p>
+ * geração, perdidas e ainda no spill somam as admitidas, e que o uso do spill cabe no teto. O diretório é percorrido
+ * logo depois de toda gravação que pode levar o uso a um novo máximo, então o pico real é visto no disco, e não só na
+ * conta do spill. As duas medidas também têm de bater a cada {@value #DISK_CHECK_STEPS} passadas e no fim.</p>
  */
 final class SpillClusterModel implements NodeSpill.Sink {
 
     static final int BATCH = 10;
     /** Passadas sem gravação que dão o trabalho pendente por terminado, depois do objetivo. */
     private static final long QUIET_STEPS = 50L;
-    /** Passadas entre duas conferências do uso contado com o diretório: percorrê-lo a cada uma dominaria o teste. */
+    /** Passadas entre duas conferências de que o uso contado é igual ao do diretório. */
     private static final long DISK_CHECK_STEPS = 500L;
     private static final long REAL_WAIT_SECONDS = 60L;
+    /** Folga para o maior registro dos cenários, que é o que um pedaço pode passar do tamanho dele. */
+    static final long MAX_RECORD_BYTES = 1_024L;
 
     final ModelNode nodeA = new ModelNode("storage-a");
     final ModelNode nodeB = new ModelNode("storage-b");
@@ -114,8 +117,10 @@ final class SpillClusterModel implements NodeSpill.Sink {
     private NodeSpill spill;
     private Path dir;
     private BooleanSupplier goal;
-    /** Maior uso do disco no fim de uma passada. */
+    /** Maior uso do disco, medido no diretório depois das gravações. */
     long maxOnDisk;
+    /** Maior uso contado pelo spill no fim de uma passada. */
+    long maxCounted;
     /** Maior diferença entre o uso contado pelo spill e o do diretório, sem falha simulada. */
     long maxMiscount;
     /** Maior diferença entre o uso físico e o vivo com os cabeçalhos: o que já foi lido e ainda ocupa o disco. */
@@ -332,6 +337,10 @@ final class SpillClusterModel implements NodeSpill.Sink {
     @Override
     public void blockWritten(long bytes, long samples) {
         samplesWritten += samples;
+        // O uso publicado ainda não tem este bloco e pode ter um pedaço já apagado: na dúvida, percorre o diretório.
+        if (!held && spill.physicalBytes() + bytes + SpillChunkStore.RECORD_BYTES > maxOnDisk) {
+            maxOnDisk = Math.max(maxOnDisk, onDisk());
+        }
     }
 
     @Override
@@ -364,8 +373,8 @@ final class SpillClusterModel implements NodeSpill.Sink {
     }
 
     private void measure() {
-        maxOnDisk = Math.max(maxOnDisk, spill.physicalBytes());
-        if (steps % DISK_CHECK_STEPS == 0L) {
+        maxCounted = Math.max(maxCounted, spill.physicalBytes());
+        if (steps == 1L || steps % DISK_CHECK_STEPS == 0L) {
             checkDisk();
         }
         maxWaste = Math.max(maxWaste, spill.physicalBytes() - spill.recordedLiveBytes());
@@ -376,12 +385,16 @@ final class SpillClusterModel implements NodeSpill.Sink {
 
     /** Uma falha simulada pode deixar o arquivo menor do que o contado; o uso real entra no máximo de todo jeito. */
     private void checkDisk() {
+        long onDisk = onDisk();
+        maxOnDisk = Math.max(maxOnDisk, onDisk);
+        if (disk.applied == 0) {
+            maxMiscount = Math.max(maxMiscount, Math.abs(onDisk - spill.physicalBytes()));
+        }
+    }
+
+    private long onDisk() {
         try {
-            long onDisk = SpillSizing.REAL_DISK.directoryBytes(dir);
-            maxOnDisk = Math.max(maxOnDisk, onDisk);
-            if (disk.applied == 0) {
-                maxMiscount = Math.max(maxMiscount, Math.abs(onDisk - spill.physicalBytes()));
-            }
+            return SpillSizing.REAL_DISK.directoryBytes(dir);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -484,6 +497,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
             assertEquals(0L, orderViolations, "ordem por série violada: " + report);
             assertEquals(0L, spill.ceilingViolations(), "conta do teto violada: " + report);
             assertTrue(maxOnDisk <= ceiling, "maior uso do disco: " + maxOnDisk + " " + report);
+            assertTrue(maxCounted <= ceiling, "maior uso contado: " + maxCounted + " " + report);
             assertEquals(0L, maxMiscount, "uso contado diferente do diretório: " + report);
             assertAccounted();
             if (report.goalReached() && pending() == 0L) {

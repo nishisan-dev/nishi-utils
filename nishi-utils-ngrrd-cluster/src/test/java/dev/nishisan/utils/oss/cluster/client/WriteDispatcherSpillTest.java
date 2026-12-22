@@ -1419,7 +1419,6 @@ class WriteDispatcherSpillTest {
      * outra, nem depois da pausa entre duas. Quando B volta, x volta ao fluxo normal e chega toda, em ordem.
      */
     @Test
-    @Timeout(120)
     void destinoForaDoArDuranteARotacaoNaoAPrendeEASerieVoltaQuandoEleLibera() throws Exception {
         LeapingClock clock = new LeapingClock();
         newDispatcher(10, 2, 64 * MIB, 1L << 30, new RecordingDisk(), key -> true,
@@ -1444,17 +1443,22 @@ class WriteDispatcherSpillTest {
         Await.untilTrue("varredura concluída com B parado", AWAIT, () -> metrics(A).spillSweeps() >= 1);
         Await.untilTrue("B cheio", AWAIT, () -> metrics(B).bufferSamples() >= 10);
         long sweeps = metrics(A).spillSweeps();
-        // Cada rodada salta muito mais que a pausa entre duas varreduras, e a gravação da amostra nova de y mostra que
-        // a thread do spill fez uma passada depois do salto da rodada anterior.
+        // Cada rodada salta 1 s além da pausa entre duas varreduras, e a gravação da amostra nova de y mostra que a
+        // thread do spill fez uma passada depois do salto da rodada anterior. Fora a pausa, o salto só vence o que já
+        // venceria sozinho: a janela de "parado" de A e B, que não têm desfecho, e os backoffs de até 40 ms, com A
+        // respondendo MIGRATING e B fora do ar de novo. Nenhum prazo que desista de uma amostra usa este relógio.
         NodeSpill spill = dispatcher.nodeSpill(A);
+        Duration leap = Duration.ofMillis(Math.max(1_000L, 4L * spill.lastSweepMillis()) + 1_000L);
         for (long ts = 48; ts < 56; ts += 2) {
             long written = spill.blocksWritten();
-            clock.leap(Duration.ofMinutes(5));
+            clock.leap(leap);
             write("y", ts);
             write("y", ts + 1);
             Await.untilTrue("y nova gravada", AWAIT, () -> spill.blocksWritten() > written);
         }
+        assertTrue(dispatcher.nodeStalled(A), "A segue parado: só a falta do que soltar impede outra varredura");
         assertEquals(sweeps, metrics(A).spillSweeps(), "varredura repetida com o destino cheio");
+        assertEquals(0L, dispatcher.samplesFailed(), "o salto não faz nenhuma amostra ser abandonada");
         assertTrue(dispatcher.spilledPending("x") > 0L, "o resto de x ficou no spill de A");
         assertTrue(cluster.delivered("x", "gx").isEmpty());
 
