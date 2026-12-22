@@ -19,7 +19,7 @@ package dev.nishisan.utils.oss.cluster.node;
 
 /**
  * Acesso dos testes de outros pacotes aos ganchos package-private de {@link NgrrdStorageNode}, {@link BindingCommitter},
- * {@link SeriesLifecycleJournal} e {@link CustodyWorker}.
+ * {@link SeriesLifecycleJournal}, {@link CustodyWorker} e {@link SeriesDeleteHandler}.
  */
 public final class NodeTestHooks {
 
@@ -44,5 +44,10 @@ public final class NodeTestHooks {
     /** Teto da espera do {@link CustodyWorker#close()}. */
     public static void closeTimeout(CustodyWorker worker, java.time.Duration timeout) {
         worker.closeTimeoutForTests(timeout);
+    }
+
+    /** Teto da espera do {@link SeriesDeleteHandler#close()}. */
+    public static void closeTimeout(SeriesDeleteHandler handler, java.time.Duration timeout) {
+        handler.closeTimeoutForTests(timeout);
     }
 }

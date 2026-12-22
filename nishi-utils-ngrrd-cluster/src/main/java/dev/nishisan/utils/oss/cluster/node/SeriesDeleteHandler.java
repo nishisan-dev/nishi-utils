@@ -36,9 +36,17 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
             Thread.ofVirtual().name("ngrrd-creation-gate-", 0).factory());
     private final Object[] driveLocks = java.util.stream.IntStream.range(0, 256).mapToObj(i -> new Object()).toArray();
     private final ScheduledExecutorService recovery = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread thread = new Thread(r, "ngrrd-series-deletion-recovery"); thread.setDaemon(true); return thread;
+        Thread thread = new Thread(r, "ngrrd-series-deletion-recovery"); thread.setDaemon(true);
+        recoveryThread = thread;
+        return thread;
     });
+    /** RPC da thread de recuperação, cancelada no {@link #close()} (ver {@link #rpc()}). */
+    private final CancellableRpc recoveryRpc;
+    private volatile Thread recoveryThread;
     private volatile boolean closed;
+    /** Teto da espera do {@link #close()} pelo ciclo de recuperação em curso. */
+    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
+    private volatile Duration closeTimeout = CLOSE_TIMEOUT;
     /** Folga da espera total do gate sobre {@code placementInspectTimeout}, para a entrega da resposta. */
     static final Duration INSPECT_WAIT_SLACK = Duration.ofMillis(250);
     /** Janela do log com taxa limitada de {@code NGRRD_PLACEMENT_UNAVAILABLE}. */
@@ -156,7 +164,7 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
         super(transport, Set.of(Commands.SERIES_DELETE, Commands.SERIES_DELETE_BATCH, Commands.DELETE_PREPARE,
                 Commands.DELETE_COMMIT, Commands.DELETE_APPLY, Commands.DELETE_ABORT, Commands.DELETE_FINISH,
                 Commands.DELETE_RECOVER, Commands.SERIES_INSPECT, Commands.RECONCILE));
-        this.catalog = catalog; this.rpc = rpc; this.lifecycle = lifecycle;
+        this.catalog = catalog; this.rpc = rpc; this.recoveryRpc = new CancellableRpc(rpc); this.lifecycle = lifecycle;
         this.leader = leader; this.synced = synced; this.clock = clock;
         this.reachableNodeIds = Objects.requireNonNull(reachableNodeIds, "reachableNodeIds");
         this.placementInspectTimeout = Objects.requireNonNull(placementInspectTimeout, "placementInspectTimeout");
@@ -342,9 +350,16 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
         if (closed || !leader.getAsBoolean() || !synced.getAsBoolean())
             throw new NgrrdClusterException(ErrorCode.NO_LEADER, "deletion requires the synchronized current leader");
     }
+    /**
+     * A RPC da condução de uma exclusão. O {@link #close()} cancela só as esperas da thread de recuperação; as de um pedido
+     * de cliente seguem até a resposta ou o prazo, e param na próxima fase ({@link #ensureLeader()}).
+     */
+    private ClusterRpc rpc() {
+        return Thread.currentThread() == recoveryThread ? recoveryRpc : rpc;
+    }
     private DeleteResult phase(String node, String command, String key, SeriesPlacement placement) {
         ensureLeader();
-        return rpc.call(NodeId.of(node), command, new DeleteControlRequest(key, placement), DeleteResult.class);
+        return rpc().call(NodeId.of(node), command, new DeleteControlRequest(key, placement), DeleteResult.class);
     }
 
     private DeleteResult drive(String key, SeriesPlacement placement) {
@@ -439,7 +454,7 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
         SeriesInspectResponse inspected;
         try {
             ensureLeader();
-            inspected = rpc.call(NodeId.of(node), Commands.SERIES_INSPECT, new SeriesCommandRequest(key),
+            inspected = rpc().call(NodeId.of(node), Commands.SERIES_INSPECT, new SeriesCommandRequest(key),
                     SeriesInspectResponse.class, placementInspectTimeout);
         } catch (RuntimeException probeFailure) {
             failure.addSuppressed(probeFailure);
@@ -669,7 +684,7 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
             return DeleteResult.of(DeleteStatus.NOT_FOUND, null);
         ensureLeader();
         // Mesmo prazo das inspeções do gate de criação: a sonda roda sob o driveLock da série.
-        SeriesInspectResponse inspected = rpc.call(source, Commands.SERIES_INSPECT, new SeriesCommandRequest(key),
+        SeriesInspectResponse inspected = rpc().call(source, Commands.SERIES_INSPECT, new SeriesCommandRequest(key),
                 SeriesInspectResponse.class, placementInspectTimeout);
         if (inspected == null)
             throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, Commands.SERIES_INSPECT + " sem resposta: " + source);
@@ -726,6 +741,7 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
                 recoveryBackoff.keySet().retainAll(pendingOperations);
                 retainConflicted(pendingOperations);
                 for (var item : pending) {
+                    if (closed) return;
                     SeriesDeletion deletion = item.getValue().deletion();
                     RecoveryKey operation = new RecoveryKey(item.getKey(), deletion.operationId());
                     RecoveryBackoff backoff = recoveryBackoff.get(operation);
@@ -762,6 +778,7 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
         Set<RecoveryKey> candidates = new HashSet<>();
         Set<String> resolved = new HashSet<>();
         for (var local : lifecycle.journal().snapshot().entrySet()) {
+            if (closed) return;
             var entry = local.getValue(); String key = local.getKey();
             if (entry.placement() == null || entry.placement().deletion() == null) continue;
             var phase = entry.phase();
@@ -780,6 +797,7 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
             if (confirmed) candidates.add(operation);
             try {
                 var current = catalog.placementStrong(key);
+                if (closed) return;
                 if (phase == PREPARED) {
                     if (current.isEmpty() || current.get().deletion() == null)
                         lifecycle.abort(new DeleteControlRequest(key, entry.placement()));
@@ -789,7 +807,7 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
                     RecoveryBackoff backoff = journalRecoveryBackoff.get(operation);
                     if (!due(backoff, clock.millis())) continue;
                     journalRecoveryBackoff.put(operation, nextBackoff(backoff));
-                    rpc.call(target, Commands.DELETE_RECOVER, new DeleteControlRequest(key, entry.placement()),
+                    rpc().call(target, Commands.DELETE_RECOVER, new DeleteControlRequest(key, entry.placement()),
                             DeleteResult.class);
                 } else {
                     candidates.remove(operation);
@@ -930,12 +948,27 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
         LOG.log(Level.WARNING, "NGRRD_DELETE_PENDING count=" + pending.size() + " oldestOperationId=" + oldest);
     }
 
+    /**
+     * Encerra a recuperação sem interromper gravação: o ciclo grava no journal e apaga do volume na própria thread quando
+     * o participante é este nó, e uma interrupção ali fecharia o canal para o nó inteiro. Sinaliza a parada (conferida
+     * antes de cada entrada e de cada fase), acorda só a espera por outro nó ({@link #rpc()}) e espera o ciclo em curso até
+     * {@link #CLOSE_TIMEOUT}. Um ciclo que passe do limite sai na próxima checagem, sem fase nova; o que ficou pendente é
+     * retomado pelo journal e pela reserva no catálogo. Idempotente: só a primeira chamada espera.
+     */
     @Override public void close() {
-        closed = true; recovery.shutdownNow();
-        // shutdown (não shutdownNow): as inspeções já têm prazo, e interromper a auto-inspeção durante o
-        // journal.put/force fecharia o FileChannel do SeriesLifecycleJournal.
+        if (closed) return;
+        closed = true;
+        recoveryRpc.cancel();
+        recovery.shutdown();
+        // As inspeções do gate também gravam no journal (auto-inspeção) e já têm prazo próprio.
         inspections.shutdown();
-        try { recovery.awaitTermination(5, TimeUnit.SECONDS); }
-        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        try {
+            if (!recovery.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS))
+                LOG.warning("Recuperação de exclusões não parou em " + closeTimeout.toMillis()
+                        + " ms; segue sem interrupção e para na próxima checagem");
+        } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
+
+    /** Gancho de teste: teto da espera do {@link #close()}. */
+    void closeTimeoutForTests(Duration timeout) { this.closeTimeout = Objects.requireNonNull(timeout, "timeout"); }
 }
