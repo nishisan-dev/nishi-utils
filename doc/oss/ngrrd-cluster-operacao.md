@@ -1895,9 +1895,13 @@ líder. Marcadores e métricas `custody.*` na [seção 10](ngrrd-cluster.md#10-m
 - **Releitura antes do corte da migração sem métrica própria.** Ela tem prazo de `placementInspectTimeout` (2 s);
   sob carga pode estourar e falhar a migração antes do corte. O rebalanceador tenta de novo.
 - **`writer-epoch-reset` pode esperar** a gravação do espelho de votantes em curso, fora do orçamento do comando.
-  Se a liderança mudar durante a limpeza, a marca de votante fica no catálogo e o líder deposto loga "Espelho do
-  votante de época não gravado para <nó>: este nó não é mais o líder" (`WARNING`). Repita o comando no líder atual
-  antes do `writer-epoch-init`, só com nós alcançáveis no `--expect`; ele limpa também a marca dos inalcançáveis.
+- **`writer-epoch-reset` com `OK` pode deixar a marca de votante no catálogo.** A limpeza da marca falha se a
+  liderança muda durante o comando, e também com o nó ainda líder: falha de disco, lease vencida, líder sincronizando
+  ou prazo estourado. O líder loga "Espelho do votante de época não confirmado para <nó>" (`WARNING`; com ": este nó
+  não é mais o líder" quando for a troca). Há casos **sem `WARNING`**: a liderança muda logo depois da confirmação, ou
+  uma gravação da marca que estourou o prazo é aplicada depois da limpeza. O `writer-epoch-init` seguinte recusa e cita
+  os nós ("espelho indica registrador formado em ..."). A saída é sempre a mesma: repita o `writer-epoch-reset` no líder
+  atual antes do `writer-epoch-init`, só com nós alcançáveis no `--expect`; ele limpa também a marca dos inalcançáveis.
 - **Prévia do aceite de linhagem** não mostra quantas vezes o líder já respondeu rótulo 0: num `BOOTSTRAP_PENDING`
   de motivo não confiável ela só avisa que o aceite depende de o líder recusar com rótulo 0.
 - **Sem comando para "vale a cópia do seguidor"** no hold de tópico: a saída é trocar o líder.

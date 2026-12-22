@@ -223,10 +223,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   até cerca de um bloco por spill concorrente. Medido com blocos de ~880 B: +186 a +640 B na 8.16.0 e +32 a +520 B
   com a regra de admissão anterior (sem os registros do NQueue), ou seja, o comportamento já existia. No teste, o
   disco real não passou do total. A serialização da admissão contra o total fica para a próxima versão.
-- Troca de líder durante um `writer-epoch-reset`: a limpeza da marca de votante não segue para o líder novo. A marca
-  fica no catálogo, o comando responde mesmo assim e o líder deposto avisa no log ("Espelho do votante de época não
-  gravado para <nó>", `WARNING`). Repita o `writer-epoch-reset` no líder atual **antes do `init`**, só com nós
-  alcançáveis no `--expect`: ele também limpa a marca dos inalcançáveis, que são recusados ali.
+- O `writer-epoch-reset` pode responder `OK` e deixar a marca de votante no catálogo. A limpeza da marca falha se a
+  liderança muda durante o comando (ela não segue para o líder novo), e também com o nó ainda líder: falha de disco,
+  lease vencida, líder sincronizando ou prazo estourado. O líder avisa no log ("Espelho do votante de época não
+  confirmado para <nó>", `WARNING`), mas nem sempre: a marca também pode ficar sem aviso se a liderança muda logo
+  depois da confirmação, ou se uma gravação da marca que estourou o prazo é aplicada depois da limpeza. O
+  `writer-epoch-init` seguinte recusa e cita os nós ("espelho indica registrador formado em ..."). Em todos os casos a
+  saída é repetir o `writer-epoch-reset` no líder atual **antes do `init`**, só com nós alcançáveis no `--expect`: ele
+  também limpa a marca dos inalcançáveis, que são recusados ali.
 - Troca de líder durante `drain`, `activate`, `maintenance` ou a promoção a `DRAINED`: essas gravações ainda são
   encaminhadas ao líder novo com o status inteiro do nó, e podem desfazer o que foi gravado nele no intervalo. O
   espelho de votantes e a mescla do relatório periódico já só gravam como líder. Se o líder trocou perto de um
