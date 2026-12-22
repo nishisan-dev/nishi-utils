@@ -175,15 +175,21 @@ class DistributedWriteReadClusterTest {
             }
         }
 
-        // Rotas de escrita: uma por handle gravável aberto, todas com a mesma definição internada; fechar os
-        // handles esvazia o mapa de rotas do cliente.
-        assertEquals(SERIES_COUNT, client.metrics().routes());
+        // Rotas de escrita: no máximo uma por série (uma rota ociosa sai mesmo com o handle aberto), todas com a mesma
+        // definição internada; fechar os handles esvazia o mapa de rotas do cliente. Nenhuma sumiu sem ser contada: as
+        // que não estão mais no mapa saíram (vivas lidas antes das removidas, para uma saída no meio não faltar na soma).
+        int liveRoutes = client.metrics().routes();
+        long removedRoutes = client.metrics().routesRemoved();
+        assertTrue(liveRoutes <= SERIES_COUNT, "rotas: " + liveRoutes);
+        assertTrue(liveRoutes + removedRoutes >= SERIES_COUNT,
+                "rotas vivas: " + liveRoutes + ", removidas: " + removedRoutes);
         assertEquals(1, client.metrics().internedDefinitions());
         for (NgrrdHandle handle : handlesBySeriesKey.values()) {
             handle.close();
         }
         awaitTrue("rotas removidas depois de fechar os handles", AWAIT_TIMEOUT, () -> client.metrics().routes() == 0);
-        assertEquals(SERIES_COUNT, client.metrics().routesRemoved());
+        assertTrue(client.metrics().routesRemoved() >= SERIES_COUNT,
+                "rotas removidas: " + client.metrics().routesRemoved());
 
         // Reabertura: fecha o cliente, conecta um novo, reabre as mesmas séries e confirma que os
         // dados sobrevivem à reconexão.

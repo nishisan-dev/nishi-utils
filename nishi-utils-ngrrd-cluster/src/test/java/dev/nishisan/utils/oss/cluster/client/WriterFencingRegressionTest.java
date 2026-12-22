@@ -19,7 +19,6 @@ package dev.nishisan.utils.oss.cluster.client;
 
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.Ngrrd;
-import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.api.WriteMarkResult;
@@ -31,10 +30,8 @@ import org.junit.jupiter.api.Timeout;
 
 import java.time.Clock;
 import java.time.Duration;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -63,8 +60,9 @@ class WriterFencingRegressionTest {
             Duration.ofMillis(40));
 
     private final FencingNodes nodes = new FencingNodes();
-    private final Object holder = new Object();
-    private final List<NgrrdClusterException> terminals = new CopyOnWriteArrayList<>();
+    private final FakeWriterContext holder = new FakeWriterContext().reopener(key -> false);
+    /** Quem admite as amostras de {@link #write}. */
+    private WriterContext writer = holder;
     private WriteDispatcher dispatcher;
     private FixedPlacementLookup placements;
 
@@ -84,6 +82,7 @@ class WriterFencingRegressionTest {
         RemoteSeriesHandle handle = newHandle();
         handle.initialWriterEpoch(5L);
         handle.open();
+        writer = handle;
         CountDownLatch release = new CountDownLatch(1);
         nodes.openHold = release;
         // Reabertura automática (NOT_OPEN do dispatcher) com o epoch 5, segurada antes de chegar ao dono.
@@ -109,7 +108,7 @@ class WriterFencingRegressionTest {
     @Test
     void limpezaDaCercaPreservaUmErrorAnteriorComOCodigoOriginalEmBarrier() {
         newDispatcher(1, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         nodes.errorNext.set(1);
         write(1);
         Await.untilTrue("ERROR da seq 1", AWAIT, () -> dispatcher.samplesFailed() == 1L);
@@ -125,7 +124,7 @@ class WriterFencingRegressionTest {
         assertEquals(before.getMessage(), afterFence.getMessage());
 
         nodes.stored.put(K, 7L);
-        dispatcher.beginGeneration(K, GEN, A, holder, 7L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(7L), 7L);
         write(3);
         NgrrdClusterException afterClear = assertThrows(NgrrdClusterException.class,
                 () -> dispatcher.flushGenerationSync(K, GEN, A, AWAIT),
@@ -140,7 +139,7 @@ class WriterFencingRegressionTest {
     @Test
     void limpezaDaCercaPreservaAsFalhasNasMarcas() throws Exception {
         newDispatcher(1, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.MARKS);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         nodes.errorNext.set(1);
         write(1);
         Await.untilTrue("ERROR da seq 1", AWAIT, () -> dispatcher.samplesFailed() == 1L);
@@ -148,7 +147,7 @@ class WriterFencingRegressionTest {
         write(2);
         Await.untilTrue("FENCED da seq 2", AWAIT, () -> dispatcher.fenced() == 1L);
         nodes.stored.put(K, 7L);
-        dispatcher.beginGeneration(K, GEN, A, holder, 7L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(7L), 7L);
         write(3);
         WriteMarkResult result = dispatcher.mark().completion().get(20, TimeUnit.SECONDS);
         assertEquals(Map.of(SeriesStatus.ERROR, 1L, SeriesStatus.FENCED, 1L), result.failuresByStatus());
@@ -169,15 +168,15 @@ class WriterFencingRegressionTest {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            return null;
+            return NodeCapabilities.Support.UNKNOWN;
         });
         nodes.wrongOwner.put(A, B);
         int series = 20;
         for (int i = 0; i < series; i++) {
-            dispatcher.beginGeneration("s" + i, GEN, A, holder, 5L);
+            dispatcher.beginGeneration("s" + i, GEN, A, holder.epoch(5L), 5L);
         }
         for (int i = 0; i < series; i++) {
-            dispatcher.enqueue(A, new SeriesWrite("s" + i, "in", 1L, 1d, GEN));
+            dispatcher.enqueue(A, new SeriesWrite("s" + i, "in", 1L, 1d, GEN), holder);
         }
         Await.untilTrue("todas entregues em B", AWAIT, () -> dispatcher.samplesSent() == series);
         assertEquals(1, checks.get(), "uma conferência para o nó B, e não uma por série redirecionada");
@@ -192,23 +191,28 @@ class WriterFencingRegressionTest {
         RemoteSeriesHandle handle = newHandle();
         handle.initialWriterEpoch(5L);
         handle.open();
-        nodes.stored.put(K, 6L);
+        CountDownLatch gate = nodes.holdNextBatch();
+        holder.epoch(5L);
         write(1);
-        Await.untilTrue("FENCED da seq 1", AWAIT, () -> dispatcher.fenced() == 1L);
-        // Subida aceita pelo dono: o handle já está em 7 (passo 1 de RemoteSeriesHandle.open) e a rota ainda está
-        // cercada em 5 (o beginGeneration do passo 2 não rodou). Escrita, flush e checkpoint nessa janela recebem a
-        // falha da rota, mas não fecham o handle subido.
+        nodes.awaitHeld();
+        // Subida aceita pelo dono com o lote da época 5 em voo: o handle já está em 7 (passo 1 de
+        // RemoteSeriesHandle.open) e a rota é cercada em 5 (o beginGeneration do passo 2 não rodou). O aviso da recusa,
+        // flush e checkpoint nessa janela levam a falha da rota, mas não fecham o handle subido.
         nodes.stored.put(K, 7L);
         handle.initialWriterEpoch(7L);
-        assertThrows(NgrrdClusterException.class,
-                () -> handle.write("in", new dev.nishisan.utils.oss.api.Sample(2L, 2d)));
+        gate.countDown();
+        Await.untilTrue("FENCED da seq 1", AWAIT, () -> dispatcher.fenced() == 1L);
         assertThrows(NgrrdClusterException.class, handle::flush);
         assertThrows(NgrrdClusterException.class, handle::checkpoint);
         assertTrue(handle.isOpen(), "a falha da rota cercada em 5 fechou o handle já em 7");
+        // 8.17 (§3.3): a época da amostra é a do contexto que a admite, e a cerca em 5 não recusa a época 7. A
+        // escrita dessa janela é aceita e sobe a rota para 7.
+        handle.write("in", new dev.nishisan.utils.oss.api.Sample(2L, 2d));
+        assertEquals(7L, dispatcher.routeWriterEpoch(K));
         dispatcher.beginGeneration(K, GEN, A, handle, 7L);
         handle.write("in", new dev.nishisan.utils.oss.api.Sample(3L, 3d));
         handle.flush();
-        assertEquals(Map.of(3L, 7L), nodes.acceptedEpochs(K));
+        assertEquals(Map.of(2L, 7L, 3L, 7L), nodes.acceptedEpochs(K));
     }
 
     // ------------------------------------------------------------------ F5 (recusa não memorizada)
@@ -218,15 +222,14 @@ class WriterFencingRegressionTest {
         newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
         AtomicInteger checks = new AtomicInteger();
         dispatcher.fencingPolicy(false, node -> checks.incrementAndGet() == 1
-                ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, node + " não anuncia write.fencing")
-                : null);
+                ? NodeCapabilities.Support.REFUSED : NodeCapabilities.Support.ADVERTISED);
         nodes.wrongOwner.put(A, B);
-        dispatcher.beginGeneration("k1", GEN, A, holder, 5L);
-        dispatcher.enqueue(A, new SeriesWrite("k1", "in", 1L, 1d, GEN));
+        dispatcher.beginGeneration("k1", GEN, A, holder.epoch(5L), 5L);
+        dispatcher.enqueue(A, new SeriesWrite("k1", "in", 1L, 1d, GEN), holder);
         Await.untilTrue("k1 recusada (B ainda sem write.fencing)", AWAIT, () -> dispatcher.samplesFailed() == 1L);
         // B passa a anunciar write.fencing logo em seguida (rolling upgrade), dentro da validade da memória.
-        dispatcher.beginGeneration("k2", GEN, A, holder, 5L);
-        dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN));
+        dispatcher.beginGeneration("k2", GEN, A, holder.epoch(5L), 5L);
+        dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN), holder);
         Await.untilTrue("k2 entregue em B", AWAIT, () -> nodes.acceptedEpochs("k2").size() == 1);
         assertEquals(2, checks.get(), "a recusa de k1 não foi reaproveitada para k2");
         assertEquals(Map.of(1L, 5L), nodes.acceptedEpochs("k2"));
@@ -241,9 +244,8 @@ class WriterFencingRegressionTest {
         nodes.rpc = rpc;
         placements = new FixedPlacementLookup(A, GEN);
         dispatcher = new WriteDispatcher(rpc, placements, RETRY, batch, batchMaxDelay, 10_000,
-                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> false, (key, owner) -> { },
+                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
                 Clock.systemUTC(), null, null, reporting);
-        dispatcher.terminalListener((write, failure) -> terminals.add(failure));
     }
 
     private RemoteSeriesHandle newHandle() {
@@ -254,7 +256,7 @@ class WriterFencingRegressionTest {
 
     private void write(long... timestamps) {
         for (long ts : timestamps) {
-            dispatcher.enqueue(A, new SeriesWrite(K, "in", ts, ts, GEN));
+            dispatcher.enqueue(A, new SeriesWrite(K, "in", ts, ts, GEN), writer);
         }
     }
 }

@@ -45,6 +45,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -120,7 +123,7 @@ class MaintenanceReopenPoolTest {
                 reopenParallelism);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                this::reopen, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                Clock.systemUTC(), null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, reopenParallelism);
         dispatcher.maintenanceView(maintenance.view());
         List<RemoteSeriesHandle> xHandles = new ArrayList<>();
@@ -163,7 +166,7 @@ class MaintenanceReopenPoolTest {
                 1);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                this::reopen, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                Clock.systemUTC(), null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, 1);
         dispatcher.maintenanceView(maintenance.view());
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
@@ -228,7 +231,7 @@ class MaintenanceReopenPoolTest {
                 1);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                this::reopen, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                Clock.systemUTC(), null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, 1);
         dispatcher.maintenanceView(maintenance.view());
         List<RemoteSeriesHandle> xHandles = new ArrayList<>();
@@ -265,16 +268,36 @@ class MaintenanceReopenPoolTest {
         return expired;
     }
 
-    /** Reabertura pedida pelo dispatcher; com {@link #reopenGate} fechado, espera antes de tentar. */
-    private boolean reopen(String key) {
-        try {
-            reopenGate.await();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
+    /**
+     * Relógio do handle que, com {@link #reopenGate} fechado, segura quem o lê. O dispatcher chama a reabertura direto
+     * no contexto da rota, e ler o relógio é a primeira coisa que ela faz, antes de pedir vaga ou sonda. A escrita não
+     * o lê: nos cenários desta classe, só as threads do pool de reabertura esperam aqui.
+     */
+    private final class ReopenGateClock extends Clock {
+        @Override
+        public long millis() {
+            try {
+                reopenGate.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return System.currentTimeMillis();
         }
-        RemoteSeriesHandle handle = handles.get(key);
-        return handle != null && handle.reopen();
+
+        @Override
+        public Instant instant() {
+            return Instant.ofEpochMilli(millis());
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
     }
 
     /**
@@ -304,7 +327,7 @@ class MaintenanceReopenPoolTest {
     private RemoteSeriesHandle open(String key, RetryPolicy retryPolicy) {
         RemoteSeriesHandle handle = new RemoteSeriesHandle(key, "yaml", "hash", Map.of(),
                 Ngrrd.OpenOptions.defaults(), new FixedPlacement(), new FakeRpc(), dispatcher, retryPolicy,
-                Duration.ofSeconds(1), Duration.ofSeconds(1), Clock.systemUTC(), (k, h) -> { },
+                Duration.ofSeconds(1), Duration.ofSeconds(1), new ReopenGateClock(), (k, h) -> { },
                 CapabilityFixtures.advertisingAll(), () -> false, null, null, maintenance);
         handle.open();
         handles.put(key, handle);

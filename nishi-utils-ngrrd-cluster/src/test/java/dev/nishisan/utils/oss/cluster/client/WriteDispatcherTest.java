@@ -56,9 +56,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -85,6 +85,9 @@ class WriteDispatcherTest {
     private RecordingClusterRpc rpc;
     private FakePlacementLookup placementLookup;
     private WriteDispatcher dispatcher;
+    private Predicate<String> reopener = key -> true;
+    /** Escritor padrão de {@link #enqueueWithRoute}. */
+    private final FakeWriterContext writer = newWriter();
 
     @AfterEach
     void tearDown() {
@@ -94,29 +97,35 @@ class WriteDispatcherTest {
     }
 
     private WriteDispatcher newDispatcher(int batchMaxSamples, Duration batchMaxDelay, long maxBufferedPerNode,
-            NgrrdClusterConfig.BufferFullPolicy policy, Function<String, Boolean> reopener) {
+            NgrrdClusterConfig.BufferFullPolicy policy, Predicate<String> reopener) {
         return newDispatcher(batchMaxSamples, batchMaxDelay, maxBufferedPerNode, policy, reopener,
                 new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(10), Duration.ofMillis(200)));
     }
 
     private WriteDispatcher newDispatcher(int batchMaxSamples, Duration batchMaxDelay, long maxBufferedPerNode,
-            NgrrdClusterConfig.BufferFullPolicy policy, Function<String, Boolean> reopener, RetryPolicy retry) {
+            NgrrdClusterConfig.BufferFullPolicy policy, Predicate<String> reopener, RetryPolicy retry) {
         rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         placementLookup = new FakePlacementLookup();
+        this.reopener = reopener;
         dispatcher = new WriteDispatcher(rpc, placementLookup, retry, batchMaxSamples, batchMaxDelay,
-                maxBufferedPerNode, policy, Duration.ofSeconds(5), reopener, Clock.systemUTC());
+                maxBufferedPerNode, policy, Duration.ofSeconds(5), Clock.systemUTC());
         return dispatcher;
     }
 
+    /** Escritor novo, que reabre a série pelo {@code reopener} do teste. */
+    private FakeWriterContext newWriter() {
+        return new FakeWriterContext().reopener(key -> reopener.test(key));
+    }
+
     /**
-     * Admite {@code write} como antes da 8.15.0: sem rota, abre uma com holder permanente
-     * ({@code beginGeneration} sem holder), porque o {@code enqueue} não cria mais rota.
+     * Admite {@code write} pelo escritor do teste: sem rota, abre uma com holder permanente
+     * ({@code beginGeneration} sem holder).
      */
     private void enqueueWithRoute(String owner, SeriesWrite write) {
         if (!dispatcher.hasRoute(write.seriesKey())) {
             dispatcher.beginGeneration(write.seriesKey(), write.generationId(), owner);
         }
-        dispatcher.enqueue(owner, write);
+        dispatcher.enqueue(owner, write, writer);
     }
 
     private static SeriesWrite write(String seriesKey, long ts, double value) {
@@ -190,8 +199,11 @@ class WriteDispatcherTest {
         dispatcher = new WriteDispatcher(rpc, placementLookup,
                 new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(10), Duration.ofMillis(100)),
                 1, Duration.ofMillis(10), 100, NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                key -> { opens.incrementAndGet(); reopening.countDown(); awaitLatch(releaseOpen); open.set(true); return true; },
-                (key, owner) -> { redirected.countDown(); awaitLatch(releaseRedirect); }, Clock.systemUTC(), null, null);
+                Clock.systemUTC(), null, null);
+        reopener = key -> {
+            opens.incrementAndGet(); reopening.countDown(); awaitLatch(releaseOpen); open.set(true); return true;
+        };
+        writer.onOwner((key, owner) -> { redirected.countDown(); awaitLatch(releaseRedirect); });
         rpc.respondNext((cmd, body) -> new WriteBatchResponse(Map.of("s1", SeriesStatus.WRONG_OWNER),
                 Map.of("s1", OWNER_B.value()), Map.of()));
         rpc.respondDefault((cmd, body) -> open.get() ? okFor((WriteBatchRequest) body)
@@ -386,10 +398,11 @@ class WriteDispatcherTest {
         dispatcher = new WriteDispatcher(rpc, placementLookup,
                 new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(10), Duration.ofMillis(50)),
                 1, Duration.ofMillis(20), 100, NgrrdClusterConfig.BufferFullPolicy.BLOCK,
-                Duration.ofSeconds(5), key -> true, (key, owner) -> {
-                    callbackEntered.countDown();
-                    awaitLatch(releaseCallback);
-                }, Clock.systemUTC(), null, null);
+                Duration.ofSeconds(5), Clock.systemUTC(), null, null);
+        writer.onOwner((key, owner) -> {
+            callbackEntered.countDown();
+            awaitLatch(releaseCallback);
+        });
         rpc.respondNext((cmd, body) -> new WriteBatchResponse(Map.of("s1", SeriesStatus.WRONG_OWNER),
                 Map.of("s1", OWNER_B.value()), Map.of()));
         rpc.respondDefault((cmd, body) -> okFor((WriteBatchRequest) body));
@@ -466,11 +479,9 @@ class WriteDispatcherTest {
         placementLookup = new FakePlacementLookup();
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(10), Duration.ofMillis(200));
         List<String> ownerChangedCalls = new CopyOnWriteArrayList<>();
-        BiConsumer<String, String> ownerChanged = (seriesKey, newOwner) ->
-                ownerChangedCalls.add(seriesKey + "=" + newOwner);
+        writer.onOwner((seriesKey, newOwner) -> ownerChangedCalls.add(seriesKey + "=" + newOwner));
         dispatcher = new WriteDispatcher(rpc, placementLookup, retry, 1, Duration.ofSeconds(30), 1_000,
-                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> true, ownerChanged,
-                Clock.systemUTC(), null, null);
+                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), Clock.systemUTC(), null, null);
         rpc.respondNext((cmd, body) -> {
             WriteBatchRequest req = (WriteBatchRequest) body;
             String key = req.writes().get(0).seriesKey();
@@ -631,7 +642,7 @@ class WriteDispatcherTest {
             }
         };
         dispatcher = new WriteDispatcher(rpc, placementLookup, retry, 500, Duration.ofMillis(5), 100_000L,
-                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> false, Clock.systemUTC(),
+                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), Clock.systemUTC(),
                 listener, () -> fixedSnapshot);
 
         Await.untilTrue("onClientMetrics chamado ao menos uma vez", AWAIT_TIMEOUT,
@@ -656,7 +667,7 @@ class WriteDispatcherTest {
         ClientMetricsSnapshot fixedSnapshot = new ClientMetricsSnapshot(0L, 0L, 0L, 0L, Map.of(), Map.of(), 0,
                 LatencySnapshot.EMPTY, 0L);
         dispatcher = new WriteDispatcher(rpc, placementLookup, retry, 500, Duration.ofMillis(5), 100_000L,
-                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> false, Clock.systemUTC(),
+                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), Clock.systemUTC(),
                 throwingListener, () -> fixedSnapshot);
 
         // Menos amostras que batchMaxSamples (500): só o flush por TEMPO do tickLoop as envia. Se o
@@ -1129,7 +1140,7 @@ class WriteDispatcherTest {
     @Test
     void reaberturaDoMesmoHandleNaoDuplicaHolder() {
         newDispatcher(1, Duration.ofMillis(10), 1000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, key -> true);
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
 
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
@@ -1143,9 +1154,11 @@ class WriteDispatcherTest {
     void enqueueSemRotaLancaClosedENaoRecriaRota() {
         newDispatcher(1, Duration.ofMillis(10), 1000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, key -> true);
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
+        FakeWriterContext closed = newWriter();
+        closed.close();
 
         NgrrdClusterException error = assertThrows(NgrrdClusterException.class,
-                () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g")));
+                () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), closed));
 
         assertEquals(ErrorCode.CLOSED, error.code());
         assertFalse(dispatcher.hasRoute("s"));
@@ -1164,20 +1177,23 @@ class WriteDispatcherTest {
             return okFor((WriteBatchRequest) body);
         });
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g1", OWNER_A.value(), handle);
         try {
-            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g1"));
+            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g1"), handle);
             assertTrue(entered.await(2, TimeUnit.SECONDS));
+            handle.close();
             dispatcher.endGeneration("s", "g1", handle);
 
             assertTrue(dispatcher.hasRoute("s"), "a escrita em voo segura a rota");
             assertEquals(ErrorCode.CLOSED, assertThrows(NgrrdClusterException.class,
-                    () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g1"))).code());
+                    () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g1"), handle))
+                    .code());
 
-            dispatcher.beginGeneration("s", "g2", OWNER_A.value(), new Object());
+            dispatcher.beginGeneration("s", "g2", OWNER_A.value(), newWriter());
             assertEquals(ErrorCode.SERIES_DELETED, assertThrows(NgrrdClusterException.class,
-                    () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 3, 3, "g1"))).code());
+                    () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 3, 3, "g1"),
+                            newWriter())).code());
         } finally {
             release.countDown();
         }
@@ -1195,15 +1211,17 @@ class WriteDispatcherTest {
             return okFor((WriteBatchRequest) body);
         });
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
-        Object first = new Object();
+        FakeWriterContext first = newWriter();
+        FakeWriterContext second = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), first);
         try {
-            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), first);
             assertTrue(entered.await(2, TimeUnit.SECONDS));
+            first.close();
             dispatcher.endGeneration("s", "g", first);
 
-            dispatcher.beginGeneration("s", "g", OWNER_A.value(), new Object());
-            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"));
+            dispatcher.beginGeneration("s", "g", OWNER_A.value(), second);
+            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"), second);
         } finally {
             release.countDown();
         }
@@ -1216,7 +1234,7 @@ class WriteDispatcherTest {
         placementLookup = new FakePlacementLookup();
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(10), Duration.ofMillis(200));
         dispatcher = new WriteDispatcher(rpc, placementLookup, retry, 1, Duration.ofMillis(10), 1000,
-                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> true, (key, owner) -> { },
+                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
                 Clock.systemUTC(), null, null, NgrrdClusterConfig.WriteFailureReporting.MARKS);
         return dispatcher;
     }
@@ -1237,19 +1255,20 @@ class WriteDispatcherTest {
     void rotaSaiDoMapaQuandoUltimoHolderFechaEOcioso() {
         newDispatcher(1, Duration.ofMillis(10), 1000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, key -> true);
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), handle);
         dispatcher.flushAllSync();
         assertTrue(dispatcher.hasRoute("s"), "o holder ainda usa a rota");
 
+        handle.close();
         dispatcher.endGeneration("s", "g", handle);
 
         assertFalse(dispatcher.hasRoute("s"));
         assertEquals(0, dispatcher.routes());
         assertEquals(1L, dispatcher.routesRemoved());
         assertEquals(ErrorCode.CLOSED, assertThrows(NgrrdClusterException.class,
-                () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"))).code());
+                () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"), handle)).code());
         assertFalse(dispatcher.hasRoute("s"), "o enqueue não recria a rota");
     }
 
@@ -1264,10 +1283,10 @@ class WriteDispatcherTest {
             return okFor((WriteBatchRequest) body);
         });
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
         try {
-            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), handle);
             assertTrue(entered.await(2, TimeUnit.SECONDS));
 
             dispatcher.endGeneration("s", "g", handle);
@@ -1276,18 +1295,19 @@ class WriteDispatcherTest {
         } finally {
             release.countDown();
         }
-        Await.untilTrue("rota removida com a última resposta", AWAIT_TIMEOUT, () -> !dispatcher.hasRoute("s"));
+        // O contador sobe depois de a rota sair do mapa.
+        Await.untilTrue("rota removida com a última resposta", AWAIT_TIMEOUT, () -> dispatcher.routesRemoved() == 1L);
+        assertFalse(dispatcher.hasRoute("s"));
         assertEquals(1, dispatcher.samplesSent());
-        assertEquals(1L, dispatcher.routesRemoved());
     }
 
     @Test
     void rotaComFalhaNaoReportadaFicaAteMarcaColher() throws Exception {
         newMarksDispatcher();
         rpc.respondDefault((command, body) -> statusFor((WriteBatchRequest) body, SeriesStatus.ERROR));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), handle);
         Await.untilTrue("falha final", AWAIT_TIMEOUT, () -> dispatcher.samplesFailed() == 1);
 
         dispatcher.endGeneration("s", "g", handle);
@@ -1296,17 +1316,17 @@ class WriteDispatcherTest {
         var result = dispatcher.mark().completion().get(10, TimeUnit.SECONDS);
 
         assertEquals(1L, result.samplesFailed(), "a marca colhe a falha da rota fechada");
-        Await.untilTrue("rota removida depois da colheita", AWAIT_TIMEOUT, () -> !dispatcher.hasRoute("s"));
-        assertEquals(1L, dispatcher.routesRemoved());
+        Await.untilTrue("rota removida depois da colheita", AWAIT_TIMEOUT, () -> dispatcher.routesRemoved() == 1L);
+        assertFalse(dispatcher.hasRoute("s"));
     }
 
     @Test
     void rotaComFalhaEmBarrierNaoSaiSemRelease() {
         newDispatcher(1, Duration.ofMillis(10), 1000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, key -> true);
         rpc.respondDefault((command, body) -> statusFor((WriteBatchRequest) body, SeriesStatus.ERROR));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), handle);
         Await.untilTrue("falha final", AWAIT_TIMEOUT, () -> dispatcher.samplesFailed() == 1);
 
         dispatcher.endGeneration("s", "g", handle);
@@ -1322,8 +1342,8 @@ class WriteDispatcherTest {
     void segundoHandleMesmaGeracaoMantemRota() {
         newDispatcher(1, Duration.ofMillis(10), 1000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, key -> true);
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
-        Object first = new Object();
-        Object second = new Object();
+        FakeWriterContext first = newWriter();
+        FakeWriterContext second = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), first);
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), second);
         assertEquals(2, dispatcher.routeHolders("s"));
@@ -1331,7 +1351,7 @@ class WriteDispatcherTest {
         dispatcher.endGeneration("s", "g", first);
 
         assertTrue(dispatcher.hasRoute("s"));
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), second);
         dispatcher.flushAllSync();
         assertEquals(1, dispatcher.samplesSent());
         dispatcher.endGeneration("s", "g", second);
@@ -1349,16 +1369,17 @@ class WriteDispatcherTest {
             return okFor((WriteBatchRequest) body);
         });
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), handle);
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"), handle);
         assertTrue(entered.await(2, TimeUnit.SECONDS));
 
+        handle.close();
         WriteDispatcher.ReleaseTicket ticket = dispatcher.beginRelease("s", "g", handle);
         assertEquals(2L, ticket.boundary());
         assertEquals(ErrorCode.CLOSED, assertThrows(NgrrdClusterException.class,
-                () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 3, 3, "g"))).code());
+                () -> dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 3, 3, "g"), handle)).code());
         var drain = CompletableFuture.supplyAsync(() -> dispatcher.drainForRelease(List.of(ticket), AWAIT_TIMEOUT));
         Thread.sleep(100L);
         assertFalse(drain.isDone(), "o dreno espera a escrita em voo");
@@ -1377,10 +1398,10 @@ class WriteDispatcherTest {
     void drenoDoReleaseColheFalhasNaoReportadasUmaUnicaVez() throws Exception {
         newMarksDispatcher();
         rpc.respondDefault((command, body) -> statusFor((WriteBatchRequest) body, SeriesStatus.ERROR));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), handle);
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"), handle);
         Await.untilTrue("falhas finais", AWAIT_TIMEOUT, () -> dispatcher.samplesFailed() == 2);
 
         WriteDispatcher.ReleaseTicket ticket = dispatcher.beginRelease("s", "g", handle);
@@ -1398,9 +1419,9 @@ class WriteDispatcherTest {
     void drenoDoReleaseEntregaFalhaDeBarrierERemoveRota() {
         newDispatcher(1, Duration.ofMillis(10), 1000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, key -> true);
         rpc.respondDefault((command, body) -> statusFor((WriteBatchRequest) body, SeriesStatus.ERROR));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), handle);
         Await.untilTrue("falha final", AWAIT_TIMEOUT, () -> dispatcher.samplesFailed() == 1);
 
         WriteDispatcher.ReleaseTicket ticket = dispatcher.beginRelease("s", "g", handle);
@@ -1424,10 +1445,10 @@ class WriteDispatcherTest {
             return okFor((WriteBatchRequest) body);
         });
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
         try {
-            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), handle);
             assertTrue(entered.await(2, TimeUnit.SECONDS));
 
             WriteDispatcher.ReleaseTicket ticket = dispatcher.beginRelease("s", "g", handle);
@@ -1449,13 +1470,13 @@ class WriteDispatcherTest {
     void falhaDepoisDaFronteiraEmBarrierNaoEDadaComoEntregue() {
         newDispatcher(1, Duration.ofMillis(10), 1000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, key -> true);
         rpc.respondDefault((command, body) -> statusFor((WriteBatchRequest) body, SeriesStatus.ERROR));
-        Object released = new Object();
-        Object reopened = new Object();
+        FakeWriterContext released = newWriter();
+        FakeWriterContext reopened = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), released);
         WriteDispatcher.ReleaseTicket ticket = dispatcher.beginRelease("s", "g", released);
         // Um open() religa a rota, escreve depois da fronteira (falha) e fecha antes do fim do release.
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), reopened);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), reopened);
         Await.untilTrue("falha final", AWAIT_TIMEOUT, () -> dispatcher.samplesFailed() == 1);
         dispatcher.endGeneration("s", "g", reopened);
 
@@ -1472,13 +1493,13 @@ class WriteDispatcherTest {
     void releaseNaoAposentaRotaComOutroHolder() {
         newDispatcher(1, Duration.ofMillis(10), 1000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, key -> true);
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
-        Object released = new Object();
-        Object other = new Object();
+        FakeWriterContext released = newWriter();
+        FakeWriterContext other = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), released);
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), other);
 
         WriteDispatcher.ReleaseTicket ticket = dispatcher.beginRelease("s", "g", released);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), other);
         dispatcher.drainForRelease(List.of(ticket), AWAIT_TIMEOUT);
         dispatcher.finishRelease(ticket, true);
 
@@ -1492,14 +1513,14 @@ class WriteDispatcherTest {
     void rotaReligadaDuranteOReleaseNaoEntraNaFronteiraNemSaiDoMapa() {
         newDispatcher(1, Duration.ofMillis(10), 1000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, key -> true);
         rpc.respondDefault((command, body) -> okFor((WriteBatchRequest) body));
-        Object released = new Object();
-        Object reopened = new Object();
+        FakeWriterContext released = newWriter();
+        FakeWriterContext reopened = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), released);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), released);
 
         WriteDispatcher.ReleaseTicket ticket = dispatcher.beginRelease("s", "g", released);
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), reopened);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g"), reopened);
         var outcome = dispatcher.drainForRelease(List.of(ticket), AWAIT_TIMEOUT).get("s");
         dispatcher.finishRelease(ticket, true);
 
@@ -1516,9 +1537,9 @@ class WriteDispatcherTest {
         newMarksDispatcher();
         rpc.respondNext((command, body) -> statusFor((WriteBatchRequest) body, SeriesStatus.MIGRATING));
         rpc.respondDefault((command, body) -> statusFor((WriteBatchRequest) body, SeriesStatus.ERROR));
-        Object handle = new Object();
+        FakeWriterContext handle = newWriter();
         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
-        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"));
+        dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g"), handle);
         Await.untilTrue("falha final depois do MIGRATING", AWAIT_TIMEOUT, () -> dispatcher.samplesFailed() == 1);
         assertTrue(dispatcher.hasRetryState("s"), "MIGRATING deixa log e tentativas da série");
         dispatcher.endGeneration("s", "g", handle);
@@ -1536,14 +1557,14 @@ class WriteDispatcherTest {
         dispatcher.beginGeneration("s", "g1", OWNER_A.value(), null);
         assertFalse(dispatcher.hasRoute("s"), "somente leitura não cria rota");
 
-        Object writer = new Object();
+        FakeWriterContext writer = newWriter();
         dispatcher.beginGeneration("s", "g1", OWNER_A.value(), writer);
         dispatcher.beginGeneration("s", "g1", OWNER_A.value(), null);
         assertEquals(1, dispatcher.routeHolders("s"));
         dispatcher.endGeneration("s", "g1", writer);
         assertFalse(dispatcher.hasRoute("s"), "o somente leitura não segura a rota");
 
-        dispatcher.beginGeneration("s", "g1", OWNER_A.value(), new Object());
+        dispatcher.beginGeneration("s", "g1", OWNER_A.value(), newWriter());
         dispatcher.beginGeneration("s", "g2", OWNER_A.value(), null);
         assertFalse(dispatcher.hasRoute("s"), "geração nova vista só por leitura aposenta a antiga sem publicar outra");
         assertEquals(2L, dispatcher.routesRemoved());
@@ -1567,11 +1588,11 @@ class WriteDispatcherTest {
                 long ts = 0;
                 try {
                     while (System.nanoTime() < deadline) {
-                        Object handle = new Object();
+                        FakeWriterContext handle = newWriter();
                         dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
                         int writes = random.nextInt(1, 6);
                         for (int i = 0; i < writes; i++) {
-                            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", ++ts, i, "g"));
+                            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", ++ts, i, "g"), handle);
                             if (random.nextInt(4) == 0) {
                                 // Reabertura do mesmo handle: idempotente.
                                 dispatcher.beginGeneration("s", "g", OWNER_A.value(), handle);
@@ -1610,7 +1631,7 @@ class WriteDispatcherTest {
                 try {
                     while (!stop.get()) {
                         String generation = "g" + generations.incrementAndGet();
-                        Object handle = new Object();
+                        FakeWriterContext handle = newWriter();
                         dispatcher.beginGeneration("s", generation, OWNER_A.value(), handle);
                         dispatcher.endGeneration("s", generation, handle);
                     }
@@ -1625,11 +1646,12 @@ class WriteDispatcherTest {
                         // Geração própria e nunca reaproveitada, como as do líder: reusar o id de uma geração já
                         // substituída faria a resposta tardia dela cair na rota nova (ABA), o que não acontece.
                         String generation = "w" + generations.incrementAndGet();
-                        Object handle = new Object();
+                        FakeWriterContext handle = newWriter();
                         dispatcher.beginGeneration("s", generation, OWNER_A.value(), handle);
                         for (int i = 0; i < 3; i++) {
                             try {
-                                dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", ++ts, i, generation));
+                                dispatcher.enqueue(OWNER_A.value(),
+                                        new SeriesWrite("s", "in_octets", ++ts, i, generation), handle);
                             } catch (NgrrdClusterException replaced) {
                                 // Geração trocada no meio: SERIES_DELETED, ou CLOSED se a rota da geração nova
                                 // já saiu do mapa (sem holder e ociosa); nunca outra coisa.
@@ -1681,7 +1703,8 @@ class WriteDispatcherTest {
                         dispatcher.beginGeneration("s", generation, OWNER_A.value());
                         for (int i = 0; i < 4; i++) {
                             try {
-                                dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", ++ts, i, generation));
+                                dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", ++ts, i, generation),
+                                        writer);
                             } catch (NgrrdClusterException replaced) {
                                 // Geração trocada por outra thread: SERIES_DELETED.
                                 if (replaced.code() != ErrorCode.SERIES_DELETED) {
@@ -1732,21 +1755,23 @@ class WriteDispatcherTest {
                     ? moved(request, OWNER_A) : okFor(request);
         });
         placementLookup.atLeader = keys -> Map.of();
+        FakeWriterContext first = newWriter();
+        FakeWriterContext second = newWriter();
         // Ainda sob o lock da rota g1, antes da reabertura: outra thread abre a g2, que destaca a g1. A janela entre
         // destacar e publicar a g2 é estreita; várias chaves aumentam a chance de a reabertura cair nela.
         placementLookup.onInvalidate = key -> Thread.ofPlatform().start(() -> {
-            dispatcher.beginGeneration(key, "g2", OWNER_A.value(), new Object());
+            dispatcher.beginGeneration(key, "g2", OWNER_A.value(), second);
             replaced.get(key).countDown();
         });
         int keys = 50;
         for (int i = 0; i < keys; i++) {
             String key = "s-" + i;
             replaced.put(key, new CountDownLatch(1));
-            dispatcher.beginGeneration(key, "g1", OWNER_A.value(), new Object());
-            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite(key, "in_octets", 1, 1, "g1"));
+            dispatcher.beginGeneration(key, "g1", OWNER_A.value(), first);
+            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite(key, "in_octets", 1, 1, "g1"), first);
             assertTrue(replaced.get(key).await(5, TimeUnit.SECONDS), "g2 aberta durante a consulta ao líder: " + key);
 
-            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite(key, "in_octets", 2, 2, "g2"));
+            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite(key, "in_octets", 2, 2, "g2"), second);
 
             // A reabertura da g1 destacada não pode deixar a chave pausada sem prazo para a g2.
             dispatcher.flushGenerationSync(key, "g2", OWNER_A.value(), Duration.ofSeconds(5));
@@ -1784,13 +1809,15 @@ class WriteDispatcherTest {
         });
         try {
             // g1: NOT_OPEN → pausa sem prazo e reabertura presa no primeiro portão.
-            dispatcher.beginGeneration("s", "g1", OWNER_A.value(), new Object());
-            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g1"));
+            FakeWriterContext first = newWriter();
+            dispatcher.beginGeneration("s", "g1", OWNER_A.value(), first);
+            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 1, 1, "g1"), first);
             assertTrue(firstReopenEntered.await(5, TimeUnit.SECONDS));
 
             // g2 troca a g1 e também recebe NOT_OPEN: a chave fica com a pausa sem prazo da g2.
-            dispatcher.beginGeneration("s", "g2", OWNER_A.value(), new Object());
-            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g2"));
+            FakeWriterContext second = newWriter();
+            dispatcher.beginGeneration("s", "g2", OWNER_A.value(), second);
+            dispatcher.enqueue(OWNER_A.value(), new SeriesWrite("s", "in_octets", 2, 2, "g2"), second);
             assertTrue(secondReopenEntered.await(5, TimeUnit.SECONDS));
             assertEquals(1, g2Batches.get());
 

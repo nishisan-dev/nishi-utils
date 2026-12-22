@@ -74,6 +74,7 @@ class WriteMarkTest {
 
     private final List<CountDownLatch> gates = new CopyOnWriteArrayList<>();
     private final Rpc rpc = new Rpc();
+    private final FakeWriterContext writer = new FakeWriterContext();
     private WriteDispatcher dispatcher;
 
     @AfterEach
@@ -89,8 +90,8 @@ class WriteMarkTest {
             Duration batchMaxDelay) {
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(20));
         dispatcher = new WriteDispatcher(rpc, new StaticPlacementLookup(), retry, batchMaxSamples, batchMaxDelay,
-                10_000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(3), key -> true,
-                (key, owner) -> { }, Clock.systemUTC(), null, null, mode);
+                10_000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(3),
+                Clock.systemUTC(), null, null, mode);
         return dispatcher;
     }
 
@@ -106,7 +107,7 @@ class WriteMarkTest {
         if (!dispatcher.hasRoute(write.seriesKey())) {
             dispatcher.beginGeneration(write.seriesKey(), write.generationId(), owner);
         }
-        dispatcher.enqueue(owner, write);
+        dispatcher.enqueue(owner, write, writer);
     }
 
     private CountDownLatch gate() {

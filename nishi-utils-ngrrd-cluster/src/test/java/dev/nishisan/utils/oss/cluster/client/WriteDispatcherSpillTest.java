@@ -64,7 +64,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -97,6 +97,7 @@ class WriteDispatcherSpillTest {
     private WriteDispatcher dispatcher;
     private RecordingDisk disk;
     private final Map<String, String> generations = new ConcurrentHashMap<>();
+    private final FakeWriterContext writer = new FakeWriterContext();
 
     @AfterEach
     void tearDown() {
@@ -114,24 +115,24 @@ class WriteDispatcherSpillTest {
     }
 
     private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, RecordingDisk probe,
-            Function<String, Boolean> reopener) {
+            Predicate<String> reopener) {
         return newDispatcher(capacity, batch, maxBytesPerNode, probe, reopener,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER);
     }
 
     private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, RecordingDisk probe,
-            Function<String, Boolean> reopener, NgrrdClusterConfig.WriteFailureReporting reporting) {
+            Predicate<String> reopener, NgrrdClusterConfig.WriteFailureReporting reporting) {
         return newDispatcher(capacity, batch, maxBytesPerNode, probe, reopener, reporting, Duration.ofMillis(10));
     }
 
     private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, RecordingDisk probe,
-            Function<String, Boolean> reopener, NgrrdClusterConfig.WriteFailureReporting reporting,
+            Predicate<String> reopener, NgrrdClusterConfig.WriteFailureReporting reporting,
             Duration batchMaxDelay) {
         return newDispatcher(capacity, batch, maxBytesPerNode, 1L << 30, probe, reopener, reporting, batchMaxDelay);
     }
 
     private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, long maxBytesTotal,
-            RecordingDisk probe, Function<String, Boolean> reopener,
+            RecordingDisk probe, Predicate<String> reopener,
             NgrrdClusterConfig.WriteFailureReporting reporting, Duration batchMaxDelay) {
         cluster = new FakeCluster();
         disk = probe;
@@ -141,7 +142,8 @@ class WriteDispatcherSpillTest {
                 maxBytesTotal, Duration.ofMinutes(15), probe);
         dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, batch, batchMaxDelay,
                 new BufferLimit.Samples(capacity), NgrrdClusterConfig.BufferFullPolicy.SPILL, Duration.ofSeconds(5),
-                reopener, (key, owner) -> { }, Clock.systemUTC(), null, null, reporting, 2, settings);
+                Clock.systemUTC(), null, null, reporting, 2, settings);
+        writer.reopener(reopener);
         return dispatcher;
     }
 
@@ -155,7 +157,7 @@ class WriteDispatcherSpillTest {
     }
 
     private void write(String key, long ts) {
-        dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, generations.get(key)));
+        dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, generations.get(key)), writer);
     }
 
     private NodeBufferMetrics metrics(String node) {
@@ -493,16 +495,16 @@ class WriteDispatcherSpillTest {
     @Test
     void rotaComAmostrasNoSpillNaoEOciosaENaoSaiDoMapa() {
         newDispatcher(10, 5);
-        Object holder = new Object();
         cluster.down.add(A);
         generations.put("s1", "g1");
-        dispatcher.beginGeneration("s1", "g1", A, holder);
+        dispatcher.beginGeneration("s1", "g1", A, writer);
         for (long ts = 0; ts < 30; ts++) {
             write("s1", ts);
         }
         awaitSpilledOnDisk(A, 30);
 
-        dispatcher.endGeneration("s1", "g1", holder);
+        writer.close();
+        dispatcher.endGeneration("s1", "g1", writer);
         assertTrue(dispatcher.hasRoute("s1"), "rota com amostras no spill não é removida");
 
         cluster.down.remove(A);
@@ -1459,7 +1461,7 @@ class WriteDispatcherSpillTest {
             }
             for (String key : ys) {
                 for (int d = 0; d < 4; d++) {
-                    dispatcher.enqueue(A, new SeriesWrite(key, "ds" + d, ts, d, generations.get(key)));
+                    dispatcher.enqueue(A, new SeriesWrite(key, "ds" + d, ts, d, generations.get(key)), writer);
                 }
             }
         }

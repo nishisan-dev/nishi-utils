@@ -104,10 +104,7 @@ class ReleaseTest {
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(20));
         handles = new SeriesHandleCache();
         dispatcher = new WriteDispatcher(rpc, lookup, retry, 1, Duration.ofMillis(10), 200_000, BufferFullPolicy.BLOCK,
-                Duration.ofSeconds(3), key -> {
-                    RemoteSeriesHandle handle = handles.get(key);
-                    return handle != null && handle.reopen();
-                }, (key, owner) -> { }, Clock.systemUTC(), null, null, mode);
+                Duration.ofSeconds(3), Clock.systemUTC(), null, null, mode);
         releaser = new SeriesReleaser(handles, dispatcher, lookup, Duration.ofSeconds(5), () -> clientClosed);
     }
 

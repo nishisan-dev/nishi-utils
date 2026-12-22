@@ -57,7 +57,7 @@ class WriteDispatcherBatchSuccessTest {
     private static final String GEN = "g1";
     private static final String DS = "in_octets";
 
-    private final Object holder = new Object();
+    private final FakeWriterContext holder = new FakeWriterContext();
     private final List<String> succeededKeys = new CopyOnWriteArrayList<>();
     private RecordingClusterRpc rpc;
     private WriteDispatcher dispatcher;
@@ -151,13 +151,12 @@ class WriteDispatcherBatchSuccessTest {
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(20), Duration.ofMillis(200));
         dispatcher = new WriteDispatcher(rpc, new FixedPlacementLookup(A, GEN), retry, batchMaxSamples,
                 batchMaxDelay, 10_000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                key -> true, (key, owner) -> { }, Clock.systemUTC(), null, null,
-                NgrrdClusterConfig.WriteFailureReporting.MARKS);
+                Clock.systemUTC(), null, null, NgrrdClusterConfig.WriteFailureReporting.MARKS);
         dispatcher.seriesSucceededListener(succeededKeys::add);
     }
 
     private void enqueue(String key, long ts) {
-        dispatcher.enqueue(A, new SeriesWrite(key, DS, ts, ts, GEN));
+        dispatcher.enqueue(A, new SeriesWrite(key, DS, ts, ts, GEN), holder);
     }
 
     private List<WriteBatchRequest> writeBatches() {

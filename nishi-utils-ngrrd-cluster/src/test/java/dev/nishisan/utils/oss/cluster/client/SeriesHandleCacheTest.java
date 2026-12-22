@@ -469,7 +469,7 @@ class SeriesHandleCacheTest {
         final List<SeriesWrite> enqueued = new CopyOnWriteArrayList<>();
 
         @Override
-        public void enqueue(String ownerNodeId, SeriesWrite write) {
+        public void enqueue(String ownerNodeId, SeriesWrite write, WriterContext context) {
             enqueued.add(write);
         }
 

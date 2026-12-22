@@ -94,7 +94,9 @@ class WriterFencingClientTest {
     Path tempDir;
 
     private final FencingNodes nodes = new FencingNodes();
-    private final Object holder = new Object();
+    private final FakeWriterContext holder = new FakeWriterContext();
+    /** Escritor das séries abertas com outra época no mesmo teste. */
+    private final FakeWriterContext other = new FakeWriterContext();
     private final List<NgrrdClusterException> terminals = new CopyOnWriteArrayList<>();
     private WriteDispatcher dispatcher;
     private FixedPlacementLookup placements;
@@ -113,10 +115,10 @@ class WriterFencingClientTest {
     @Test
     void amostraSaiComOEpochDaAdmissaoEOLoteNuncaMisturaEpochsDaSerie() {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1, 2, 3);
         // open(7) concorrente: as amostras admitidas sob 5 continuam com 5.
-        dispatcher.beginGeneration(K, GEN, A, holder, 7L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(7L), 7L);
         write(4, 5);
 
         dispatcher.flushSeriesSync(K, A, AWAIT);
@@ -135,9 +137,9 @@ class WriterFencingClientTest {
     void loteSemEpochLevaOMapaVazioEOutrasSeriesNaoSeguramALeitura() {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
         dispatcher.beginGeneration(K, GEN, A, holder);
-        dispatcher.beginGeneration("k2", GEN, A, holder, 3L);
+        dispatcher.beginGeneration("k2", GEN, A, other.epoch(3L), 3L);
         write(1);
-        dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN));
+        dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN), other);
 
         dispatcher.flushNodeSync(A, AWAIT);
 
@@ -154,7 +156,7 @@ class WriterFencingClientTest {
     void fencedNoLoteETerminalNaAdmissaoENaBarreiraEOpenComEpochMaiorLimpaARota() {
         newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
         nodes.stored.put(K, 6L);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1, 2);
 
         NgrrdClusterException barrier = assertThrows(NgrrdClusterException.class,
@@ -171,7 +173,7 @@ class WriterFencingClientTest {
 
         // open com epoch >= o do dono, aceito: a rota é limpa e as admissões seguintes saem com 7.
         nodes.stored.put(K, 7L);
-        dispatcher.beginGeneration(K, GEN, A, holder, 7L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(7L), 7L);
         write(4);
         dispatcher.flushGenerationSync(K, GEN, A, AWAIT);
         assertEquals(7L, nodes.acceptedEpochs(K).get(4L));
@@ -182,13 +184,13 @@ class WriterFencingClientTest {
     void fencedNasMarcasNaBarreiraPorSerieENoRelease() throws Exception {
         newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.MARKS);
         nodes.stored.put(K, 6L);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1, 2);
         Await.untilTrue("lote cercado", AWAIT, () -> dispatcher.fenced() == 2L);
 
         assertEquals(ErrorCode.FENCED, assertThrows(NgrrdClusterException.class,
                 () -> dispatcher.flushGenerationSync(K, GEN, A, AWAIT)).code(), "MARKS: a barreira por série lança");
-        dispatcher.beginGeneration(K, GEN, A, holder, 1L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(1L), 1L);
         // Sem limpeza (epoch 1 < 5): a rota continua cercada.
         assertEquals(ErrorCode.FENCED, assertThrows(NgrrdClusterException.class, () -> write(3)).code());
 
@@ -205,7 +207,7 @@ class WriterFencingClientTest {
     void marcaRecebeAsAmostrasCercadas() throws Exception {
         newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.MARKS);
         nodes.stored.put(K, 9L);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1, 2, 3);
         WriteMarkResult result = dispatcher.mark().completion().get(20, TimeUnit.SECONDS);
         assertEquals(3L, result.samplesFailed());
@@ -215,14 +217,14 @@ class WriterFencingClientTest {
     @Test
     void fencedDeEpochAnteriorDepoisDaLimpezaNaoTornaARotaTerminal() throws Exception {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.MARKS);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1, 2);
         CountDownLatch gate = nodes.holdNextBatch();
         CompletableFuture<Void> flush = CompletableFuture.runAsync(() -> dispatcher.flushSeriesSync(K, A, AWAIT));
         nodes.awaitHeld();
         // O lote sob 5 está em voo; o escritor sobe para 7 (o OPEN chega primeiro ao dono).
         nodes.stored.put(K, 7L);
-        dispatcher.beginGeneration(K, GEN, A, holder, 7L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(7L), 7L);
         gate.countDown();
         flush.get(20, TimeUnit.SECONDS);
 
@@ -240,12 +242,12 @@ class WriterFencingClientTest {
     void loteSemEcoMarcaASerieNaoCercadaComUmWarnPorNoEAConfirmacaoLimpa() {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
         nodes.legacy.add(A);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
-        dispatcher.beginGeneration("k2", GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
+        dispatcher.beginGeneration("k2", GEN, A, holder.epoch(5L), 5L);
         WriteDispatcherSpillTest.CapturedLog log = WriteDispatcherSpillTest.CapturedLog.on(WriteDispatcher.class);
         try {
             write(1);
-            dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN));
+            dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN), holder);
             dispatcher.flushNodeSync(A, AWAIT);
             write(2);
             dispatcher.flushNodeSync(A, AWAIT);
@@ -270,7 +272,7 @@ class WriterFencingClientTest {
         newDispatcher(1, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
         dispatcher.fencingPolicy(true, WriteDispatcher.FencingSupport.ANY);
         nodes.legacy.add(A);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         CountDownLatch gate = nodes.holdNextBatch();
         write(1);
         nodes.awaitHeld();
@@ -294,16 +296,16 @@ class WriterFencingClientTest {
     void redirecionamentoDeRotaComEpochParaDonoSemCapacidadeTornaARotaTerminal() {
         newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
         dispatcher.fencingPolicy(false, node -> B.equals(node)
-                ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, B + " não anuncia write.fencing") : null);
+                ? NodeCapabilities.Support.REFUSED : NodeCapabilities.Support.ADVERTISED);
         nodes.wrongOwner.put(A, B);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
-        dispatcher.beginGeneration("k3", GEN, A, holder, 5L);
-        dispatcher.beginGeneration("k2", GEN, A, holder);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
+        dispatcher.beginGeneration("k3", GEN, A, holder.epoch(5L), 5L);
+        dispatcher.beginGeneration("k2", GEN, A, other);
         WriteDispatcherSpillTest.CapturedLog log = WriteDispatcherSpillTest.CapturedLog.on(WriteDispatcher.class);
         try {
             write(1, 2);
-            dispatcher.enqueue(A, new SeriesWrite("k3", "in", 1L, 1d, GEN));
-            dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN));
+            dispatcher.enqueue(A, new SeriesWrite("k3", "in", 1L, 1d, GEN), holder);
+            dispatcher.enqueue(A, new SeriesWrite("k2", "in", 1L, 1d, GEN), other);
             Await.untilTrue("amostras das rotas com epoch falhadas", AWAIT, () -> dispatcher.samplesFailed() == 3L);
             // F7: um WARN por nó no intervalo, no formato fixado, pelo mesmo limitador.
             assertEquals(1L, log.count("NGRRD_WRITER_UNFENCED"), "duas séries recusadas, um WARN por nó");
@@ -324,9 +326,9 @@ class WriterFencingClientTest {
     @Test
     void redirecionamentoParaDonoComCapacidadeSegueComOEpoch() {
         newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        dispatcher.fencingPolicy(false, node -> null);
+        dispatcher.fencingPolicy(false, node -> NodeCapabilities.Support.ADVERTISED);
         nodes.wrongOwner.put(A, B);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1, 2);
         dispatcher.flushGenerationSync(K, GEN, A, AWAIT);
         assertEquals(Map.of(1L, 5L, 2L, 5L), nodes.acceptedEpochs(K));
@@ -338,7 +340,7 @@ class WriterFencingClientTest {
     @Test
     void drenagemEsperaAsAmostrasDoEpochAnteriorDentroDoPrazoSemLancar() throws Exception {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1, 2, 3);
         CountDownLatch gate = nodes.holdNextBatch();
         CompletableFuture<Long> drain = CompletableFuture.supplyAsync(
@@ -352,7 +354,7 @@ class WriterFencingClientTest {
 
         // Sem nada pendente, ou com a rota já no epoch novo: nada a esperar.
         assertEquals(0L, dispatcher.drainBeforeEpochRaise(K, GEN, 7L, deadline(AWAIT)));
-        dispatcher.beginGeneration(K, GEN, A, holder, 7L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(7L), 7L);
         write(4);
         assertEquals(0L, dispatcher.drainBeforeEpochRaise(K, GEN, 7L, deadline(AWAIT)));
 
@@ -372,7 +374,7 @@ class WriterFencingClientTest {
     void spillPreservaOEpochDaAdmissaoENoVaiEVemDePosseNenhumaAmostraDoEpochCercadoEAceita() {
         newSpillDispatcher(4, 2);
         nodes.down.add(A);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         for (long ts = 1; ts <= 20; ts++) {
             write(ts);
         }
@@ -383,7 +385,7 @@ class WriterFencingClientTest {
         // B assume com 6; A readquire e reabre com 7 (o dono já viu 7).
         nodes.stored.put(K, 6L);
         nodes.stored.put(K, 7L);
-        dispatcher.beginGeneration(K, GEN, A, holder, 7L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(7L), 7L);
         for (long ts = 21; ts <= 25; ts++) {
             write(ts);
         }
@@ -604,10 +606,6 @@ class WriterFencingClientTest {
     void vaiEVemDePosseComOAvisoTerminalAntesDoOpenFechaOHandleCercadoEAbreUmNovo() throws Exception {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.MARKS);
         SeriesHandleCache cache = new SeriesHandleCache();
-        dispatcher.terminalListenerWithEpoch((write, failure, fencedEpoch) -> {
-            terminals.add(failure);
-            cache.fail(write.seriesKey(), write.generationId(), failure, fencedEpoch);
-        });
         NgrrdHandle a5 = cache.open(K, true, 5L, opener(cache, K, true, 5L));
         a5.write("in", new Sample(1L, 1d));
         a5.write("in", new Sample(2L, 2d));
@@ -636,15 +634,16 @@ class WriterFencingClientTest {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.MARKS);
         SeriesHandleCache cache = new SeriesHandleCache();
         CountDownLatch listenerGate = new CountDownLatch(1);
-        dispatcher.terminalListenerWithEpoch((write, failure, fencedEpoch) -> {
-            try {
-                // O aviso do lote cercado sob 5 só segue depois que o open(7) terminou.
-                assertTrue(listenerGate.await(20, TimeUnit.SECONDS));
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+        dispatcher.routeProbe(new WriteDispatcher.RouteProbe() {
+            @Override
+            public void beforeTerminal(String seriesKey, NgrrdClusterException failure) {
+                try {
+                    // O aviso do lote cercado sob 5 só segue depois que o open(7) terminou.
+                    assertTrue(listenerGate.await(20, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
             }
-            terminals.add(failure);
-            cache.fail(write.seriesKey(), write.generationId(), failure, fencedEpoch);
         });
         NgrrdHandle a5 = cache.open(K, true, 5L, opener(cache, K, true, 5L));
         a5.write("in", new Sample(1L, 1d));
@@ -685,7 +684,7 @@ class WriterFencingClientTest {
                 .probe(B, StorageCapabilities.WRITE_FENCING, Duration.ofMillis(50)));
         dispatcher.fencingPolicy(false, DefaultNgrrdClusterClient.fencingSupport(unknown, Duration.ofMillis(200)));
         nodes.wrongOwner.put(A, B);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1, 2);
 
         dispatcher.flushGenerationSync(K, GEN, A, AWAIT);
@@ -700,7 +699,7 @@ class WriterFencingClientTest {
     @Test
     void contadorDeRotasCercadasEZeroNoModoPadraoEAcompanhaACercaELimpeza() {
         newDispatcher(100, Duration.ofMillis(20), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1);
         dispatcher.flushGenerationSync(K, GEN, A, AWAIT);
         assertEquals(0, dispatcher.fencedRoutesCount());
@@ -716,7 +715,7 @@ class WriterFencingClientTest {
 
         // open com epoch maior limpa a cerca.
         nodes.stored.put(K, 7L);
-        dispatcher.beginGeneration(K, GEN, A, holder, 7L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(7L), 7L);
         assertEquals(0, dispatcher.fencedRoutesCount());
         assertFalse(dispatcher.fencedRoutesCounterBroken());
     }
@@ -724,7 +723,7 @@ class WriterFencingClientTest {
     @Test
     void loteComSerieCercadaFalhaLocalmenteSemEnvioQuandoOContadorEMaiorQueZero() {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         write(1, 2);
         // a cerca chega com as amostras ainda no buffer (epoch 5 <= cerca): o envio as falha no cliente.
         assertTrue(dispatcher.fenceRouteForTest(K, 5L));
@@ -740,7 +739,7 @@ class WriterFencingClientTest {
     @Test
     void contadorSaiDeUmQuandoAGeracaoTerminaSemPendentesComARotaCercada() {
         newDispatcher(100, Duration.ofMinutes(10), NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        dispatcher.beginGeneration(K, GEN, A, holder, 5L);
+        dispatcher.beginGeneration(K, GEN, A, holder.epoch(5L), 5L);
         assertTrue(dispatcher.fenceRouteForTest(K, 5L));
         assertEquals(1, dispatcher.fencedRoutesCount());
 
@@ -761,13 +760,13 @@ class WriterFencingClientTest {
         String k2 = "device:r2/iface:eth0";
         String k3 = "device:r3/iface:eth0";
         for (String key : List.of(K, k2, k3)) {
-            dispatcher.beginGeneration(key, GEN, A, holder, 5L);
+            dispatcher.beginGeneration(key, GEN, A, holder.epoch(5L), 5L);
             assertTrue(dispatcher.fenceRouteForTest(key, 5L));
         }
         assertEquals(3, dispatcher.fencedRoutesCount());
 
         // geração substituída: a rota cercada antiga sai do mapa e a nova nasce sem cerca.
-        dispatcher.beginGeneration(K, "g2", A, holder, 5L);
+        dispatcher.beginGeneration(K, "g2", A, holder.epoch(5L), 5L);
         assertEquals(2, dispatcher.fencedRoutesCount());
         // geração removida sem holder (abertura somente leitura): a rota cercada some do mapa.
         dispatcher.beginGeneration(k2, "g2", A, null, 0L);
@@ -818,7 +817,7 @@ class WriterFencingClientTest {
                 while (!stop.get()) {
                     String key = names.get(n++ % keys);
                     try {
-                        dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, GEN));
+                        dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, GEN), holder);
                         ts++;
                     } catch (NgrrdClusterException | IllegalStateException expected) {
                         // rota cercada, fechada ou de outra geração: esperado neste cenário
@@ -852,9 +851,10 @@ class WriterFencingClientTest {
         nodes.rpc = rpc;
         placements = new FixedPlacementLookup(A, GEN);
         dispatcher = new WriteDispatcher(rpc, placements, RETRY, batch, batchMaxDelay, 10_000,
-                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> false, (key, owner) -> { },
+                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
                 Clock.systemUTC(), null, null, reporting);
-        dispatcher.terminalListener((write, failure) -> terminals.add(failure));
+        holder.reopener(key -> false);
+        dispatcher.routeProbe(FakeWriterContext.recordingTerminals(terminals));
     }
 
     private void newSpillDispatcher(long capacity, int batch) {
@@ -866,9 +866,8 @@ class WriterFencingClientTest {
                 64L << 20, 1L << 30, Duration.ofMinutes(15), new LargeDisk());
         dispatcher = new WriteDispatcher(rpc, placements, RETRY, batch, Duration.ofMillis(10),
                 new BufferLimit.Samples(capacity), NgrrdClusterConfig.BufferFullPolicy.SPILL, Duration.ofSeconds(5),
-                key -> true, (key, owner) -> { }, Clock.systemUTC(), null, null,
-                NgrrdClusterConfig.WriteFailureReporting.BARRIER, 2, settings);
-        dispatcher.terminalListener((write, failure) -> terminals.add(failure));
+                Clock.systemUTC(), null, null, NgrrdClusterConfig.WriteFailureReporting.BARRIER, 2, settings);
+        dispatcher.routeProbe(FakeWriterContext.recordingTerminals(terminals));
     }
 
     private RemoteSeriesHandle newHandle(String key, boolean createIfMissing, long epoch) {
@@ -897,7 +896,7 @@ class WriterFencingClientTest {
 
     private void write(long... timestamps) {
         for (long ts : timestamps) {
-            dispatcher.enqueue(A, new SeriesWrite(K, "in", ts, ts, GEN));
+            dispatcher.enqueue(A, new SeriesWrite(K, "in", ts, ts, GEN), holder);
         }
     }
 

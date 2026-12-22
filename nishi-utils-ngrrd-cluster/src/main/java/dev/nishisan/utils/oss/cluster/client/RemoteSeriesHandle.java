@@ -58,7 +58,7 @@ import java.util.logging.Logger;
 
 /**
  * {@link NgrrdHandle} remoto: cada operação é roteada ao storage node dono da
- * série ({@link #owner}), com retentativa transparente em {@code WRONG_OWNER},
+ * série ({@link #owner()}), com retentativa transparente em {@code WRONG_OWNER},
  * {@code NOT_OPEN} e {@code MIGRATING}. Escritas passam pelo {@link WriteBuffer}
  * do cliente; as demais operações são RPC direto ao dono.
  *
@@ -170,7 +170,32 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     /** Contador do cliente de OPENs por hash reenviados com o YAML ({@code definitions.resent}, 8.17). */
     private final LongAdder definitionsResent;
 
-    private volatile String owner;
+    /**
+     * Dono atual e dono confirmado, num único valor imutável: a decisão de aceitar uma confirmação ("ainda é o dono do
+     * handle?") e a gravação dela são uma troca atômica só, em relação à troca de dono e ao {@code OPEN} aceito.
+     */
+    private final AtomicReference<Ownership> ownership = new AtomicReference<>(Ownership.NONE);
+
+    /**
+     * Foto do dono da série no handle.
+     *
+     * @param owner          dono atual conhecido ({@code null} antes da primeira abertura)
+     * @param confirmedOwner dono do último {@code OPEN} aceito, ou o último que confirmou a cerca, sendo o dono, depois
+     *                       dele ({@link #openedOn}); difere de {@code owner} depois de uma troca de dono sem confirmação
+     */
+    private record Ownership(String owner, String confirmedOwner) {
+        private static final Ownership NONE = new Ownership(null, null);
+
+        /** O dono passou a ser {@code newOwner}, sem confirmação da cerca: o confirmado segue lembrado. */
+        Ownership movedTo(String newOwner) {
+            return newOwner.equals(owner) ? this : new Ownership(newOwner, confirmedOwner);
+        }
+
+        /** {@code node} confirmou a cerca. Se já não é o dono, a confirmação chegou atrasada e não vale. */
+        Ownership confirmedBy(String node) {
+            return !node.equals(owner) || node.equals(confirmedOwner) ? this : new Ownership(node, node);
+        }
+    }
 
     /** Como a abertura foi pedida: decide a conferência de capacidade e o tratamento da falta de eco. */
     private enum OpenMode {
@@ -335,7 +360,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 // Dono de versão anterior ignoraria createIfMissing=false e criaria a série.
                 capabilities.require(candidateOwner, StorageCapabilities.OPEN_CREATE_IF_MISSING, retry.remaining());
             }
-            if (epoch > 0 && (mode != OpenMode.REOPEN || (owner != null && !candidateOwner.equals(owner)))) {
+            String knownOwner = owner();
+            if (epoch > 0 && (mode != OpenMode.REOPEN || (knownOwner != null && !candidateOwner.equals(knownOwner)))) {
                 requireFencing(candidateOwner, epoch, mode, retry);
             }
             if (epoch > 0 && writable && mode != OpenMode.REOPEN && !drained) {
@@ -421,13 +447,15 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                             + "; storage de versão anterior?)");
                 }
                 generation = placement.generationId();
-                owner = candidateOwner;
+                ownership.set(new Ownership(candidateOwner, candidateOwner));
                 // O epoch do handle sobe antes da rota: um terminal da cerca decidido sob o epoch anterior e entregue
                 // depois daqui não fecha mais o handle (markFenced compara com este valor).
                 state.updateAndGet(current -> current.closed() ? current : current.withWriterEpoch(epoch));
                 // Só o handle gravável é holder da rota de escrita: o close do somente leitura nunca a liberaria.
                 // Com o eco, um epoch maior passa a valer na rota e limpa a cerca terminal (§3.3.4 item 4).
-                dispatcher.beginGeneration(seriesKey, generation, owner, writable ? this : null, fenced ? epoch : 0L);
+                // O dono é o nó que aceitou o OPEN, e não o relido: um aviso de troca pode já ter mudado o do handle.
+                dispatcher.beginGeneration(seriesKey, generation, candidateOwner, writable ? this : null,
+                        fenced ? epoch : 0L);
                 if (writable && state.get().closed()) {
                     // Fechado durante uma reabertura: o fechamento pode já ter liberado a rota; não deixa
                     // holder órfão (endGeneration é idempotente).
@@ -579,12 +607,42 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         }
     }
 
-    /** {@link WriterContext}: troca de dono da geração do handle ({@link #ownerChanged(String)}). */
+    /**
+     * {@link WriterContext}: troca de dono da geração do handle ({@link #ownerChanged(String)}). Com a cerca do dono
+     * novo confirmada, dono e confirmação mudam juntos: ele vale como o do último {@code OPEN} aceito. Um aviso que
+     * substitui outro ({@code supersededOwner}) não desfaz um {@code OPEN} aceito em outro dono depois daquele; o dono
+     * que veio só de uma dica ({@link #noteWrongOwner}) não é o confirmado e cede ao aviso, que traz o dono da rota.
+     */
     @Override
-    public void onOwnerChanged(String key, String generationId, String newOwner) {
-        if (Objects.equals(seriesKey, key) && Objects.equals(generation, generationId)) {
-            ownerChanged(newOwner);
+    public void onOwnerChanged(String key, String generationId, String newOwner, boolean fencingConfirmed,
+            String supersededOwner) {
+        if (!Objects.equals(seriesKey, key) || !Objects.equals(generation, generationId)) {
+            return;
         }
+        Objects.requireNonNull(newOwner, "newOwner");
+        ownership.updateAndGet(current -> {
+            boolean openedElsewhere = current.owner() != null && current.owner().equals(current.confirmedOwner())
+                    && !current.owner().equals(supersededOwner) && !current.owner().equals(newOwner);
+            if (supersededOwner != null && openedElsewhere) {
+                return current;
+            }
+            Ownership moved = current.movedTo(newOwner);
+            return fencingConfirmed ? moved.confirmedBy(newOwner) : moved;
+        });
+    }
+
+    /** {@link WriterContext}: {@code node} confirmou a cerca; só vale se ainda for o dono do handle. */
+    @Override
+    public void onOwnerConfirmed(String key, String generationId, String node) {
+        if (Objects.equals(seriesKey, key) && Objects.equals(generation, generationId)) {
+            ownership.updateAndGet(current -> current.confirmedBy(node));
+        }
+    }
+
+    /** {@link WriterContext}: {@code node} é o dono do último {@code OPEN} aceito, ou o confirmado depois dele. */
+    @Override
+    public boolean openedOn(String node) {
+        return node.equals(ownership.get().confirmedOwner());
     }
 
     /** Define o epoch do escritor antes da primeira abertura ({@link #open()}). */
@@ -658,7 +716,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
             // como a falha de transporte do envio. O estouro do maintenanceTimeout (D12) volta a ser WARNING, para o
             // operador ver a manutenção que passou do prazo. Fora de manutenção, WARNING com a causa.
             boolean maintenanceExhausted = retry.deadline.extended() && retry.deadline.remainingMs(null) <= 0;
-            boolean expected = retry.deadline.extended() || maintenance.view().maintenance(owner).isPresent();
+            boolean expected = retry.deadline.extended() || maintenance.view().maintenance(owner()).isPresent();
             Level level = expected && !maintenanceExhausted ? Level.FINE : Level.WARNING;
             LOGGER.log(level, "Falha ao reabrir a série " + seriesKey, e);
             return false;
@@ -826,42 +884,54 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         ensureWritable();
         long seenEpoch = writerEpoch();
         try {
-            dispatcher.checkGeneration(seriesKey, generation);
-            dispatcher.enqueue(owner, new SeriesWrite(seriesKey, dsName, sample.tsEpochMs(), sample.value(), generation));
+            // A admissão confere, sob o lock da rota, que o handle segue aberto, a geração e a recusa da época dele.
+            dispatcher.enqueue(owner(),
+                    new SeriesWrite(seriesKey, dsName, sample.tsEpochMs(), sample.value(), generation), this);
         } catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
     }
 
     /**
      * M3 (nota do Refuter do M1c): callback do {@code WriteDispatcher} quando um {@code WRONG_OWNER}
-     * já traz o dono novo — sem isto, {@link #owner} só mudava via {@link #open()}/{@link #noteWrongOwner},
+     * já traz o dono novo — sem isto, {@link #owner()} só mudava via {@link #open()}/{@link #noteWrongOwner},
      * então {@link #write} continuava enfileirando no dono antigo até a próxima falha explícita numa
      * operação síncrona (checkpoint/flush/read), invertendo a ordem dos lotes reroteados pelo
      * dispatcher (o backlog "pula na frente" do lote que acabou de ser reenfileirado). Idempotente e
-     * seguro contra corrida com {@link #noteWrongOwner}: ambos só fazem uma atribuição simples a um
-     * campo {@code volatile}, a pior coisa que pode acontecer é uma delas "vencer" por um instante —
-     * a próxima chamada de qualquer uma delas sempre converge para o dono mais recente conhecido.
+     * seguro contra corrida com {@link #noteWrongOwner}: ambos fazem uma troca atômica do dono, a pior coisa que
+     * pode acontecer é uma delas "vencer" por um instante — a próxima chamada de qualquer uma delas sempre converge
+     * para o dono mais recente conhecido. O dono confirmado ({@link #openedOn}) não muda aqui.
      */
     void ownerChanged(String newOwnerNodeId) {
-        this.owner = Objects.requireNonNull(newOwnerNodeId, "newOwnerNodeId");
+        Objects.requireNonNull(newOwnerNodeId, "newOwnerNodeId");
+        ownership.updateAndGet(current -> current.movedTo(newOwnerNodeId));
     }
 
     @Override
     public void flush() {
         ensureWritable();
         OperationRetry retry = new OperationRetry(Commands.FLUSH, true);
-        long seenEpoch = writerEpoch();
-        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline.barrier()); }
-        catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
+        awaitWrites(retry);
         executeSeriesCommand(Commands.FLUSH, retry);
+    }
+
+    /**
+     * Espera as escritas já admitidas do handle. Sem rota no mapa a espera volta na hora, e a rota pode ter saído por uma
+     * troca de geração que descartou amostras deste handle: o terminal dela, já avisado, falha a operação aqui.
+     */
+    private void awaitWrites(OperationRetry retry) {
+        long seenEpoch = writerEpoch();
+        try { dispatcher.flushGenerationSync(seriesKey, generation, owner(), retry.deadline.barrier()); }
+        catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
+        State current = state.get();
+        if (current.terminalCause() != null) {
+            ensureOpen(current);
+        }
     }
 
     @Override
     public void checkpoint() {
         ensureWritable();
         OperationRetry retry = new OperationRetry(Commands.CHECKPOINT, true);
-        long seenEpoch = writerEpoch();
-        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline.barrier()); }
-        catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
+        awaitWrites(retry);
         executeSeriesCommand(Commands.CHECKPOINT, retry);
     }
 
@@ -881,7 +951,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         OperationRetry retry = new OperationRetry(Commands.READ, false);
         for (;;) {
             retry.remaining();
-            String target = owner;
+            String target = owner();
             ReadResponse response = callWithTransportRetry(NodeId.of(target), Commands.READ, request,
                     ReadResponse.class, retry.deadline);
             if (response.status() == SeriesStatus.OK) {
@@ -908,7 +978,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         OperationRetry retry = new OperationRetry(Commands.READ_PRESET, false);
         for (;;) {
             retry.remaining();
-            String target = owner;
+            String target = owner();
             ReadPresetResponse response = callWithTransportRetry(NodeId.of(target), Commands.READ_PRESET, request,
                     ReadPresetResponse.class, retry.deadline);
             if (response.status() == SeriesStatus.OK) {
@@ -966,7 +1036,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         long deadlineMs = clock.millis() + budget.toMillis();
         try {
             try {
-                dispatcher.flushSeriesSync(seriesKey, owner, budget);
+                dispatcher.flushSeriesSync(seriesKey, owner(), budget);
             } catch (RuntimeException e) {
                 LOGGER.log(Level.WARNING, "Falha ao drenar buffer de escrita ao fechar a série " + seriesKey, e);
             }
@@ -984,9 +1054,10 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
      */
     private void closeRemote(long deadlineMs) {
         long remainingMs = deadlineMs - clock.millis();
-        NodeId ownerNodeId = NodeId.of(owner);
+        NodeId ownerNodeId = NodeId.of(owner());
         if (remainingMs <= 0 || !rpc.isConnected(ownerNodeId)) {
-            LOGGER.log(Level.WARNING, "Pulando o CLOSE remoto da série " + seriesKey + " em " + owner
+            LOGGER.log(Level.WARNING, "Pulando o CLOSE remoto da série " + seriesKey + " em "
+                    + ownerNodeId.value()
                     + " (orçamento esgotado ou dono inalcançável) — a referência local é liberada mesmo assim");
             return;
         }
@@ -1026,7 +1097,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
 
     /** Dono atual conhecido pelo handle. */
     String owner() {
-        return owner;
+        return ownership.get().owner();
     }
 
     /**
@@ -1050,7 +1121,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     private void executeSeriesCommand(String command, OperationRetry retry) {
         for (;;) {
             retry.remaining();
-            String target = owner;
+            String target = owner();
             SeriesStatusResponse response = callWithTransportRetry(NodeId.of(target), command,
                     new SeriesCommandRequest(seriesKey, generation), SeriesStatusResponse.class, retry.deadline);
             if (response.status() == SeriesStatus.OK) {
@@ -1118,7 +1189,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
 
         /** Tempo restante, conferindo a manutenção do dono atual do handle. */
         private Duration remaining() {
-            return remaining(owner);
+            return remaining(owner());
         }
 
         /** Tempo restante, conferindo a manutenção de {@code node} ({@code null} não confere). */
@@ -1215,15 +1286,15 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 return;
             }
             resolver.noteOwner(seriesKey, newOwnerNodeId);
-            owner = newOwnerNodeId;
+            ownerChanged(newOwnerNodeId);
             return;
         }
         resolver.invalidate(seriesKey);
         if (state.get().writable()) {
-            owner = resolvePlacement(true, retry.remaining()).ownerNodeId();
+            ownerChanged(resolvePlacement(true, retry.remaining()).ownerNodeId());
         } else {
-            owner = markingSeriesNotFound(() -> resolver.resolveExistingAtLeader(seriesKey, retry.remaining()))
-                    .ownerNodeId();
+            ownerChanged(markingSeriesNotFound(() -> resolver.resolveExistingAtLeader(seriesKey, retry.remaining()))
+                    .ownerNodeId());
         }
     }
 
@@ -1248,7 +1319,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
             }
             if (generation != null) throw terminal(SeriesStatus.SERIES_DELETED, "series removed: " + seriesKey);
             resolver.invalidate(seriesKey);
-            owner = resolvePlacement(true, retry.remaining()).ownerNodeId();
+            ownerChanged(resolvePlacement(true, retry.remaining()).ownerNodeId());
             return;
         } catch (NgrrdClusterException e) {
             // Sem autoridade, segue a dica: ficar em `target` prenderia a operação num nó que talvez não seja
@@ -1257,12 +1328,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
             LOGGER.log(Level.FINE, e, () -> "Falha ao confirmar no líder o dono de " + seriesKey + " (dicas "
                     + retry.redirectedBy + " → " + hint + "); seguindo a dica");
             resolver.noteOwner(seriesKey, hint);
-            owner = hint;
+            ownerChanged(hint);
             return;
         }
         LOGGER.log(Level.FINE, () -> "Dicas de dono contraditórias para " + seriesKey + " (" + retry.redirectedBy
                 + " → " + hint + "); o líder confirmou " + confirmed.ownerNodeId());
-        owner = confirmed.ownerNodeId();
+        ownerChanged(confirmed.ownerNodeId());
         retry.confirmedOwner = confirmed.ownerNodeId();
         retry.redirectedBy.clear();
     }
