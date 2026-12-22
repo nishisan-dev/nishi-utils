@@ -323,6 +323,8 @@ final class LeaderApplyTestNode implements AutoCloseable {
         volatile Runnable onEncode;
         /** Recebe cada valor codificado, no mesmo ponto de {@link #onEncode}. */
         volatile Consumer<String> onEncodedValue;
+        /** Chamado logo depois da virada de uma instalação de snapshot, na mesma thread. */
+        volatile Runnable onCutover;
         private final Map<String, Gate> gates = new ConcurrentHashMap<>();
         private final Map<String, ConcurrentLinkedQueue<Throwable>> failures = new ConcurrentHashMap<>();
         private final Map<String, Callable<?>> actions = new ConcurrentHashMap<>();
@@ -419,6 +421,14 @@ final class LeaderApplyTestNode implements AutoCloseable {
         public void installSnapshot(Object snapshot) {
             if (snapshot instanceof List<?> values) {
                 values.forEach(value -> applied.add(String.valueOf(value)));
+            }
+        }
+
+        @Override
+        public void onSnapshotCommitted() {
+            Runnable hook = onCutover;
+            if (hook != null) {
+                hook.run();
             }
         }
     }

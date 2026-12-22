@@ -151,6 +151,8 @@ public class ReplicationManager
     // under sequenceBufferLock made the lock hold time bounded by disk latency — a throughput
     // bottleneck and a freeze hazard on any I/O stall.
     private volatile boolean sequenceStateDirty = false;
+    /** Serializes {@link #saveSequenceState}; nothing else is locked while holding it. */
+    private final ReentrantLock sequenceStateFileLock = new ReentrantLock();
     // Serializes apply-frontier advances (commitRelayBatch) against snapshot cutover and frontier
     // reads. Named historically; it now guards only the durable apply frontier of the relay stream.
     private final ReentrantLock sequenceBufferLock = new ReentrantLock();
@@ -1212,11 +1214,7 @@ public class ReplicationManager
                 reportOpLogOpenFailure(topic, store.directoryOf(topic), e);
                 return false;
             }
-            opLogSeededTopics.add(topic);
-            if (failure != null) {
-                LOGGER.info(OPLOG_OPEN_RECOVERED_MARKER + " topic=" + topic + " dir=" + store.directoryOf(topic)
-                        + " failures=" + failure.failures + " opLogNewest=" + newest);
-            }
+            noteOpLogUsable(topic, store, newest);
             reportOperationsInDoubt(topic, newest);
             return true;
         } finally {
@@ -1229,6 +1227,64 @@ public class ReplicationManager
         private long failures;
         private long lastAttemptNanos;
         private long lastLoggedNanos;
+    }
+
+    /** The topic has its numbers. Called under its lock in {@link #opLogSeedLocks}, with the op-log open. */
+    private void noteOpLogUsable(String topic, ResendLogStore store, long newest) {
+        OpLogOpenFailure failure = opLogOpenFailures.get(topic);
+        if (opLogSeededTopics.add(topic) && failure != null) {
+            LOGGER.info(OPLOG_OPEN_RECOVERED_MARKER + " topic=" + topic + " dir=" + store.directoryOf(topic)
+                    + " failures=" + failure.failures + " opLogNewest=" + newest);
+        }
+    }
+
+    /**
+     * Empties the op-log of a replaced lineage and only then SETs the produced counter and the next expected sequence
+     * of the topic to {@code watermark} (8.16.0). Its tail above the watermark is dead and would be served verbatim to
+     * a follower fetching that range after a later promotion; the stream rebuilds the log from watermark+1.
+     *
+     * <p><b>Order.</b> The op-log goes first because a crash in between must leave old numbers over an empty log, never
+     * the new numbers over the old log: the next start raises the numbers to whatever the log holds
+     * ({@link #seedTopicFromOpLog}). Both steps run under the topic's seed lock, so no seeding reads the old log and
+     * raises the numbers after the SET.
+     *
+     * @return whether nothing of the old op-log is left; when {@code false} with {@code requireEmptyOpLog}, the numbers
+     *         were not touched
+     */
+    private boolean restartTopicNumbering(String topic, long watermark, boolean requireEmptyOpLog) {
+        ReentrantLock seedLock = opLogSeedLocks.computeIfAbsent(topic, ignored -> new ReentrantLock());
+        seedLock.lock();
+        try {
+            ResendLogStore store = resendLogStore;
+            boolean emptied = store == null ? !isStreamMode() : truncateOpLog(topic, store);
+            if (!emptied && requireEmptyOpLog) {
+                return false;
+            }
+            sequenceByTopic.computeIfAbsent(topic, k -> new java.util.concurrent.atomic.AtomicLong())
+                    .set(watermark);
+            acquireSequenceLock();
+            try {
+                nextExpectedSequenceByTopic.put(topic, watermark + 1);
+                sequenceStateDirty = true;
+            } finally {
+                sequenceBufferLock.unlock();
+            }
+            if (emptied && store != null) {
+                noteOpLogUsable(topic, store, -1L);
+            }
+            return emptied;
+        } finally {
+            seedLock.unlock();
+        }
+    }
+
+    private static boolean truncateOpLog(String topic, ResendLogStore store) {
+        try {
+            return store.logFor(topic).truncate();
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.WARNING, "Cannot open the op-log of topic " + topic + " to empty it", e);
+            return false;
+        }
     }
 
     /** Logs at most once per interval per topic, with the failures so far. */
@@ -3096,10 +3152,16 @@ public class ReplicationManager
         // state was replaced by the snapshot. It is only as good as the served label; the leader's label is
         // now the frontier, not the raw counter (getSyncSequenceForTopic). A label coming from an older peer
         // is covered by the follower-ahead self-heal (checkFollowerAheadOfLeader).
+        // 8.16.0: the op-log of the replaced lineage (issue tems#9, D8) goes before any counter moves. While a file of
+        // it remains the install fails and the bootstrap stays armed: after a restart its numbers would come back.
+        if (!restartTopicNumbering(topic, watermark, true)) {
+            throw new IllegalStateException("Cannot empty the op-log during snapshot cutover for " + topic);
+        }
         globalSequence.updateAndGet(current -> watermark);
         coordinator.noteLocalFrontierRegressed(); // A5: the reclaim latch of the old lineage is void
-        sequenceByTopic.computeIfAbsent(topic, k -> new java.util.concurrent.atomic.AtomicLong())
-                .set(watermark);
+        // Now, not on the next periodic flush: until then a crash brings back the numbers of the replaced lineage. A
+        // failure is retried by that flush.
+        saveSequenceState();
         boolean completedBootstrap = relayPendingBootstrap.remove(topic);
         labelZeroStreakByTopic.remove(topic);
         emptyLeaderHoldByTopic.remove(topic);
@@ -3111,23 +3173,6 @@ public class ReplicationManager
         restoredTopics.remove(topic);
         if (handbackInstall && handbackRole.get() == HandbackRole.CANDIDATE_INSTALLING) {
             handbackInstalledTopics.add(topic); // 8.11.2: counts toward the GRANT's required set
-        }
-
-        acquireSequenceLock();
-        try {
-            nextExpectedSequenceByTopic.put(topic, watermark + 1);
-            sequenceStateDirty = true;
-        } finally {
-            sequenceBufferLock.unlock();
-        }
-
-        // Drop the LOCAL binlog of the replaced lineage (issue tems#9, D8): it still holds the
-        // dead tail above the incumbent's watermark and would be served verbatim to a follower
-        // fetching that range after a later promotion. The post-cutover stream rebuilds it from
-        // watermark+1 on the new lineage.
-        ResendLogStore store = resendLogStore;
-        if (store != null) {
-            store.logFor(topic).truncate();
         }
 
         // RELAY_STREAM: re-anchor the pull cursor at the snapshot watermark so the fetch loop resumes
@@ -5961,22 +6006,14 @@ public class ReplicationManager
             return;
         }
         {
-            sequenceByTopic.computeIfAbsent(topic, k -> new java.util.concurrent.atomic.AtomicLong())
-                    .set(watermark);
-            acquireSequenceLock();
-            try {
-                nextExpectedSequenceByTopic.put(topic, watermark + 1);
-                sequenceStateDirty = true;
-            } finally {
-                sequenceBufferLock.unlock();
+            // 8.16.0: unlike the cutover, op-log files that remain do not stop the demotion, which already happened on
+            // the candidate's side. This node froze its production at the watermark, so what remains ends there: a
+            // restart that finds it numbers the topic no higher. The log refuses appends until the files are gone.
+            if (!restartTopicNumbering(topic, watermark, false)) {
+                LOGGER.severe(() -> "Affinity handback: the op-log of topic " + topic + " was not emptied on demotion"
+                        + " at " + watermark + "; writes to it are refused until its old files are deleted");
             }
-            // Drop the local binlog of the lineage we produced as interim leader — its tail above W is dead
-            // once the candidate's lineage wins, and would be served verbatim to a follower fetching that
-            // range after a later promotion. The post-cutover stream rebuilds it from W+1 on the new lineage.
-            ResendLogStore store = resendLogStore;
-            if (store != null) {
-                store.logFor(topic).truncate();
-            }
+            saveSequenceState();
             // RELAY_STREAM: purge the stale relay and re-anchor the pull cursor at W so the fetch loop
             // resumes streaming the new leader's W+1.. in order instead of bouncing on a pre-handback cursor.
             if (isStreamMode()) {
@@ -6523,6 +6560,9 @@ public class ReplicationManager
         if (sequenceStatePath == null) {
             return true; // Test mode, no persistence
         }
+        // 8.16.0: one writer at a time, state read inside. The periodic flush and the save of a cutover share the
+        // temporary file, and the older image must not be the last one written.
+        sequenceStateFileLock.lock();
         try {
             Files.createDirectories(sequenceStatePath.getParent());
             Map<String, Long> toSave = new HashMap<>(nextExpectedSequenceByTopic);
@@ -6555,6 +6595,8 @@ public class ReplicationManager
         } catch (IOException e) {
             LOGGER.log(Level.WARNING, "Failed to save sequence state", e);
             return false;
+        } finally {
+            sequenceStateFileLock.unlock();
         }
     }
 }
