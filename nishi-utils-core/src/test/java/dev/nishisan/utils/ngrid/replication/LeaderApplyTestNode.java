@@ -42,6 +42,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -159,6 +160,8 @@ final class LeaderApplyTestNode implements AutoCloseable {
         final Set<String> applyThreads = ConcurrentHashMap.newKeySet();
         /** Chamado em {@code encodePayload}, sob o lock de emissão do tópico e antes de gravar no op-log. */
         volatile Runnable onEncode;
+        /** Recebe cada valor codificado, no mesmo ponto de {@link #onEncode}. */
+        volatile Consumer<String> onEncodedValue;
         private final Map<String, Gate> gates = new ConcurrentHashMap<>();
         private final Map<String, ConcurrentLinkedQueue<Throwable>> failures = new ConcurrentHashMap<>();
 
@@ -181,6 +184,10 @@ final class LeaderApplyTestNode implements AutoCloseable {
             Runnable hook = onEncode;
             if (hook != null) {
                 hook.run();
+            }
+            Consumer<String> observer = onEncodedValue;
+            if (observer != null) {
+                observer.accept(new String((byte[]) payload, StandardCharsets.UTF_8));
             }
             return (byte[]) payload;
         }

@@ -39,9 +39,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -74,15 +72,16 @@ class LocalApplyTrackingTest {
     }
 
     @Test
-    void rejectedSubmitFailsFutureAndRemovesSnapshotGuard() throws Exception {
+    void closedLaneRefusesWriteBeforeOpLogAndLeavesNoSnapshotGuard() throws Exception {
         start(new TestHandler(), Duration.ofSeconds(5));
-        executor().shutdownNow();
-        CompletableFuture<ReplicationResult> write = manager.replicate(TOPIC, new byte[]{1});
-        ExecutionException failure = assertThrows(ExecutionException.class,
-                () -> write.get(2, TimeUnit.SECONDS));
-        assertInstanceOf(RejectedExecutionException.class, failure.getCause());
+        manager.replicate(TOPIC, new byte[]{1}).get(2, TimeUnit.SECONDS);
+        applyLane().close();
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> manager.replicate(TOPIC, new byte[]{2}));
+        assertEquals("ReplicationManager is shutting down; write rejected", failure.getMessage());
         assertEquals(0, manager.getPendingOperationsCount());
-        assertTrue(noTrackedApplies(), "a rejected task has no finally block to remove its sequence");
+        assertTrue(noTrackedApplies(), "a refused write never entered the lane");
+        assertEquals(1L, snapshotLabel(), "a refused write takes no sequence");
     }
 
     @Test
@@ -117,25 +116,18 @@ class LocalApplyTrackingTest {
     }
 
     @Test
-    void permanentCloseClearsGuardForAcceptedTaskDiscardedFromExecutorQueue() throws Exception {
-        start(new TestHandler(), Duration.ofSeconds(5));
-        CountDownLatch workersStarted = new CountDownLatch(4);
-        for (int i = 0; i < 4; i++) {
-            executor().submit(() -> {
-                workersStarted.countDown();
-                try {
-                    releaseApply.await();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-        }
-        assertTrue(workersStarted.await(2, TimeUnit.SECONDS));
-        CompletableFuture<ReplicationResult> queued = manager.replicate(TOPIC, new byte[]{1});
+    void permanentCloseClearsGuardForAcceptedOperationDiscardedFromLaneQueue() throws Exception {
+        TestHandler handler = new TestHandler();
+        start(handler, Duration.ofSeconds(5));
+        handler.blockNext = true;
+        CompletableFuture<ReplicationResult> blocked = manager.replicate(TOPIC, new byte[]{1});
+        assertTrue(handler.started.await(2, TimeUnit.SECONDS));
+        CompletableFuture<ReplicationResult> queued = manager.replicate(TOPIC, new byte[]{2});
         assertFalse(noTrackedApplies());
         manager.close();
+        assertTrue(blocked.isCompletedExceptionally());
         assertTrue(queued.isCompletedExceptionally());
-        assertTrue(noTrackedApplies(), "shutdownNow discards queued task without running its finally");
+        assertTrue(noTrackedApplies(), "a discarded operation never runs its own cleanup");
     }
 
     private void start(TestHandler handler, Duration timeout) throws Exception {
@@ -162,10 +154,11 @@ class LocalApplyTrackingTest {
                 .payload(SyncResponsePayload.class).sequence();
     }
 
-    private ExecutorService executor() throws Exception {
-        Field field = ReplicationManager.class.getDeclaredField("executor");
+    @SuppressWarnings("unchecked")
+    private TopicApplyLane applyLane() throws Exception {
+        Field field = ReplicationManager.class.getDeclaredField("applyLanes");
         field.setAccessible(true);
-        return (ExecutorService) field.get(manager);
+        return ((Map<String, TopicApplyLane>) field.get(manager)).get(TOPIC);
     }
 
     @SuppressWarnings("unchecked")

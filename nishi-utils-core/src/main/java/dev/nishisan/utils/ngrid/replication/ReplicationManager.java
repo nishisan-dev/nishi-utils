@@ -76,8 +76,14 @@ public class ReplicationManager
     private final java.util.concurrent.atomic.AtomicLong globalSequence = new java.util.concurrent.atomic.AtomicLong(0);
     private final Map<String, java.util.concurrent.atomic.AtomicLong> sequenceByTopic = new ConcurrentHashMap<>();
     private final Map<String, ReentrantLock> leaderEmissionLocksByTopic = new ConcurrentHashMap<>();
-    /** 8.10.1: sequences whose leader-local apply is running, per topic. */
+    /** 8.10.1: sequences enqueued for the leader-local apply and not finished yet, per topic. */
     private final Map<String, java.util.NavigableSet<Long>> localAppliesInFlightByTopic = new ConcurrentHashMap<>();
+    /**
+     * 8.16.0: the lane that applies each topic's operations on the leader, in sequence order. An operation enters its
+     * lane under the topic's emission lock, right after the op-log write. A lane thread never takes a lock of this
+     * manager other than {@link #sequenceBufferLock}, and that one only after the apply returned.
+     */
+    private final Map<String, TopicApplyLane> applyLanes = new ConcurrentHashMap<>();
     // Issue #178: there is NO scalar applied odometer any more. The applied state of this node is the
     // per-topic frontier vector (appliedFrontiers()); getLastAppliedSequence() is derived from it as
     // the SUM of the frontiers, which is the same number for a leader and for a caught-up follower.
@@ -111,8 +117,8 @@ public class ReplicationManager
     private final java.util.concurrent.atomic.AtomicReference<NodeId> lastLeader = new java.util.concurrent.atomic.AtomicReference<>();
 
 
-    // Multi-thread executor to prevent starvation when async apply callbacks recursively
-    // submit tasks (leader local-apply path).
+    // Snapshot installs and rollbacks, handback preparation and listener callbacks. The leader-local applies do not
+    // run here (8.16.0): each topic applies on its own lane (applyLanes), so slow applies never starve these tasks.
     private final ExecutorService executor = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "ngrid-replication");
         t.setDaemon(true);
@@ -1252,6 +1258,7 @@ public class ReplicationManager
         ReentrantLock emissionLock = leaderEmissionLock(operation.topic);
         emissionLock.lock();
         try {
+            admitToApplyLane(operation);
             globalSequence.incrementAndGet();
             producedSinceElection.incrementAndGet();
             long seq = nextSequenceForTopic(operation.topic);
@@ -1324,7 +1331,7 @@ public class ReplicationManager
         sequenceStateDirty = true;
     }
 
-    /** 8.10.1: sequences whose leader-local apply is running, per topic (see checkCompletion). */
+    /** 8.10.1: sequences whose leader-local apply is queued or running, per topic (see checkCompletion). */
     private java.util.NavigableSet<Long> localAppliesInFlight(String topic) {
         return localAppliesInFlightByTopic.computeIfAbsent(topic,
                 k -> new java.util.concurrent.ConcurrentSkipListSet<>());
@@ -1332,7 +1339,7 @@ public class ReplicationManager
 
     /**
      * Whether some operation already accepted by this leader still lacks its local apply (8.10.1): one
-     * still pending (not completed, not applied) or one whose asynchronous apply is still running.
+     * still pending (not completed, not applied) or one whose asynchronous apply is queued or running.
      */
     private boolean hasPendingLocalApplies() {
         for (PendingOperation operation : pending.values()) {
@@ -1415,51 +1422,112 @@ public class ReplicationManager
             ReplicationHandler handler = handlers.get(operation.topic);
             if (handler != null) {
                 if (operation.markLocalApplyStarted()) {
-                    // LEADER PATH: Execute apply ASYNCHRONOUSLY to avoid deadlock.
-                    // Uses localApplyPayload so leader-local by-reference maps keep the
-                    // original value instance locally (defaults to the wire payload).
-                    // 8.10.1: tracked until the apply returns, even if the operation times out and
-                    // leaves `pending` meanwhile (the apply itself cannot be cancelled).
-                    java.util.NavigableSet<Long> inFlight = localAppliesInFlight(operation.topic);
-                    long inFlightSequence = operation.sequence;
-                    inFlight.add(inFlightSequence);
-                    try {
-                        executor.submit(() -> {
-                            try {
-                                handler.apply(operation.operationId, operation.localApplyPayload);
-                                acquireSequenceLock();
-                                try {
-                                    applied.add(operation.operationId);
-                                    trimApplied();
-                                } finally {
-                                    sequenceBufferLock.unlock();
-                                }
-                                operation.markLocalApplied();
-                                // Applied: no longer in flight (before the future completes, so a caller that
-                                // saw its write commit never sees it still holding the snapshot label down).
-                                inFlight.remove(inFlightSequence);
-
-                                // Complete operation after successful apply
-                                completeOperation(operation);
-                            } catch (Throwable e) {
-                                // Throwable (not Exception): an Error (OOM/StackOverflow) must not kill
-                                // the pool worker silently nor skip cleanup — log it and fail the op.
-                                LOGGER.log(Level.SEVERE, "Failed to apply committed operation locally", e);
-                                failOperation(operation, e);
-                            } finally {
-                                inFlight.remove(inFlightSequence);
-                            }
-                        });
-                    } catch (RejectedExecutionException e) {
-                        // No task will run its finally block when submission is rejected.
-                        inFlight.remove(inFlightSequence);
-                        failOperation(operation, e);
-                    }
+                    enqueueLocalApply(operation, handler);
                 }
-                return; // Completion happens in callback
+                return; // Completion happens on the lane thread
             }
 
             completeOperation(operation);
+        }
+    }
+
+    /**
+     * Refuses the operation, before it gets a sequence, when its lane cannot take it (8.16.0). Called under the
+     * topic's emission lock. Nothing of a refused operation remains: no sequence, no op-log record, no pending entry.
+     */
+    private void admitToApplyLane(PendingOperation operation) {
+        if (!config.leaderLocalApply()) {
+            return;
+        }
+        boolean admitted = false;
+        try {
+            TopicApplyLane lane = applyLane(operation.topic);
+            if (stopped) {
+                lane.close(); // created, or about to be used, after stop() went through the lanes
+            }
+            if (!lane.admit()) {
+                throw new IllegalStateException("ReplicationManager is shutting down; write rejected");
+            }
+            admitted = true;
+        } finally {
+            if (!admitted) {
+                pending.remove(operation.operationId, operation);
+                log.remove(operation.operationId);
+            }
+        }
+    }
+
+    private TopicApplyLane applyLane(String topic) {
+        return applyLanes.computeIfAbsent(topic, TopicApplyLane::new);
+    }
+
+    /**
+     * Hands an emitted operation to its lane. The only caller path is the emission itself, under the topic's emission
+     * lock, so the lane order is the sequence order. The sequence is tracked until the apply returns, even if the
+     * operation times out and leaves {@code pending} meanwhile: the apply still happens, in its turn (8.10.1).
+     */
+    private void enqueueLocalApply(PendingOperation operation, ReplicationHandler handler) {
+        java.util.NavigableSet<Long> inFlight = localAppliesInFlight(operation.topic);
+        inFlight.add(operation.sequence);
+        if (!applyLane(operation.topic).enqueue(new LeaderLocalApply(operation, handler, inFlight))) {
+            // Closed between the admission and here: the op-log has the operation and this node will not apply it. The
+            // sequence stays tracked, so the shutdown is not declared clean.
+            failOperation(operation, new RejectedExecutionException("ReplicationManager stopped before the local"
+                    + " apply of sequence " + operation.sequence + " of topic " + operation.topic));
+        }
+    }
+
+    /** The leader-local apply of one operation, run by the lane of its topic (8.16.0). */
+    private final class LeaderLocalApply implements TopicApplyLane.Operation {
+        private final PendingOperation operation;
+        private final ReplicationHandler handler;
+        private final java.util.NavigableSet<Long> inFlight;
+
+        private LeaderLocalApply(PendingOperation operation, ReplicationHandler handler,
+                java.util.NavigableSet<Long> inFlight) {
+            this.operation = operation;
+            this.handler = handler;
+            this.inFlight = inFlight;
+        }
+
+        @Override
+        public void apply() throws Exception {
+            // localApplyPayload keeps the original value instance of leader-local by-reference maps (defaults to the
+            // wire payload).
+            handler.apply(operation.operationId, operation.localApplyPayload);
+        }
+
+        @Override
+        public void applied() {
+            acquireSequenceLock();
+            try {
+                applied.add(operation.operationId);
+                trimApplied();
+            } finally {
+                sequenceBufferLock.unlock();
+            }
+            operation.markLocalApplied();
+            // Applied: no longer in flight (before the future completes, so a caller that saw its write commit never
+            // sees it still holding the snapshot label down).
+            inFlight.remove(operation.sequence);
+            completeOperation(operation);
+        }
+
+        @Override
+        public void failed(Throwable error) {
+            LOGGER.log(Level.SEVERE, "NGRID_LEADER_APPLY_FAILED topic=" + operation.topic + " seq="
+                    + operation.sequence + ": reported as failed, and the topic moves on; the op-log and the followers"
+                    + " have the operation",
+                    error);
+            failOperation(operation, error);
+            inFlight.remove(operation.sequence);
+        }
+
+        @Override
+        public void discarded() {
+            failOperation(operation, new IllegalStateException("ReplicationManager stopped before the local apply of"
+                    + " sequence " + operation.sequence + " of topic " + operation.topic));
+            inFlight.remove(operation.sequence);
         }
     }
 
@@ -4243,11 +4311,13 @@ public class ReplicationManager
         stop();
         executor.shutdownNow();
         timeoutScheduler.shutdownNow();
+        applyLanes.values().forEach(TopicApplyLane::shutdownNow);
         try {
-            if (executor.awaitTermination(3, TimeUnit.SECONDS)) {
-                // Queued tasks discarded by shutdownNow never run their finally blocks.
-                // Keep active applies tracked if they ignore interruption and outlive close.
-                localAppliesInFlightByTopic.clear();
+            executor.awaitTermination(3, TimeUnit.SECONDS);
+            // An apply that ignores the interruption and outlives close stays tracked.
+            long lanesDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            for (TopicApplyLane lane : applyLanes.values()) {
+                lane.awaitTermination(lanesDeadline);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
