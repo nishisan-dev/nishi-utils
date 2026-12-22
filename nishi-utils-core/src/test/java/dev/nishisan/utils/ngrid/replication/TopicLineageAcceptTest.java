@@ -46,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitSnapshotInstalled;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.frames;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.frontier;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.payloads;
@@ -109,7 +110,7 @@ class TopicLineageAcceptTest {
                     + " localDiscarded=8 leaderHwm=12 requestedBy=ops-1"));
             assertFalse(n.manager.isLeadershipEligible(), "durante o bootstrap o nó fica inelegível");
             serveSyncRequest(n.transport, LEADER, TOPIC, 1, 12L, payloads(1, 12, "d-"));
-            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "o snapshot instala");
+            awaitSnapshotInstalled(n.manager, TOPIC, 10_000, "o snapshot instala");
 
             assertEquals(payloads(1, 12, "d-"), n.handler.entries, "o conteúdo passa a ser o do líder");
             assertEquals(12L, frontier(n.manager, TOPIC));
@@ -127,7 +128,7 @@ class TopicLineageAcceptTest {
             n.applyAndHold();
             assertEquals(LineageAcceptResult.ACCEPTED, n.manager.acceptLeaderLineage(TOPIC, LEADER, 8L, "ops"));
             serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
-            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
+            awaitSnapshotInstalled(n.manager, TOPIC, 10_000,
                     "o rótulo 0 instala com a autorização");
             assertEquals(1, n.handler.resets.get());
             assertTrue(n.handler.entries.isEmpty(), "o tópico local fica vazio, como o do líder");
@@ -239,7 +240,7 @@ class TopicLineageAcceptTest {
             assertEquals(8L, pending.localAtMark());
             assertEquals(LEADER.value(), pending.leaderId());
             serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
-            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "instala");
+            awaitSnapshotInstalled(n.manager, TOPIC, 10_000, "instala");
             assertTrue(n.manager.getTopicHoldStatuses().isEmpty(), "instalado, nada mais a expor");
         }
     }
@@ -419,7 +420,7 @@ class TopicLineageAcceptTest {
             assertEquals(ReplicationManager.TopicHoldState.ACCEPT_PENDING,
                     n.manager.getTopicHoldStatuses().get(TOPIC).state());
             n.serveFromLeader2(0L, List.of());
-            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
+            awaitSnapshotInstalled(n.manager, TOPIC, 10_000,
                     "com a autorização nova o rótulo 0 instala");
             assertTrue(n.manager.getTopicHoldStatuses().isEmpty(), "instalado, sai do status");
         }
@@ -493,7 +494,7 @@ class TopicLineageAcceptTest {
                     n.manager.getTopicHoldStatuses().get(TOPIC).state());
             int before = syncRequests(n.transport, TOPIC);
             serveSyncRequest(n.transport, LEADER, TOPIC, before + 1, 0L, List.of());
-            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
+            awaitSnapshotInstalled(n.manager, TOPIC, 10_000,
                     "com a autorização o rótulo 0 instala");
             assertEquals(0L, frontier(n.manager, TOPIC));
             assertTrue(log.contains(Level.SEVERE, INSTALLED_LINE + " topic=" + TOPIC));

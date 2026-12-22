@@ -48,6 +48,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitSnapshotInstalled;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.frames;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.frontier;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.payloads;
@@ -318,7 +319,7 @@ class LabelZeroInstallGuardTest {
 
             // Um líder que tem o tópico serve rótulo positivo: instala.
             serveSyncRequest(n.transport, LEADER, TOPIC, last + 1, 7L, payloads(1, 7, "new-"));
-            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
+            awaitSnapshotInstalled(n.manager, TOPIC, 10_000,
                     "o rótulo positivo instala e desarma");
             assertEquals(7L, frontier(n.manager, TOPIC));
             assertFalse(n.manager.getTopicHoldStatuses().containsKey(TOPIC), "instalado, sai do status");
@@ -336,7 +337,7 @@ class LabelZeroInstallGuardTest {
 
             serveSyncRequest(n.transport, LEADER, TOPIC, 1, 0L, List.of());
             serveSyncRequest(n.transport, LEADER, TOPIC, 2, 4L, payloads(1, 4, "new-"));
-            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000,
+            awaitSnapshotInstalled(n.manager, TOPIC, 10_000,
                     "o rótulo positivo seguinte instala");
             assertEquals(4L, frontier(n.manager, TOPIC));
             assertEquals(payloads(1, 4, "new-"), n.handler(TOPIC).entries);

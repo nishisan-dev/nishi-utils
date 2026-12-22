@@ -277,7 +277,8 @@ class DivergentLineageBootstrapGateTest {
             while (System.currentTimeMillis() < deadline) {
                 ReplicationManager.TopicReplicationStatus status =
                         manager.getTopicReplicationStatuses().get(TOPIC);
-                if (status != null && !status.relayPendingBootstrap()) {
+                // O desarme é o começo do cutover; a cadeia de sync só é liberada no fim, com tudo reancorado.
+                if (status != null && !status.relayPendingBootstrap() && !status.syncing()) {
                     return;
                 }
                 Thread.sleep(25);
