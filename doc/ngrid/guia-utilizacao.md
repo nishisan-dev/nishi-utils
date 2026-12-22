@@ -605,6 +605,19 @@ Uma fila instalada por snapshot numera a partir de 0, como uma fila nova. Enquan
 
 Nós instalados por snapshot até a 8.15 começaram em 1 e continuam assim. Entre um deles e um nó que começou em 0, a diferença de uma posição permanece: a troca de líder repete ou pula um item. Ela some quando o nó recebe um snapshot novo já nesta versão, de um líder que numera a partir de 0 e ainda não descartou nada.
 
+**Na atualização da 8.15 para a 8.16.** O que decide a numeração é a versão do nó que **recebe** o snapshot, e ela fica gravada no disco dele. A atualização em si não renumera nada: um nó parado de forma limpa volta com a mesma numeração. O caso misto aparece quando há, no mesmo cluster:
+
+- um nó que recebeu snapshot na 8.15 ou antes (começa em 1); e
+- um nó que recebeu snapshot já na 8.16, ou que tem a fila desde o início (começa em 0).
+
+Se todos os nós receberam snapshot na 8.15, eles estão alinhados entre si, e o **primeiro** snapshot recebido na 8.16 os desalinha. Um nó recebe snapshot quando entra no cluster sem dados e o histórico do líder já foi cortado, quando volta de uma queda, quando fica atrasado além do histórico do líder, quando estava à frente dele ou quando cede numa disputa de liderança. Com `affinityHandbackMode` ligado, também recebe toda vez que o nó preferido retoma a liderança, o que inclui a atualização dele.
+
+**Nenhuma ordem de atualização evita o caso misto**, porque a numeração antiga está no disco e o próximo snapshot pode vir a qualquer momento depois. O que reduz a chance durante a atualização:
+
+1. Pare e atualize um nó de cada vez, sempre com parada limpa, e espere ele alcançar o líder antes do próximo.
+2. Não apague o diretório de dados para "alinhar" os nós. Se a retenção já descartou registros, o nó volta com uma numeração muito menor, e os consumidores podem ficar além do fim da fila.
+3. Conte com um item repetido ou pulado por consumidor a cada troca de líder entre nós de numeração diferente. Esvaziar a fila antes da troca não evita isso: o item pulado passa a ser o próximo a chegar.
+
 ### Resiliencia em filas (catch-up e reenvio)
 
 Quando um follower fica atrasado, o NGrid combina **reenvio de sequencias** com **snapshot em chunks**:

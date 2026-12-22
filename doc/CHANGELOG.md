@@ -263,7 +263,10 @@ gravar.
 - **Uma fila instalada por snapshot numera a partir de 0, como uma fila nova.** Antes começava em 1. Com o mesmo
   conteúdo e nada descartado pela retenção, a troca de líder repetia um item na ida e pulava um na volta. As filas que
   já existem continuam a numeração que têm: um nó instalado por snapshot até a 8.15 segue uma posição à frente dos
-  outros, **e um nó reinstalado nesta versão fica uma posição atrás dele**.
+  outros, **e um nó reinstalado nesta versão fica uma posição atrás dele**. Num cluster em que todos os nós foram
+  instalados por snapshot até a 8.15, a numeração estava alinhada, e o primeiro snapshot recebido na 8.16 a desalinha.
+  Nenhuma ordem de atualização evita isso. A atualização com parada limpa não renumera nada; ver "Numeração depois de um
+  snapshot" no [guia de utilização](ngrid/guia-utilizacao.md).
 - **Marcador novo `NGRID_QUEUE_POSITION_PAST_END`** (WARNING, no máximo um por minuto para cada consumidor): a posição
   do consumidor passou do fim da fila do líder. Ele recebe vazio até a fila alcançá-la, e pula o que chegar até lá. A
   posição não é alterada. Os passos para sair estão em "Consumidor parado com itens na fila" no
