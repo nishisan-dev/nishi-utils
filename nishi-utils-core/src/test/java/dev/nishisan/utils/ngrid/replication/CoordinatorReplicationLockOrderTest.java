@@ -87,6 +87,8 @@ class CoordinatorReplicationLockOrderTest {
     private ReplicationManager manager;
     private final CountingHandler handler = new CountingHandler();
     private final AtomicReference<Thread> rival = new AtomicReference<>();
+    /** {@code null} enquanto o cutover não chegou à janela; depois, se a rival agiu dentro dela. */
+    private volatile Boolean windowOpened;
     private volatile boolean deadlocked;
 
     @BeforeEach
@@ -423,7 +425,14 @@ class CoordinatorReplicationLockOrderTest {
             while (thread.isAlive() && !lifecycle.hasQueuedThread(thread) && System.nanoTime() < limit) {
                 Thread.onSpinWait();
             }
+            windowOpened = !thread.isAlive() || lifecycle.hasQueuedThread(thread);
         };
+    }
+
+    /** Sem isto, uma rival que não age dentro da janela deixaria um verde vazio. */
+    private void assertWindowOpened() {
+        assertEquals(Boolean.TRUE, windowOpened, "a janela do cutover não abriu: a thread rival não terminou nem entrou "
+                + "na fila do lock do snapshot enquanto o cutover o segurava");
     }
 
     private boolean rivalDone() {
@@ -441,6 +450,7 @@ class CoordinatorReplicationLockOrderTest {
         return true;
     }
 
+    /** Só para os casos de {@link #armRivalInsideCutover}: exige também que a janela do cutover tenha aberto. */
     private void awaitWithoutDeadlock(BooleanSupplier condition, long timeoutMs) throws Exception {
         ThreadMXBean threads = ManagementFactory.getThreadMXBean();
         long limit = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
@@ -457,12 +467,17 @@ class CoordinatorReplicationLockOrderTest {
                 }
                 fail(detail.toString());
             }
+            if (windowOpened != null) {
+                assertWindowOpened();
+            }
             if (condition.getAsBoolean()) {
+                assertWindowOpened();
                 return;
             }
             Thread.sleep(10);
         }
-        fail("a condição não se cumpriu em " + timeoutMs + " ms (thread rival viva: " + !rivalDone() + ")");
+        fail("a condição não se cumpriu em " + timeoutMs + " ms (thread rival terminou: " + rivalDone()
+                + ", janela aberta: " + windowOpened + ")");
     }
 
     private void heartbeat() {
