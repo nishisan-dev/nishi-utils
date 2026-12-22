@@ -20,10 +20,15 @@ package dev.nishisan.utils.oss.cluster;
 import dev.nishisan.utils.ngrid.map.MapClusterService;
 import dev.nishisan.utils.ngrid.metrics.NGridOperationalSnapshot;
 import dev.nishisan.utils.ngrid.structures.NGridNode;
+import dev.nishisan.utils.oss.NgrrdHandle;
+import dev.nishisan.utils.oss.api.Sample;
 import dev.nishisan.utils.oss.cluster.NgrrdClusterTestHarness.ClientMember;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterClient;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
+import dev.nishisan.utils.oss.cluster.client.ClientNodeAccess;
 import dev.nishisan.utils.oss.cluster.node.NgrrdStorageNode;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -60,13 +65,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 8.17.0, T0 (spec §5.4): prova, com NGrid real no mesmo processo, que um membro que registra só
  * {@code ngrrd.nodes} (sem {@code ngrrd.catalog} nem {@code ngrrd.geometries}) não afeta o cluster.
  *
- * <p>O cliente transparente ainda registra o catálogo; por isso o membro leve é montado pelo harness
- * ({@link NgrrdClusterTestHarness#startLightMember}). Todas as asserções passam pela interface
- * {@link CatalogLessMember} e por {@link #startMember}: quando o cliente real deixar de registrar o catálogo, só
- * esse ponto de troca muda.</p>
+ * <p>O membro leve é o cliente transparente real ({@link #startMember}). A exceção é o caso do diretório de dados da
+ * 8.16 sem limpeza, que usa o membro montado pelo harness ({@link NgrrdClusterTestHarness#startLightMember}). O
+ * cliente 8.16, com réplica dos três mapas, também vem do harness
+ * ({@link NgrrdClusterTestHarness#startClientMember}).</p>
  *
- * <p>Um caso por item de §5.4 (1 a 7), mais um caso extra do item 6 (diretório de dados da 8.16 sem limpeza). Os testes de ausência de log leem os logs do NGrid por um
- * {@link Handler} JUL em {@code dev.nishisan.utils.ngrid}.</p>
+ * <p>Um caso por item de §5.4 (1 a 7), mais um caso extra do item 6 (diretório de dados da 8.16 sem limpeza). Os testes
+ * de ausência de log leem os logs do NGrid por um {@link Handler} JUL em {@code dev.nishisan.utils.ngrid}.</p>
  */
 @Timeout(value = 600, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class LightClientMembershipClusterTest {
@@ -184,9 +189,9 @@ class LightClientMembershipClusterTest {
         NgrrdClusterTestHarness.awaitCondition("3 loops de busca de " + GEOMETRIES_TOPIC + " (só os storages)",
                 () -> threadCount(FETCH_PREFIX + GEOMETRIES_TOPIC) == 3);
 
-        // Outro cliente (aqui, o cliente transparente atual, com réplica completa) e o líder criam as séries.
-        NgrrdClusterClient other = harness.connectClient(builder -> builder.requestTimeout(Duration.ofSeconds(10)));
-        extras.add(other::close);
+        // Um cliente 8.16, com réplica completa, entra; o líder cria as séries.
+        ClientMember other = harness.startClientMember("full-2", base.resolve("full-2"), true);
+        extras.add(other);
         NgrrdStorageNode leader = harness.leaderNode();
         long now = System.currentTimeMillis();
         assertTrue(BULK_SERIES > 0, "lightClient.bulkSeries tem de ser positivo; lido: " + BULK_SERIES);
@@ -358,7 +363,7 @@ class LightClientMembershipClusterTest {
         legacy.close();
         harness.awaitMeshStable();
 
-        // Sobe o cliente 8.17 sobre esse dataDir depois da limpeza que a T5 fará na primeira subida.
+        // Sobe o cliente 8.17 sobre esse dataDir limpo à mão: o connect não apaga o estado da 8.16.
         deleteRecursively(legacyDir);
         CatalogLessMember upgraded = startMember(harness, "light-6b", legacyDir);
         assertNoCatalogReplica(upgraded);
@@ -371,7 +376,6 @@ class LightClientMembershipClusterTest {
     @Test
     void dataDirDaOitoDezesseisSemLimpezaContinuaAnunciandoOTopicoDoCatalogo(@TempDir Path base) throws Exception {
         startStorages(base, 3);
-        harness.connectClient(builder -> builder.requestTimeout(Duration.ofSeconds(10)));
         long now = System.currentTimeMillis();
         for (int i = 0; i < 3; i++) {
             harness.leaderNode().catalog().putPlacement("legacy:" + i, SeriesPlacement.active("storage-0", now));
@@ -383,9 +387,11 @@ class LightClientMembershipClusterTest {
         legacy.close();
         harness.awaitMeshStable();
 
-        // Registra o caso sem limpeza (§5.3): o tópico do catálogo continua no vetor mesmo sem handler. É o que obriga
-        // o cliente 8.17 a apagar o estado do NGrid antes de iniciar o nó.
-        CatalogLessMember upgraded = startMember(harness, "light-6c", legacyDir);
+        // Registra o caso sem limpeza (§5.3): o tópico do catálogo continua no vetor mesmo sem handler. É o motivo de
+        // limpar o estado do NGrid antes de iniciar o nó.
+        ClientMember member = harness.startLightMember("light-6c", legacyDir);
+        extras.add(member);
+        CatalogLessMember upgraded = new HarnessMember(member);
         System.out.println("LIGHT_CLIENT_T0 item6 semLimpeza advertisedTopics=" + upgraded.advertisedTopics()
                 + " mapNames=" + upgraded.mapNames());
         assertTrue(upgraded.mapNames().stream().noneMatch(CATALOG_MAPS::contains), "sem handler, sem mapa registrado");
@@ -398,27 +404,26 @@ class LightClientMembershipClusterTest {
     @Test
     void membroLeveEClienteCompletoConvivemNoMesmoCluster(@TempDir Path base) throws Exception {
         startStorages(base, 3);
-        CatalogLessMember light = startMember(harness, "light-7", base.resolve("light-7"));
-        NgrrdClusterClient full = harness.connectClient(builder -> builder.requestTimeout(Duration.ofSeconds(10)));
-        extras.add(full::close);
+        RealMember light = startMember(harness, "light-7", base.resolve("light-7"));
+        ClientMember full = harness.startClientMember("full-7", base.resolve("full-7"), true);
+        extras.add(full);
         watchAlerts(harness);
         watch(light.node());
+        watch(full.node());
 
-        String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
         long now = System.currentTimeMillis();
         for (int i = 0; i < 5; i++) {
             light.writeSample("l7-" + i, now + i, i);
-            full.open(yaml, Map.of("deviceId", "f7-" + i, "interfaceId", "eth0", "region", "br-sp", "vendor", "x",
-                    "role", "core")).close();
+            full.writeSample("f7-" + i, now + i, i);
         }
         NgrrdClusterTestHarness.awaitCondition("10 placements em todos os storages", () ->
                 harness.nodes().stream().allMatch(node -> node.catalog().placementsLocal().size() == 10));
+        NgrrdClusterTestHarness.awaitCondition("a réplica do cliente completo recebe as 10 séries",
+                () -> full.catalogReplicaSize() == 10);
         for (int i = 0; i < 5; i++) {
-            String lightKey = ClientMember.seriesKey("l7-" + i);
-            String fullKey = ClientMember.seriesKey("f7-" + i);
-            NgrrdClusterTestHarness.awaitCondition("o cliente completo enxerga a série do membro leve " + lightKey,
-                    () -> full.exists(lightKey));
-            assertTrue(full.exists(fullKey));
+            assertTrue(light.client().exists(ClientMember.seriesKey("l7-" + i)));
+            assertTrue(light.client().exists(ClientMember.seriesKey("f7-" + i)),
+                    "o cliente sem réplica enxerga, pelo líder, a série criada pelo cliente completo");
         }
         assertNoCatalogReplica(light);
         assertNoHeldTopics(everyNode(light));
@@ -442,16 +447,16 @@ class LightClientMembershipClusterTest {
         watchAlerts(harness);
     }
 
-    /**
-     * Ponto de troca: hoje devolve o membro montado pelo harness, que só declara {@code ngrrd.nodes}. Na T5 passa a
-     * subir o cliente real ({@code NgrrdCluster.connect}) e a adaptá-lo à mesma interface.
-     */
-    private CatalogLessMember startMember(NgrrdClusterTestHarness target, String clientId, Path dataDir)
+    /** Conecta o cliente transparente real com o id e o diretório de dados dados. */
+    private RealMember startMember(NgrrdClusterTestHarness target, String clientId, Path dataDir)
             throws IOException {
-        ClientMember member = target.startLightMember(clientId, dataDir);
+        String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
+        NgrrdClusterClient client = target.connectClient(builder -> builder.clientId(clientId).dataDir(dataDir)
+                .requestTimeout(Duration.ofSeconds(10)));
+        RealMember member = new RealMember(client, ClientNodeAccess.node(client), dataDir, yaml);
         extras.add(member);
         watch(member.node());
-        return new HarnessMember(member);
+        return member;
     }
 
     private void watchAlerts(NgrrdClusterTestHarness target) {
@@ -547,7 +552,7 @@ class LightClientMembershipClusterTest {
         }
     }
 
-    /** Visão do membro sem catálogo que os testes usam: a única coisa que muda quando o cliente real o substituir. */
+    /** Visão do membro sem catálogo que os testes usam, igual para o cliente real e para o montado pelo harness. */
     interface CatalogLessMember extends Closeable {
 
         NGridNode node();
@@ -566,6 +571,58 @@ class LightClientMembershipClusterTest {
 
         @Override
         void close();
+    }
+
+    /** O cliente transparente real, com o nó NGrid dele à vista. */
+    private record RealMember(NgrrdClusterClient client, NGridNode node, Path dataDir, String yaml)
+            implements CatalogLessMember {
+
+        @Override
+        public String nodeId() {
+            return client.clientNodeId().value();
+        }
+
+        @Override
+        public Set<String> mapNames() {
+            return Set.copyOf(node.getMapNames());
+        }
+
+        @Override
+        public Set<String> advertisedTopics() {
+            return Set.copyOf(node.replicationManager().appliedFrontiers().byTopic().keySet());
+        }
+
+        @Override
+        public int nodeStatusCount() {
+            return node.getMap(CatalogService.NODES_MAP, String.class, StorageNodeStatus.class).values().size();
+        }
+
+        /** Abre, grava uma amostra e espera a confirmação do dono; repete até o cluster aceitar (troca de líder). */
+        @Override
+        public void writeSample(String deviceId, long tsEpochMs, double value) {
+            Map<String, String> tags = Map.of("deviceId", deviceId, "interfaceId", "eth0", "region", "br-sp",
+                    "vendor", "x", "role", "core");
+            String[] lastError = {"nenhuma tentativa"};
+            try {
+                NgrrdClusterTestHarness.awaitCondition("escrita de " + deviceId + " por " + nodeId(), () -> {
+                    try (NgrrdHandle handle = client.open(yaml, tags)) {
+                        handle.write("in_octets", new Sample(tsEpochMs, value));
+                        handle.flush();
+                        return true;
+                    } catch (NgrrdClusterException e) {
+                        lastError[0] = e.toString();
+                        return false;
+                    }
+                });
+            } catch (AssertionError e) {
+                throw new AssertionError(e.getMessage() + " (último erro: " + lastError[0] + ")", e);
+            }
+        }
+
+        @Override
+        public void close() {
+            client.close();
+        }
     }
 
     private record HarnessMember(ClientMember delegate) implements CatalogLessMember {

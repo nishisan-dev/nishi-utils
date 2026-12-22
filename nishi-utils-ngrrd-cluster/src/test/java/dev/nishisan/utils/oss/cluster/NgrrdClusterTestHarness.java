@@ -518,8 +518,8 @@ public final class NgrrdClusterTestHarness implements Closeable {
      * declara <strong>só</strong> {@code ngrrd.nodes}, sem {@code ngrrd.catalog} nem {@code ngrrd.geometries}
      * (8.17, §5.1 e §5.4). Escreve por RPC direto ao líder e ao dono, sem passar pelo catálogo replicado.
      *
-     * <p>Provisório: enquanto o cliente real ainda registra o catálogo, este membro o substitui nos testes de
-     * pertinência. Na T5 o chamador troca esta fábrica pelo cliente real.</p>
+     * <p>Serve para o caso que não pode passar pela inicialização do cliente real (diretório de dados da 8.16 sem
+     * limpeza). Nos demais, use {@link #connectClient}: o cliente transparente já registra só esse mapa.</p>
      *
      * @param clientId id do membro no NGrid
      * @param dataDir  diretório de dados do NGrid do membro (pode já ter estado de uma subida anterior)

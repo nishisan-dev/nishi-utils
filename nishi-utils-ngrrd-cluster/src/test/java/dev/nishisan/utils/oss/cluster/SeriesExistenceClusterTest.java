@@ -209,7 +209,7 @@ class SeriesExistenceClusterTest {
                     harness.leaderNode().migrationCoordinator().migrate(key, owner, target);
             assertTrue(gate.awaitHeld(), "a migração não chegou ao cutover");
 
-            awaitCondition("réplica do cliente vê a série em MIGRATING", () -> writer.find(key)
+            awaitCondition("o líder mostra a série em MIGRATING", () -> writer.find(key)
                     .map(info -> info.state() == PlacementState.MIGRATING).orElse(false));
             assertTrue(writer.exists(key));
             SeriesInfo info = writer.find(key).orElseThrow();
