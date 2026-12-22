@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -197,6 +198,28 @@ class NQueueCloseTest {
         queue.close();
         assertThrows(ClosedChannelException.class, queue::sync);
         assertThrows(ClosedChannelException.class, () -> queue.offer("depois"));
+        assertEquals(List.of("em-disco"), NQueueFaults.reopenAndDrain(tempDir, NAME));
+    }
+
+    /** Um {@link Error} no dreno também não pode interromper o close() com os arquivos abertos. */
+    @Test
+    void errorNoDrenoNaoDeixaOsArquivosAbertos() throws Exception {
+        NQueue<String> queue = NQueue.open(tempDir, NAME, options().withMemoryBuffer(true));
+        queue.offer("em-disco");
+        queue.testSetIoHook((step, completed) -> {
+            if (step == QueueIoProbe.Step.DATA_WRITE && !completed) {
+                throw new OutOfMemoryError("simulado");
+            }
+        });
+        NQueueFaults.stageInMemory(queue);
+        queue.offer("em-memória");
+
+        IOException failure = assertThrows(IOException.class, queue::close);
+        assertTrue(failure.getMessage().startsWith("1 "), failure.getMessage());
+        assertInstanceOf(OutOfMemoryError.class, failure.getCause());
+        queue.testSetIoHook(null);
+        assertThrows(ClosedChannelException.class, queue::sync, "os arquivos foram fechados na mesma chamada");
+        queue.close();
         assertEquals(List.of("em-disco"), NQueueFaults.reopenAndDrain(tempDir, NAME));
     }
 

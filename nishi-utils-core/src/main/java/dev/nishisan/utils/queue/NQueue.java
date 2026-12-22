@@ -1036,7 +1036,7 @@ public class NQueue<T> implements Closeable {
         }
         lock.lock();
         try {
-            Exception drainFailure = enableMemoryBuffer ? drainBeforeCloseLocked() : null;
+            Throwable drainFailure = enableMemoryBuffer ? drainBeforeCloseLocked() : null;
             settleBeforeCloseLocked();
             closed = true;
             try {
@@ -1053,13 +1053,17 @@ public class NQueue<T> implements Closeable {
         }
     }
 
-    /** Returns the failure that left elements in memory, or {@code null} if none was left. */
-    private Exception drainBeforeCloseLocked() {
+    /**
+     * Returns the failure that left elements in memory, or {@code null} if none was left. An {@link Error} is
+     * returned as well: thrown from here, it would leave the files open with nobody to close them. The caller
+     * reports it once they are closed.
+     */
+    private Throwable drainBeforeCloseLocked() {
         try {
             stager.drainSync();
             return null;
-        } catch (IOException | RuntimeException e) {
-            return e;
+        } catch (Throwable t) {
+            return t;
         }
     }
 
@@ -1068,9 +1072,9 @@ public class NQueue<T> implements Closeable {
             return;
         try {
             settlePendingStateLocked();
-        } catch (IOException e) {
+        } catch (Throwable t) {
             LOGGER.log(Level.WARNING, "Could not rewrite the metadata of " + dataPath.getParent()
-                    + " before closing; the operation that failed may show up as completed after reopening", e);
+                    + " before closing; the operation that failed may show up as completed after reopening", t);
         }
     }
 
