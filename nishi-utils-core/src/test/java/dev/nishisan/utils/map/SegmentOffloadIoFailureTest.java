@@ -32,11 +32,17 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -618,8 +624,32 @@ class SegmentOffloadIoFailureTest {
         assertTrue(compacting.await(10, TimeUnit.SECONDS));
         long size = Files.size(file("seg-000.log"));
 
-        segments.close();
+        List<LogRecord> logged = new CopyOnWriteArrayList<>();
+        Handler collector = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                logged.add(record);
+            }
 
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        Logger logger = Logger.getLogger(SegmentOffloadStrategy.class.getName());
+        logger.addHandler(collector);
+        try {
+            segments.close();
+        } finally {
+            logger.removeHandler(collector);
+        }
+
+        assertEquals(List.of(), logged.stream()
+                .filter(record -> record.getThrown() != null || record.getLevel().intValue() >= Level.WARNING.intValue())
+                .map(LogRecord::getMessage).toList(), "desistir a pedido do close não é falha");
         assertEquals(1, recordsRead.get(), "deve desistir no registro seguinte");
         assertEquals(0, swaps.get());
         assertFalse(compactionInterrupted.get());

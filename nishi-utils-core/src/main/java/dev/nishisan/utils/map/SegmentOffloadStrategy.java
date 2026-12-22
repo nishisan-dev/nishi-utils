@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.RandomAccessFile;
+import java.io.Serial;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -178,6 +179,12 @@ public final class SegmentOffloadStrategy<K, V>
 
     boolean compactionCancelled() {
         return compactionCancelled;
+    }
+
+    /** A compaction gave up because {@link #close()} asked it to: not a failure. */
+    private static final class CompactionCancelledException extends IOException {
+        @Serial
+        private static final long serialVersionUID = 1L;
     }
 
     /** Location of a record within a segment log. */
@@ -972,6 +979,8 @@ public final class SegmentOffloadStrategy<K, V>
             lock.writeLock().lock();
             try {
                 doCompact();
+            } catch (CompactionCancelledException e) {
+                LOGGER.log(Level.INFO, "Compaction of {0} abandoned by close(); the current log is kept", logPath);
             } catch (IOException e) {
                 // The dead ratio still asks for compaction: let the log grow a little first, or
                 // every append would copy the whole segment again only to fail.
@@ -1051,9 +1060,9 @@ public final class SegmentOffloadStrategy<K, V>
             }
         }
 
-        private void failIfCancelled() throws IOException {
+        private void failIfCancelled() throws CompactionCancelledException {
             if (compactionCancelled) {
-                throw new IOException("Cancelled by close()");
+                throw new CompactionCancelledException();
             }
         }
 
