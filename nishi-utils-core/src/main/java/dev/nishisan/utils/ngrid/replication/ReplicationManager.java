@@ -1278,6 +1278,7 @@ public class ReplicationManager
             // appended above and indexed in completeOperation) and followers PULL it as a sequential
             // stream via RELAY_STREAM_FETCH. The local node already acked on receipt, so checkCompletion
             // commits the (async, quorum-1) write here.
+            operation.markEmitted();
             checkCompletion(operation);
         } finally {
             emissionLock.unlock();
@@ -1388,8 +1389,13 @@ public class ReplicationManager
         }
     }
 
+    /**
+     * Commits the operation once its quorum is met. A no-op until the operation is emitted (8.16.0): it enters
+     * {@code pending} and takes the local ack before the emission lock, and {@code retryPending} or
+     * {@code onPeerDisconnected}, which take no lock, used to apply it without a sequence and before the op-log.
+     */
     private void checkCompletion(PendingOperation operation) {
-        if (operation.isCommitted()) {
+        if (!operation.isEmitted() || operation.isCommitted()) {
             return;
         }
         if (operation.ackCount() >= operation.quorum) {
@@ -5547,6 +5553,8 @@ public class ReplicationManager
         private final int originalQuorum;
         private volatile int quorum;
         private volatile long sequence;
+        /** 8.16.0: the sequence is assigned and the op-log holds the operation; set under the emission lock. */
+        private volatile boolean emitted;
         private final Set<NodeId> acknowledgements = ConcurrentHashMap.newKeySet();
         private final CompletableFuture<ReplicationResult> future = new CompletableFuture<>();
         private volatile OperationStatus status = OperationStatus.PENDING;
@@ -5599,6 +5607,14 @@ public class ReplicationManager
 
         boolean isLocallyApplied() {
             return localApplied.get();
+        }
+
+        void markEmitted() {
+            emitted = true;
+        }
+
+        boolean isEmitted() {
+            return emitted;
         }
 
         boolean isCommitted() {
