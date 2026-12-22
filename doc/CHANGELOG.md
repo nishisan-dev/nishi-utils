@@ -28,6 +28,10 @@ Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`), em desenvolvimento. Espe
 - **O `dataDir` do cliente vindo da 8.16 não é limpo.** O estado antigo do catálogo continua no disco, e o cliente segue
   anunciando a posição antiga do tópico `map:ngrrd.catalog`. A seção 5 do guia diz como liberar o disco: esvaziar o
   spill, usar um `dataDir` novo ou apagar à mão os nomes listados. Para voltar um cliente à 8.16, use um diretório limpo.
+- **Saem duas assinaturas públicas de classes internas do cliente:** `NodeCapabilities.from(CatalogService)` e o
+  construtor `PlacementResolver(CatalogService, ClusterRpc, RetryPolicy, Clock, CatalogLookupClient)`, do pacote
+  `dev.nishisan.utils.oss.cluster.client`. Elas liam a réplica do catálogo, que o cliente não tem mais. Quem usa o
+  `NgrrdClusterClient` não é afetado.
 
 ### Documentação
 - O guia do cluster passa a dizer que amostras do spill de uma execução anterior não são entregues, e que o `dataDir`
