@@ -236,12 +236,6 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   coordinator com o lock do snapshot preso: ali o ciclo só é evitado porque a troca de líder não espera por esse
   lock (coberto por teste determinístico). E um listener lento ou que faça E/S segura o coordinator enquanto roda.
   Avisar os listeners fora do lock fica para a 8.17.
-- Ciclo latente de locks entre o coordinator e a autorização de descarte do operador do NGrid, que a correção do
-  travamento não toca: o primeiro chunk de um snapshot de rótulo 0 autorizado segura o lock da autorização e, se a
-  autorização sumiu nesse meio-tempo, recusa o snapshot; a partir da terceira recusa seguida do mesmo líder, num
-  bootstrap de motivo confiável, o desarme chama o coordinator (`reevaluateLeadership`) ainda com esse lock. Na
-  direção oposta, a troca de líder revoga as autorizações sob o lock do coordinator e pede o mesmo lock. Identificado
-  por leitura do código; o alcance em produção não foi verificado. O tratamento fica para a 8.17.
 - Um `OPEN` que troca a definição abre a série e admite escritas com a definição nova antes do `fsync` do vínculo.
   Se esse `fsync` falhar (falha de I/O do journal de lifecycle, que entra em fail-closed e devolve `ERROR` ao
   cliente), a série segue servida com a definição nova e o journal fica com a anterior até o restart, que volta à
