@@ -99,10 +99,15 @@ class LeaderApplyEmissionGuardTest {
         }
     }
 
-    private static void retryPending(ReplicationManager manager) throws ReflectiveOperationException {
-        Method method = ReplicationManager.class.getDeclaredMethod("retryPending");
-        method.setAccessible(true);
-        method.invoke(manager);
+    /** Roda agora a repetição periódica das operações pendentes, que não pega o lock de emissão. */
+    static void retryPending(ReplicationManager manager) {
+        try {
+            Method method = ReplicationManager.class.getDeclaredMethod("retryPending");
+            method.setAccessible(true);
+            method.invoke(manager);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     private static void awaitUninterruptibly(CountDownLatch latch) {

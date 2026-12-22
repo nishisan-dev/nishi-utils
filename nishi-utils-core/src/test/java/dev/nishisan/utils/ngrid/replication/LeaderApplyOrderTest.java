@@ -29,6 +29,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -99,6 +100,34 @@ class LeaderApplyOrderTest {
 
             assertEquals(emitted, handler.applied, "a ordem aplicada no líder é a do op-log");
             assertEquals(Set.of("ngrid-apply-" + TOPIC), handler.applyThreads, "uma única thread aplica o tópico");
+        }
+    }
+
+    @Test
+    void repeticaoDePendentesNaoFuraAOrdemDoOpLog() throws Exception {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, Duration.ofSeconds(60), TOPIC)) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            List<String> emitted = new ArrayList<>();
+            handler.onEncodedValue = emitted::add;
+            // retryPending não pega o lock de emissão: se enfileirasse, uma operação poderia entrar depois da seguinte.
+            AtomicBoolean writing = new AtomicBoolean(true);
+            CompletableFuture<Void> retries = CompletableFuture.runAsync(() -> {
+                while (writing.get()) {
+                    LeaderApplyEmissionGuardTest.retryPending(node.manager);
+                }
+            }, task -> Thread.ofPlatform().start(task));
+            try {
+                for (int i = 0; i < 5_000; i++) {
+                    node.write(TOPIC, "v" + i);
+                }
+            } finally {
+                writing.set(false);
+            }
+            retries.get(10, TimeUnit.SECONDS);
+            TopicHoldTestSupport.awaitCondition(() -> handler.applied.size() == 5_000, 30_000,
+                    "todas as escritas devem ser aplicadas");
+
+            assertEquals(emitted, handler.applied);
         }
     }
 

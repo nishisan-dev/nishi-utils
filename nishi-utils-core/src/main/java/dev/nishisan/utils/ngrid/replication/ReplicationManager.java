@@ -1331,6 +1331,11 @@ public class ReplicationManager
             // appended above and indexed in completeOperation) and followers PULL it as a sequential
             // stream via RELAY_STREAM_FETCH. The local node already acked on receipt, so checkCompletion
             // commits the (async, quorum-1) write here.
+            if (config.leaderLocalApply()) {
+                // Only the emission enqueues, still under its lock: that is what makes the lane order the sequence
+                // order. The lane commits the operation when it applies it.
+                enqueueLocalApply(operation, handlers.get(operation.topic));
+            }
             operation.markEmitted();
             checkCompletion(operation);
         } finally {
@@ -1446,34 +1451,24 @@ public class ReplicationManager
      * Commits the operation once its quorum is met. A no-op until the operation is emitted (8.16.0): it enters
      * {@code pending} and takes the local ack before the emission lock, and {@code retryPending} or
      * {@code onPeerDisconnected}, which take no lock, used to apply it without a sequence and before the op-log.
+     * With {@code leaderLocalApply} it is always a no-op: the lane commits the operation, and those two callers must
+     * not enqueue it, because the next sequence could get there first.
      */
     private void checkCompletion(PendingOperation operation) {
-        if (!operation.isEmitted() || operation.isCommitted()) {
+        if (config.leaderLocalApply() || !operation.isEmitted() || operation.isCommitted()) {
             return;
         }
         if (operation.ackCount() >= operation.quorum) {
-            if (!config.leaderLocalApply()) {
-                // External engine owns the authoritative state (delta-shipping op-log): skip the
-                // redundant leader-local apply and commit + INDEX the operation SYNCHRONOUSLY now
-                // that quorum is met, so it is immediately resendable to a catching-up follower.
-                // Indexing at the end of the async apply (the leaderLocalApply=true path below) let
-                // the resend index lag the send frontier by the whole apply backlog under high
-                // throughput, which made frontier resends impossible → perpetual snapshot fallback.
-                if (operation.markCommitStarted()) {
-                    operation.markLocalApplied();
-                    completeOperation(operation);
-                }
-                return;
+            // External engine owns the authoritative state (delta-shipping op-log): skip the
+            // redundant leader-local apply and commit + INDEX the operation SYNCHRONOUSLY now
+            // that quorum is met, so it is immediately resendable to a catching-up follower.
+            // Indexing at the end of the async apply (what the lane does with leaderLocalApply=true) let
+            // the resend index lag the send frontier by the whole apply backlog under high
+            // throughput, which made frontier resends impossible → perpetual snapshot fallback.
+            if (operation.markCommitStarted()) {
+                operation.markLocalApplied();
+                completeOperation(operation);
             }
-            ReplicationHandler handler = handlers.get(operation.topic);
-            if (handler != null) {
-                if (operation.markLocalApplyStarted()) {
-                    enqueueLocalApply(operation, handler);
-                }
-                return; // Completion happens on the lane thread
-            }
-
-            completeOperation(operation);
         }
     }
 
@@ -1535,8 +1530,8 @@ public class ReplicationManager
     }
 
     /**
-     * Hands an emitted operation to its lane. The only caller path is the emission itself, under the topic's emission
-     * lock, so the lane order is the sequence order. The sequence is tracked until the apply returns, even if the
+     * Hands an operation the op-log accepted to its lane. The only caller is the emission itself, under the topic's
+     * emission lock, so the lane order is the sequence order. The sequence is tracked until the apply returns, even if the
      * operation times out and leaves {@code pending} meanwhile: the apply still happens, in its turn (8.10.1).
      */
     private void enqueueLocalApply(PendingOperation operation, ReplicationHandler handler) {
@@ -5828,8 +5823,6 @@ public class ReplicationManager
         private final Instant createdAt = Instant.now();
         private final java.util.concurrent.atomic.AtomicBoolean localApplied = new java.util.concurrent.atomic.AtomicBoolean(
                 false);
-        private final java.util.concurrent.atomic.AtomicBoolean localApplyStarted = new java.util.concurrent.atomic.AtomicBoolean(
-                false);
         private final java.util.concurrent.atomic.AtomicBoolean commitStarted = new java.util.concurrent.atomic.AtomicBoolean(
                 false);
 
@@ -5890,10 +5883,6 @@ public class ReplicationManager
 
         boolean isDone() {
             return future.isDone();
-        }
-
-        boolean markLocalApplyStarted() {
-            return localApplyStarted.compareAndSet(false, true);
         }
 
         boolean markCommitStarted() {
