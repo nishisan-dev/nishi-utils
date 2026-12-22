@@ -223,13 +223,15 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   até cerca de um bloco por spill concorrente. Medido com blocos de ~880 B: +186 a +640 B na 8.16.0 e +32 a +520 B
   com a regra de admissão anterior (sem os registros do NQueue), ou seja, o comportamento já existia. No teste, o
   disco real não passou do total. A serialização da admissão contra o total fica para a próxima versão.
-- Troca de líder durante a gravação do espelho de votantes de época: o líder deposto confere a liderança antes de
-  gravar, mas uma gravação já iniciada pode chegar ao líder novo segundos depois. Ela leva o status inteiro do nó, e
-  por isso pode recolocar a marca de votante depois de um `writer-epoch-reset`, tirar a de um votante recém-admitido
-  (a alocação seguinte a repõe), desfazer um drain, um activate ou uma manutenção, ou recriar no catálogo um nó
-  recém-esquecido. Nenhuma época errada é concedida. Se o líder trocou perto de um desses comandos, confira o `status`
-  e repita o comando se preciso. Para a marca que voltou, repita o `writer-epoch-reset` **antes do `init`**, só com nós
+- Troca de líder durante um `writer-epoch-reset`: a limpeza da marca de votante não segue para o líder novo. A marca
+  fica no catálogo, o comando responde mesmo assim e o líder deposto avisa no log ("Espelho do votante de época não
+  gravado para <nó>", `WARNING`). Repita o `writer-epoch-reset` no líder atual **antes do `init`**, só com nós
   alcançáveis no `--expect`: ele também limpa a marca dos inalcançáveis, que são recusados ali.
+- Troca de líder durante `drain`, `activate`, `maintenance` ou a promoção a `DRAINED`: essas gravações ainda são
+  encaminhadas ao líder novo com o status inteiro do nó, e podem desfazer o que foi gravado nele no intervalo. O
+  espelho de votantes e a mescla do relatório periódico já só gravam como líder. Se o líder trocou perto de um
+  desses comandos, confira o `status` e repita o comando se preciso. Um líder deposto que ainda não sabe disso
+  continua aceitando gravações na própria réplica, como em qualquer mapa do NGrid.
 - Releitura antes do corte da migração sem métrica própria (prazo `placementInspectTimeout`, 2 s).
 - Sem comando para "vale a cópia do seguidor" no hold de tópico: a saída é trocar o líder.
 - Séries sem marca de custódia continuam expostas à regressão do catálogo depois de uma troca de líder (a marca só
