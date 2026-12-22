@@ -203,6 +203,12 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
   leader" ao `CLIENT_REQUEST` de mapa em vez de descartá-lo em silêncio. O chamador repete o pedido, como já fazia,
   e não espera mais o timeout do transporte (~35 s), que atrasava a subida do cluster.
+- **Escrita de thread interrompida no líder:** a gravação do op-log de um tópico não fecha mais o arquivo do segmento
+  quando a thread que chama `put`/`offer` está interrompida. Antes, o líder recusava todas as escritas seguintes
+  daquele tópico até o segmento rolar (5 min, por padrão) ou o nó reiniciar, e um registro recusado podia voltar
+  depois do restart. A escrita interrompida agora é gravada e replicada, embora quem chama ainda possa receber
+  `Replication operation interrupted` ao esperar a confirmação. O defeito vinha de versões anteriores. O formato em
+  disco não muda.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
