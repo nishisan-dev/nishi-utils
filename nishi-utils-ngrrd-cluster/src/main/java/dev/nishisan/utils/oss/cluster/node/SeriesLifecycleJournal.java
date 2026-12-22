@@ -272,6 +272,11 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
     private volatile String custodyEpochChange;
     /** Gancho de teste: a próxima gravação falha no force, depois do write (só sob o lock). */
     private boolean failNextForce;
+    /**
+     * Gancho <strong>só para teste</strong>: roda em {@link #persist}, sob o lock, entre o append e o {@code force}
+     * (simula um {@code fsync} lento com o registro em voo). Nulo em produção.
+     */
+    volatile Runnable beforeForce;
 
     /**
      * Registro do journal.
@@ -737,6 +742,8 @@ public final class SeriesLifecycleJournal implements AutoCloseable {
                 failNextForce = false;
                 throw new IOException("falha injetada no force (teste)");
             }
+            Runnable hook = beforeForce;
+            if (hook != null) hook.run();
             long forceStart = LOG.isLoggable(Level.FINE) ? System.nanoTime() : 0;
             channel.force(true); forces++;
             if (forceStart != 0) LOG.fine("NGRRD_LIFECYCLE_FSYNC entries=" + changed.size()

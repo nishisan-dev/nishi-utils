@@ -28,6 +28,7 @@ import dev.nishisan.utils.oss.cluster.protocol.CustodyReconcileRequest;
 import dev.nishisan.utils.oss.cluster.protocol.CustodyReconcileResponse;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyResponse;
+import dev.nishisan.utils.oss.cluster.rpc.CancellableRpc;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 
@@ -40,9 +41,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
@@ -66,6 +66,9 @@ import java.util.logging.Logger;
  *
  * <p>Fila deduplicada e limitada, uma thread de plataforma, backoff de 1 s a 30 s. Nenhuma RPC é feita segurando um
  * stripe, e nenhum handler de storage espera por este componente.</p>
+ *
+ * <p>O {@link #close()} nunca interrompe a thread fora de uma espera de RPC: ela grava no journal, nos cercamentos e no
+ * WAL do volume, e uma interrupção ali fecharia o canal para o nó inteiro.</p>
  */
 public final class CustodyWorker implements AutoCloseable {
 
@@ -78,6 +81,8 @@ public final class CustodyWorker implements AutoCloseable {
     /** Idade a partir da qual uma marca com o forte em {@code ACTIVE(self)} conta como presa (F3). */
     static final Duration STUCK_AFTER = Duration.ofSeconds(60);
     private static final Duration STUCK_LOG_INTERVAL = Duration.ofMinutes(10);
+    /** Espera máxima do {@link #close()} pela rodada em curso. */
+    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
 
     /** Desfecho de uma rodada do resolvedor ou da limpeza. */
     public enum Outcome {
@@ -121,11 +126,11 @@ public final class CustodyWorker implements AutoCloseable {
     private final SeriesHandleRegistry registry;
     private final BlobVolume volume;
     private final CatalogView catalog;
-    private final ClusterRpc rpc;
+    private final CancellableRpc rpc;
     private final String self;
     private final String seriesObjectPrefix;
     private final Clock clock;
-    private final ScheduledExecutorService executor;
+    private final ScheduledThreadPoolExecutor executor;
     private final Map<TaskKey, Attempt> attempts = new ConcurrentHashMap<>();
     private final Set<String> ambiguous = ConcurrentHashMap.newKeySet();
     private final Set<String> stuck = ConcurrentHashMap.newKeySet();
@@ -140,6 +145,7 @@ public final class CustodyWorker implements AutoCloseable {
     private volatile boolean held;
     private final List<String> heldTasks = new java.util.concurrent.CopyOnWriteArrayList<>();
     private volatile Duration rpcTimeout = Duration.ofSeconds(20);
+    private volatile Duration closeTimeout = CLOSE_TIMEOUT;
     private volatile boolean closed;
 
     public CustodyWorker(SeriesHandleRegistry registry, BlobVolume volume, CatalogView catalog, ClusterRpc rpc,
@@ -147,15 +153,17 @@ public final class CustodyWorker implements AutoCloseable {
         this.registry = Objects.requireNonNull(registry, "registry");
         this.volume = Objects.requireNonNull(volume, "volume");
         this.catalog = Objects.requireNonNull(catalog, "catalog");
-        this.rpc = Objects.requireNonNull(rpc, "rpc");
+        this.rpc = new CancellableRpc(rpc);
         this.self = Objects.requireNonNull(self, "self");
         this.seriesObjectPrefix = Objects.requireNonNull(seriesObjectPrefix, "seriesObjectPrefix");
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        this.executor = new ScheduledThreadPoolExecutor(1, runnable -> {
             Thread thread = new Thread(runnable, "ngrrd-custody-worker");
             thread.setDaemon(true);
             return thread;
         });
+        // O shutdown() descarta o que espera backoff; o que já venceu e está na fila sai na checagem de closed.
+        executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
     }
 
     /** Gancho de teste. */
@@ -174,6 +182,11 @@ public final class CustodyWorker implements AutoCloseable {
     /** Pedidos registrados com a fila retida ({@link #hold}). */
     public List<String> heldTasks() {
         return List.copyOf(heldTasks);
+    }
+
+    /** Gancho de teste: teto da espera do {@link #close()}. */
+    void closeTimeoutForTests(Duration timeout) {
+        this.closeTimeout = Objects.requireNonNull(timeout, "timeout");
     }
 
     /** Prazo das RPCs de custódia feitas por este componente. */
@@ -225,6 +238,7 @@ public final class CustodyWorker implements AutoCloseable {
     }
 
     private void run(TaskKey task, Attempt attempt) {
+        if (closed) return;
         synchronized (attempt) {
             attempt.scheduled = false;
         }
@@ -311,6 +325,7 @@ public final class CustodyWorker implements AutoCloseable {
             }
             return ambiguous(seriesKey, mark, "imageChanged");
         }
+        if (closed) return Outcome.RETRY;
         // E2: sem lock. O forte só dispara a decisão; nunca a sustenta (F1).
         Optional<SeriesPlacement> strong;
         try {
@@ -340,6 +355,7 @@ public final class CustodyWorker implements AutoCloseable {
         // E3: sob o stripe, só local.
         boolean reconcile = false;
         try (var guard = CoordinationLocks.acquire(registry.operationLock(seriesKey))) {
+            if (closed) return Outcome.RETRY; // nada é gravado depois do close(): a marca fica para a próxima subida
             SeriesLifecycleJournal.Entry entry = journal.get(seriesKey);
             if (entry == null || !entry.marked() || !mark.equals(entry.custody())
                     || !Objects.equals(generation, entry.generationId()) || entry.custodySeq() != seq
@@ -452,6 +468,7 @@ public final class CustodyWorker implements AutoCloseable {
             generation = entry.generationId();
             seq = entry.custodySeq();
         }
+        if (closed) return Outcome.RETRY;
         Optional<SeriesPlacement> strong = strongPlacement(seriesKey);
         if (strong.isEmpty() || strong.get().state() != PlacementState.ACTIVE) return Outcome.RETRY;
         if (strong.get().isOwnedBy(self)) {
@@ -472,6 +489,7 @@ public final class CustodyWorker implements AutoCloseable {
                 && origin.objectPresent();
         if (!proof) return kept(seriesKey, "noProof");
         try (var guard = CoordinationLocks.acquire(registry.operationLock(seriesKey))) {
+            if (closed) return Outcome.RETRY; // como na E3: a cópia fica para a próxima subida
             SeriesLifecycleJournal.Entry entry = journal.get(seriesKey);
             if (entry == null || !entry.custodyValid() || entry.custody().inTag() != inTag
                     || entry.custodySeq() != seq || entry.marked()) {
@@ -520,7 +538,7 @@ public final class CustodyWorker implements AutoCloseable {
     /** Coleta os cercamentos uma vez: idade de retenção, ou geração nova com idade de {@code lifetime} (§2.5). */
     public int collectFences(Duration lifetime) {
         SeriesLifecycleService lifecycle = registry.lifecycle();
-        if (lifecycle == null) return 0;
+        if (lifecycle == null || closed) return 0;
         SeriesLifecycleJournal journal = lifecycle.journal();
         int removed = journal.fences().collect(clock.millis(), fenceRetention(lifetime), lifetime, key -> {
             SeriesLifecycleJournal.Entry entry = journal.get(key);
@@ -573,13 +591,22 @@ public final class CustodyWorker implements AutoCloseable {
         return unproven.contains(seriesKey);
     }
 
+    /**
+     * Encerra sem interromper gravação: acorda só a espera por outro nó ({@link CancellableRpc}), descarta a fila e espera
+     * a rodada em curso até {@link #CLOSE_TIMEOUT}. Uma thread que passe do limite (disco ou leitura forte presos) sai na
+     * próxima checagem de {@code closed}, antes de gravar; a gravação em que ela já estivesse termina antes do fechamento
+     * do journal, que toma o mesmo lock, ou falha no canal fechado. Idempotente: só a primeira chamada espera.
+     */
     @Override
     public void close() {
+        if (closed) return;
         closed = true;
-        executor.shutdownNow();
+        rpc.cancel();
+        executor.shutdown();
         try {
-            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                LOGGER.warning("Trabalho de custódia do nó " + self + " não parou em 5 s");
+            if (!executor.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
+                LOGGER.warning("Trabalho de custódia do nó " + self + " não parou em " + closeTimeout.toMillis()
+                        + " ms; segue sem interrupção e não começa gravação nova");
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

@@ -1,0 +1,93 @@
+package dev.nishisan.utils.oss.cluster.rebalance;
+
+import dev.nishisan.utils.oss.api.Durability;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.node.DefinitionBinding;
+import dev.nishisan.utils.oss.cluster.node.NodeTestHooks;
+import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.MigrateStatus;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import static dev.nishisan.utils.oss.cluster.rebalance.CustodyHarness.image;
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * {@code close()} de um componente com a thread dele dentro do {@code force} do journal de lifecycle. Interromper essa
+ * thread fecharia o {@code FileChannel} do journal: a gravação em voo falha, o journal fica em falha até o restart e o
+ * vínculo de definição que esperava a vez no committer se perde.
+ */
+class CloseDuringJournalForceTest {
+    private static final DefinitionBinding BINDING = new DefinitionBinding("ab".repeat(32), Durability.FSYNC);
+
+    @TempDir Path base;
+    private CustodyHarness h;
+    private final ThreadGate gate = new ThreadGate();
+
+    @BeforeEach
+    void setUp() throws Exception {
+        h = new CustodyHarness(base);
+        h.add("a");
+        h.add("b");
+    }
+
+    @AfterEach
+    void tearDown() {
+        gate.open();
+        h.close();
+    }
+
+    @Test
+    void fecharOTrabalhoDeCustodiaDuranteOForceNaoDerrubaOJournalNemPerdeVinculo() throws Exception {
+        var a = h.side("a");
+        h.seed("k", "a", image(6_000, 1));
+        h.rpc.interceptor = (target, command, body) -> {
+            if (Commands.MIGRATE_COMMIT.equals(command)) throw new NgrrdClusterException(ErrorCode.TIMEOUT, "commit perdido");
+        };
+        assertEquals(MigrateStatus.ERROR, h.migrate("k", "a", "b", "x"));
+        h.rpc.interceptor = (target, command, body) -> { };
+        h.abort("k", "a", "b", "x");
+        assertTrue(a.entry("k").marked());
+        SeriesPlacement other = h.seed("other", "a", image(6_000, 2));
+
+        NodeTestHooks.beforeJournalForce(a.journal, gate);
+        a.worker.hold(false);
+        a.worker.resolve("k");
+        assertEquals("ngrrd-custody-worker", gate.awaitHolder().getName(), "a liberação da marca está no force");
+        CompletableFuture<Void> pending = submitBinding(a, "other", other);
+        closeWhileForcing(a.worker::close);
+
+        boolean journalFailed = a.journal.isFailed();
+        var reopened = h.restart("a");
+        assertAll(
+                () -> assertFalse(journalFailed, "journal em falha até o restart"),
+                () -> assertDurable(pending),
+                () -> assertEquals(BINDING, reopened.entry("other").definition(), "vínculo perdido depois de reabrir"),
+                () -> assertFalse(reopened.entry("k").marked(), "a liberação em voo ficou durável"));
+    }
+
+    private void closeWhileForcing(Runnable close) throws InterruptedException {
+        Thread closer = ThreadGate.closing(close);
+        gate.open();
+        ThreadGate.join(closer);
+    }
+
+    private static CompletableFuture<Void> submitBinding(CustodyHarness.Side side, String key, SeriesPlacement placement) {
+        return side.committer.submit(key,
+                new SeriesLifecycleJournal.BindingUpdate(placement.generationId(), BINDING, 0L), false);
+    }
+
+    private static void assertDurable(CompletableFuture<Void> pending) {
+        assertDoesNotThrow(() -> pending.get(CustodyHarness.AWAIT.toSeconds(), TimeUnit.SECONDS),
+                "vínculo pendente recusado pelo journal");
+    }
+}
