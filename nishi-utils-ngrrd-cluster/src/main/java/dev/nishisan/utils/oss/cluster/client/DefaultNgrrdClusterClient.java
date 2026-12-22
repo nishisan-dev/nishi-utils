@@ -201,79 +201,16 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             throw new UncheckedIOException("falha ao preparar o dataDir do cliente ngrrd", e);
         }
 
-        NGridNodeBuilder builder = NGrid.node(cfg.host(), cfg.port())
-                .id(cfg.clientId())
-                .priority(0)
-                .roles(CLIENT_ROLE, NodeInfo.ROLE_LEADER_INELIGIBLE)
-                .dataDir(dataDir);
-        // 8.17 (§5.1): só ngrrd.nodes. O placement das séries vem do cache de rotas e do líder.
-        CatalogService.declareClientMaps(builder);
-        if (cfg.seed() != null && !cfg.seed().isBlank()) {
-            builder.seed(cfg.seed());
-        }
-        if (!cfg.peers().isEmpty()) {
-            builder.peers(cfg.peers().toArray(new String[0]));
-        }
-
         NGridNode node;
         try {
-            node = builder.start();
+            node = nodeBuilder(cfg, dataDir).start();
         } catch (IOException e) {
             throw new UncheckedIOException("falha ao iniciar o nó cliente do cluster ngrrd", e);
         }
         try {
             awaitLeaderOrThrow(node, cfg.leaderWaitTimeout());
             awaitStorageConnectionsOrThrow(node, cfg.leaderWaitTimeout());
-
-            ClientCatalogView catalog = new ClientCatalogView(node);
-            TransportClusterRpc transportRpc = new TransportClusterRpc(node.transport(), node.coordinator(),
-                    cfg.requestTimeout());
-            MetricsTrackingClusterRpc rpc = new MetricsTrackingClusterRpc(transportRpc);
-            RetryPolicy leaderRetry = new RetryPolicy(cfg.leaderWaitTimeout(), cfg.retryBackoffMin(),
-                    cfg.retryBackoffMax());
-            NodeCapabilities capabilities = NodeCapabilities.from(catalog);
-            CatalogLookupClient catalogLookupClient = new CatalogLookupClient(rpc, leaderRetry, Clock.systemUTC(),
-                    cfg.catalogLookupBatchSize(), capabilities);
-            // Um cache só: o resolver e o dispatcher têm de ver as mesmas lápides, dicas e recusas.
-            BoundedRouteCache routeCache = new BoundedRouteCache(cfg.routesMaxEntries(), Clock.systemUTC());
-            PlacementResolver resolver = new PlacementResolver(routeCache, rpc, leaderRetry, Clock.systemUTC(),
-                    catalogLookupClient);
-            SeriesExistence existence = new SeriesExistence(catalogLookupClient);
-            SeriesVerifier verifier = new SeriesVerifier(catalogLookupClient, rpc, capabilities,
-                    cfg.requestTimeout(), cfg.retryTimeout(), cfg.catalogLookupBatchSize());
-
-            SeriesHandleCache handles = new SeriesHandleCache();
-            RetryPolicy opRetry = new RetryPolicy(cfg.retryTimeout(), cfg.retryBackoffMin(), cfg.retryBackoffMax());
-            // Referência publicada com segurança (AtomicReference = volatile) para a thread do
-            // tickLoop do WriteDispatcher, que só a lê ~METRICS_TICK_INTERVAL ticks depois de criada
-            // (bem depois deste método retornar) — resolve o auto-referenciamento (o supplier de
-            // métricas do cliente precisa do próprio DefaultNgrrdClusterClient, que só existe depois
-            // do WriteDispatcher já estar construído).
-            AtomicReference<DefaultNgrrdClusterClient> clientRef = new AtomicReference<>();
-            Supplier<ClientMetricsSnapshot> metricsSupplier = cfg.metricsListener() == null ? null : () -> {
-                DefaultNgrrdClusterClient client = clientRef.get();
-                return client != null ? client.metrics() : EMPTY_METRICS;
-            };
-            // B1 (achado do Refuter): este era `cfg.requestTimeout()` — o WriteDispatcher usava o
-            // requestTimeout (tipicamente segundos) como se fosse o closeTimeout (tipicamente dezenas
-            // de segundos) em TODO close()/flushAllSync(), truncando o dreno bem antes do que o
-            // cliente anuncia via NgrrdClusterConfig#closeTimeout().
-            WriteDispatcher dispatcher = new WriteDispatcher(rpc, resolver, opRetry, cfg.batchMaxSamples(),
-                    cfg.batchMaxDelay(), cfg.maxBufferedPerNode(), cfg.bufferFullPolicy(),
-                    cfg.closeTimeout(), Clock.systemUTC(), cfg.metricsListener(), metricsSupplier,
-                    cfg.writeFailureReporting(), cfg.reopenParallelism(),
-                    cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
-                            ? WriteDispatcher.SpillSettings.of(cfg) : null);
-            dispatcher.routeCache(routeCache);
-            // 8.16 (T9): manutenção lida da réplica local de ngrrd.nodes, com cache de 1 s por nó.
-            ClientMaintenance maintenance = new ClientMaintenance(
-                    new CatalogNodeMaintenanceView(catalog::nodeStatusLocal, Clock.systemUTC()),
-                    cfg.maintenanceTimeout(), cfg.reopenParallelism());
-            DefaultNgrrdClusterClient client = new DefaultNgrrdClusterClient(cfg, node, dataDir, temporaryDataDir,
-                    rpc, resolver, existence, verifier, dispatcher, handles, capabilities, new DefinitionInterner(),
-                    maintenance);
-            clientRef.set(client);
-            return client;
+            return assemble(cfg, node, dataDir, temporaryDataDir);
         } catch (RuntimeException e) {
             try {
                 node.close();
@@ -282,6 +219,80 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             }
             throw e;
         }
+    }
+
+    /**
+     * Nó NGrid do cliente, pronto para iniciar. Só registra {@code ngrrd.nodes} (8.17, §5.1): o placement das séries vem
+     * do cache de rotas e do líder.
+     */
+    static NGridNodeBuilder nodeBuilder(NgrrdClusterConfig cfg, Path dataDir) {
+        NGridNodeBuilder builder = NGrid.node(cfg.host(), cfg.port())
+                .id(cfg.clientId())
+                .priority(0)
+                .roles(CLIENT_ROLE, NodeInfo.ROLE_LEADER_INELIGIBLE)
+                .dataDir(dataDir);
+        CatalogService.declareClientMaps(builder);
+        if (cfg.seed() != null && !cfg.seed().isBlank()) {
+            builder.seed(cfg.seed());
+        }
+        if (!cfg.peers().isEmpty()) {
+            builder.peers(cfg.peers().toArray(new String[0]));
+        }
+        return builder;
+    }
+
+    /** Monta os colaboradores sobre {@code node}, já iniciado, sem esperar líder nem falar com o cluster. */
+    static DefaultNgrrdClusterClient assemble(NgrrdClusterConfig cfg, NGridNode node, Path dataDir,
+            boolean temporaryDataDir) {
+        ClientCatalogView catalog = new ClientCatalogView(node);
+        TransportClusterRpc transportRpc = new TransportClusterRpc(node.transport(), node.coordinator(),
+                cfg.requestTimeout());
+        MetricsTrackingClusterRpc rpc = new MetricsTrackingClusterRpc(transportRpc);
+        RetryPolicy leaderRetry = new RetryPolicy(cfg.leaderWaitTimeout(), cfg.retryBackoffMin(),
+                cfg.retryBackoffMax());
+        NodeCapabilities capabilities = NodeCapabilities.from(catalog);
+        CatalogLookupClient catalogLookupClient = new CatalogLookupClient(rpc, leaderRetry, Clock.systemUTC(),
+                cfg.catalogLookupBatchSize(), capabilities);
+        // Um cache só: o resolver e o dispatcher têm de ver as mesmas lápides, dicas e recusas.
+        BoundedRouteCache routeCache = new BoundedRouteCache(cfg.routesMaxEntries(), Clock.systemUTC());
+        PlacementResolver resolver = new PlacementResolver(routeCache, rpc, leaderRetry, Clock.systemUTC(),
+                catalogLookupClient);
+        SeriesExistence existence = new SeriesExistence(catalogLookupClient);
+        SeriesVerifier verifier = new SeriesVerifier(catalogLookupClient, rpc, capabilities,
+                cfg.requestTimeout(), cfg.retryTimeout(), cfg.catalogLookupBatchSize());
+
+        SeriesHandleCache handles = new SeriesHandleCache();
+        RetryPolicy opRetry = new RetryPolicy(cfg.retryTimeout(), cfg.retryBackoffMin(), cfg.retryBackoffMax());
+        // Referência publicada com segurança (AtomicReference = volatile) para a thread do
+        // tickLoop do WriteDispatcher, que só a lê ~METRICS_TICK_INTERVAL ticks depois de criada
+        // (bem depois deste método retornar) — resolve o auto-referenciamento (o supplier de
+        // métricas do cliente precisa do próprio DefaultNgrrdClusterClient, que só existe depois
+        // do WriteDispatcher já estar construído).
+        AtomicReference<DefaultNgrrdClusterClient> clientRef = new AtomicReference<>();
+        Supplier<ClientMetricsSnapshot> metricsSupplier = cfg.metricsListener() == null ? null : () -> {
+            DefaultNgrrdClusterClient client = clientRef.get();
+            return client != null ? client.metrics() : EMPTY_METRICS;
+        };
+        // B1 (achado do Refuter): este era `cfg.requestTimeout()` — o WriteDispatcher usava o
+        // requestTimeout (tipicamente segundos) como se fosse o closeTimeout (tipicamente dezenas
+        // de segundos) em TODO close()/flushAllSync(), truncando o dreno bem antes do que o
+        // cliente anuncia via NgrrdClusterConfig#closeTimeout().
+        WriteDispatcher dispatcher = new WriteDispatcher(rpc, resolver, opRetry, cfg.batchMaxSamples(),
+                cfg.batchMaxDelay(), cfg.maxBufferedPerNode(), cfg.bufferFullPolicy(),
+                cfg.closeTimeout(), Clock.systemUTC(), cfg.metricsListener(), metricsSupplier,
+                cfg.writeFailureReporting(), cfg.reopenParallelism(),
+                cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
+                        ? WriteDispatcher.SpillSettings.of(cfg) : null);
+        dispatcher.routeCache(routeCache);
+        // 8.16 (T9): manutenção lida da réplica local de ngrrd.nodes, com cache de 1 s por nó.
+        ClientMaintenance maintenance = new ClientMaintenance(
+                new CatalogNodeMaintenanceView(catalog::nodeStatusLocal, Clock.systemUTC()),
+                cfg.maintenanceTimeout(), cfg.reopenParallelism());
+        DefaultNgrrdClusterClient client = new DefaultNgrrdClusterClient(cfg, node, dataDir, temporaryDataDir,
+                rpc, resolver, existence, verifier, dispatcher, handles, capabilities, new DefinitionInterner(),
+                maintenance);
+        clientRef.set(client);
+        return client;
     }
 
     private static void awaitLeaderOrThrow(NGridNode node, Duration timeout) {
@@ -1080,6 +1091,16 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     /** Nó NGrid deste cliente — visível para testes. */
     NGridNode node() {
         return node;
+    }
+
+    /** Resolução de placement deste cliente — visível para testes. */
+    PlacementResolver resolver() {
+        return resolver;
+    }
+
+    /** Escrita deste cliente — visível para testes. */
+    WriteDispatcher dispatcher() {
+        return dispatcher;
     }
 
     @Override

@@ -17,12 +17,13 @@
 
 package dev.nishisan.utils.oss.cluster.client;
 
-import dev.nishisan.utils.ngrid.common.NodeInfo;
-import dev.nishisan.utils.ngrid.structures.NGrid;
 import dev.nishisan.utils.ngrid.structures.NGridNode;
-import dev.nishisan.utils.ngrid.structures.NGridNodeBuilder;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -35,22 +36,26 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Mapas do nó de um cliente (8.17, §5.1), com um nó NGrid real e sozinho. Que o {@code connect} monta o nó assim é
- * coberto por {@code LightClientMembershipClusterTest}, que precisa de storages.
+ * Montagem do cliente (8.17, §5.1) pelos métodos que o {@code connect} usa, com um nó NGrid real e sozinho: o peer
+ * configurado não responde, e nada aqui espera por líder.
  */
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
 class DefaultNgrrdClusterClientMapsTest {
 
+    private static NgrrdClusterConfig config(Path dataDir) {
+        return NgrrdClusterConfig.builder().clientId("client-maps").host("127.0.0.1").port(0).peers("127.0.0.1:1")
+                .dataDir(dataDir).build();
+    }
+
     @Test
     void noDoClienteSoRegistraNgrrdNodesEAVisaoNaoCriaOutrosMapas(@TempDir Path dataDir) throws Exception {
-        NGridNodeBuilder builder = NGrid.node("127.0.0.1", 0).id("client-maps").priority(0)
-                .roles("client", NodeInfo.ROLE_LEADER_INELIGIBLE).dataDir(dataDir);
-        CatalogService.declareClientMaps(builder);
+        NgrrdClusterConfig config = config(dataDir);
 
-        try (NGridNode node = builder.start()) {
+        try (NGridNode node = DefaultNgrrdClusterClient.nodeBuilder(config, dataDir).start()) {
             assertOnlyNodesMap(node);
 
             ClientCatalogView catalog = new ClientCatalogView(node);
@@ -65,6 +70,28 @@ class DefaultNgrrdClusterClientMapsTest {
 
             assertOnlyNodesMap(node);
         }
+        assertNoCatalogOnDisk(dataDir);
+    }
+
+    @Test
+    void clienteMontadoTemUmCacheDeRotasSoESegueSemOutrosMapas(@TempDir Path dataDir) throws Exception {
+        NgrrdClusterConfig config = config(dataDir);
+        NGridNode node = DefaultNgrrdClusterClient.nodeBuilder(config, dataDir).start();
+
+        try (DefaultNgrrdClusterClient client = DefaultNgrrdClusterClient.assemble(config, node, dataDir, false)) {
+            // A lápide gravada pelo resolver recusa a escrita no dispatcher, sem rede: só vale se o cache for o mesmo.
+            client.resolver().noteDeleted("series-1", "g1");
+            NgrrdClusterException refused = assertThrows(NgrrdClusterException.class,
+                    () -> client.dispatcher().enqueue("storage-a", new SeriesWrite("series-1", "in", 1L, 1d, "g1"),
+                            new FakeWriterContext()));
+
+            assertEquals(ErrorCode.SERIES_DELETED, refused.code());
+            assertOnlyNodesMap(client.node());
+        }
+        assertNoCatalogOnDisk(dataDir);
+    }
+
+    private static void assertNoCatalogOnDisk(Path dataDir) {
         assertFalse(Files.exists(dataDir.resolve("maps").resolve(CatalogService.CATALOG_MAP)));
         assertFalse(Files.exists(dataDir.resolve("maps").resolve(CatalogService.GEOMETRIES_MAP)));
     }
