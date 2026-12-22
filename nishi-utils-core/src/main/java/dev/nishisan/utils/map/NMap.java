@@ -252,6 +252,10 @@ public final class NMap<K, V> implements Closeable {
     private void clearLocked() {
         if (persistence != null) persistence.ensureWritable();
         if (storage.isEmpty()) {
+            // Repeating a clear whose sync failed must redo the disk part, not just report success.
+            if (storage instanceof SegmentOffloadStrategy<K, V> segments && segments.clearUnfinished()) {
+                segments.clear();
+            }
             return;
         }
         long mutationTimestamp = markMutation();

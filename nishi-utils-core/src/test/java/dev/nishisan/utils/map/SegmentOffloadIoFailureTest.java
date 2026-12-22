@@ -305,6 +305,32 @@ class SegmentOffloadIoFailureTest {
         }
     }
 
+    @Test
+    void repetirOClearDoMapaRefazASincronizacaoQueFalhou() throws Exception {
+        NMapConfig config = NMapConfig.builder().mode(NMapPersistenceMode.ASYNC_WITH_FSYNC)
+                .offloadMode(OffloadMode.SEGMENT).hotCacheMaxEntries(0).numSegments(1).build();
+        try (NMap<String, String> map = NMap.open(directory, "map", config)) {
+            map.put("a", "1");
+            SegmentOffloadStrategy<String, String> segments =
+                    (SegmentOffloadStrategy<String, String>) map.strategy();
+            segments.ioFaultInjector(failing(IoStep.SYNC));
+            assertThrows(UncheckedIOException.class, map::clear);
+            assertTrue(map.isEmpty());
+            assertThrows(UncheckedIOException.class, map::clear, "o disco ainda falha");
+
+            AtomicInteger syncs = new AtomicInteger();
+            segments.ioFaultInjector((step, path, offset) -> {
+                if (step == IoStep.SYNC) {
+                    syncs.incrementAndGet();
+                }
+            });
+            map.clear();
+            assertEquals(1, syncs.get(), "a repetição deve sincronizar o log");
+            map.clear();
+            assertEquals(1, syncs.get(), "depois de concluir, limpar um mapa vazio não toca no disco");
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(value = IoStep.class, names = {"WRITE", "SYNC"})
     void gravacaoQueFalhaNaoDeixaSobraNemMudaOMapa(IoStep failingStep) throws Exception {

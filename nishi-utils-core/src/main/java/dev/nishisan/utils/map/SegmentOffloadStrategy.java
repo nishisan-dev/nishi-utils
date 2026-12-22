@@ -151,6 +151,8 @@ public final class SegmentOffloadStrategy<K, V>
      * keep the current log. A flag, and not an interrupt, because segment I/O ignores interrupts.
      */
     private volatile boolean compactionCancelled;
+    /** The last {@link #clear()} failed, possibly after the index was already empty. */
+    private volatile boolean clearUnfinished;
 
     /** I/O steps a test can make fail. */
     enum IoStep { READ, WRITE, SYNC, TRUNCATE, SWAP }
@@ -421,12 +423,14 @@ public final class SegmentOffloadStrategy<K, V>
     public void clear() {
         lockAll();
         int truncated = 0;
+        clearUnfinished = true;
         try {
             for (Segment seg : segments) {
                 seg.truncateLog();
                 truncated++;
                 seg.syncTruncatedLog();
             }
+            clearUnfinished = false;
         } catch (IOException e) {
             LOGGER.log(Level.WARNING, "Failed to clear " + offloadDir, e);
             throw new UncheckedIOException("Failed to clear segments", e);
@@ -440,6 +444,14 @@ public final class SegmentOffloadStrategy<K, V>
             }
             unlockAll();
         }
+    }
+
+    /**
+     * Whether {@link #clear()} must be repeated even if the map is empty: when only the sync
+     * failed, the keys are gone from memory but could return after a power loss.
+     */
+    boolean clearUnfinished() {
+        return clearUnfinished;
     }
 
     @Override
