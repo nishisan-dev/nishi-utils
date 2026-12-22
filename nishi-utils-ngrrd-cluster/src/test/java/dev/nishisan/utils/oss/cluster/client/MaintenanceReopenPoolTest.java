@@ -110,10 +110,7 @@ class MaintenanceReopenPoolTest {
                 reopenParallelism);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                key -> {
-                    RemoteSeriesHandle handle = handles.get(key);
-                    return handle != null && handle.reopen();
-                }, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                Clock.systemUTC(), null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, reopenParallelism);
         dispatcher.maintenanceView(maintenance.view());
         List<RemoteSeriesHandle> xHandles = new ArrayList<>();
@@ -159,10 +156,7 @@ class MaintenanceReopenPoolTest {
                 1);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                key -> {
-                    RemoteSeriesHandle handle = handles.get(key);
-                    return handle != null && handle.reopen();
-                }, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                Clock.systemUTC(), null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, 1);
         dispatcher.maintenanceView(maintenance.view());
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
@@ -226,10 +220,7 @@ class MaintenanceReopenPoolTest {
                 1);
         dispatcher = new WriteDispatcher(new FakeRpc(), new FixedPlacement(), RETRY, 10, Duration.ofMillis(20),
                 new BufferLimit.Samples(100_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                key -> {
-                    RemoteSeriesHandle handle = handles.get(key);
-                    return handle != null && handle.reopen();
-                }, (key, owner) -> { }, Clock.systemUTC(), null, null,
+                Clock.systemUTC(), null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, 1);
         dispatcher.maintenanceView(maintenance.view());
         List<RemoteSeriesHandle> xHandles = new ArrayList<>();

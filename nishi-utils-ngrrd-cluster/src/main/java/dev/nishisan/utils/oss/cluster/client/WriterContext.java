@@ -39,6 +39,15 @@ interface WriterContext {
     boolean pinsGeneration();
 
     /**
+     * {@code true} se {@code owner} é o dono do último {@code OPEN} aceito deste contexto, na geração a que ele está
+     * preso, ou o último que confirmou a cerca depois dele ({@link #onOwnerConfirmed}). Recriar a rota nesse dono não
+     * confere capacidade: vale o mesmo que na rota que não saiu do mapa, em que o eco de cada lote é a prova da cerca.
+     * Sem default: {@code false} fixo é seguro, mas tem o custo descrito em {@link #onOwnerConfirmed}. Chamado a cada
+     * lote confirmado, precisa ser barato.
+     */
+    boolean openedOn(String owner);
+
+    /**
      * Reabre a série no dono atual ({@code OPEN} por hash, §6). Devolve {@code true} se reabriu; {@code false} se este
      * contexto não reabre a chave (por exemplo, um handle somente leitura).
      */
@@ -50,6 +59,19 @@ interface WriterContext {
      * decidida sob essa época: só vale para o contexto de época menor ou igual a ela.
      */
     void onTerminal(String seriesKey, String generation, NgrrdClusterException failure, long fencedEpoch);
+
+    /**
+     * {@code owner} confirmou que honra a cerca por escritor: a conferência da capacidade o encontrou anunciando
+     * {@code write.fencing} (num redirecionamento, logo antes de {@link #onOwnerChanged}, ou ao recriar a rota), ou ele,
+     * dono atual da rota, ecoou a cerca de um lote. Nunca é chamado quando a conferência não foi feita ou ficou
+     * desconhecida. Fora de qualquer lock do dispatcher, e só enquanto {@link #openedOn} é {@code false} para o dono.
+     *
+     * <p>Quem não o implementa (e não lembra o dono em {@link #openedOn}) paga uma conferência a cada rota recriada com
+     * época, que lê o líder quando não há outra do mesmo nó nos últimos
+     * {@value WriteDispatcher#FENCING_CHECK_TTL_MS} ms; e um status velho no líder pode recusar a escrita mesmo depois de
+     * o dono ter ecoado a cerca.</p>
+     */
+    default void onOwnerConfirmed(String seriesKey, String generation, String owner) { }
 
     /** O dono da série na geração {@code generation} passou a ser {@code owner}. */
     void onOwnerChanged(String seriesKey, String generation, String owner);

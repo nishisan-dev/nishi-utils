@@ -141,7 +141,7 @@ class CloseBudgetRegressionTest {
     private static WriteDispatcher newDispatcher(ClusterRpc rpc, Duration closeTimeout) {
         RetryPolicy retryPolicy = new RetryPolicy(Duration.ofSeconds(60), Duration.ofMillis(10), Duration.ofMillis(100));
         return new WriteDispatcher(rpc, new UnusedPlacementLookup(), retryPolicy, 500, Duration.ofMillis(50),
-                100_000L, NgrrdClusterConfig.BufferFullPolicy.BLOCK, closeTimeout, key -> false, Clock.systemUTC());
+                100_000L, NgrrdClusterConfig.BufferFullPolicy.BLOCK, closeTimeout, Clock.systemUTC());
     }
 
     /**
@@ -252,7 +252,7 @@ class CloseBudgetRegressionTest {
     /** {@link WriteBuffer} fake: sem pendências — o foco é o CLOSE remoto do handle, não o flush. */
     private static final class NoOpWriteBuffer implements WriteBuffer {
         @Override
-        public void enqueue(String ownerNodeId, SeriesWrite write) {
+        public void enqueue(String ownerNodeId, SeriesWrite write, WriterContext context) {
             throw new UnsupportedOperationException("não usado neste teste");
         }
 

@@ -567,7 +567,7 @@ class RemoteSeriesMaintenanceTest {
             }
         };
         var buffer = new WriteBuffer() {
-            public void enqueue(String owner, SeriesWrite write) {
+            public void enqueue(String owner, SeriesWrite write, WriterContext context) {
             }
 
             public void flushNodeSync(String owner) {

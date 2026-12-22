@@ -28,6 +28,7 @@ import dev.nishisan.utils.oss.cluster.api.WriteMark;
 import dev.nishisan.utils.oss.cluster.api.WriteMarkResult;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
 import dev.nishisan.utils.oss.cluster.metrics.NgrrdClusterMetricsListener;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
@@ -45,12 +46,11 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -78,10 +78,10 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
-import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -135,6 +135,14 @@ import java.util.stream.Collectors;
  * em ordem, num executor próprio e fora de qualquer lock interno. Ordem de locks: {@code markLock → route.lock →}
  * lock da marca; nunca {@code route.lock → markLock}.</p>
  *
+ * <p><strong>Rota efêmera (8.17, §4.1).</strong> A rota de uma série existe enquanto há algo em andamento nela: é
+ * criada na abertura ({@link #beginGeneration}) ou na admissão ({@link #activate}) e, quiescente ({@link #quiescent}) e
+ * ociosa, sai pela varredura ({@link #sweepRoutes}) mesmo com escritores ligados; a escrita seguinte a recria. Como ela
+ * só sai quiescente, duas rotas da mesma geração nunca têm amostras admitidas ao mesmo tempo. Uma rota substituída por
+ * outra geração pode ainda ter um lote em voo: por isso cada amostra leva a rota que a admitiu, e a resposta só vale
+ * para ela. Uma barreira nunca espera numa rota que já saiu ({@link #lockCurrent}). Ordem de locks: bin de
+ * {@link #routes} → {@code route.lock} → lock do buffer.</p>
+ *
  * <p><strong>Release de séries.</strong> {@link #beginRelease} aposenta a rota e fotografa a fronteira,
  * {@link #drainForRelease} espera cada fronteira sem lançar e colhe as falhas até ela (cada falha vai para uma marca
  * ou para um release, nunca para os dois), e {@link #finishRelease} solta o holder e, com a falha entregue, dispensa
@@ -147,8 +155,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private static final long DRAIN_POLL_MS = 20L;
     /** Espera padrão pelo fim de cada thread de spill no {@code close()}. */
     private static final long SPILL_STOP_TIMEOUT_MS = 2_000L;
-    /** Default dos construtores que não recebem {@code ownerChanged} explicitamente (testes antigos). */
-    private static final BiConsumer<String, String> NO_OP_OWNER_CHANGED = (seriesKey, newOwner) -> { };
     /**
      * Saltos de {@code WRONG_OWNER} aceitos num mesmo episódio antes de desconfiar da cadeia e confirmar o
      * dono no líder — folga para a cadeia legítima origem → intermediário → destino.
@@ -158,8 +164,21 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     static final Duration OWNER_LOOKUP_MAX_WAIT = Duration.ofSeconds(5);
     /** Sem release em curso numa rota ({@code SeriesRoute.releaseBoundary}). */
     private static final long NO_RELEASE = -1L;
-    /** Holder das rotas abertas sem holder explícito ({@link #beginGeneration(String, String, String)}): nunca sai. */
-    private static final Object PINNED_HOLDER = new Object();
+    /**
+     * Contexto fixo das rotas abertas sem holder explícito ({@link #beginGeneration(String, String, String)}): sem época,
+     * nunca se fecha e nunca deixa a rota. Não reabre a série nem recebe avisos.
+     */
+    static final WriterContext PINNED = new WriterContext() {
+        @Override public boolean admissible() { return true; }
+        @Override public long writerEpoch() { return 0L; }
+        @Override public boolean pinsGeneration() { return true; }
+        @Override public boolean openedOn(String owner) { return false; }
+        @Override public boolean reopen(String seriesKey) { return false; }
+        @Override public void onTerminal(String seriesKey, String generation, NgrrdClusterException failure,
+                long fencedEpoch) { }
+        @Override public void onOwnerChanged(String seriesKey, String generation, String owner) { }
+    };
+    private static final WriterContext[] NO_CONTEXTS = new WriterContext[0];
 
     private final ClusterRpc rpc;
     private final PlacementLookup placementLookup;
@@ -172,15 +191,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final double timeWindowSeconds;
     private final NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy;
     private final long closeTimeoutMillis;
-    private final Function<String, Boolean> reopener;
-    /**
-     * M3 (achado do Refuter do M1c): notifica o {@code RemoteSeriesHandle} da série quando um
-     * {@code WRONG_OWNER} traz um dono novo conhecido — sem isso, {@code RemoteSeriesHandle.owner}
-     * nunca muda por este caminho e cada lote seguinte da MESMA série seria reroteado de novo,
-     * reintroduzindo a inversão de ordem que {@link #extractSeriesFrom} existe para evitar. Recebe
-     * {@code (seriesKey, newOwnerNodeId)}; nunca chamado com {@code newOwnerNodeId == null}.
-     */
-    private final BiConsumer<String, String> ownerChanged;
     private final Clock clock;
     /** {@code null} = nenhuma integração de métricas configurada (ver {@link NgrrdClusterConfig#metricsListener()}). */
     private final NgrrdClusterMetricsListener metricsListener;
@@ -199,6 +209,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * pula a checagem de cerca local de cada série do lote.
      */
     private final AtomicInteger fencedRoutes = new AtomicInteger();
+    /** Quantas rotas vivas têm {@code unfenced} ligado ({@link #setUnfencedLocked}); sai com a rota. */
+    private final AtomicInteger unfencedRoutes = new AtomicInteger();
     // Only outstanding or permanently failed routes participate in global ACK barriers.
     // A linked set keeps snapshots proportional to pending work, even after a large burst.
     // Mutations hold route.lock first; snapshots release pendingLock BEFORE locking routes.
@@ -216,17 +228,57 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     private final ExecutorService ownerLookupPool = Executors.newThreadPerTaskExecutor(
             Thread.ofVirtual().name("ngrrd-owner-lookup-", 0).factory());
-    private final ConcurrentLinkedQueue<String> ownerLookupQueue = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<SeriesRoute> ownerLookupQueue = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean ownerLookupRunning = new AtomicBoolean(false);
     /** Último WARNING de falha da consulta ao líder — rate limit global (uma consulta cobre várias séries). */
     private final AtomicLong lastOwnerLookupFailureLogMs = new AtomicLong(Long.MIN_VALUE);
     private final Thread tickThread;
-    record OwnerHint(String seriesKey, String generation, String owner) { }
-    private volatile java.util.function.Consumer<OwnerHint> generationOwnerListener = hint -> { };
-    void generationOwnerListener(java.util.function.Consumer<OwnerHint> listener) { generationOwnerListener = listener; }
-    private void notifyOwner(String key, String owner, SeriesRoute route) {
-        ownerChanged.accept(key, owner);
-        generationOwnerListener.accept(new OwnerHint(key, route.generation, owner));
+    /** Varredura das rotas ({@link #sweepRoutes}), fora da thread do tick para não atrasar o flush por tempo. */
+    private final Thread sweepThread;
+
+    /**
+     * Avisa os contextos da rota de que o dono da série passou a ser {@code owner}: sem isso, o escritor seguiria com o
+     * dono antigo. Com {@code confirmed}, o redirecionamento confirmou a cerca de {@code owner}
+     * ({@link WriterContext#onOwnerConfirmed}). Fora de qualquer lock; {@code owner} nunca é {@code null}.
+     */
+    private void notifyOwner(SeriesRoute route, String owner, boolean confirmed) {
+        WriterContext[] contexts = contextsOf(route);
+        if (confirmed) {
+            notifyConfirmed(route, owner, contexts);
+        }
+        for (WriterContext context : contexts) {
+            try {
+                context.onOwnerChanged(route.key, route.generation, owner);
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.WARNING, "Falha ao avisar um escritor de " + route.key + " do dono novo " + owner, e);
+            }
+        }
+    }
+
+    /**
+     * {@code owner} confirmou a cerca, pela conferência da capacidade ou pelo eco de um lote: cada contexto que ainda não
+     * o tinha como confirmado é avisado ({@link WriterContext#onOwnerConfirmed}). Fora de qualquer lock.
+     */
+    private static void notifyConfirmed(SeriesRoute route, String owner, WriterContext... contexts) {
+        for (WriterContext context : contexts) {
+            try {
+                if (!context.openedOn(owner)) {
+                    context.onOwnerConfirmed(route.key, route.generation, owner);
+                }
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.WARNING, "Falha ao avisar um escritor de " + route.key + " da cerca de " + owner, e);
+            }
+        }
+    }
+
+    /** Foto dos contextos ligados à rota; o array nunca é alterado depois de publicado. Toma o {@code route.lock}. */
+    private static WriterContext[] contextsOf(SeriesRoute route) {
+        route.lock.lock();
+        try {
+            return route.holders;
+        } finally {
+            route.lock.unlock();
+        }
     }
 
     private volatile boolean closed;
@@ -258,6 +310,58 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     void maintenanceSweep(Runnable sweep) {
         this.maintenanceSweep = sweep != null ? sweep : () -> { };
+    }
+
+    /**
+     * Avisado com a chave da série quando a rota dela sai do mapa: encerra o episódio de reabertura adiada
+     * ({@code ClientMaintenance.endDeferredEpisode}), que não pode sobreviver à rota. Chamado dentro do {@code compute}
+     * da chave e sob o lock da rota: precisa ser barato, não bloquear e não voltar ao dispatcher.
+     */
+    private volatile Consumer<String> routeRemovedListener = key -> { };
+
+    void routeRemovedListener(Consumer<String> listener) {
+        this.routeRemovedListener = listener != null ? listener : key -> { };
+    }
+
+    /**
+     * Limites das rotas de escrita (§4.1).
+     *
+     * @param activeIdleTtl ociosidade que despeja uma rota quiescente ({@code client.routes.activeIdleTtl})
+     * @param maxActive     teto de rotas acima do qual as quiescentes mais antigas saem ({@code client.routes.maxActive})
+     * @param sweepInterval intervalo da varredura automática; zero a desliga (testes, que chamam {@link #sweepRoutes})
+     */
+    record RouteLimits(Duration activeIdleTtl, int maxActive, Duration sweepInterval) {
+
+        static final Duration DEFAULT_SWEEP_INTERVAL = Duration.ofSeconds(5);
+        static final RouteLimits DEFAULT = new RouteLimits(Duration.ofSeconds(30), 1_048_576, DEFAULT_SWEEP_INTERVAL);
+
+        RouteLimits {
+            Objects.requireNonNull(activeIdleTtl, "activeIdleTtl");
+            Objects.requireNonNull(sweepInterval, "sweepInterval");
+            if (activeIdleTtl.isNegative() || sweepInterval.isNegative()) {
+                throw new IllegalArgumentException("activeIdleTtl e sweepInterval devem ser >= 0");
+            }
+            if (maxActive < 1) {
+                throw new IllegalArgumentException("maxActive deve ser >= 1: " + maxActive);
+            }
+        }
+    }
+
+    private volatile RouteLimits routeLimits = RouteLimits.DEFAULT;
+
+    /** Troca os limites das rotas; vale a partir da próxima varredura. */
+    void routeLimits(RouteLimits limits) {
+        this.routeLimits = Objects.requireNonNull(limits, "limits");
+    }
+
+    /**
+     * Cache de rotas do cliente: guarda o dono, a geração e a recusa terminal de cada rota que sai. {@code null} = sem
+     * cache; as recusas se perdem com a rota, e o nó recusa de novo.
+     */
+    private volatile RouteCache routeCache;
+
+    void routeCache(RouteCache cache) {
+        this.routeCache = cache;
     }
 
     /**
@@ -352,63 +456,130 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             Thread.ofVirtual().name("ngrrd-write-mark-", 0).factory());
 
     /**
-     * Aviso de série terminal, fora de qualquer lock interno. {@code fencedEpoch > 0} quando o terminal é da cerca
-     * ({@code FENCED} ou {@code UNSUPPORTED_BY_NODE}): o epoch sob o qual ele foi decidido, que o receptor confere de
-     * novo antes de fechar o handle (o aviso pode chegar depois de um {@code open} com epoch maior). {@code 0} nos
-     * outros terminais.
+     * Ganchos dos testes nas janelas de corrida do ciclo de vida da rota, chamados fora do lock de qualquer rota e de
+     * qualquer {@code compute} (o de {@link #beforeBarrierLock} pode estar sob {@code markLock}). Em produção é sempre
+     * {@link #NONE}.
      */
-    @FunctionalInterface
-    interface TerminalListener {
-        void terminal(SeriesWrite write, NgrrdClusterException failure, long fencedEpoch);
+    interface RouteProbe {
+        /** Nenhum gancho. */
+        RouteProbe NONE = new RouteProbe() { };
+
+        /** Antes de avisar os contextos da rota de um terminal. */
+        default void beforeTerminal(String seriesKey, NgrrdClusterException failure) { }
+
+        /** Admissão sem rota (ou com a rota saindo do mapa), antes do {@code compute} que a cria. */
+        default void beforeActivation(String seriesKey) { }
+
+        /** Admissão com a rota em mãos, antes de tomar o lock dela. */
+        default void beforeAdmission(String seriesKey) { }
+
+        /** Barreira que já achou a rota da chave, antes de tomar o lock dela. */
+        default void beforeBarrierLock(String seriesKey) { }
+
+        /** Varredura que já escolheu a rota para despejo, antes de removê-la. */
+        default void beforeRemoval(String seriesKey) { }
     }
 
-    private volatile TerminalListener terminalListener = (write, failure, fencedEpoch) -> { };
+    private volatile RouteProbe routeProbe = RouteProbe.NONE;
 
-    public void terminalListener(java.util.function.BiConsumer<SeriesWrite, NgrrdClusterException> listener) {
-        terminalListener = (write, failure, fencedEpoch) -> listener.accept(write, failure);
-    }
-
-    /** Como {@link #terminalListener(BiConsumer)}, recebendo também o epoch da cerca. */
-    void terminalListenerWithEpoch(TerminalListener listener) {
-        terminalListener = Objects.requireNonNull(listener, "listener");
+    /** Instala os ganchos de teste ({@code null} volta a {@link RouteProbe#NONE}). */
+    void routeProbe(RouteProbe probe) {
+        this.routeProbe = probe != null ? probe : RouteProbe.NONE;
     }
 
     /**
-     * Avisa o terminal da cerca decidido sob {@code epoch}, só se a rota ainda estiver cercada nesse epoch (conferido
-     * sob {@code route.lock}): um {@code open} com epoch maior que limpou a rota entre a decisão e o aviso cancela o
-     * aviso. O receptor confere de novo no handle (a subida pode chegar depois desta conferência). Fora de lock.
+     * Avisa os contextos da rota de uma falha terminal da geração dela. {@code fencedEpoch > 0} quando o terminal é da
+     * cerca ({@code FENCED} ou {@code UNSUPPORTED_BY_NODE}): a época sob a qual ele foi decidido, que cada contexto
+     * confere de novo (o aviso pode chegar depois de um {@code open} com época maior). {@code 0} nos outros terminais.
+     * Fora de qualquer lock: um contexto pode se fechar aqui, e o fechamento solta a rota.
      */
-    private void notifyFenceTerminal(SeriesRoute route, SeriesWrite write, NgrrdClusterException failure, long epoch) {
+    private void notifyTerminal(SeriesRoute route, NgrrdClusterException failure, long fencedEpoch) {
+        routeProbe.beforeTerminal(route.key, failure);
+        if (failure.code() == ErrorCode.SERIES_DELETED) {
+            placementLookup.noteDeleted(route.key, route.generation);
+        }
+        notifyTerminal(route, contextsOf(route), failure, fencedEpoch);
+    }
+
+    private static void notifyTerminal(SeriesRoute route, WriterContext[] contexts, NgrrdClusterException failure,
+            long fencedEpoch) {
+        for (WriterContext context : contexts) {
+            try {
+                context.onTerminal(route.key, route.generation, failure, fencedEpoch);
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.WARNING, "Falha ao avisar um escritor do terminal de " + route.key, e);
+            }
+        }
+    }
+
+    /**
+     * Avisa o terminal da cerca decidido sob {@code epoch}, só se a rota ainda recusar essa época (conferido sob
+     * {@code route.lock}): um {@code open} com época maior que limpou a rota entre a decisão e o aviso cancela o aviso.
+     * Cada contexto confere de novo a própria época (a subida pode chegar depois desta conferência). Fora de lock.
+     */
+    private void notifyFenceTerminal(SeriesRoute route, NgrrdClusterException failure, long epoch) {
         route.lock.lock();
         try {
-            if (route.fenceCode == null || route.writerEpoch > epoch) {
+            if (!refusesEpoch(route, epoch)) {
                 return;
             }
         } finally {
             route.lock.unlock();
         }
-        terminalListener.terminal(write, failure, Math.max(1L, epoch));
+        notifyTerminal(route, failure, Math.max(1L, epoch));
+    }
+
+    /**
+     * A cerca da rota recusa um escritor de época {@code epoch}: ela vale até {@link SeriesRoute#fenceEpoch}, e um
+     * contexto de época maior segue escrevendo. Sob {@code route.lock}.
+     */
+    private static boolean refusesEpoch(SeriesRoute route, long epoch) {
+        return route.fenceCode != null && epoch <= route.fenceEpoch;
+    }
+
+    /**
+     * A cerca recusa a rota inteira (a maior época que ela já viu), e não só um contexto de época menor. É o que as
+     * barreiras, que não têm época, consultam. Sob {@code route.lock}.
+     */
+    private static boolean fencedOut(SeriesRoute route) {
+        return refusesEpoch(route, route.writerEpoch);
     }
 
     /**
      * Confere se um nó honra a cerca por escritor ({@code write.fencing}) antes de uma rota com epoch segui-lo num
-     * redirecionamento (D9). Devolve a recusa confirmada ({@link ErrorCode#UNSUPPORTED_BY_NODE}) ou {@code null}
-     * (capacidade presente, ou não confirmada por prazo ou transporte: o eco do próximo lote decide). Pode bloquear
+     * redirecionamento (D9). Só {@link NodeCapabilities.Support#REFUSED} recusa; com a capacidade não confirmada por
+     * prazo ou transporte ({@link NodeCapabilities.Support#UNKNOWN}), o eco do próximo lote decide. Pode bloquear
      * (leitura forte no líder); nunca é chamada sob lock.
      */
     @FunctionalInterface
     interface FencingSupport {
-        /** Nenhuma conferência: todo nó é aceito (testes e uso sem catálogo). */
-        FencingSupport ANY = nodeId -> null;
+        /** Nenhuma conferência: todo nó é aceito, sem confirmação (testes e uso sem catálogo). */
+        FencingSupport ANY = nodeId -> NodeCapabilities.Support.UNKNOWN;
 
-        NgrrdClusterException refusal(String nodeId);
+        NodeCapabilities.Support support(String nodeId);
     }
+
+    /**
+     * Resultado da conferência da cerca de um dono novo.
+     *
+     * @param refusal   recusa confirmada, ou {@code null}
+     * @param confirmed {@code true} só com a capacidade confirmada; sem consulta ou com status desconhecido,
+     *                  {@code false}
+     */
+    private record OwnerCheck(NgrrdClusterException refusal, boolean confirmed) {
+        static final OwnerCheck UNCHECKED = new OwnerCheck(null, false);
+        static final OwnerCheck CONFIRMED = new OwnerCheck(null, true);
+    }
+
+    /** Conferência memorizada de um nó: quando terminou ({@code nanoTime}) e o resultado. */
+    private record MemorizedCheck(long atNanos, OwnerCheck result) { }
 
     /** Intervalo mínimo entre dois {@code NGRRD_WRITER_UNFENCED} do mesmo nó. */
     static final long UNFENCED_WARN_INTERVAL_MS = 60_000L;
     /** {@code client.requireFencing} (D40): falta de eco torna a rota terminal em vez de só avisar. */
     private volatile boolean requireFencing;
     private volatile FencingSupport fencingSupport = FencingSupport.ANY;
+    private volatile ToLongFunction<String> fencingAdvertisedAt = nodeId -> -1L;
     /** Amostras que terminaram com {@code FENCED} (recusadas pelo dono ou falhadas no cliente). */
     private final LongAdder fencedCount = new LongAdder();
     /** Amostras do epoch anterior concluídas pela drenagem de um {@code open} que subiu o epoch. */
@@ -418,22 +589,33 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /** Avisos {@code NGRRD_WRITER_UNFENCED} suprimidos por nó desde o último emitido. */
     private final ConcurrentMap<String, LongAdder> suppressedUnfencedWarns = new ConcurrentHashMap<>();
     /**
-     * Validade da conferência de {@code write.fencing} por nó que não recusou (capacidade presente ou status
-     * desconhecido): um líder lento custa no máximo uma espera por nó nessa janela (e não uma por série redirecionada
-     * na mesma drenagem). Uma recusa nunca é memorizada.
+     * Validade da conferência de {@code write.fencing} por nó: um líder lento custa no máximo uma espera por nó nessa
+     * janela (e não uma por série redirecionada na mesma drenagem). Uma recusa memorizada só vale para a escrita direta
+     * ({@link #checkCapability}), que não fica terminal com ela.
      */
     static final long FENCING_CHECK_TTL_MS = 2_000L;
-    /** Quando terminou a última conferência de {@code write.fencing} de cada nó que não recusou ({@code nanoTime}). */
-    private final ConcurrentMap<String, Long> fencingChecks = new ConcurrentHashMap<>();
+    /** Última conferência de {@code write.fencing} de cada nó. */
+    private final ConcurrentMap<String, MemorizedCheck> fencingChecks = new ConcurrentHashMap<>();
 
     /**
      * Política da cerca por escritor no cliente (8.16.0): {@code requireFencing} ({@code client.requireFencing}, D40)
      * e a conferência de {@code write.fencing} no redirecionamento ({@code null} = {@link FencingSupport#ANY}).
      */
     void fencingPolicy(boolean requireFencing, FencingSupport support) {
+        fencingPolicy(requireFencing, support, nodeId -> -1L);
+    }
+
+    /**
+     * Como {@link #fencingPolicy(boolean, FencingSupport)}, com a consulta local do {@code reportedAtEpochMs} do status de
+     * um nó que anuncia {@code write.fencing} ({@code -1} quando não anuncia): um status mais novo encerra a recusa por nó
+     * de {@code requireFencing} (§3.7) antes dos {@value #UNFENCED_NODE_PROBE_MS} ms. Precisa responder rápido, sem RPC.
+     */
+    void fencingPolicy(boolean requireFencing, FencingSupport support, ToLongFunction<String> advertisedAt) {
         this.requireFencing = requireFencing;
         this.fencingSupport = support != null ? support : FencingSupport.ANY;
+        this.fencingAdvertisedAt = Objects.requireNonNull(advertisedAt, "advertisedAt");
         fencingChecks.clear();
+        unfencedNodes.clear();
     }
 
     /**
@@ -509,35 +691,53 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * vai para a maior. Sem nenhuma segunda época no lote (o caso comum), nenhum mapa é alocado.
      */
     static long mostFrequentEpoch(Collection<List<Pending>> seriesWrites) {
-        long first = 0L;
-        int firstCount = 0;
-        Map<Long, int[]> counts = null;
-        for (List<Pending> writes : seriesWrites) {
-            long epoch = writes.get(0).epoch();
+        return EpochTally.of(seriesWrites).mostFrequent();
+    }
+
+    /** Contagem das épocas das séries de um lote ({@link #mostFrequentEpoch}), feita enquanto o lote é montado. */
+    private static final class EpochTally {
+        private long first;
+        private int firstCount;
+        /** Só a partir da segunda época distinta. */
+        private Map<Long, int[]> counts;
+
+        static EpochTally of(Collection<List<Pending>> seriesWrites) {
+            EpochTally tally = new EpochTally();
+            for (List<Pending> writes : seriesWrites) {
+                tally.add(writes.get(0).epoch());
+            }
+            return tally;
+        }
+
+        /** Mais uma série, com a época {@code epoch}. */
+        void add(long epoch) {
             if (counts == null) {
                 if (firstCount == 0 || epoch == first) {
                     first = epoch;
                     firstCount++;
-                    continue;
+                    return;
                 }
                 counts = new HashMap<>();
                 counts.put(first, new int[]{firstCount});
             }
             counts.computeIfAbsent(epoch, ignored -> new int[1])[0]++;
         }
-        if (counts == null) {
-            return first;
-        }
-        long best = 0L;
-        int bestCount = -1;
-        for (Map.Entry<Long, int[]> entry : counts.entrySet()) {
-            int count = entry.getValue()[0];
-            if (count > bestCount || (count == bestCount && entry.getKey() > best)) {
-                best = entry.getKey();
-                bestCount = count;
+
+        long mostFrequent() {
+            if (counts == null) {
+                return first;
             }
+            long best = 0L;
+            int bestCount = -1;
+            for (Map.Entry<Long, int[]> entry : counts.entrySet()) {
+                int count = entry.getValue()[0];
+                if (count > bestCount || (count == bestCount && entry.getKey() > best)) {
+                    best = entry.getKey();
+                    bestCount = count;
+                }
+            }
+            return best;
         }
-        return best;
     }
 
     /**
@@ -584,42 +784,72 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * Recusa confirmada do dono novo {@code newOwner} para a rota com epoch, ou {@code null}. Sem epoch, ou sem troca
-     * de dono, não consulta nada. Uma falha inesperada da conferência vai para o log e não recusa.
+     * Conferência da cerca do dono novo {@code newOwner} para a rota com epoch. Sem epoch, ou sem troca de dono, não
+     * consulta nada. Uma falha inesperada da conferência vai para o log e não recusa.
      */
-    private NgrrdClusterException fencingRefusal(SeriesRoute route, String currentOwner, String newOwner) {
+    private OwnerCheck checkNewOwner(SeriesRoute route, String currentOwner, String newOwner, ProbeTurn turn) {
         if (route.writerEpoch <= 0 || newOwner == null || newOwner.equals(currentOwner)) {
-            return null;
+            return OwnerCheck.UNCHECKED;
         }
-        Long checkedAt = fencingChecks.get(newOwner);
-        if (checkedAt != null && System.nanoTime() - checkedAt < TimeUnit.MILLISECONDS.toNanos(FENCING_CHECK_TTL_MS)) {
-            return null;
-        }
-        NgrrdClusterException refusal;
-        try {
-            NgrrdClusterException found = fencingSupport.refusal(newOwner);
-            refusal = found != null && found.code() == ErrorCode.UNSUPPORTED_BY_NODE ? found : null;
-        } catch (RuntimeException e) {
-            LOGGER.log(Level.FINE, e, () -> "Falha ao conferir write.fencing em " + newOwner + " para " + route.key);
-            refusal = null;
-        }
-        if (refusal == null) {
-            // Só "sem recusa" (capacidade presente ou status desconhecido) é memorizado: uma recusa é conferida de novo
-            // a cada redirecionamento, porque um nó que acaba de anunciar write.fencing (rolling upgrade) não pode
-            // tornar uma rota terminal por uma resposta de até 2 s atrás.
-            fencingChecks.put(newOwner, System.nanoTime());
-        } else {
-            fencingChecks.remove(newOwner);
-        }
-        return refusal;
+        NgrrdClusterException refusal = registeredRefusal(newOwner, turn);
+        // A recusa torna a rota terminal: nunca por uma resposta memorizada.
+        return refusal != null ? new OwnerCheck(refusal, false) : checkCapability(route.key, newOwner, turn, false);
+    }
+
+    /** Recusa por nó de {@code requireFencing} ({@link #refusedAsUnfenced}), ou {@code null}. Só local; fora de lock. */
+    private NgrrdClusterException registeredRefusal(String owner, ProbeTurn turn) {
+        return refusedAsUnfenced(owner, turn)
+                ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, owner + " respondeu sem confirmar a cerca;"
+                        + " client.requireFencing exige a cerca")
+                : null;
     }
 
     /**
-     * Torna a rota terminal pela cerca ({@code code}): admissões novas lançam, e as amostras pendentes com epoch
-     * {@code <= epoch} falham no cliente. {@code failureCode} passa a ser {@code code}, para as barreiras e o release.
-     * Sob {@code route.lock}.
+     * Conferência de {@code write.fencing} de {@code newOwner}, que pode ler o líder. Uma recusa do líder já responde a
+     * sondagem de {@code turn}: a vez é gasta sem lote, senão cada escrita recusada leria o líder de novo. Fora de
+     * lock.
+     *
+     * @param recentRefusal {@code true} aceita uma recusa memorizada há até {@value #FENCING_CHECK_TTL_MS} ms, para quem
+     *                      só perde esta escrita; {@code false} a confere de novo, para quem fica terminal com ela: um
+     *                      nó que acaba de anunciar {@code write.fencing} (rolling upgrade) não pode fechar um handle
+     *                      por uma resposta velha. A recusa memorizada não gasta a vez de {@code turn}
+     */
+    private OwnerCheck checkCapability(String seriesKey, String newOwner, ProbeTurn turn, boolean recentRefusal) {
+        MemorizedCheck memorized = fencingChecks.get(newOwner);
+        if (memorized != null && (recentRefusal || memorized.result().refusal() == null)
+                && System.nanoTime() - memorized.atNanos() < TimeUnit.MILLISECONDS.toNanos(FENCING_CHECK_TTL_MS)) {
+            return memorized.result();
+        }
+        NodeCapabilities.Support support;
+        try {
+            support = fencingSupport.support(newOwner);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, e, () -> "Falha ao conferir write.fencing em " + newOwner + " para " + seriesKey);
+            support = NodeCapabilities.Support.UNKNOWN;
+        }
+        OwnerCheck result = switch (support) {
+            case ADVERTISED -> OwnerCheck.CONFIRMED;
+            case UNKNOWN -> OwnerCheck.UNCHECKED;
+            case REFUSED -> new OwnerCheck(new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
+                    newOwner + " não anuncia " + StorageCapabilities.WRITE_FENCING), false);
+        };
+        if (result.refusal() != null && turn != null) {
+            turn.spend(newOwner);
+        }
+        fencingChecks.put(newOwner, new MemorizedCheck(System.nanoTime(), result));
+        return result;
+    }
+
+    /**
+     * Torna a rota terminal pela cerca ({@code code}) para os escritores de época {@code <= epoch}: as admissões deles
+     * lançam, e as amostras pendentes dessas épocas falham no cliente. Uma época menor que a de uma cerca já registrada
+     * não muda nada. {@code failureCode} passa a ser {@code code}, para as barreiras e o release. Sob
+     * {@code route.lock}.
      */
     private void fenceLocked(SeriesRoute route, ErrorCode code, String message, long epoch) {
+        if (route.fenceCode != null && epoch < route.fenceEpoch) {
+            return;
+        }
         route.fenceCode = code;
         if (!route.fenceCounted && !route.detached) {
             // Incrementa antes de soltar o lock: quem lê o contador depois deste retorno vê a rota cercada.
@@ -627,7 +857,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             fencedRoutes.incrementAndGet();
         }
         route.fenceMessage = message;
-        route.fenceEpoch = Math.max(route.fenceEpoch, Math.max(epoch, route.writerEpoch));
+        route.fenceEpoch = epoch;
         // Série removida ou em quarentena tem precedência (o desfecho do release continua SERIES_DELETED), e uma falha
         // anterior sem relação com a cerca (BARRIER guarda só a primeira) mantém o próprio código.
         boolean unrelatedFirstFailure = !marksMode && route.firstFailedSequence != Long.MAX_VALUE
@@ -741,14 +971,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * {@code requireFencing}: o chamador falha a operação.
      */
     @Override public boolean noteUnfenced(String key, String generation, String owner, long writerEpoch, String via) {
-        SeriesRoute route = routes.get(key);
+        SeriesRoute route = lockCurrent(key);
+        String routeOwner = null;
         if (route != null) {
-            route.lock.lock();
             try {
+                routeOwner = route.owner;
                 // Uma reabertura velha (epoch menor que o da rota) não decide nada sobre a rota.
-                if (isCurrent(route) && Objects.equals(route.generation, generation)
-                        && writerEpoch >= route.writerEpoch) {
-                    route.unfenced = true;
+                if (Objects.equals(route.generation, generation) && writerEpoch >= route.writerEpoch) {
+                    setUnfencedLocked(route, true);
                     if (requireFencing) {
                         fenceLocked(route, ErrorCode.UNSUPPORTED_BY_NODE, unfencedMessage(owner, key, writerEpoch, via),
                                 writerEpoch);
@@ -758,11 +988,152 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 route.lock.unlock();
             }
         }
+        noteUnfencedNode(owner);
         warnUnfenced(owner, key, writerEpoch, via);
-        if (requireFencing && route != null) {
-            scheduleFlush(route.owner, buffers.get(route.owner));
+        if (requireFencing && routeOwner != null) {
+            scheduleFlush(routeOwner, buffers.get(routeOwner));
         }
         return requireFencing;
+    }
+
+    /**
+     * Recusa de {@code client.requireFencing} por nó (§3.7): o nó respondeu {@code OK} sem o eco da cerca. Com a rota
+     * efêmera, guardar isso só na rota faria cada rota recriada gravar mais um lote sem cerca.
+     *
+     * @param sinceMs    instante do registro ou da última sondagem liberada
+     * @param reportedAt {@code reportedAtEpochMs} do status local do nó, no registro, se ele anunciava
+     *                   {@code write.fencing}; {@code -1} se não anunciava
+     */
+    private record UnfencedNode(long sinceMs, long reportedAt) { }
+
+    /** Depois deste tempo sem status novo do nó, uma rota volta a sondar a cerca dele. */
+    static final long UNFENCED_NODE_PROBE_MS = 60_000L;
+    /** Nós sem cerca confirmada ({@link UnfencedNode}); só com {@code requireFencing}. Limitado pelo número de nós. */
+    private final ConcurrentMap<String, UnfencedNode> unfencedNodes = new ConcurrentHashMap<>();
+
+    /** Registra que {@code owner} não confirmou a cerca; sem {@code requireFencing}, nada. Fora de lock. */
+    private void noteUnfencedNode(String owner) {
+        if (requireFencing) {
+            unfencedNodes.put(owner, new UnfencedNode(clock.millis(), fencingAdvertised(owner)));
+        }
+    }
+
+    /** {@code owner} confirmou a cerca: a recusa por nó sai. */
+    private void clearUnfencedNode(String owner) {
+        if (!unfencedNodes.isEmpty()) {
+            unfencedNodes.remove(owner);
+        }
+    }
+
+    /** {@code reportedAtEpochMs} do status local de {@code owner} se ele anuncia {@code write.fencing}; senão {@code -1}. */
+    private long fencingAdvertised(String owner) {
+        try {
+            return fencingAdvertisedAt.applyAsLong(owner);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, e, () -> "Falha ao consultar o status local de write.fencing de " + owner);
+            return -1L;
+        }
+    }
+
+    /**
+     * {@code owner} está registrado sem cerca confirmada e não deve receber amostras com época. O registro sai aqui com
+     * um status local mais novo que anuncia {@code write.fencing}. Passados {@link #UNFENCED_NODE_PROBE_MS}, uma única
+     * chamada devolve {@code false} (a rota que sonda) e as demais seguem recusadas até a resposta dela, ou por mais um
+     * intervalo. A vez de sondar fica em {@code turn}, que passa de novo pelo mesmo nó sem gastar outra. Só consulta
+     * local, sem espera; fora de lock.
+     *
+     * @param turn vez de sondar de quem chama; só é {@code null} sem {@code requireFencing}
+     */
+    private boolean refusedAsUnfenced(String owner, ProbeTurn turn) {
+        UnfencedNode mark = requireFencing ? unfencedNodes.get(owner) : null;
+        if (mark == null || turn.holds(owner, mark)) {
+            return false;
+        }
+        if (fencingAdvertised(owner) > mark.reportedAt()) {
+            unfencedNodes.remove(owner, mark);
+            return false;
+        }
+        long now = clock.millis();
+        if (now - mark.sinceMs() < UNFENCED_NODE_PROBE_MS) {
+            return true;
+        }
+        UnfencedNode probing = new UnfencedNode(now, mark.reportedAt());
+        if (!unfencedNodes.replace(owner, mark, probing)) {
+            return true;
+        }
+        turn.take(owner, mark, probing);
+        return false;
+    }
+
+    /**
+     * Vez de sondar um nó sem cerca confirmada ({@link #refusedAsUnfenced}), durante uma admissão ou um redirecionamento.
+     * Gasta ({@link #spend}) quando uma amostra segue para o nó, cujo eco decide o registro; senão volta
+     * ({@link #release}), e a próxima escrita pode sondar. De uma thread só.
+     */
+    private final class ProbeTurn {
+        private String node;
+        private UnfencedNode previous;
+        private UnfencedNode probing;
+
+        boolean holds(String owner, UnfencedNode mark) {
+            return owner.equals(node) && mark.equals(probing);
+        }
+
+        void take(String owner, UnfencedNode mark, UnfencedNode replacement) {
+            release();
+            node = owner;
+            previous = mark;
+            probing = replacement;
+        }
+
+        /** Uma amostra seguiu para {@code owner}; de outro nó, a vez continua por gastar. */
+        void spend(String owner) {
+            if (owner.equals(node)) {
+                node = null;
+            }
+        }
+
+        /** Devolve a vez não gasta; um registro mais novo do nó prevalece. */
+        void release() {
+            if (node != null) {
+                unfencedNodes.replace(node, probing, previous);
+                node = null;
+            }
+        }
+    }
+
+    /**
+     * Um escritor de época {@code epoch} vai passar a valer numa rota que ainda não a tem (rota recriada, ou de um
+     * escritor de época menor): confere antes, como no redirecionamento, se o dono honra a cerca. Lança sem admitir nada
+     * se o dono está registrado sem cerca confirmada ({@link #refusedAsUnfenced}) ou se o status dele no líder não
+     * anuncia {@code write.fencing}. A segunda consulta pode ler o líder: fora de lock, na thread de quem escreve.
+     *
+     * <p>Um contexto que recria a rota no dono do último {@code OPEN} aceito dele, ou no que confirmou a cerca depois
+     * ({@link WriterContext#openedOn}), não faz a segunda consulta: a saída da rota ociosa é invisível para quem escreve,
+     * e o eco de cada lote continua sendo a prova da cerca, como na rota que não saiu. A consulta que confirma o dono
+     * avisa o contexto ({@link WriterContext#onOwnerConfirmed}). Um contexto que não prende a geração (a escrita direta)
+     * aceita uma recusa de até {@value #FENCING_CHECK_TTL_MS} ms, senão cada escrita recusada leria o líder.</p>
+     */
+    private void refuseUnfencedOwner(SeriesRoute route, WriterContext context, long epoch, ProbeTurn turn) {
+        String owner;
+        route.lock.lock();
+        try {
+            owner = route.owner;
+        } finally {
+            route.lock.unlock();
+        }
+        NgrrdClusterException refusal = registeredRefusal(owner, turn);
+        if (refusal == null && !context.openedOn(owner)) {
+            OwnerCheck check = checkCapability(route.key, owner, turn, !context.pinsGeneration());
+            refusal = check.refusal();
+            if (check.confirmed()) {
+                notifyConfirmed(route, owner, context);
+            }
+        }
+        if (refusal != null) {
+            throw new RouteFencedException(refusal.code(), "escrita de " + route.key + " recusada: " + owner
+                    + " não honra a cerca por escritor (writerEpoch=" + epoch + "): " + refusal.getMessage(), epoch);
+        }
     }
 
     /**
@@ -772,22 +1143,23 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * cliente no próximo lote.
      */
     @Override public void fenceRoute(String key, String generation, ErrorCode code, String message, long epoch) {
-        SeriesRoute route = routes.get(key);
+        SeriesRoute route = lockCurrent(key);
         if (route == null) {
             return;
         }
-        route.lock.lock();
+        String owner;
         try {
             // Como no FENCED do lote: um epoch menor que o da rota (reabertura velha, concorrente a um open com epoch
             // maior) não cerca a rota no epoch novo.
-            if (!isCurrent(route) || !Objects.equals(route.generation, generation) || epoch < route.writerEpoch) {
+            if (!Objects.equals(route.generation, generation) || epoch < route.writerEpoch) {
                 return;
             }
             fenceLocked(route, code, message, epoch);
+            owner = route.owner;
         } finally {
             route.lock.unlock();
         }
-        scheduleFlush(route.owner, buffers.get(route.owner));
+        scheduleFlush(owner, buffers.get(owner));
     }
 
     /**
@@ -798,15 +1170,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     @Override public long drainBeforeEpochRaise(String key, String generation, long newEpoch,
             BarrierDeadline deadline) {
-        SeriesRoute route = routes.get(key);
+        SeriesRoute route = lockCurrent(key);
         if (route == null) {
             return 0L;
         }
         long boundary;
         long startCompleted;
-        route.lock.lock();
         try {
-            if (!isCurrent(route) || !Objects.equals(route.generation, generation) || route.writerEpoch >= newEpoch
+            if (!Objects.equals(route.generation, generation) || route.writerEpoch >= newEpoch
                     || route.completed >= route.submitted) {
                 return 0L;
             }
@@ -860,12 +1231,38 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return drainedOnReopenCount.sum();
     }
 
-    /** Rotas com epoch cujo dono não confirmou a cerca na última reabertura ou no último lote (gauge, D40). */
+    /**
+     * Rotas <strong>ativas</strong> com epoch cujo dono não confirmou a cerca na última reabertura ou no último lote
+     * (gauge, D40). Conta rotas no mapa, não séries: cai quando uma rota ociosa sai pela varredura, sem que nada tenha
+     * mudado no nó, e volta a subir quando a série escreve de novo sem a confirmação.
+     */
     public int unfencedSeries() {
+        return Math.max(0, unfencedRoutes.get());
+    }
+
+    /**
+     * Liga ou desliga {@code route.unfenced} e acompanha o contador das rotas vivas. Uma rota destacada nunca conta. Sob
+     * {@code route.lock}.
+     */
+    private void setUnfencedLocked(SeriesRoute route, boolean unfenced) {
+        if (route.detached || route.unfenced == unfenced) {
+            return;
+        }
+        route.unfenced = unfenced;
+        unfencedRoutes.addAndGet(unfenced ? 1 : -1);
+    }
+
+    /** Rotas do mapa não cercadas, contadas uma a uma sob o lock — visível para testes. */
+    int liveUnfencedRoutes() {
         int count = 0;
         for (SeriesRoute route : routes.values()) {
-            if (route.unfenced) {
-                count++;
+            route.lock.lock();
+            try {
+                if (route.unfenced && !route.detached) {
+                    count++;
+                }
+            } finally {
+                route.lock.unlock();
             }
         }
         return count;
@@ -938,11 +1335,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * Sem holder explícito: a rota fica presa a um holder permanente ({@link #PINNED_HOLDER}) e nunca sai do
-     * mapa, como antes da 8.15.0. Os handles usam {@link #beginGeneration(String, String, String, Object)}.
+     * Sem holder explícito: a rota fica presa ao contexto fixo ({@link #PINNED}) e nunca sai do mapa, como antes da
+     * 8.15.0. Os handles usam {@link #beginGeneration(String, String, String, WriterContext)}.
      */
     @Override public void beginGeneration(String key, String generation, String owner) {
-        beginGeneration(key, generation, owner, PINNED_HOLDER);
+        beginGeneration(key, generation, owner, PINNED);
     }
 
     /**
@@ -956,14 +1353,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      *   <li>Sem rota: cria com {@code {holder}}; sem holder, não cria.</li>
      * </ul>
      *
+     * <p>Os contextos da rota aposentada por outra geração são avisados depois da troca, fora de qualquer lock:
+     * {@code SERIES_DELETED} se há rota nova, {@link RouteClosedException} se a chave ficou sem rota.</p>
+     *
      * <p>Roda dentro de {@code routes.compute} (bin do mapa → {@code route.lock}); nunca remove outra rota daqui.</p>
      */
-    @Override public void beginGeneration(String key, String generation, String owner, Object holder) {
+    @Override public void beginGeneration(String key, String generation, String owner, WriterContext holder) {
         beginGeneration(key, generation, owner, holder, 0L);
     }
 
     /**
-     * Como {@link #beginGeneration(String, String, String, Object)}, depois de um {@code OPEN} aceito com o epoch do
+     * Como {@link #beginGeneration(String, String, String, WriterContext)}, depois de um {@code OPEN} aceito com o epoch do
      * escritor {@code writerEpoch} ({@code 0} = sem epoch). Na mesma geração, com holder, um epoch maior que o da rota
      * passa a valer para as admissões seguintes e limpa explicitamente a rota terminal pela cerca
      * ({@code fenceCode}, e {@code failureCode}/{@code failureMessage}/{@code firstFailedSequence} quando a falha
@@ -971,96 +1371,130 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * {@code writerEpoch}. A rota encontrada aqui nunca está destacada (só o {@code compute} que a tira do mapa liga
      * a flag).
      */
-    @Override public void beginGeneration(String key, String generation, String owner, Object holder,
+    @Override public void beginGeneration(String key, String generation, String owner, WriterContext holder,
             long writerEpoch) {
-        boolean[] marksReady = {false};
-        boolean[] dropped = {false};
+        ReplacedRoute[] replaced = {null};
         routes.compute(key, (ignored, previous) -> {
             if (previous == null) {
-                return holder == null ? null : new SeriesRoute(key, owner, generation, holder, writerEpoch);
+                return holder == null ? null
+                        : new SeriesRoute(key, owner, generation, holder, writerEpoch, clock.millis());
             }
             previous.lock.lock();
             try {
                 if (Objects.equals(previous.generation, generation)) {
                     if (holder != null) {
-                        previous.holders.add(holder);
-                        previous.retired = false;
-                        // Religada (por exemplo, open() concorrente a um release): volta a ser uma rota comum, e
-                        // uma falha posterior não pode sair do mapa sem ser reportada.
-                        previous.failuresDelivered = false;
+                        previous.attach(holder);
                         if (writerEpoch > previous.writerEpoch) {
                             previous.writerEpoch = writerEpoch;
                             clearFenceLocked(previous);
                         }
                         if (writerEpoch > 0) {
                             // OPEN aceito com eco: a cerca está confirmada no dono.
-                            previous.unfenced = false;
+                            setUnfencedLocked(previous, false);
                         }
                     }
                     return previous;
                 }
-                // Explicit OPEN retires a removed generation, including buffered and in-flight writes.
-                // Destacada já aqui, sob previous.lock: o compute só publica a rota nova depois que este lambda
-                // solta o lock, e quem pegar o lock nessa janela ainda veria previous no mapa.
-                detachLocked(previous);
-                // As amostras dela no spill ficam lá e são descartadas no reabastecimento (só decrementam o
-                // spilledPending dela); a geração nova não fica pausada por elas.
-                forgetSpillRedirect(previous);
-                for (NodeBuffer buffer : buffers.values()) extractSeriesFrom(buffer, key);
-                // Só as sequências sem desfecho: as já concluídas fora de ordem (perdas do spill) foram contadas
-                // em lost() e não entram de novo em samplesFailed nem nas marcas.
-                long remaining = previous.pendingWithoutOutcome();
-                samplesFailedCount.add(remaining);
-                previous.advanceInOrder(remaining, marksMode ? SeriesStatus.SERIES_DELETED : null, marksMode,
-                        "generation replaced: " + key);
-                previous.completed = previous.submitted;
-                previous.doneAhead.clear();
-                previous.firstFailedSequence = 0;
-                previous.failureCode = ErrorCode.SERIES_DELETED;
-                previous.failureMessage = "generation replaced: " + key;
-                marksReady[0] = releaseWaiters(previous);
-                previous.progress.signalAll();
-                // MARKS: the retired route stays indexed until a mark collects its unreported failures.
-                if (!marksMode || isIdle(previous)) {
-                    synchronized (pendingLock) { pendingRoutes.remove(previous); }
-                }
-                if (holder == null) {
-                    dropped[0] = true;
-                    return null;
-                }
-                return new SeriesRoute(key, owner, generation, holder, writerEpoch);
+                replaced[0] = replaceLocked(previous);
+                return holder == null ? null
+                        : new SeriesRoute(key, owner, generation, holder, writerEpoch, clock.millis());
             } finally { previous.lock.unlock(); }
         });
-        if (dropped[0]) {
-            // Fora do compute: a geração aposentada saiu do mapa sem rota nova (abertura somente leitura).
-            routesRemovedCount.increment();
-            lastRetryLogMs.remove(key);
+        if (holder != null && writerEpoch > 0) {
+            clearUnfencedNode(owner);
         }
-        if (marksReady[0]) scheduleMarkCompletion();
+        if (replaced[0] != null) {
+            if (holder == null) {
+                // A geração aposentada saiu do mapa sem rota nova (abertura somente leitura).
+                routesRemovedCount.increment();
+            }
+            settleReplaced(replaced[0], holder, holder == null ? closedRoute(key)
+                    : new NgrrdClusterException(ErrorCode.SERIES_DELETED, "generation replaced: " + key));
+        }
+    }
+
+    /**
+     * Rotas tiradas do mapa por outra geração cujos contextos ainda estão sendo avisados: até lá, a barreira de um deles
+     * que não acha rota falha ({@link #awaitGeneration}) em vez de tomar a rota por ociosa. Entra dentro do
+     * {@code compute} que troca a rota ({@link #replaceLocked}) e sai no fim de {@link #settleReplaced}; quase sempre
+     * vazio.
+     */
+    private final Set<SeriesRoute> settlingRoutes = ConcurrentHashMap.newKeySet();
+
+    /** Rota tirada do mapa por outra geração; {@code marksReady} se alguma marca ficou pronta com isso. */
+    private record ReplacedRoute(SeriesRoute route, boolean marksReady) { }
+
+    /**
+     * Aposenta a rota de uma geração substituída, com as escritas em buffer e em voo: as sem desfecho falham como
+     * {@code SERIES_DELETED}. Destacada já aqui, sob o lock dela: o {@code compute} só publica a rota nova depois que o
+     * lambda solta o lock, e quem pegar o lock nessa janela ainda a veria no mapa. Dentro do {@code compute} da chave,
+     * sob {@code previous.lock}; quem chama roda {@link #settleReplaced} depois dele.
+     */
+    private ReplacedRoute replaceLocked(SeriesRoute previous) {
+        String key = previous.key;
+        detachLocked(previous);
+        // As amostras dela no spill ficam lá e são descartadas no reabastecimento (só decrementam o spilledPending
+        // dela); a geração nova não fica pausada por elas.
+        forgetSpillRedirect(previous);
+        for (NodeBuffer buffer : buffers.values()) extractSeriesFrom(buffer, key);
+        routeRemovedListener.accept(key);
+        // Só as sequências sem desfecho: as já concluídas fora de ordem (perdas do spill) foram contadas em lost() e
+        // não entram de novo em samplesFailed nem nas marcas.
+        long remaining = previous.pendingWithoutOutcome();
+        samplesFailedCount.add(remaining);
+        previous.advanceInOrder(remaining, marksMode ? SeriesStatus.SERIES_DELETED : null, marksMode,
+                "generation replaced: " + key);
+        previous.completed = previous.submitted;
+        previous.doneAhead.clear();
+        previous.firstFailedSequence = 0;
+        previous.failureCode = ErrorCode.SERIES_DELETED;
+        previous.failureMessage = "generation replaced: " + key;
+        boolean marksReady = releaseWaiters(previous);
+        previous.progress.signalAll();
+        // MARKS: the retired route stays indexed until a mark collects its unreported failures.
+        if (!marksMode || isIdle(previous)) {
+            synchronized (pendingLock) { pendingRoutes.remove(previous); }
+        }
+        settlingRoutes.add(previous);
+        return new ReplacedRoute(previous, marksReady);
+    }
+
+    /**
+     * Fim da troca de geração, fora do {@code compute} e de qualquer lock: conclui as marcas que ficaram prontas e avisa
+     * {@code failure} aos contextos presos à geração aposentada, que se fecham e soltam a rota antiga. {@code successor},
+     * que abriu a geração nova, não está preso à antiga e não é avisado.
+     */
+    private void settleReplaced(ReplacedRoute replaced, WriterContext successor, NgrrdClusterException failure) {
+        try {
+            if (replaced.marksReady()) {
+                scheduleMarkCompletion();
+            }
+            WriterContext[] orphans = Arrays.stream(contextsOf(replaced.route()))
+                    .filter(context -> context != successor && context.pinsGeneration()).toArray(WriterContext[]::new);
+            notifyTerminal(replaced.route(), orphans, failure, 0L);
+        } finally {
+            settlingRoutes.remove(replaced.route());
+        }
     }
 
     /**
      * {@code holder} deixou de usar a rota da geração {@code generation} de {@code key}. Sem holder, a rota fica
-     * {@code retired}: novas admissões recebem {@link ErrorCode#CLOSED}, e as escritas já admitidas seguem até o
-     * desfecho; ociosa, sai do mapa aqui, senão quando a última resposta chegar ({@link #retirable}). Um holder que
-     * não está na rota (ou outra geração no mapa) é no-op. Nunca chamar sob {@code route.lock}.
+     * {@code retired}: as escritas já admitidas seguem até o desfecho; ociosa, sai do mapa aqui, senão quando a última
+     * resposta chegar ({@link #retirable}). Só a admissão de um contexto que ainda admite a religa. Um holder que não
+     * está na rota (ou outra geração no mapa) é no-op. Nunca chamar sob {@code route.lock}.
      */
-    @Override public void endGeneration(String key, String generation, Object holder) {
+    @Override public void endGeneration(String key, String generation, WriterContext holder) {
         if (holder == null) {
             return;
         }
-        SeriesRoute route = routes.get(key);
+        SeriesRoute route = lockCurrent(key);
         if (route == null) {
             return;
         }
         boolean candidate;
-        route.lock.lock();
         try {
-            if (!Objects.equals(route.generation, generation) || !route.holders.remove(holder)) {
+            if (!Objects.equals(route.generation, generation) || !route.release(holder)) {
                 return;
-            }
-            if (route.holders.isEmpty()) {
-                route.retired = true;
             }
             candidate = retirable(route);
         } finally {
@@ -1072,25 +1506,44 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * Fase 1 da remoção (marcar): a rota não tem holder, nenhuma escrita sem desfecho (inclusive em disco) e
-     * nenhuma falha a reportar — ou a falha já foi entregue ao chamador ({@code failuresDelivered}) —, nem marca
-     * esperando, redirecionamento ou consulta de dono pendentes. Só avalia, nunca remove. Chamado sob
-     * {@code route.lock}; o chamador roda {@link #tryRemove} depois de soltá-lo.
+     * Rota quiescente (§4.1): nada da série está em andamento, então ela pode sair do mapa sem perder nada, com ou sem
+     * contexto ligado (a próxima escrita a recria). Vale quando:
+     *
+     * <ul>
+     *   <li>nenhuma amostra está sem desfecho em memória, em voo ou no spill;</li>
+     *   <li>nenhuma falha está por reportar, ou ela já foi entregue ({@code failuresDelivered}). Em {@code BARRIER}, uma
+     *       falha registrada fixa a rota;</li>
+     *   <li>nenhuma marca espera, nenhum redirecionamento nem consulta de dono está pendente e nenhum release protege as
+     *       falhas dela;</li>
+     *   <li>o contexto fixo ({@link #PINNED}) não está ligado.</li>
+     * </ul>
+     *
+     * Sob {@code route.lock}.
      */
-    private boolean retirable(SeriesRoute route) {
-        return route.retired
-                && route.holders.isEmpty()
-                && (isIdle(route) || (route.failuresDelivered && route.submitted == route.completed))
+    private boolean quiescent(SeriesRoute route) {
+        return (isIdle(route) || (route.failuresDelivered && route.submitted == route.completed
+                        && route.spilledPending == 0))
                 && route.waiters.isEmpty()
                 && !route.redirectPending
-                && !route.ownerLookupPending;
+                && !route.ownerLookupPending
+                && route.activeReleases == 0
+                && !route.holds(PINNED);
     }
 
     /**
-     * Destaca a rota (ela saiu ou está saindo do mapa) e, se estava terminal pela cerca, tira-a de
-     * {@link #fencedRoutes}: só rota viva conta. Sob {@code route.lock}.
+     * Fase 1 da remoção (marcar) de uma rota que ficou sem escritor: sem holder e {@link #quiescent}. Só avalia, nunca
+     * remove. Chamado sob {@code route.lock}; o chamador roda {@link #tryRemove} depois de soltá-lo.
+     */
+    private boolean retirable(SeriesRoute route) {
+        return route.retired && route.holders.length == 0 && quiescent(route);
+    }
+
+    /**
+     * Destaca a rota (ela saiu ou está saindo do mapa) e a tira dos contadores de rotas vivas ({@link #fencedRoutes} e
+     * {@link #unfencedRoutes}). Sob {@code route.lock}.
      */
     private void detachLocked(SeriesRoute route) {
+        setUnfencedLocked(route, false);
         route.detached = true;
         if (route.fenceCounted) {
             route.fenceCounted = false;
@@ -1098,14 +1551,23 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
-    /**
-     * Fase 2 da remoção: tira {@code route} do mapa se ela ainda for a rota da chave e continuar
-     * {@link #retirable}. Ordem de locks bin do mapa → {@code route.lock}, a mesma de {@link #beginGeneration};
-     * por isso nunca roda sob um {@code route.lock} nem dentro de outro {@code compute} de {@link #routes}. Depois
-     * da remoção, já sem lock de rota, limpa o índice de pendentes, o rate limit de log e as tentativas da série nos
-     * buffers. Devolve {@code true} se removeu.
-     */
+    /** Fase 2 da remoção de uma rota sem escritor ({@link #remove} se ela continuar {@link #retirable}). */
     private boolean tryRemove(SeriesRoute route) {
+        return remove(route, this::retirable);
+    }
+
+    /**
+     * Fase 2 da remoção: tira {@code route} do mapa se ela ainda for a rota da chave e {@code condition}, avaliada de
+     * novo sob o lock dela, continuar valendo. Ordem de locks bin do mapa → {@code route.lock} → locks dos buffers, a
+     * mesma de {@link #beginGeneration}; por isso nunca roda sob um {@code route.lock} nem dentro de outro
+     * {@code compute} de {@link #routes}.
+     *
+     * <p>Tudo o que existe por chave fora da rota sai dentro do mesmo {@code computeIfPresent}: o índice de pendentes, as
+     * tentativas e a pausa da série nos buffers, o episódio de manutenção ({@link #routeRemovedListener}); e a recusa
+     * vai para o cache de rotas. Uma rota nova da chave só pode ser criada depois, então a limpeza nunca pega o estado
+     * dela. Devolve {@code true} se removeu.</p>
+     */
+    private boolean remove(SeriesRoute route, Predicate<SeriesRoute> condition) {
         boolean[] removed = {false};
         routes.computeIfPresent(route.key, (key, current) -> {
             if (current != route) {
@@ -1113,55 +1575,206 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             current.lock.lock();
             try {
-                if (!retirable(current)) {
+                if (!condition.test(current)) {
                     return current;
                 }
+                recordRetired(current);
                 // Mesma janela do beginGeneration: o mapa só remove depois que o lambda solta o lock.
                 detachLocked(current);
+                synchronized (pendingLock) {
+                    pendingRoutes.remove(current);
+                }
+                for (NodeBuffer buf : buffers.values()) {
+                    buf.lock.lock();
+                    try {
+                        buf.queue.forgetSeries(key);
+                    } finally {
+                        buf.lock.unlock();
+                    }
+                }
+                routeRemovedListener.accept(key);
                 removed[0] = true;
                 return null;
             } finally {
                 current.lock.unlock();
             }
         });
-        if (!removed[0]) {
-            return false;
+        if (removed[0]) {
+            routesRemovedCount.increment();
         }
-        routesRemovedCount.increment();
-        synchronized (pendingLock) {
-            pendingRoutes.remove(route);
-        }
-        lastRetryLogMs.remove(route.key);
-        for (NodeBuffer buf : buffers.values()) {
-            buf.lock.lock();
-            try {
-                buf.queue.forgetSeries(route.key);
-            } finally {
-                buf.lock.unlock();
-            }
-        }
-        return true;
+        return removed[0];
     }
 
     /**
-     * Confere a geração de um handle gravável antes da admissão. Sem rota, a geração do handle não tem mais onde
-     * escrever (substituída e depois removida): lança {@link RouteClosedException}, em vez de seguir em silêncio.
+     * Grava no cache de rotas o dono, a geração e a recusa terminal da rota que vai sair (§4.2), ainda dentro do
+     * {@code compute} que a tira do mapa: a próxima ativação já vê a recusa. Uma geração apagada não vai para o cache
+     * (a lápide é do {@link PlacementLookup#noteDeleted}), e {@code UNSUPPORTED_BY_NODE} é guardado por nó
+     * ({@link #unfencedNodes}). Uma falha do cache só vai para o log: perder a recusa leva a um reenvio que o nó recusa
+     * de novo. Sob {@code route.lock}.
      */
-    @Override public void checkGeneration(String key, String generation) {
-        SeriesRoute route = routes.get(key);
-        if (route == null) throw closedRoute(key);
+    private void recordRetired(SeriesRoute route) {
+        RouteCache cache = routeCache;
+        if (cache == null || route.generation == null || route.failureCode == ErrorCode.SERIES_DELETED) {
+            return;
+        }
+        ErrorCode refusal = route.failureCode == ErrorCode.QUARANTINED ? ErrorCode.QUARANTINED
+                : route.fenceCode == ErrorCode.FENCED ? ErrorCode.FENCED : null;
+        try {
+            cache.routeRetired(route.key, route.owner, route.generation, refusal,
+                    refusal == ErrorCode.FENCED ? route.fenceEpoch : 0L);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.WARNING, "Falha ao gravar no cache a saída da rota de " + route.key, e);
+        }
+    }
+
+    /**
+     * Trava a rota atual de {@code key} e a devolve com o lock tomado, ou {@code null} se a chave não tem rota. Entre o
+     * {@code routes.get} e o lock, a rota pode ter saído do mapa e outra ter sido criada com amostras novas: uma barreira
+     * na rota antiga não esperaria por elas (I3). Por isso a busca se repete até a rota travada ser a do mapa. Uma rota
+     * destacada continua visível só até o fim do {@code compute} que a tira: a espera é curta. Nunca chamar sob
+     * {@code route.lock} nem dentro de um {@code compute} de {@link #routes}.
+     */
+    private SeriesRoute lockCurrent(String key) {
+        for (;;) {
+            SeriesRoute route = routes.get(key);
+            if (route == null) {
+                return null;
+            }
+            routeProbe.beforeBarrierLock(key);
+            route.lock.lock();
+            if (isCurrent(route)) {
+                return route;
+            }
+            route.lock.unlock();
+            Thread.onSpinWait();
+        }
+    }
+
+    /**
+     * Ativa a rota de {@code key} para uma admissão de {@code context} (§3.4 e §4.1): devolve a rota do mapa ou cria uma
+     * na geração {@code generation}, com o dono {@code owner} e sem época (ela sobe na admissão). O contexto entra em
+     * {@code holders} aqui, na rota nova, ou na admissão, na que já existia.
+     *
+     * <p>A criação roda dentro de {@code routes.compute} e só com o contexto admissível (I3): ou o fechamento do contexto
+     * vê a rota no mapa e a drena, ou a admissão vê o contexto fechado. A cerca que o cache guarda da mesma geração volta
+     * para a rota nova ({@link #restoreFence}). Uma rota terminal por série apagada, sem nada em andamento, cede lugar a
+     * outra geração ({@link #supersededBy}). Nunca chamar sob {@code route.lock}.</p>
+     *
+     * <p>A quarentena é da cópia de um nó: a do cache só vale se a ativação é nesse mesmo dono. Ela vence, e quem conta o
+     * prazo é o cache: ela recusa a ativação aqui, sem criar rota. Assim cada escrita a confere de novo, nenhuma rota a
+     * mantém viva depois do prazo, e nenhuma a devolve a {@link RouteCache#routeRetired} como se fosse nova: só chega lá
+     * a que a rota recebeu do nó. Um contexto que prende a geração (um handle) não é recusado: ele se fecha no próprio
+     * terminal, então, se ainda admite, a série foi aberta depois da quarentena e a recusa guardada está velha.</p>
+     *
+     * @throws RouteClosedException  se o contexto não admite mais
+     * @throws NgrrdClusterException {@link ErrorCode#CLOSED} com o dispatcher fechado; {@link ErrorCode#SERIES_DELETED}
+     *                               se o cache tem a lápide desta geração; {@link ErrorCode#QUARANTINED} se ele tem a
+     *                               quarentena dela
+     */
+    SeriesRoute activate(String key, String owner, String generation, WriterContext context) {
+        routeProbe.beforeActivation(key);
+        NgrrdClusterException[] refused = {null};
+        ReplacedRoute[] replaced = {null};
+        SeriesRoute active = routes.compute(key, (ignored, previous) -> {
+            if (previous != null) {
+                previous.lock.lock();
+                try {
+                    if (Objects.equals(previous.generation, generation) || !supersededBy(previous, generation)) {
+                        return previous;
+                    }
+                } finally {
+                    previous.lock.unlock();
+                }
+            }
+            if (closed || !context.admissible()) {
+                return previous;
+            }
+            RouteCache cache = routeCache;
+            RouteEntry entry = cache == null ? null : cache.get(key);
+            if (entry != null && !Objects.equals(entry.generationId(), generation)) {
+                entry = null;
+            }
+            if (entry != null && entry.state() == RouteEntry.State.DELETED) {
+                refused[0] = new NgrrdClusterException(ErrorCode.SERIES_DELETED, "série apagada: " + key);
+                return previous;
+            }
+            if (entry != null && entry.refusalCode() == ErrorCode.QUARANTINED && !context.pinsGeneration()
+                    && Objects.equals(entry.ownerNodeId(), owner)) {
+                refused[0] = new NgrrdClusterException(ErrorCode.QUARANTINED, "série em quarentena: " + key);
+                return previous;
+            }
+            if (previous != null) {
+                previous.lock.lock();
+                try {
+                    replaced[0] = replaceLocked(previous);
+                } finally {
+                    previous.lock.unlock();
+                }
+            }
+            SeriesRoute created = new SeriesRoute(key, owner, generation, context, 0L, clock.millis());
+            if (entry != null && entry.refusalCode() == ErrorCode.FENCED) {
+                restoreFence(created, entry.refusalEpoch());
+            }
+            return created;
+        });
+        if (replaced[0] != null) {
+            settleReplaced(replaced[0], context,
+                    new NgrrdClusterException(ErrorCode.SERIES_DELETED, "generation replaced: " + key));
+        }
+        if (refused[0] != null) {
+            throw refused[0];
+        }
+        if (closed) {
+            throw new NgrrdClusterException(ErrorCode.CLOSED, "dispatcher fechado");
+        }
+        // Com a rota de outra geração ainda no mapa, só um contexto que admite pode tomar o lugar dela.
+        if (active == null || (!Objects.equals(active.generation, generation) && !context.admissible())) {
+            throw closedRoute(key);
+        }
+        return active;
+    }
+
+    /**
+     * A rota está terminal porque a geração dela foi apagada, sem nada em andamento, e {@code generation} é outra: a
+     * admissão de outra geração pode tomar o lugar dela. Sob {@code route.lock}.
+     */
+    private static boolean supersededBy(SeriesRoute route, String generation) {
+        return route.failureCode == ErrorCode.SERIES_DELETED && route.submitted == route.completed
+                && !Objects.equals(route.generation, generation);
+    }
+
+    /**
+     * Devolve à rota recém-criada a cerca que o cache guarda da mesma geração (§3.6), para as épocas até {@code epoch}.
+     * Ela não vence, então a rota pode gravá-la de novo ao sair. A rota ainda não foi publicada; o lock é só o que os
+     * métodos chamados exigem.
+     */
+    private void restoreFence(SeriesRoute route, long epoch) {
         route.lock.lock();
+        try {
+            fenceLocked(route, ErrorCode.FENCED, "série " + route.key + " cercada para writerEpoch <= " + epoch, epoch);
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
+    /**
+     * Confere, sem admitir nada, se a rota aceita escrita da geração {@code generation}: as recusas são as de
+     * {@link #enqueue}, para um escritor da maior época que a rota já viu. Sem rota, nada recusa. Visível para testes.
+     */
+    void checkGeneration(String key, String generation) {
+        SeriesRoute route = lockCurrent(key);
+        if (route == null) return;
         try {
             if (!Objects.equals(route.generation, generation))
                 throw new NgrrdClusterException(ErrorCode.SERIES_DELETED, "generation replaced: " + key);
             if (route.failureCode == ErrorCode.SERIES_DELETED || route.failureCode == ErrorCode.QUARANTINED)
                 throw new NgrrdClusterException(route.failureCode, route.failureMessage);
-            if (route.fenceCode != null)
+            if (fencedOut(route))
                 throw fencedRoute(route);
         } finally { route.lock.unlock(); }
     }
 
-    /** Barreira da geração de um handle gravável; sem rota, como {@link #checkGeneration}, lança {@link RouteClosedException}. */
+    /** Barreira da geração de um handle gravável; com a rota fora do mapa por ociosidade, não há o que esperar. */
     @Override public void flushGenerationSync(String key, String generation, String owner, Duration wait) {
         awaitGeneration(key, generation, budget(wait));
     }
@@ -1178,10 +1791,18 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     private void awaitGeneration(String key, String generation, BarrierDeadline deadline) {
-        SeriesRoute route = routes.get(key);
-        if (route == null) throw closedRoute(key);
+        SeriesRoute route = lockCurrent(key);
+        if (route == null) {
+            // Saiu ociosa: nada do que foi admitido está pendente. Saiu por troca de geração: as amostras pendentes foram
+            // descartadas, e quem ainda não foi avisado não pode receber sucesso (o avisado já se fechou).
+            for (SeriesRoute replaced : settlingRoutes) {
+                if (replaced.key.equals(key) && Objects.equals(replaced.generation, generation)) {
+                    throw closedRoute(key);
+                }
+            }
+            return;
+        }
         long boundary;
-        route.lock.lock();
         try {
             if (!Objects.equals(route.generation, generation))
                 throw new NgrrdClusterException(ErrorCode.SERIES_DELETED, "generation replaced: " + key);
@@ -1205,8 +1826,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final LongAdder ownerLookupsCount = new LongAdder();
     private final LongAdder redirectCyclesCount = new LongAdder();
     private final LongAdder routesRemovedCount = new LongAdder();
-    /** Marca de tempo do último log de retry por série, para o rate limit de {@link #logRetryRateLimited}. */
-    private final ConcurrentMap<String, Long> lastRetryLogMs = new ConcurrentHashMap<>();
+    private final LongAdder routesEvictedCount = new LongAdder();
     private static final long RETRY_LOG_INTERVAL_MS = 10_000L;
     /** Intervalo mínimo entre recálculos da taxa ofertada e da capacidade por tempo de um nó. */
     private static final long RATE_REFRESH_INTERVAL_MS = 1_000L;
@@ -1215,10 +1835,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     public WriteDispatcher(ClusterRpc rpc, PlacementLookup placementLookup, RetryPolicy retryPolicy,
             int batchMaxSamples, Duration batchMaxDelay, long maxBufferedSamplesPerNode,
-            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout,
-            Function<String, Boolean> reopener, Clock clock) {
+            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout, Clock clock) {
         this(rpc, placementLookup, retryPolicy, batchMaxSamples, batchMaxDelay, maxBufferedSamplesPerNode,
-                bufferFullPolicy, closeTimeout, reopener, NO_OP_OWNER_CHANGED, clock, null, null);
+                bufferFullPolicy, closeTimeout, clock, null, null);
     }
 
     /**
@@ -1230,27 +1849,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     public WriteDispatcher(ClusterRpc rpc, PlacementLookup placementLookup, RetryPolicy retryPolicy,
             int batchMaxSamples, Duration batchMaxDelay, long maxBufferedSamplesPerNode,
-            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout,
-            Function<String, Boolean> reopener, Clock clock, NgrrdClusterMetricsListener metricsListener,
-            Supplier<ClientMetricsSnapshot> metricsSupplier) {
-        this(rpc, placementLookup, retryPolicy, batchMaxSamples, batchMaxDelay, maxBufferedSamplesPerNode,
-                bufferFullPolicy, closeTimeout, reopener, NO_OP_OWNER_CHANGED, clock, metricsListener,
-                metricsSupplier);
-    }
-
-    /**
-     * Variante completa (M3), com o callback {@link #ownerChanged} de reroteamento — usada por
-     * {@code DefaultNgrrdClusterClient} para manter {@code RemoteSeriesHandle.owner} em dia após um
-     * {@code WRONG_OWNER}. {@code metricsListener}/{@code metricsSupplier} seguem a mesma regra: ambos
-     * {@code null}, ou nenhum dos dois.
-     */
-    public WriteDispatcher(ClusterRpc rpc, PlacementLookup placementLookup, RetryPolicy retryPolicy,
-            int batchMaxSamples, Duration batchMaxDelay, long maxBufferedSamplesPerNode,
-            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout,
-            Function<String, Boolean> reopener, BiConsumer<String, String> ownerChanged, Clock clock,
+            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout, Clock clock,
             NgrrdClusterMetricsListener metricsListener, Supplier<ClientMetricsSnapshot> metricsSupplier) {
         this(rpc, placementLookup, retryPolicy, batchMaxSamples, batchMaxDelay, maxBufferedSamplesPerNode,
-                bufferFullPolicy, closeTimeout, reopener, ownerChanged, clock, metricsListener, metricsSupplier,
+                bufferFullPolicy, closeTimeout, clock, metricsListener, metricsSupplier,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER);
     }
 
@@ -1260,14 +1862,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     public WriteDispatcher(ClusterRpc rpc, PlacementLookup placementLookup, RetryPolicy retryPolicy,
             int batchMaxSamples, Duration batchMaxDelay, long maxBufferedSamplesPerNode,
-            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout,
-            Function<String, Boolean> reopener, BiConsumer<String, String> ownerChanged, Clock clock,
+            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout, Clock clock,
             NgrrdClusterMetricsListener metricsListener, Supplier<ClientMetricsSnapshot> metricsSupplier,
             NgrrdClusterConfig.WriteFailureReporting failureReporting) {
         this(rpc, placementLookup, retryPolicy, batchMaxSamples, batchMaxDelay,
-                legacySamples(maxBufferedSamplesPerNode), bufferFullPolicy, closeTimeout, reopener, ownerChanged,
-                clock, metricsListener, metricsSupplier, failureReporting,
-                NgrrdClusterConfig.DEFAULT_REOPEN_PARALLELISM);
+                legacySamples(maxBufferedSamplesPerNode), bufferFullPolicy, closeTimeout, clock, metricsListener,
+                metricsSupplier, failureReporting, NgrrdClusterConfig.DEFAULT_REOPEN_PARALLELISM);
     }
 
     private static BufferLimit legacySamples(long maxBufferedSamplesPerNode) {
@@ -1284,13 +1884,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     public WriteDispatcher(ClusterRpc rpc, PlacementLookup placementLookup, RetryPolicy retryPolicy,
             int batchMaxSamples, Duration batchMaxDelay, BufferLimit bufferLimit,
-            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout,
-            Function<String, Boolean> reopener, BiConsumer<String, String> ownerChanged, Clock clock,
+            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout, Clock clock,
             NgrrdClusterMetricsListener metricsListener, Supplier<ClientMetricsSnapshot> metricsSupplier,
             NgrrdClusterConfig.WriteFailureReporting failureReporting, int reopenParallelism) {
         this(rpc, placementLookup, retryPolicy, batchMaxSamples, batchMaxDelay, bufferLimit, bufferFullPolicy,
-                closeTimeout, reopener, ownerChanged, clock, metricsListener, metricsSupplier, failureReporting,
-                reopenParallelism, null);
+                closeTimeout, clock, metricsListener, metricsSupplier, failureReporting, reopenParallelism, null);
     }
 
     /**
@@ -1300,8 +1898,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     WriteDispatcher(ClusterRpc rpc, PlacementLookup placementLookup, RetryPolicy retryPolicy,
             int batchMaxSamples, Duration batchMaxDelay, BufferLimit bufferLimit,
-            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout,
-            Function<String, Boolean> reopener, BiConsumer<String, String> ownerChanged, Clock clock,
+            NgrrdClusterConfig.BufferFullPolicy bufferFullPolicy, Duration closeTimeout, Clock clock,
             NgrrdClusterMetricsListener metricsListener, Supplier<ClientMetricsSnapshot> metricsSupplier,
             NgrrdClusterConfig.WriteFailureReporting failureReporting, int reopenParallelism,
             SpillSettings spill) {
@@ -1345,8 +1942,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             throw new IllegalArgumentException("closeTimeout deve ser > 0");
         }
         this.closeTimeoutMillis = closeTimeout.toMillis();
-        this.reopener = Objects.requireNonNull(reopener, "reopener");
-        this.ownerChanged = Objects.requireNonNull(ownerChanged, "ownerChanged");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.metricsListener = metricsListener;
         this.metricsSupplier = metricsSupplier;
@@ -1371,29 +1966,71 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 Thread.ofVirtual().name("ngrrd-write-flush-", 0).factory());
         this.tickThread = new Thread(this::tickLoop, "ngrrd-write-dispatcher");
         this.tickThread.setDaemon(true);
+        this.sweepThread = new Thread(this::sweepLoop, "ngrrd-route-sweep");
+        this.sweepThread.setDaemon(true);
         this.tickThread.start();
+        this.sweepThread.start();
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Tudo é decidido sob o {@code route.lock}: a rota ainda é a da chave, a geração é a da amostra, a cerca não
+     * recusa a época do contexto e o contexto ainda admite. O fechamento deixa o contexto inadmissível antes de
+     * fotografar a fronteira sob o mesmo lock, então toda amostra admitida é drenada por ele. Um contexto de época maior
+     * que a da rota segue a regra do {@code OPEN} com época maior: espera as amostras da época anterior, passa a valer
+     * na rota e limpa a cerca dela.</p>
+     *
+     * <p><strong>Rota efêmera (8.17, §4.1).</strong> Sem rota no mapa, ou com ela saindo do mapa no meio do caminho, a
+     * admissão a recria ({@link #activate}) e recomeça: a rota só sai quiescente, então nenhuma amostra da anterior está
+     * pendente e a ordem da série se mantém. A amostra de um contexto que não prende a geração leva a geração da rota,
+     * lida sob o lock.</p>
+     */
     @Override
-    public void enqueue(String ownerNodeId, SeriesWrite write) {
+    public void enqueue(String ownerNodeId, SeriesWrite write, WriterContext context) {
         Objects.requireNonNull(ownerNodeId, "ownerNodeId");
         Objects.requireNonNull(write, "write");
-        // Só beginGeneration cria rota: uma escrita que passou do ensureWritable antes de um close/release não
-        // recria a rota depois da remoção (seria admitida sem dreno).
-        SeriesRoute route = routes.get(write.seriesKey());
-        if (route == null) {
-            if (closed) {
-                throw new NgrrdClusterException(ErrorCode.CLOSED, "dispatcher fechado");
-            }
-            throw closedRoute(write.seriesKey());
+        Objects.requireNonNull(context, "context");
+        if (!requireFencing) {
+            admit(ownerNodeId, write, context, null);
+            return;
         }
+        ProbeTurn turn = new ProbeTurn();
+        try {
+            admit(ownerNodeId, write, context, turn);
+        } finally {
+            turn.release();
+        }
+    }
+
+    /** Laço de {@link #enqueue}; {@code turn} é a vez de sondar desta admissão, {@code null} sem {@code requireFencing}. */
+    private void admit(String ownerNodeId, SeriesWrite write, WriterContext context, ProbeTurn turn) {
+        String key = write.seriesKey();
+        SeriesRoute current = routes.get(key);
         boolean offeredCounted = false;
+        // Época para a qual esta admissão já conferiu o dono e esperou as amostras da época anterior da rota.
+        long raisedFor = 0L;
         for (;;) {
+            if (current == null) {
+                current = activate(key, ownerNodeId, write.generationId(), context);
+                raisedFor = 0L;
+            }
+            SeriesRoute route = current;
             NodeBuffer buf;
             String owner;
             boolean accepted = false;
             boolean triggerFlush = false;
             boolean spillWait = false;
+            long epoch = context.writerEpoch();
+            if (epoch > route.writerEpoch && epoch > raisedFor) {
+                // Fora do route.lock: a conferência do dono pode ler o líder, e a espera precisa que os lotes da época
+                // anterior concluam.
+                raisedFor = epoch;
+                refuseUnfencedOwner(route, context, epoch, turn);
+                drainBeforeEpochRaise(key, route.generation, epoch, budget(retryPolicy.timeout()));
+            }
+            routeProbe.beforeAdmission(key);
+            boolean abandoned = false;
             route.lock.lock();
             try {
                 while (route.redirectPending) {
@@ -1406,20 +2043,39 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 if (closed) {
                     throw new NgrrdClusterException(ErrorCode.CLOSED, "dispatcher fechado");
                 }
-                // Fora do mapa (ou destacada, ainda a caminho de sair) ou aposentada: por fechamento/release
-                // (CLOSED) ou por geração nova (SERIES_DELETED).
-                if (route.detached || routes.get(write.seriesKey()) != route || route.retired) {
-                    throw route.retired ? closedRoute(write.seriesKey())
-                            : new NgrrdClusterException(ErrorCode.SERIES_DELETED, "generation replaced: " + write.seriesKey());
+                // Fora do mapa (ou destacada, ainda a caminho de sair): recomeça com a rota atual da chave ou com uma nova.
+                if (!isCurrent(route)) {
+                    current = null;
+                    continue;
                 }
-                if (!Objects.equals(route.generation, write.generationId()))
-                    throw new NgrrdClusterException(ErrorCode.SERIES_DELETED, "generation replaced: " + write.seriesKey());
+                if (!Objects.equals(route.generation, write.generationId())) {
+                    if (context.pinsGeneration()) {
+                        if (supersededBy(route, write.generationId())) {
+                            current = null;
+                            continue;
+                        }
+                        throw new NgrrdClusterException(ErrorCode.SERIES_DELETED, "generation replaced: " + key);
+                    }
+                    write = new SeriesWrite(key, write.dsName(), write.tsEpochMs(), write.value(), route.generation);
+                }
                 if (route.failureCode == ErrorCode.SERIES_DELETED || route.failureCode == ErrorCode.QUARANTINED)
                     throw new NgrrdClusterException(route.failureCode, route.failureMessage);
-                if (route.fenceCode != null)
+                // D31: a época do contexto na admissão fica com a amostra (memória ou spill) até o desfecho dela. Relida
+                // sob o lock: ela pode ter subido desde a espera acima.
+                epoch = context.writerEpoch();
+                if (refusesEpoch(route, epoch))
                     throw fencedRoute(route);
-                // D31: o epoch vigente na admissão fica com a amostra (memória ou spill) até o desfecho dela.
-                long epoch = route.writerEpoch;
+                if (!context.admissible()) {
+                    // Fechado entre a ativação e aqui: sem nada em andamento, o contexto não fica preso à rota que ele
+                    // mesmo pode ter criado.
+                    abandoned = route.submitted == route.completed && route.release(context) && retirable(route);
+                    throw closedRoute(key);
+                }
+                if (epoch > route.writerEpoch) {
+                    route.writerEpoch = epoch;
+                    clearFenceLocked(route);
+                }
+                route.attach(context);
                 // The caller may have read RemoteSeriesHandle.owner before a concurrent redirect.
                 // Every admission uses the same route as the backlog, under the series lock.
                 owner = route.owner;
@@ -1441,7 +2097,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                             // SPILLING: a ordem FIFO do nó manda tudo para o fim do spill.
                             toSpill = true;
                         } else if (buf.queue.size() < capacityOf(buf)) {
-                            buf.queue.addLast(write, epoch);
+                            buf.queue.addLast(write, epoch, route);
                             if (isIdle(route)) {
                                 synchronized (pendingLock) {
                                     pendingRoutes.add(route);
@@ -1488,8 +2144,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 }
             } finally {
                 route.lock.unlock();
+                if (abandoned) {
+                    tryRemove(route);
+                }
             }
             if (accepted) {
+                if (turn != null) {
+                    turn.spend(owner);
+                }
                 if (triggerFlush) {
                     scheduleFlush(owner, buf);
                 }
@@ -1582,12 +2244,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     @Override
     public void flushSeriesSync(String seriesKey, String ownerNodeId, Duration maxWait) {
-        SeriesRoute route = routes.get(seriesKey);
+        SeriesRoute route = lockCurrent(seriesKey);
         if (route == null) {
             return;
         }
         long boundary;
-        route.lock.lock();
         try {
             boundary = route.submitted;
         } finally {
@@ -1664,9 +2325,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /**
      * Etapa 1 do release de {@code key} (admissão encerrada): sob {@code route.lock}, aposenta a rota ({@code retired})
-     * e fotografa a fronteira ({@code submitted}). Daí em diante, uma admissão na rota recebe {@link ErrorCode#CLOSED};
-     * um {@link #beginGeneration} posterior com a mesma geração religa a rota (zera {@code retired}), e o dreno continua
-     * esperando só a fronteira fotografada.
+     * e fotografa a fronteira ({@code submitted}). O chamador já fechou o handle liberado: daí em diante, uma admissão
+     * dele recebe {@link ErrorCode#CLOSED}. Um {@link #beginGeneration} posterior com a mesma geração, ou a admissão de
+     * outro contexto, religa a rota (zera {@code retired}), e o dreno continua esperando só a fronteira fotografada.
      *
      * <p>A rota só é aposentada se {@code holder} for o ÚNICO holder dela na geração {@code generation}, ou se ela já
      * não tiver holder; com outro holder (um handle aberto por fora do release), a rota segue viva e é só drenada. O
@@ -1680,21 +2341,20 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * releases sobrepostos da mesma rota, vale a união: o menor id de marca (o do primeiro release ativo) e a maior
      * fronteira; a proteção só sai quando o último release ativo termina ({@link #endReleaseProtection}).</p>
      */
-    ReleaseTicket beginRelease(String key, String generation, Object holder) {
-        SeriesRoute route = routes.get(key);
-        if (route == null) {
-            return null;
-        }
+    ReleaseTicket beginRelease(String key, String generation, WriterContext holder) {
         // Ordem de locks markLock → route.lock, a mesma de mark().
         if (marksMode) {
             markLock.lock();
         }
         try {
-            route.lock.lock();
+            SeriesRoute route = lockCurrent(key);
+            if (route == null) {
+                return null;
+            }
             try {
                 boolean owned = holder != null && Objects.equals(route.generation, generation)
-                        && route.holders.contains(holder);
-                if ((owned && route.holders.size() == 1) || route.holders.isEmpty()) {
+                        && route.holds(holder);
+                if ((owned && route.holders.length == 1) || route.holders.length == 0) {
                     route.retired = true;
                 }
                 if (marksMode) {
@@ -1841,20 +2501,26 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         boolean candidate;
         route.lock.lock();
         try {
-            if (ticket.holder != null && route.holders.remove(ticket.holder) && route.holders.isEmpty()) {
-                route.retired = true;
+            if (ticket.holder != null) {
+                route.release(ticket.holder);
             }
             boolean onlyDeliveredFailures = marksMode ? route.unreportedFailures.isEmpty()
                     : route.firstFailedSequence <= ticket.boundary || route.firstFailedSequence == Long.MAX_VALUE;
-            if (delivered && route.holders.isEmpty() && onlyDeliveredFailures) {
+            if (delivered && route.holders.length == 0 && onlyDeliveredFailures) {
                 route.failuresDelivered = true;
             }
             endReleaseProtection(route, ticket);
-            candidate = retirable(route);
+            candidate = delivered && !route.hasPinningHolder() ? quiescent(route) : retirable(route);
         } finally {
             route.lock.unlock();
         }
-        if (candidate) {
+        if (!candidate) {
+            return;
+        }
+        if (delivered) {
+            // §3.8: só com escrita direta ligada, a rota sai agora (a próxima escrita a recria), sem esperar a varredura.
+            remove(route, current -> !current.hasPinningHolder() && quiescent(current));
+        } else {
             tryRemove(route);
         }
     }
@@ -1978,7 +2644,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             if (perSeries && isLifecycleTerminal(route.failureCode)) {
                 throw new NgrrdClusterException(route.failureCode, route.failureMessage);
             }
-            if (perSeries && route.fenceCode != null) {
+            if (perSeries && fencedOut(route)) {
                 throw fencedRoute(route);
             }
         } else if (route.firstFailedSequence <= boundary) {
@@ -2016,6 +2682,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         closed = true;
         tickThread.interrupt();
+        sweepThread.interrupt();
         for (NodeBuffer buf : buffers.values()) {
             buf.lock.lock();
             try {
@@ -2058,6 +2725,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         markCompletionPool.shutdown();
         try {
             tickThread.join(1_000L);
+            sweepThread.join(1_000L);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -2158,7 +2826,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /** Se sobrou estado de retentativa de {@code seriesKey} (rate limit de log ou tentativas num buffer) — visível para testes. */
     boolean hasRetryState(String seriesKey) {
-        if (lastRetryLogMs.containsKey(seriesKey)) {
+        SeriesRoute route = routes.get(seriesKey);
+        if (route != null && route.lastRetryLogMs != Long.MIN_VALUE) {
             return true;
         }
         for (NodeBuffer buf : buffers.values()) {
@@ -2210,7 +2879,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         route.lock.lock();
         try {
-            return route.holders.size();
+            return route.holders.length;
         } finally {
             route.lock.unlock();
         }
@@ -2260,14 +2929,25 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return redirectCyclesCount.sum();
     }
 
-    /** Rotas de escrita no mapa agora (uma por série com handle gravável ou escrita sem desfecho). */
+    /**
+     * Rotas de escrita no mapa agora: séries com escrita em andamento ou recente. Uma rota ociosa sai pela varredura
+     * mesmo com o handle aberto.
+     */
     public int routes() {
         return routes.size();
     }
 
-    /** Rotas de escrita removidas do mapa desde a criação deste dispatcher (sem holder e ociosas). */
+    /**
+     * Rotas de escrita removidas do mapa desde a criação deste dispatcher: por falta de escritor e pela varredura
+     * ({@link #routesEvicted()}).
+     */
     public long routesRemoved() {
         return routesRemovedCount.sum();
+    }
+
+    /** Rotas despejadas pela varredura (ociosidade ou teto) desde a criação deste dispatcher. */
+    long routesEvicted() {
+        return routesEvictedCount.sum();
     }
 
     /** Retentativas observadas, agrupadas pelo {@link SeriesStatus} que as motivou. */
@@ -2630,6 +3310,90 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         buf.recordBytesPerSample(SpillBlockCodec.encode(samples).length, samples.size());
     }
 
+    /** Laço da thread {@code ngrrd-route-sweep}: uma varredura das rotas a cada {@link RouteLimits#sweepInterval()}. */
+    private void sweepLoop() {
+        while (!closed) {
+            RouteLimits limits = routeLimits;
+            boolean automatic = !limits.sweepInterval().isZero();
+            try {
+                Thread.sleep(automatic ? limits.sweepInterval() : RouteLimits.DEFAULT.sweepInterval());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            // Os limites podem ter sido trocados durante a espera (configuração do cliente logo depois da criação).
+            if (automatic && !routeLimits.sweepInterval().isZero()) {
+                try {
+                    sweepRoutes();
+                } catch (RuntimeException e) {
+                    LOGGER.log(Level.WARNING, "Falha na varredura das rotas de escrita", e);
+                }
+            }
+        }
+    }
+
+    /**
+     * Uma varredura das rotas (§4.1): despeja as quiescentes ({@link #quiescent}) sem atividade há
+     * {@link RouteLimits#activeIdleTtl()} ou mais e, se ainda houver mais de {@link RouteLimits#maxActive()} rotas, as
+     * quiescentes de atividade mais antiga, até voltar ao teto. A atividade é medida entre varreduras: o tempo ocioso de
+     * uma rota conta a partir da primeira varredura que não viu atividade nova depois dela. Uma rota com qualquer coisa
+     * em andamento fica, mesmo acima do teto. Devolve quantas rotas saíram.
+     */
+    int sweepRoutes() {
+        RouteLimits limits = routeLimits;
+        long now = clock.millis();
+        long ttlMs = limits.activeIdleTtl().toMillis();
+        boolean overCeiling = routes.size() > limits.maxActive();
+        List<IdleRoute> idle = overCeiling ? new ArrayList<>() : null;
+        int evicted = 0;
+        for (SeriesRoute route : routes.values()) {
+            IdleRoute candidate;
+            route.lock.lock();
+            try {
+                if (route.activity != route.sweptActivity) {
+                    route.sweptActivity = route.activity;
+                    route.idleSinceMs = now;
+                }
+                if (!quiescent(route)) {
+                    continue;
+                }
+                candidate = new IdleRoute(route, route.activity, route.idleSinceMs);
+            } finally {
+                route.lock.unlock();
+            }
+            if (now - candidate.idleSinceMs() >= ttlMs) {
+                evicted += evict(candidate) ? 1 : 0;
+            } else if (overCeiling) {
+                idle.add(candidate);
+            }
+        }
+        if (overCeiling && routes.size() > limits.maxActive()) {
+            idle.sort(Comparator.comparingLong(IdleRoute::idleSinceMs)
+                    .thenComparingLong(candidate -> candidate.route().id));
+            for (IdleRoute candidate : idle) {
+                if (routes.size() <= limits.maxActive()) {
+                    break;
+                }
+                evicted += evict(candidate) ? 1 : 0;
+            }
+        }
+        return evicted;
+    }
+
+    /** Rota quiescente vista pela varredura, com a atividade que ela tinha ali. */
+    private record IdleRoute(SeriesRoute route, long activity, long idleSinceMs) { }
+
+    /** Despeja a rota se ela continuar quiescente e sem atividade desde que a varredura a viu. */
+    private boolean evict(IdleRoute candidate) {
+        routeProbe.beforeRemoval(candidate.route().key);
+        boolean removed = remove(candidate.route(),
+                route -> route.activity == candidate.activity() && quiescent(route));
+        if (removed) {
+            routesEvictedCount.increment();
+        }
+        return removed;
+    }
+
     private void tickLoop() {
         long tickCount = 0L;
         while (!closed) {
@@ -2727,9 +3491,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             for (int i = 0; i < n; i++) {
                 Pending pending = buf.queue.pollFirst(clock.millis(), batchEpochs);
                 if (pending == null) { break; }
-                SeriesWrite write = pending.write();
-                SeriesRoute current = routes.get(write.seriesKey());
-                if (current != null && Objects.equals(current.generation, write.generationId())) batch.add(pending);
+                // Amostra de uma rota que saiu do mapa (lote dela devolvido à fila depois da troca): o desfecho já foi
+                // contado, e uma rota nova da mesma chave, ainda que da mesma geração, não pode responder por ela.
+                if (routes.get(pending.write().seriesKey()) == pending.route()) batch.add(pending);
             }
             buf.notFull.signalAll();
             if (buf.spill != null) {
@@ -2744,13 +3508,21 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     private void sendBatch(String owner, NodeBuffer buf, List<Pending> taken) {
         Map<String, List<Pending>> bySeries = new LinkedHashMap<>();
+        // Época de cada série, contada na mesma passada que monta o lote (uma por série, D31).
+        EpochTally epochs = new EpochTally();
         for (Pending pending : taken) {
-            bySeries.computeIfAbsent(pending.write().seriesKey(), ignored -> new ArrayList<>()).add(pending);
+            List<Pending> writes = bySeries.get(pending.write().seriesKey());
+            if (writes == null) {
+                writes = new ArrayList<>();
+                bySeries.put(pending.write().seriesKey(), writes);
+                epochs.add(pending.epoch());
+            }
+            writes.add(pending);
         }
         // Rota terminal pela cerca: as amostras do epoch cercado falham aqui, sem envio. Sem nenhuma rota cercada
-        // (o caso comum) a checagem por série, com get e lock da rota, é dispensada.
-        if (fencedRoutes.get() > 0) {
-            bySeries.entrySet().removeIf(entry -> failFencedLocally(entry.getKey(), entry.getValue()));
+        // (o caso comum) a checagem por série, com o lock da rota, é dispensada.
+        if (fencedRoutes.get() > 0 && bySeries.values().removeIf(this::failFencedLocally)) {
+            epochs = EpochTally.of(bySeries.values());
         }
         if (bySeries.isEmpty()) {
             return;
@@ -2769,8 +3541,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         // 8.17 (§8.3): com o dono anunciando write.fencing.batchEpoch no status local, a época mais frequente vai como
         // padrão do lote e o mapa leva só as exceções (0 = série sem época). Sem época positiva mais frequente, a
         // forma da 8.16 (mapa esparso das séries com época) já é a menor e vai sem época padrão.
-        long advertisedAt = compactBatchAdvertisedAt(owner);
-        long defaultEpoch = advertisedAt >= 0 ? mostFrequentEpoch(bySeries.values()) : 0L;
+        // Sem época positiva mais frequente, o suporte do dono nem é consultado.
+        long frequentEpoch = epochs.mostFrequent();
+        long advertisedAt = frequentEpoch > 0 ? compactBatchAdvertisedAt(owner) : -1L;
+        long defaultEpoch = advertisedAt >= 0 ? frequentEpoch : 0L;
         Map<String, Long> writerEpochs;
         if (defaultEpoch > 0) {
             Map<String, Long> exceptions = null;
@@ -2859,17 +3633,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * {@code failuresByStatus[FENCED]}, e a recusa de um dono que não honra a cerca em {@code [ERROR]}. Devolve
      * {@code true} se as falhou.
      */
-    private boolean failFencedLocally(String seriesKey, List<Pending> writes) {
-        SeriesRoute route = routes.get(seriesKey);
-        if (route == null) {
-            return false;
-        }
+    private boolean failFencedLocally(List<Pending> writes) {
+        SeriesRoute route = writes.get(0).route();
         boolean retire;
         route.lock.lock();
         try {
-            if (route.fenceCode == null || !isCurrent(route)
-                    || !Objects.equals(route.generation, writes.get(0).write().generationId())
-                    || writes.get(0).epoch() > route.fenceEpoch) {
+            if (route.fenceCode == null || !isCurrent(route) || writes.get(0).epoch() > route.fenceEpoch) {
                 return false;
             }
             int count = writes.size();
@@ -2910,22 +3679,27 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * Aplica à rota da série o status dela na resposta do lote. Com {@code OK}, acrescenta a série a
      * {@code succeeded}: quem chama zera as tentativas de reenvio dela em {@code buf}, uma vez por lote
      * ({@link #clearAttempts}).
+     *
+     * <p>A resposta vale só para a rota que admitiu as amostras ({@link Pending#route}). Se ela saiu do mapa enquanto o
+     * lote estava em voo, o desfecho das amostras já foi contado na saída, e uma rota nova da mesma chave (inclusive da
+     * mesma geração) não é tocada.</p>
      */
     private void applyStatus(String owner, NodeBuffer buf, String seriesKey, List<Pending> writes,
             WriteBatchResponse response, List<String> succeeded) {
-        SeriesRoute currentRoute = routes.get(seriesKey);
-        if (currentRoute == null) return;
+        SeriesRoute currentRoute = writes.get(0).route();
         // Fase 2 da remoção e aviso de série terminal: só depois de soltar o route.lock (ordem bin → route.lock;
         // o aviso pode fechar o handle, que libera a rota).
         boolean retire = false;
         NgrrdClusterException terminal = null;
         boolean unfencedWarning = false;
+        boolean fencingEchoed = false;
+        // Contextos a avisar de que o dono confirmou a cerca, também fora do route.lock.
+        WriterContext[] confirmed = NO_CONTEXTS;
         long terminalEpoch = 0L;
         long epoch = writes.get(0).epoch();
         currentRoute.lock.lock();
         try {
-        if (currentRoute.detached || routes.get(seriesKey) != currentRoute
-                || !Objects.equals(currentRoute.generation, writes.get(0).write().generationId())) return;
+        if (!isCurrent(currentRoute)) return;
         SeriesStatus status = response.statusBySeries().getOrDefault(seriesKey, SeriesStatus.ERROR);
         switch (status) {
             case OK -> {
@@ -2936,8 +3710,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 if (epoch > 0) {
                     // D40: o OK só confirma a cerca com o eco do lote; sem ele, o dono ignorou o epoch.
                     boolean honored = Boolean.TRUE.equals(response.writerEpochsHonored());
-                    currentRoute.unfenced = !honored;
-                    if (!honored) {
+                    setUnfencedLocked(currentRoute, !honored);
+                    if (honored) {
+                        fencingEchoed = true;
+                        // Uma resposta tardia de um dono anterior não diz nada do atual.
+                        if (owner.equals(currentRoute.owner)) {
+                            confirmed = currentRoute.holders;
+                        }
+                    } else {
                         unfencedWarning = true;
                         if (requireFencing) {
                             terminal = new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
@@ -2949,13 +3729,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 }
             }
             case FENCED -> {
-                // D31: terminal para as amostras deste epoch; para a rota, só se ele ainda for o dela (um open com
-                // epoch maior já a limpou e as amostras são do epoch anterior).
+                // D31: terminal para as amostras desta época e para os escritores dela ou de épocas menores. Sem nenhum
+                // deles na rota (um open com época maior já a limpou), nada mais a cercar.
                 String message = response.errorBySeries().getOrDefault(seriesKey,
                         "FENCED série=" + seriesKey + " epoch=" + epoch);
                 samplesFailedCount.add(writes.size());
                 fencedCount.add(writes.size());
-                if (epoch >= currentRoute.writerEpoch) {
+                if (epoch >= currentRoute.writerEpoch || currentRoute.hasWriterUpTo(epoch)) {
                     fenceLocked(currentRoute, ErrorCode.FENCED, message, epoch);
                     terminal = new NgrrdClusterException(ErrorCode.FENCED, message);
                     terminalEpoch = epoch;
@@ -2975,7 +3755,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     // vazia (ex.: logo após um restart). Invalida o placement conhecido e força uma
                     // reabertura pelo MESMO caminho do NOT_OPEN — só recorre a backoff se a reabertura
                     // falhar; se funcionar, reenvia imediato (o dono provável já está pronto).
-                    logRetryRateLimited(seriesKey, SeriesStatus.WRONG_OWNER,
+                    logRetryRateLimited(currentRoute, SeriesStatus.WRONG_OWNER,
                             "dono desconhecido — invalidando placement e reabrindo");
                     placementLookup.invalidate(seriesKey);
                     reopenAsync(owner, buf, currentRoute, writes);
@@ -2983,12 +3763,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             case NOT_OPEN -> {
                 recordRetry(SeriesStatus.NOT_OPEN);
-                logRetryRateLimited(seriesKey, SeriesStatus.NOT_OPEN, "reabrindo via reopener", buf.maintenance);
+                logRetryRateLimited(currentRoute, SeriesStatus.NOT_OPEN, "reabrindo pelo escritor", buf.maintenance);
                 reopenAsync(owner, buf, currentRoute, writes);
             }
             case MIGRATING -> {
                 recordRetry(SeriesStatus.MIGRATING);
-                logRetryRateLimited(seriesKey, SeriesStatus.MIGRATING, "aguardando fim da migração",
+                logRetryRateLimited(currentRoute, SeriesStatus.MIGRATING, "aguardando fim da migração",
                         buf.maintenance);
                 requeueFrontAt(owner, writes);
                 deferSeries(buf, seriesKey, -1);
@@ -3020,13 +3800,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         } finally { currentRoute.lock.unlock(); }
         if (unfencedWarning) {
+            noteUnfencedNode(owner);
             warnUnfenced(owner, seriesKey, epoch, "WRITE_BATCH");
+        } else if (fencingEchoed) {
+            clearUnfencedNode(owner);
+            notifyConfirmed(currentRoute, owner, confirmed);
         }
         if (terminal != null) {
             if (terminalEpoch > 0 || terminal.code() == ErrorCode.FENCED) {
-                notifyFenceTerminal(currentRoute, writes.get(0).write(), terminal, terminalEpoch);
+                notifyFenceTerminal(currentRoute, terminal, terminalEpoch);
             } else {
-                terminalListener.terminal(writes.get(0).write(), terminal, 0L);
+                notifyTerminal(currentRoute, terminal, 0L);
             }
         }
         if (retire) {
@@ -3050,13 +3834,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         long delayMs;
         String visited;
         // D9: a capacidade do dono novo é conferida antes do route.lock (pode ler o status no líder).
-        NgrrdClusterException refusal = fencingRefusal(route, owner, newOwner);
+        ProbeTurn turn = new ProbeTurn();
+        OwnerCheck check = checkNewOwner(route, owner, newOwner, turn);
+        NgrrdClusterException refusal = check.refusal();
         NgrrdClusterException refused = null;
         long refusedEpoch = 0L;
         boolean retire = false;
         route.lock.lock();
         try {
-            if (route.detached || routes.get(seriesKey) != route) return;
+            if (!isCurrent(route)) return;
             contradictory = isContradictory(route, owner, newOwner);
             route.redirectAttempts++;
             route.redirectedBy.add(owner);
@@ -3086,25 +3872,27 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 // admissions (including callers with a stale owner) cannot overtake them.
                 delayMs = rerouteLocked(route, buf, seriesKey, writes, newOwner,
                         retryPolicy.backoffFor(route.redirectAttempts).toMillis());
+                turn.spend(newOwner);
                 placementLookup.noteOwner(seriesKey, newOwner);
                 route.redirectPending = true;
 
             }
         } finally {
             route.lock.unlock();
+            turn.release();
         }
         if (contradictory) {
             redirectCyclesCount.increment();
-            logRetryRateLimited(seriesKey, SeriesStatus.WRONG_OWNER, "dicas de dono contraditórias ("
+            logRetryRateLimited(route, SeriesStatus.WRONG_OWNER, "dicas de dono contraditórias ("
                     + visited + " → " + newOwner + "); consultando o líder");
             if (lookup) {
-                scheduleOwnerLookup(seriesKey);
+                scheduleOwnerLookup(route);
             }
             return;
         }
         if (refused != null) {
             warnUnfenced(newOwner, seriesKey, refusedEpoch, "REDIRECT");
-            notifyFenceTerminal(route, writes.get(0).write(), refused, refusedEpoch);
+            notifyFenceTerminal(route, refused, refusedEpoch);
             if (retire) {
                 tryRemove(route);
             }
@@ -3113,13 +3901,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             return;
         }
         try {
-            if (routes.get(seriesKey) == route) notifyOwner(seriesKey, newOwner, route);
+            if (routes.get(seriesKey) == route) notifyOwner(route, newOwner, check.confirmed());
         } finally {
             route.lock.lock();
             try { route.redirectPending = false; route.progress.signalAll(); }
             finally { route.lock.unlock(); }
         }
-        logRetryRateLimited(seriesKey, SeriesStatus.WRONG_OWNER, "novo dono informado: " + newOwner);
+        logRetryRateLimited(route, SeriesStatus.WRONG_OWNER, "novo dono informado: " + newOwner);
         // O dono novo tem seu próprio NodeBuffer, fora do drainLoop atual (que só itera o buffer de
         // `owner`) — sem acionar o flush dele aqui, as amostras reenfileiradas só seriam enviadas no
         // próximo tick (até batchMaxDelay depois). O atraso nunca é zero: dois nós que discordam sobre o
@@ -3291,9 +4079,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         route.spillPauseBuf = null;
     }
 
-    /** Enfileira {@code seriesKey} para a consulta coalescida ao líder e garante uma tarefa de consulta ativa. */
-    private void scheduleOwnerLookup(String seriesKey) {
-        ownerLookupQueue.add(seriesKey);
+    /** Enfileira {@code route} para a consulta coalescida ao líder e garante uma tarefa de consulta ativa. */
+    private void scheduleOwnerLookup(SeriesRoute route) {
+        ownerLookupQueue.add(route);
         startOwnerLookupTask();
     }
 
@@ -3305,8 +4093,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             ownerLookupPool.execute(this::runOwnerLookups);
         } catch (RejectedExecutionException closing) {
             ownerLookupRunning.set(false);
-            for (String seriesKey; (seriesKey = ownerLookupQueue.poll()) != null; ) {
-                releaseWithoutLookup(seriesKey);
+            for (SeriesRoute route; (route = ownerLookupQueue.poll()) != null; ) {
+                releaseWithoutLookup(route);
             }
         }
     }
@@ -3314,14 +4102,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private void runOwnerLookups() {
         try {
             for (;;) {
-                Set<String> keys = new LinkedHashSet<>();
-                for (String seriesKey; (seriesKey = ownerLookupQueue.poll()) != null; ) {
-                    keys.add(seriesKey);
+                Set<SeriesRoute> waiting = new LinkedHashSet<>();
+                for (SeriesRoute route; (route = ownerLookupQueue.poll()) != null; ) {
+                    waiting.add(route);
                 }
-                if (keys.isEmpty()) {
+                if (waiting.isEmpty()) {
                     return;
                 }
-                resolveOwnersAtLeader(keys);
+                resolveOwnersAtLeader(waiting);
             }
         } finally {
             ownerLookupRunning.set(false);
@@ -3335,15 +4123,16 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /**
      * Uma consulta ao líder para o lote; cada série recebe o desfecho, inclusive quando a consulta falha —
      * também por um {@link Error}: as séries drenadas da fila são liberadas antes de o {@code Error} ser
-     * relançado, senão ficariam pausadas ({@code Long.MAX_VALUE}) para sempre.
+     * relançado, senão ficariam pausadas ({@code Long.MAX_VALUE}) para sempre. A resposta vale só para a rota que pediu a
+     * consulta: uma rota da mesma chave criada depois não está esperando por ela.
      */
-    private void resolveOwnersAtLeader(Set<String> keys) {
+    private void resolveOwnersAtLeader(Set<SeriesRoute> waiting) {
+        Set<String> keys = new LinkedHashSet<>();
+        for (SeriesRoute route : waiting) keys.add(route.key);
         Duration maxWait = OWNER_LOOKUP_MAX_WAIT.compareTo(retryPolicy.timeout()) < 0
                 ? OWNER_LOOKUP_MAX_WAIT : retryPolicy.timeout();
         Map<String, SeriesPlacement> found = null;
         Throwable failure = null;
-        Map<String, SeriesRoute> expectedRoutes = new HashMap<>();
-        for (String key : keys) expectedRoutes.put(key, routes.get(key));
         ownerLookupsCount.increment();
         try {
             found = placementLookup.resolveExistingAtLeader(keys, maxWait);
@@ -3355,11 +4144,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             logOwnerLookupFailure(keys.size(), e);
         }
         Error error = failure instanceof Error lookupError ? lookupError : null;
-        for (String seriesKey : keys) {
+        for (SeriesRoute route : waiting) {
             try {
-                applyOwnerLookup(seriesKey, found, failure, expectedRoutes.get(seriesKey));
+                applyOwnerLookup(route, found, failure);
             } catch (Throwable e) {
-                LOGGER.log(Level.WARNING, "Falha ao aplicar o dono confirmado pelo líder para " + seriesKey, e);
+                LOGGER.log(Level.WARNING, "Falha ao aplicar o dono confirmado pelo líder para " + route.key, e);
                 if (error == null && e instanceof Error applyError) {
                     error = applyError;
                 }
@@ -3394,10 +4183,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * atualiza). Cada nova contradição volta a consultar o líder, que desempata assim que responder.
      * Depois do descarte final do {@code close()}, não faz nada além de liberar a flag de consulta.
      */
-    private void applyOwnerLookup(String seriesKey, Map<String, SeriesPlacement> found, Throwable failure, SeriesRoute route) {
-        if (route == null) {
-            return;
-        }
+    private void applyOwnerLookup(SeriesRoute route, Map<String, SeriesPlacement> found, Throwable failure) {
+        String seriesKey = route.key;
         String flushOwner;
         NodeBuffer reopenBuf = null;
         long delayMs = 0L;
@@ -3418,10 +4205,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         } finally {
             route.lock.unlock();
         }
-        NgrrdClusterException refusal = candidate == null ? null : fencingRefusal(route, knownOwner, candidate);
+        ProbeTurn turn = new ProbeTurn();
+        OwnerCheck check = checkNewOwner(route, knownOwner, candidate, turn);
+        NgrrdClusterException refusal = check.refusal();
         route.lock.lock();
         try {
-            if (route.detached || routes.get(seriesKey) != route || !route.ownerLookupPending) return;
+            if (!isCurrent(route) || !route.ownerLookupPending) return;
             if (drained) {
                 route.ownerLookupPending = false;
                 return;
@@ -3479,6 +4268,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                         delayMs = deferSeries(currentBuf, seriesKey, 0);
                     } else {
                         delayMs = rerouteLocked(route, currentBuf, seriesKey, List.of(), target, targetDelay);
+                        turn.spend(target);
                         if (failure != null) {
                             placementLookup.noteOwner(seriesKey, target);
                         }
@@ -3497,23 +4287,23 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 route.ownerLookupPending = false;
             }
             retire = retirable(route);
-            if (changedOwner != null) {
-                notifyOwner(seriesKey, changedOwner, route);
-            }
         } finally {
             route.lock.unlock();
+            turn.release();
+        }
+        if (changedOwner != null) {
+            notifyOwner(route, changedOwner, check.confirmed() && changedOwner.equals(candidate));
         }
         if (refused != null) {
             warnUnfenced(refusedOwner, seriesKey, refusedEpoch, "REDIRECT");
-            notifyFenceTerminal(route, new SeriesWrite(route.key, null, 0L, 0d, route.generation), refused,
-                    refusedEpoch);
+            notifyFenceTerminal(route, refused, refusedEpoch);
         }
         if (retire && tryRemove(route)) {
             // Sem escrita a reenviar: nada a reabrir nem a acordar para uma rota que saiu do mapa.
             return;
         }
         if (reopenBuf != null) {
-            logRetryRateLimited(seriesKey, SeriesStatus.WRONG_OWNER, "líder não conhece a série — reabrindo");
+            logRetryRateLimited(route, SeriesStatus.WRONG_OWNER, "líder não conhece a série — reabrindo");
             reopenAsync(flushOwner, reopenBuf, route, List.of());
         } else {
             triggerRetryAfter(flushOwner, Duration.ofMillis(delayMs));
@@ -3521,18 +4311,18 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /** Fechamento em curso: libera a série pausada sem consulta, com o backoff de {@code MIGRATING}. */
-    private void releaseWithoutLookup(String seriesKey) {
-        SeriesRoute route = routes.get(seriesKey);
-        if (route == null) {
-            return;
-        }
+    private void releaseWithoutLookup(SeriesRoute route) {
         boolean retire;
         route.lock.lock();
         try {
+            if (!isCurrent(route)) {
+                // Substituída enquanto esperava a consulta: a chave já pode ser de outra rota, que não está pausada.
+                return;
+            }
             route.ownerLookupPending = false;
             NodeBuffer buf = buffers.get(route.owner);
             if (buf != null) {
-                deferSeries(buf, seriesKey, -1);
+                deferSeries(buf, route.key, -1);
             }
             retire = retirable(route);
         } finally {
@@ -3553,6 +4343,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         route.lock.lock();
         try {
             route.advanceInOrder(count, failure == null ? null : status, marksMode, failure);
+            route.activity++;
             if (failure == null) {
                 // OK do dono: o episódio de redirecionamento (#177) terminou.
                 route.resetRedirectEpisode();
@@ -3811,13 +4602,36 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         try {
             recoveryPool.execute(() -> {
                 boolean opened = false;
-                try { if (isCurrentLocked(expected)) opened = Boolean.TRUE.equals(reopener.apply(key)); }
+                try { if (isCurrentLocked(expected)) opened = reopenByContexts(expected); }
                 catch (RuntimeException e) { LOGGER.log(Level.FINE, "Reabertura pendente de " + key, e); }
                 finally { finishReopen(owner, buf, expected, pause, opened); }
             });
         } catch (RejectedExecutionException closing) {
             deferSeries(buf, key, -1);
         }
+    }
+
+    /**
+     * Reabre a série no dono por um dos contextos da rota, do de maior época para o de menor (o de menor pode já estar
+     * cercado), até um conseguir. {@code false} sem contexto ou se nenhum conseguiu: a série segue com o backoff. Faz
+     * RPC: fora de qualquer lock.
+     */
+    private boolean reopenByContexts(SeriesRoute route) {
+        WriterContext[] contexts = contextsOf(route);
+        if (contexts.length > 1) {
+            contexts = contexts.clone();
+            Arrays.sort(contexts, Comparator.comparingLong(WriterContext::writerEpoch).reversed());
+        }
+        for (WriterContext context : contexts) {
+            try {
+                if (context.reopen(route.key)) {
+                    return true;
+                }
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.FINE, "Reabertura pendente de " + route.key, e);
+            }
+        }
+        return false;
     }
 
     /** Fim da reabertura: libera a série com o atraso devido, ou desfaz a própria pausa de uma rota que saiu do mapa. */
@@ -3877,25 +4691,25 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * lotes da mesma série em backoff curto. Nunca mais um retry totalmente silencioso (achado do
      * Debugger: o loop de WRONG_OWNER sem dono não deixava rastro algum).
      */
-    private void logRetryRateLimited(String seriesKey, SeriesStatus status, String detail) {
-        logRetryRateLimited(seriesKey, status, detail, false);
+    private void logRetryRateLimited(SeriesRoute route, SeriesStatus status, String detail) {
+        logRetryRateLimited(route, status, detail, false);
     }
 
     /**
      * WARN de retry por série, no máximo um a cada {@value #RETRY_LOG_INTERVAL_MS} ms. Com o dono em manutenção
      * ({@code ownerInMaintenance}, a última leitura da view para o nó) vai para {@code FINE}: a parada é esperada, e N
-     * séries somariam N linhas a cada intervalo.
+     * séries somariam N linhas a cada intervalo. O instante do último log fica na rota e sai com ela.
      */
-    private void logRetryRateLimited(String seriesKey, SeriesStatus status, String detail,
+    private void logRetryRateLimited(SeriesRoute route, SeriesStatus status, String detail,
             boolean ownerInMaintenance) {
         long now = clock.millis();
-        Long last = lastRetryLogMs.get(seriesKey);
-        if (last != null && now - last < RETRY_LOG_INTERVAL_MS) {
+        long last = route.lastRetryLogMs;
+        if (last != Long.MIN_VALUE && now - last < RETRY_LOG_INTERVAL_MS) {
             return;
         }
-        lastRetryLogMs.put(seriesKey, now);
+        route.lastRetryLogMs = now;
         LOGGER.log(ownerInMaintenance ? Level.FINE : Level.WARNING,
-                "Série " + seriesKey + " em retry (" + status + "): " + detail);
+                "Série " + route.key + " em retry (" + status + "): " + detail);
     }
 
     private static boolean hasQueued(NodeBuffer buf) {
@@ -3944,9 +4758,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private final ArrayDeque<FailedRange> unreportedFailures = new ArrayDeque<>();
         /** MARKS: marcas esperando esta rota, em ordem de marca (fronteiras não decrescentes). */
         private final ArrayDeque<MarkWaiter> waiters = new ArrayDeque<>();
-        /** Handles graváveis que usam a rota, por identidade (normalmente um). Só muda sob {@link #lock}. */
-        private final Set<Object> holders = Collections.newSetFromMap(new IdentityHashMap<>());
-        /** Sem holder (fechamento ou release): novas admissões recebem {@code CLOSED}. Só muda sob {@link #lock}. */
+        /**
+         * Contextos de escrita que admitiram na rota ou a abriram, por identidade (normalmente um), sem repetição. O
+         * array é trocado a cada mudança, nunca alterado: quem o lê sob o lock pode percorrê-lo depois de soltá-lo. Só
+         * muda sob {@link #lock}.
+         */
+        private WriterContext[] holders;
+        /** Sem holder (fechamento ou release). Só muda sob {@link #lock}. */
         private boolean retired;
         /**
          * A rota saiu (ou está saindo) do mapa: substituída por outra geração ou removida. Ligado sob {@link #lock}
@@ -4015,16 +4833,96 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private long fenceEpoch;
         /** {@code BARRIER}: a primeira falha da rota ({@link #firstFailedSequence}) é da cerca; só então a limpeza a zera. */
         private boolean fenceOwnsFirstFailure;
-        /** O dono não confirmou a cerca na última reabertura ou no último lote (D40); lido sem lock pela métrica. */
-        private volatile boolean unfenced;
+        /**
+         * O dono não confirmou a cerca na última reabertura ou no último lote (D40). Só muda sob {@link #lock}, por
+         * {@link WriteDispatcher#setUnfencedLocked}, que mantém o contador {@link #unfencedRoutes}.
+         */
+        private boolean unfenced;
+        /**
+         * Conta as admissões, as conclusões e as ligações de contexto da rota: a varredura compara com o valor que viu
+         * da última vez ({@link #sweptActivity}) para saber se houve atividade, sem ler o relógio no caminho de escrita.
+         * Só muda sob {@link #lock}.
+         */
+        private long activity;
+        /** {@link #activity} na última varredura. Sob {@link #lock}. */
+        private long sweptActivity;
+        /** Instante da varredura que viu a última atividade (na criação, o da criação). Sob {@link #lock}. */
+        private long idleSinceMs;
+        /** Instante do último log de retry da série ({@link #logRetryRateLimited}); sai com a rota. */
+        private volatile long lastRetryLogMs = Long.MIN_VALUE;
 
-        SeriesRoute(String key, String owner, String generation, Object holder, long writerEpoch) {
+        SeriesRoute(String key, String owner, String generation, WriterContext holder, long writerEpoch,
+                long nowMs) {
             this.key = key;
             this.generation = generation;
             this.owner = owner;
             this.writerEpoch = writerEpoch;
+            this.idleSinceMs = nowMs;
             destinations.add(owner);
-            holders.add(holder);
+            holders = new WriterContext[] {holder};
+        }
+
+        /** Algum contexto ligado prende a geração (um handle), ao contrário da escrita direta. Sob {@link #lock}. */
+        boolean hasPinningHolder() {
+            for (WriterContext holder : holders) {
+                if (holder.pinsGeneration()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** {@code context} está ligado à rota. Sob {@link #lock}. */
+        boolean holds(WriterContext context) {
+            for (WriterContext holder : holders) {
+                if (holder == context) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Algum contexto com época ({@code > 0}) ligado à rota está em {@code epoch} ou abaixo. Sob {@link #lock}. */
+        boolean hasWriterUpTo(long epoch) {
+            for (WriterContext holder : holders) {
+                long current = holder.writerEpoch();
+                if (current > 0 && current <= epoch) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Liga {@code context} à rota (idempotente). Uma rota que estava aposentada (por exemplo, por um release
+         * concorrente) volta a ser comum, e uma falha posterior não pode sair do mapa sem ser reportada. Sob
+         * {@link #lock}.
+         */
+        void attach(WriterContext context) {
+            retired = false;
+            failuresDelivered = false;
+            activity++;
+            if (!holds(context)) {
+                WriterContext[] grown = Arrays.copyOf(holders, holders.length + 1);
+                grown[holders.length] = context;
+                holders = grown;
+            }
+        }
+
+        /**
+         * Desliga {@code context}; sem nenhum outro, a rota fica aposentada. Devolve {@code false} se ele não estava
+         * ligado. Sob {@link #lock}.
+         */
+        boolean release(WriterContext context) {
+            if (!holds(context)) {
+                return false;
+            }
+            holders = holders.length == 1 ? NO_CONTEXTS
+                    : Arrays.stream(holders).filter(holder -> holder != context).toArray(WriterContext[]::new);
+            if (holders.length == 0) {
+                retired = true;
+            }
+            return true;
         }
 
         void resetRedirectEpisode() {
@@ -4170,11 +5068,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private final String key;
         private final SeriesRoute route;
         private final long boundary;
-        private final Object holder;
+        private final WriterContext holder;
         /** Este ticket ainda conta em {@code route.activeReleases}. Só muda sob o {@code route.lock} da rota. */
         private boolean protecting;
 
-        private ReleaseTicket(String key, SeriesRoute route, long boundary, Object holder, boolean protecting) {
+        private ReleaseTicket(String key, SeriesRoute route, long boundary, WriterContext holder,
+                boolean protecting) {
             this.key = key;
             this.route = route;
             this.boundary = boundary;
@@ -4367,53 +5266,83 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * Amostra pendente com o epoch do escritor gravado na admissão (D31): ela sai sempre com esse epoch, nunca com
      * o da rota no envio. Transitória (lotes, reenfileiramentos); no buffer, o epoch fica nas corridas de
      * {@link SeriesQueue}, sem um objeto por amostra.
+     *
+     * <p>{@code route} é a rota que admitiu a amostra: uma resposta, ou um lote devolvido à fila por falha de
+     * transporte, só vale para ela, nunca para outra rota da mesma chave e geração criada depois ({@code null} só nos
+     * testes da composição do lote).</p>
      */
-    record Pending(SeriesWrite write, long epoch) { }
+    record Pending(SeriesWrite write, long epoch, SeriesRoute route) {
+        Pending(SeriesWrite write, long epoch) {
+            this(write, epoch, null);
+        }
+    }
+
+    /** Amostras seguidas de uma série com o mesmo epoch e admitidas pela mesma rota. Sob {@code NodeBuffer.lock}. */
+    private static final class EpochRun {
+        private final long epoch;
+        private final SeriesRoute route;
+        private long count;
+
+        EpochRun(long epoch, SeriesRoute route, long count) {
+            this.epoch = epoch;
+            this.route = route;
+            this.count = count;
+        }
+
+        boolean matches(long otherEpoch, SeriesRoute otherRoute) {
+            return epoch == otherEpoch && route == otherRoute;
+        }
+    }
 
     /**
-     * Fila de uma série num buffer: as escritas, em ordem, e os epochs delas em corridas {@code [epoch, quantidade]}
-     * na mesma ordem. Quase sempre há uma corrida só (o epoch de uma rota só sobe): ela fica nos campos
-     * {@link #headEpoch}/{@link #headCount}, e o deque das corridas seguintes só é alocado quando há mais de uma. Sob
+     * Fila de uma série num buffer: as escritas, em ordem, e o epoch e a rota delas em corridas ({@link EpochRun}) na
+     * mesma ordem. Quase sempre há uma corrida só (o epoch de uma rota só sobe, e duas rotas da mesma chave só se
+     * encontram aqui quando um lote de uma rota substituída volta à fila): ela fica nos campos {@link #headEpoch},
+     * {@link #headRoute} e {@link #headCount}, e o deque das corridas seguintes só é alocado quando há mais de uma. Sob
      * {@code NodeBuffer.lock}.
      */
     private static final class SeriesQueue {
         private final ArrayDeque<SeriesWrite> writes = new ArrayDeque<>();
         /** Primeira corrida (a da cabeça). */
         private long headEpoch;
+        private SeriesRoute headRoute;
         private long headCount;
         /** Corridas depois da primeira, em ordem; {@code null} enquanto houver uma só. */
-        private ArrayDeque<long[]> rest;
+        private ArrayDeque<EpochRun> rest;
 
-        void add(SeriesWrite write, long epoch, boolean first) {
+        void add(SeriesWrite write, long epoch, SeriesRoute route, boolean first) {
             if (writes.isEmpty()) {
                 headEpoch = epoch;
+                headRoute = route;
                 headCount = 1L;
                 writes.addLast(write);
                 return;
             }
+            boolean sameAsHead = headEpoch == epoch && headRoute == route;
             if (first) {
                 writes.addFirst(write);
-                if (headEpoch == epoch) {
+                if (sameAsHead) {
                     headCount++;
                 } else {
-                    restRuns().addFirst(new long[] {headEpoch, headCount});
+                    restRuns().addFirst(new EpochRun(headEpoch, headRoute, headCount));
                     headEpoch = epoch;
+                    headRoute = route;
                     headCount = 1L;
                 }
                 return;
             }
             writes.addLast(write);
-            long[] tail = rest == null ? null : rest.peekLast();
-            if (tail == null && headEpoch == epoch) {
+            EpochRun tail = rest == null ? null : rest.peekLast();
+            if (tail == null && sameAsHead) {
                 headCount++;
-            } else if (tail != null && tail[0] == epoch) {
-                tail[1]++;
+            } else if (tail != null && tail.matches(epoch, route)) {
+                tail.count++;
             } else {
-                restRuns().addLast(new long[] {epoch, 1L});
+                restRuns().addLast(new EpochRun(epoch, route, 1L));
             }
         }
 
-        private ArrayDeque<long[]> restRuns() {
+        private ArrayDeque<EpochRun> restRuns() {
             if (rest == null) {
                 rest = new ArrayDeque<>(2);
             }
@@ -4424,33 +5353,35 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             return headEpoch;
         }
 
-        /** Se as escritas têm mais de um epoch (mais de uma corrida). */
+        /** Se as escritas têm mais de uma corrida (epochs ou rotas diferentes). */
         boolean hasManyEpochs() {
             return rest != null;
         }
 
         Pending pollFirst() {
             long epoch = headEpoch;
+            SeriesRoute route = headRoute;
             if (--headCount == 0 && rest != null) {
-                long[] next = rest.pollFirst();
-                headEpoch = next[0];
-                headCount = next[1];
+                EpochRun next = rest.pollFirst();
+                headEpoch = next.epoch;
+                headRoute = next.route;
+                headCount = next.count;
                 if (rest.isEmpty()) {
                     rest = null;
                 }
             }
-            return new Pending(writes.removeFirst(), epoch);
+            return new Pending(writes.removeFirst(), epoch, route);
         }
 
         List<Pending> drain() {
             List<Pending> out = new ArrayList<>(writes.size());
             for (long i = 0; i < headCount; i++) {
-                out.add(new Pending(writes.removeFirst(), headEpoch));
+                out.add(new Pending(writes.removeFirst(), headEpoch, headRoute));
             }
             if (rest != null) {
-                for (long[] run : rest) {
-                    for (long i = 0; i < run[1]; i++) {
-                        out.add(new Pending(writes.removeFirst(), run[0]));
+                for (EpochRun run : rest) {
+                    for (long i = 0; i < run.count; i++) {
+                        out.add(new Pending(writes.removeFirst(), run.epoch, run.route));
                     }
                 }
             }
@@ -4497,11 +5428,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
         int size() { return size; }
         boolean isEmpty() { return size == 0; }
-        void addLast(SeriesWrite write, long epoch) { add(write, epoch, false); }
-        void addFirst(Pending pending) { add(pending.write(), pending.epoch(), true); }
-        void addLast(Pending pending) { add(pending.write(), pending.epoch(), false); }
-        private void add(SeriesWrite write, long epoch, boolean first) {
-            series.computeIfAbsent(write.seriesKey(), ignored -> new SeriesQueue()).add(write, epoch, first);
+        /** Só nos testes da composição do lote: amostra sem rota. */
+        void addLast(SeriesWrite write, long epoch) { add(write, epoch, null, false); }
+        void addLast(SeriesWrite write, long epoch, SeriesRoute route) { add(write, epoch, route, false); }
+        void addFirst(Pending pending) { add(pending.write(), pending.epoch(), pending.route(), true); }
+        void addLast(Pending pending) { add(pending.write(), pending.epoch(), pending.route(), false); }
+        private void add(SeriesWrite write, long epoch, SeriesRoute route, boolean first) {
+            series.computeIfAbsent(write.seriesKey(), ignored -> new SeriesQueue()).add(write, epoch, route, first);
             size++;
             if (size > highWater) { highWater = size; }
             if (!paused.containsKey(write.seriesKey())) { ready.add(write.seriesKey()); }
@@ -4654,7 +5587,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                         return NodeSpill.Outcome.WAIT;
                     }
                     // D31: o epoch da admissão volta com a amostra para a memória.
-                    dest.queue.addLast(sample.write(), sample.writerEpoch());
+                    dest.queue.addLast(sample.write(), sample.writerEpoch(), route);
                 } finally {
                     dest.lock.unlock();
                 }

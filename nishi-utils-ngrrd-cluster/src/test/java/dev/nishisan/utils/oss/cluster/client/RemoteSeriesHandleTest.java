@@ -737,7 +737,7 @@ class RemoteSeriesHandleTest {
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(2), Duration.ofMillis(5), Duration.ofMillis(50));
         return new WriteDispatcher(new RecordingClusterRpc(NodeId.of("client-under-test")), new FakePlacementLookup(
                 OWNER_A.value()), retry, 1, Duration.ofMillis(10), 100, NgrrdClusterConfig.BufferFullPolicy.BLOCK,
-                Duration.ofSeconds(2), key -> false, Clock.systemUTC());
+                Duration.ofSeconds(2), Clock.systemUTC());
     }
 
     @Test
@@ -1095,17 +1095,17 @@ class RemoteSeriesHandleTest {
         }
 
         @Override
-        public void beginGeneration(String key, String generation, String owner, Object holder) {
+        public void beginGeneration(String key, String generation, String owner, WriterContext holder) {
             generations.add(new GenerationEvent("begin", generation, holder));
         }
 
         @Override
-        public void endGeneration(String key, String generation, Object holder) {
+        public void endGeneration(String key, String generation, WriterContext holder) {
             generations.add(new GenerationEvent("end", generation, holder));
         }
 
         @Override
-        public void enqueue(String ownerNodeId, SeriesWrite write) {
+        public void enqueue(String ownerNodeId, SeriesWrite write, WriterContext context) {
             calls.incrementAndGet();
             NgrrdClusterException failure = enqueueFailure;
             if (failure != null) {

@@ -104,15 +104,13 @@ class RemoteSeriesReopenDuringDefinitionSwapTest {
         String generation = node.place(K);
         FixedPlacementLookup placements = new FixedPlacementLookup(InProcessStorageNode.SELF, generation);
         ClusterRpc rpc = new LoopbackRpc();
-        AtomicReference<RemoteSeriesHandle> handleRef = new AtomicReference<>();
         dispatcher = new WriteDispatcher(rpc, placements, RETRY, 1, Duration.ofMillis(5), 10_000,
-                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> handleRef.get().reopen(),
-                (key, owner) -> { }, Clock.systemUTC(), null, null, NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        dispatcher.terminalListener((write, failure) -> terminals.add(failure));
+                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), Clock.systemUTC(), null, null,
+                NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        dispatcher.routeProbe(FakeWriterContext.recordingTerminals(terminals));
         handle = new RemoteSeriesHandle(K, yaml, DefinitionHash.hex(yaml), Map.of(), Ngrrd.OpenOptions.defaults(),
                 placements, rpc, dispatcher, RETRY, AWAIT, Duration.ofSeconds(2), Clock.systemUTC(), (key, h) -> { },
                 CapabilityFixtures.advertisingAll(), () -> false);
-        handleRef.set(handle);
         handle.open();
         node.flushBindings();
         assertEquals(DefinitionHash.hex(yaml), node.durableHash(K), "vínculo durável H0");

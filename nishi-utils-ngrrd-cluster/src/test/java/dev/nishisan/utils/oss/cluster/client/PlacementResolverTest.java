@@ -666,7 +666,7 @@ class PlacementResolverTest {
     /** {@link WriteBuffer} que falha se for usado: um handle somente leitura nunca escreve. */
     private static final class UnusedWriteBuffer implements WriteBuffer {
         @Override
-        public void enqueue(String ownerNodeId, SeriesWrite write) {
+        public void enqueue(String ownerNodeId, SeriesWrite write, WriterContext context) {
             throw new AssertionError("handle somente leitura não deveria enfileirar escritas");
         }
 

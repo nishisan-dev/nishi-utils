@@ -164,23 +164,18 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         this.maintenance = maintenance;
         dispatcher.maintenanceView(maintenance.view());
         // 8.16 (D9/D40): conferência de write.fencing no redirecionamento e a política requireFencing.
-        dispatcher.fencingPolicy(config.requireFencing(), fencingSupport(capabilities, config.requestTimeout()));
+        dispatcher.fencingPolicy(config.requireFencing(), fencingSupport(capabilities, config.requestTimeout()),
+                nodeId -> capabilities.localAdvertisedAt(nodeId, StorageCapabilities.WRITE_FENCING));
         // 8.17 (§8.3, D26): forma compacta da época só para dono cujo status local anuncia write.fencing.batchEpoch.
         dispatcher.batchEpochSupport(nodeId -> capabilities.localAdvertisedAt(nodeId,
                 StorageCapabilities.WRITE_FENCING_BATCH_EPOCH));
+        dispatcher.routeLimits(new WriteDispatcher.RouteLimits(config.routesActiveIdleTtl(), config.routesMaxActive(),
+                WriteDispatcher.RouteLimits.DEFAULT_SWEEP_INTERVAL));
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
+        dispatcher.routeRemovedListener(maintenance::endDeferredEpisode);
         dispatcher.maintenanceSweep(() -> maintenance.sweep(Clock.systemUTC().millis(),
                 (key, holder) -> handles.get(key) == holder));
         this.releaser = new SeriesReleaser(handles, dispatcher, resolver, config.closeTimeout(), () -> closed);
-        dispatcher.terminalListenerWithEpoch((write, failure, fencedEpoch) -> {
-            if (failure.code() == ErrorCode.SERIES_DELETED) resolver.noteDeleted(write.seriesKey(), write.generationId());
-            // O handle confere de novo o epoch da cerca: um aviso atrasado não fecha o handle que já subiu.
-            handles.fail(write.seriesKey(), write.generationId(), failure, fencedEpoch);
-        });
-        dispatcher.generationOwnerListener(hint -> {
-            var handle = handles.get(hint.seriesKey());
-            if (handle != null && Objects.equals(handle.generationId(), hint.generation())) handle.ownerChanged(hint.owner());
-        });
     }
 
     /** Conecta ao cluster ngrrd e devolve um cliente pronto para {@link #open}. */
@@ -257,10 +252,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             // cliente anuncia via NgrrdClusterConfig#closeTimeout().
             WriteDispatcher dispatcher = new WriteDispatcher(rpc, resolver, opRetry, cfg.batchMaxSamples(),
                     cfg.batchMaxDelay(), cfg.maxBufferedPerNode(), cfg.bufferFullPolicy(),
-                    cfg.closeTimeout(), seriesKey -> {
-                        RemoteSeriesHandle handle = handles.get(seriesKey);
-                        return handle != null && handle.reopen();
-                    }, (seriesKey, newOwner) -> { }, Clock.systemUTC(), cfg.metricsListener(), metricsSupplier,
+                    cfg.closeTimeout(), Clock.systemUTC(), cfg.metricsListener(), metricsSupplier,
                     cfg.writeFailureReporting(), cfg.reopenParallelism(),
                     cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
                             ? WriteDispatcher.SpillSettings.of(cfg) : null);
@@ -421,11 +413,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
      * não torna a rota terminal (§3.3.4 item 7: o eco do próximo lote decide).
      */
     static WriteDispatcher.FencingSupport fencingSupport(NodeCapabilities capabilities, Duration maxWait) {
-        return nodeId -> capabilities.probe(nodeId, StorageCapabilities.WRITE_FENCING, maxWait)
-                == NodeCapabilities.Support.REFUSED
-                ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
-                        nodeId + " não anuncia " + StorageCapabilities.WRITE_FENCING)
-                : null;
+        return nodeId -> capabilities.probe(nodeId, StorageCapabilities.WRITE_FENCING, maxWait);
     }
 
     /**

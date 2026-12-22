@@ -21,10 +21,11 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 
 /**
- * {@link ErrorCode#CLOSED} do {@link WriteDispatcher} porque a rota de escrita da série não existe mais (handle
- * fechado, série liberada, ou rota da geração removida) — e não porque o dispatcher fechou ou a thread foi
- * interrompida. Para o chamador é um {@link NgrrdClusterException} {@code CLOSED} como outro qualquer; o
- * {@link RemoteSeriesHandle} gravável ainda aberto que o recebe se fecha, porque a sua geração não tem mais rota.
+ * {@link ErrorCode#CLOSED} do {@link WriteDispatcher} porque o escritor não admite mais escrita (handle fechado, série
+ * liberada) ou porque a geração dele foi aposentada por outra abertura — e não porque o dispatcher fechou ou a thread
+ * foi interrompida. O despejo de uma rota ociosa não o lança: a escrita seguinte recria a rota. Para o chamador é um
+ * {@link NgrrdClusterException} {@code CLOSED} como outro qualquer; o {@link RemoteSeriesHandle} gravável ainda aberto
+ * que o recebe se fecha.
  */
 final class RouteClosedException extends NgrrdClusterException {
 

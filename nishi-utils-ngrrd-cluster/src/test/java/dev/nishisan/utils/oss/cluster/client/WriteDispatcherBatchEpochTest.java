@@ -29,7 +29,9 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -49,7 +51,8 @@ class WriteDispatcherBatchEpochTest {
             Duration.ofMillis(40));
 
     private final BatchEpochNodes nodes = new BatchEpochNodes();
-    private final Object holder = new Object();
+    /** Um escritor por série: cada uma tem a própria época. */
+    private final Map<String, FakeWriterContext> writers = new ConcurrentHashMap<>();
     private WriteDispatcher dispatcher;
     private long ts = 1L;
 
@@ -123,6 +126,29 @@ class WriteDispatcherBatchEpochTest {
     }
 
     @Test
+    void loteSemEpocaPadraoNaoConsultaACapacidadeDoNo() {
+        newDispatcher();
+        AtomicInteger queries = new AtomicInteger();
+        dispatcher.batchEpochSupport(node -> {
+            queries.incrementAndGet();
+            return 100L;
+        });
+        open("k1", 0L);
+        open("k2", 0L);
+        open("k3", 5L);
+        writeAll("k1", "k2", "k3");
+        dispatcher.flushNodeSync(A, AWAIT);
+
+        assertEquals(0, queries.get(), "a maioria sem época vai na forma antiga: nada a perguntar");
+        assertEquals(Map.of("k3", 5L), singleBatch().writerEpochs());
+
+        writeAll("k3");
+        dispatcher.flushNodeSync(A, AWAIT);
+        assertEquals(1, queries.get());
+        assertEquals(5L, nodes.batchesTo(A).get(1).request().batchWriterEpoch());
+    }
+
+    @Test
     void empateVaiParaAMaiorEMaioriaSemEpocaMandaAFormaAntiga() {
         assertEquals(7L, WriteDispatcher.mostFrequentEpoch(List.of(series("a", 5L), series("b", 7L))),
                 "empate: a maior");
@@ -150,23 +176,24 @@ class WriteDispatcherBatchEpochTest {
         RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         rpc.respondByTarget(nodes::respond);
         dispatcher = new WriteDispatcher(rpc, new FixedPlacementLookup(A, GEN), RETRY, 100, Duration.ofMinutes(10),
-                10_000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> false,
-                (key, owner) -> { }, Clock.systemUTC(), null, null,
-                NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+                10_000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
+                Clock.systemUTC(), null, null, NgrrdClusterConfig.WriteFailureReporting.BARRIER);
         dispatcher.batchEpochSupport(nodes.support());
     }
 
     private void open(String key, long epoch) {
+        FakeWriterContext writer = writers.computeIfAbsent(key,
+                ignored -> new FakeWriterContext().reopener(series -> false)).epoch(epoch);
         if (epoch > 0) {
-            dispatcher.beginGeneration(key, GEN, A, holder, epoch);
+            dispatcher.beginGeneration(key, GEN, A, writer, epoch);
         } else {
-            dispatcher.beginGeneration(key, GEN, A, holder);
+            dispatcher.beginGeneration(key, GEN, A, writer);
         }
     }
 
     private void writeAll(String... keys) {
         for (String key : keys) {
-            dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, GEN));
+            dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, GEN), writers.get(key));
             ts++;
         }
     }

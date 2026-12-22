@@ -75,6 +75,7 @@ class WriteDispatcherMaintenanceTest {
     private final Set<String> inMaintenance = ConcurrentHashMap.newKeySet();
     private final NodeMaintenanceView view = nodeId -> inMaintenance.contains(nodeId)
             ? Optional.of(INFO) : Optional.empty();
+    private final FakeWriterContext writer = new FakeWriterContext();
     private volatile boolean nodeDown;
     private RecordingClusterRpc rpc;
     private WriteDispatcher dispatcher;
@@ -103,8 +104,7 @@ class WriteDispatcherMaintenanceTest {
         });
         dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, 10, batchMaxDelay,
                 new BufferLimit.Samples(1_000_000), NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
-                key -> true, (key, owner) -> { }, clock, null, null, NgrrdClusterConfig.WriteFailureReporting.BARRIER,
-                2);
+                clock, null, null, NgrrdClusterConfig.WriteFailureReporting.BARRIER, 2);
         dispatcher.maintenanceView(view);
         dispatcher.beginGeneration("s1", "g1", A);
         log = LevelLog.on(WriteDispatcher.class);
@@ -116,7 +116,7 @@ class WriteDispatcherMaintenanceTest {
 
     private void enqueue(int count) {
         for (int i = 0; i < count; i++) {
-            dispatcher.enqueue(A, new SeriesWrite("s1", "in", i, 1.0, "g1"));
+            dispatcher.enqueue(A, new SeriesWrite("s1", "in", i, 1.0, "g1"), writer);
         }
     }
 

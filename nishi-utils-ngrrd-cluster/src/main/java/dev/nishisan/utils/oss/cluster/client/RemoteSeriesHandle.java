@@ -171,6 +171,11 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     private final LongAdder definitionsResent;
 
     private volatile String owner;
+    /**
+     * Dono do último {@code OPEN} aceito, ou o último que confirmou a cerca depois dele, pela conferência ou pelo eco de
+     * um lote ({@link #openedOn}). Um redirecionamento sem essa confirmação muda só {@link #owner}.
+     */
+    private volatile String openedOwner;
 
     /** Como a abertura foi pedida: decide a conferência de capacidade e o tratamento da falta de eco. */
     private enum OpenMode {
@@ -422,6 +427,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 }
                 generation = placement.generationId();
                 owner = candidateOwner;
+                openedOwner = candidateOwner;
                 // O epoch do handle sobe antes da rota: um terminal da cerca decidido sob o epoch anterior e entregue
                 // depois daqui não fecha mais o handle (markFenced compara com este valor).
                 state.updateAndGet(current -> current.closed() ? current : current.withWriterEpoch(epoch));
@@ -585,6 +591,20 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         if (Objects.equals(seriesKey, key) && Objects.equals(generation, generationId)) {
             ownerChanged(newOwner);
         }
+    }
+
+    /** {@link WriterContext}: o dono novo, com a cerca confirmada, vale como o do último {@code OPEN} aceito. */
+    @Override
+    public void onOwnerConfirmed(String key, String generationId, String newOwner) {
+        if (Objects.equals(seriesKey, key) && Objects.equals(generation, generationId)) {
+            openedOwner = newOwner;
+        }
+    }
+
+    /** {@link WriterContext}: {@code node} é o dono do último {@code OPEN} aceito, ou o confirmado depois dele. */
+    @Override
+    public boolean openedOn(String node) {
+        return node.equals(openedOwner);
     }
 
     /** Define o epoch do escritor antes da primeira abertura ({@link #open()}). */
@@ -826,8 +846,9 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         ensureWritable();
         long seenEpoch = writerEpoch();
         try {
-            dispatcher.checkGeneration(seriesKey, generation);
-            dispatcher.enqueue(owner, new SeriesWrite(seriesKey, dsName, sample.tsEpochMs(), sample.value(), generation));
+            // A admissão confere, sob o lock da rota, que o handle segue aberto, a geração e a recusa da época dele.
+            dispatcher.enqueue(owner, new SeriesWrite(seriesKey, dsName, sample.tsEpochMs(), sample.value(), generation),
+                    this);
         } catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
     }
 
@@ -849,19 +870,29 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     public void flush() {
         ensureWritable();
         OperationRetry retry = new OperationRetry(Commands.FLUSH, true);
+        awaitWrites(retry);
+        executeSeriesCommand(Commands.FLUSH, retry);
+    }
+
+    /**
+     * Espera as escritas já admitidas do handle. Sem rota no mapa a espera volta na hora, e a rota pode ter saído por uma
+     * troca de geração que descartou amostras deste handle: o terminal dela, já avisado, falha a operação aqui.
+     */
+    private void awaitWrites(OperationRetry retry) {
         long seenEpoch = writerEpoch();
         try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline.barrier()); }
         catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
-        executeSeriesCommand(Commands.FLUSH, retry);
+        State current = state.get();
+        if (current.terminalCause() != null) {
+            ensureOpen(current);
+        }
     }
 
     @Override
     public void checkpoint() {
         ensureWritable();
         OperationRetry retry = new OperationRetry(Commands.CHECKPOINT, true);
-        long seenEpoch = writerEpoch();
-        try { dispatcher.flushGenerationSync(seriesKey, generation, owner, retry.deadline.barrier()); }
-        catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
+        awaitWrites(retry);
         executeSeriesCommand(Commands.CHECKPOINT, retry);
     }
 

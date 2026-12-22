@@ -63,6 +63,7 @@ class WriteDispatcherSpillSizingTest {
 
     private final MutableClock clock = new MutableClock();
     private final FakeDisk disk = new FakeDisk();
+    private final FakeWriterContext writer = new FakeWriterContext();
     private volatile boolean nodeDown;
     private WriteDispatcher dispatcher;
     private WriteDispatcherSpillTest.CapturedLog log;
@@ -103,14 +104,14 @@ class WriteDispatcherSpillSizingTest {
         });
         dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, batchMaxSamples,
                 Duration.ofSeconds(30), new BufferLimit.Samples(1_000_000), NgrrdClusterConfig.BufferFullPolicy.SPILL,
-                Duration.ofSeconds(5), key -> true, (key, owner) -> { }, clock, null, null,
+                Duration.ofSeconds(5), clock, null, null,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, 2, settings);
         dispatcher.beginGeneration("s1", "g1", A);
         log = WriteDispatcherSpillTest.CapturedLog.on(WriteDispatcher.class);
     }
 
     private void enqueue(long ts) {
-        dispatcher.enqueue(A, new SeriesWrite("s1", "in", ts, 1.0, "g1"));
+        dispatcher.enqueue(A, new SeriesWrite("s1", "in", ts, 1.0, "g1"), writer);
     }
 
     /** Leva a taxa ofertada de A a {@code perSecond} amostras/s numa janela de 1 s. */
