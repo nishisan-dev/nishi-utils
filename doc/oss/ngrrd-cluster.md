@@ -38,7 +38,9 @@ investir mais nessa direção — o desenho não presume onde o limite está.
   papel introduzida no core, `NodeInfo.ROLE_LEADER_INELIGIBLE`, filtrada em todos os pontos de
   eleição do `ClusterCoordinator`). O cliente não tem `BlobVolume`; seu `dataDir` do NGrid é
   efêmero quando não informado em `NgrrdClusterConfig` (criado por `connect()`, apagado no
-  `close()`).
+  `close()`). Desde a 8.17.0, o cliente replica só `ngrrd.nodes` (o status dos storage nodes), e não o
+  catálogo de séries nem as geometrias. **O `dataDir` de um cliente nunca pode ser o de um storage
+  node**, nem o de outro cliente em execução.
 - **Sem réplica — decisão explícita e definitiva do desenho.** Cada série vive em exatamente um
   storage node. Redundância é responsabilidade da infraestrutura (disco redundante, backup), não do
   cluster ngrrd. **Consequência direta:** a queda de um storage node deixa as séries dele
@@ -191,10 +193,14 @@ client.close();
 `RemoteSeriesHandle implements NgrrdHandle` — cada operação é roteada ao dono atual, com
 retentativa transparente:
 
-- **`open`:** resolve o `seriesKey` (mesmo `resolveSeriesKey` do `nishi-utils-oss`), consulta o
-  catálogo local; se ausente, chama `ngrrd.place` no líder; depois `ngrrd.open` no dono retornado.
-  `WRONG_OWNER` ao abrir retenta até 5 vezes antes de desistir; `MIGRATING` faz backoff até o prazo
-  de retentativa.
+- **`open`:** resolve o `seriesKey` (mesmo `resolveSeriesKey` do `nishi-utils-oss`), chama
+  `ngrrd.place` no líder e depois `ngrrd.open` no dono retornado. A abertura sem criar e a reabertura
+  automática partem do cache de rotas do cliente e, sem entrada nele, do líder. `WRONG_OWNER` e
+  `MIGRATING` ao abrir retentam com backoff até o prazo de retentativa.
+- **Cache de rotas (8.17.0).** O cliente guarda o dono das séries que usa num cache com teto
+  (`client.routes.maxEntries`); ele não tem réplica do catálogo. Uma entrada pode ficar velha enquanto
+  a série não é usada, e se corrige no uso: `WRONG_OWNER` traz o dono novo, e um dono que não responde
+  ao `OPEN` faz o cliente perguntar ao líder antes de insistir.
 - **`write`:** enfileira no `WriteBuffer`, um buffer por nó de destino (não por série) — agrupa
   lotes de séries diferentes que compartilham dono no mesmo `ngrrd.writeBatch`. Flush automático por
   tamanho (`batchMaxSamples`, default 500) ou tempo (`batchMaxDelay`, default 200 ms). O buffer de
@@ -225,6 +231,12 @@ retentativa transparente:
   deadline efetivo da chamada — uma tentativa contra um nó morto nunca consome mais que o menor
   entre `requestTimeout` e o tempo restante do orçamento chamador (`retryTimeout` normal, ou o
   orçamento de `close()`).
+- **`dataDir` herdado da 8.16.** O cliente 8.17 não apaga o que a 8.16 deixou no diretório. A réplica
+  antiga do catálogo ocupa disco sem ser lida, e o cliente continua anunciando ao cluster a posição
+  antiga do tópico `map:ngrrd.catalog`. Para eliminar isso, pare o cliente e aponte-o para um `dataDir`
+  novo. O diretório antigo pode ser apagado depois de conferir que é mesmo o de um cliente: o conteúdo
+  de um storage node tem os mesmos nomes. Nele, o cliente só tinha cópias do que está nos storage
+  nodes, além do spill, que não sobrevive a um reinício em nenhum dos casos (seção 5.2).
 
 ### 5.1. Consultar existência e abrir sem criar
 
@@ -273,17 +285,17 @@ for (var entry : report.entrySet()) {
 ```
 
 **Existência = placement no catálogo (`ngrrd.catalog`), não presença física do arquivo.**
-`exists`/`find` só consultam o mapa de placement — um hit na réplica local (ou num override
-recente, ex.: de um `WRONG_OWNER`) responde sem RPC; um miss é confirmado em lote no líder
-(`ngrrd.catalog.lookup`, ver `NgrrdClusterConfig.catalogLookupBatchSize`, default 2000,
-1..10000) antes de responder `false`. `MIGRATING` conta como existente. Um placement sem
+`exists`/`find` só consultam o mapa de placement, sempre no líder (`ngrrd.catalog.lookup`): o cache de
+rotas do cliente não responde por eles. Para muitas chaves, passe a coleção de uma vez. Ela vai em
+páginas de `NgrrdClusterConfig.catalogLookupBatchSize` chaves (default 2000, 1..10000), enquanto uma
+chamada por chave custa uma RPC cada. `MIGRATING` conta como existente. Um placement sem
 arquivo (cliente que caiu entre `PLACE` e `OPEN`, ou disco perdido) aparece como `true` em
 `exists` — use `verify` para confirmar fisicamente com o dono antes de decidir.
 
 **Contrato de consistência:**
 
-- Depois de um `open`/`PLACE` feito por outro cliente: se a réplica local ainda não o viu, o
-  miss é confirmado no líder, que já tem o placement — devolve `true`.
+- Depois de um `open`/`PLACE` feito por outro cliente: devolve `true`, porque a resposta é a do
+  líder, que já tem o placement. Do mesmo modo, uma série apagada por outro cliente devolve `false`.
 - Durante migração (`MIGRATING`): devolve `true`; `open` sem criar segue o fluxo normal de
   espera/redirect.
 - `false` significa "o líder atual não tem placement para a chave no momento da consulta" —
@@ -406,6 +418,12 @@ if (mark.isDone()) {                       // consulta sem bloqueio (ou mark.com
   o nó volta. Com `BLOCK`, o buffer daquele nó enche e `write()` bloqueia o produtor. O consumidor
   deve tratar isso como pausa (por exemplo, `pause()` das partições Kafka mantendo o `poll()`), não
   como erro.
+- **Reinício do cliente: o que não foi confirmado, a aplicação reenvia.** Uma escrita admitida que
+  ainda não teve resposta do dono está na memória do cliente ou, com `bufferFullPolicy: SPILL`, também
+  em `<dataDir>/spill`. O spill amplia o buffer da execução corrente e não é um log de recuperação:
+  ele é apagado no `close()` e na subida seguinte, e **as amostras que uma execução anterior deixou nele
+  não são entregues**. A garantia é a da marca. Confirme o progresso na origem (o offset, por exemplo) só
+  depois que a marca concluir sem falhas e, ao reiniciar, reenvie tudo o que veio depois dela.
 
 ### 5.3. Liberação de séries e entrega entre clientes (8.15.0)
 

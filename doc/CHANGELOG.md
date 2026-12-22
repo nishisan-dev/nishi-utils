@@ -4,6 +4,30 @@
 
 ---
 
+## Data de publicação a definir (não publicada) — Cliente sem réplica do catálogo — 8.17.0
+
+Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`), em desenvolvimento. Especificação em
+`planning/2026-12-11-spec-8.17.0.md`.
+
+### nishi-utils-ngrrd-cluster
+- **O cliente não replica mais o catálogo de séries.** O nó dele registra só `ngrrd.nodes`; `ngrrd.catalog` e
+  `ngrrd.geometries` ficam nos storage nodes. O dono de uma série vem de um cache de rotas com teto
+  (`client.routes.maxEntries`), compartilhado entre a abertura e a escrita, e, na falta dele, do líder.
+- **`exists`, `find` e `verify` perguntam sempre ao líder**, uma consulta por página de chaves. Antes, um acerto na
+  réplica local respondia sem rede. Quem chama `exists` em laço deve passar a lista de chaves de uma vez. Sem líder, a
+  chamada falha com `NgrrdClusterException`; nunca devolve `false`.
+- **Abertura a partir de uma entrada velha do cache.** Se o dono guardado não responde ao `OPEN`, o cliente confirma o
+  dono no líder e segue para o nó novo, em vez de insistir no nó ausente até o fim do prazo. Se o dono responde que a
+  geração foi apagada, um handle novo consulta o líder uma vez e abre a série recriada por outro cliente.
+- **Exclusão de série.** A geração apagada fica marcada no cache antes de o handle ser encerrado, inclusive quando o
+  handle aberto está numa geração diferente da do cache. Antes, a saída da rota de escrita podia devolvê-la ao cache.
+- **O `dataDir` do cliente vindo da 8.16 não é limpo.** O estado antigo do catálogo continua no disco, e o cliente segue
+  anunciando a posição antiga do tópico `map:ngrrd.catalog`. Para eliminá-lo, use um `dataDir` novo (seção 5 do guia).
+
+### Documentação
+- O guia do cluster passa a dizer que amostras do spill de uma execução anterior não são entregues, e que o `dataDir`
+  de um cliente nunca pode ser o de um storage node.
+
 ## Data de publicação a definir (não publicada) — Custódia da migração, registrador de época, cerca por escritor, manutenção de nó e hold de tópico do NGrid — 8.16.0
 
 Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`) com mudanças no NGrid (`nishi-utils-core`). O protocolo ganha
