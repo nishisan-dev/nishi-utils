@@ -55,6 +55,7 @@ import java.util.function.BooleanSupplier;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -220,7 +221,7 @@ class CoordinatorReplicationLockOrderTest {
         // Solta o abandono atrasado e espera ele passar pelo lock do snapshot (decisão tomada).
         ReentrantLock lifecycle = lifecycleLock();
         Thread late = abandoner.get();
-        lifecycle.lock();
+        assertTrue(lifecycle.tryLock(5, TimeUnit.SECONDS), "o lock do snapshot ficou preso");
         try {
             release.countDown();
             awaitCondition(() -> lifecycle.hasQueuedThread(late), 5_000);
@@ -276,7 +277,12 @@ class CoordinatorReplicationLockOrderTest {
         awaitCondition(() -> physicalInstalls().isEmpty() && handler.aborted.get() == 1, 5_000);
     }
 
-    /** Roda a ação com o lock do snapshot preso por outra thread (a tentativa sem espera falha). */
+    /**
+     * Roda a ação com o lock do snapshot preso por outra thread (a tentativa sem espera falha). A ação roda numa thread
+     * auxiliar: {@code ReentrantLock.lock()} não atende à interrupção do {@code @Timeout}, então uma ação que espere
+     * pelo lock penduraria a suíte se rodasse na thread do teste. Aqui a espera é detectada, o lock é solto (o que
+     * libera a ação) e o teste falha.
+     */
     private void runWhileLifecycleLockIsBusy(Runnable action) throws Exception {
         ReentrantLock lifecycle = lifecycleLock();
         CountDownLatch held = new CountDownLatch(1);
@@ -295,13 +301,34 @@ class CoordinatorReplicationLockOrderTest {
         holder.setDaemon(true);
         holder.start();
         assertTrue(held.await(5, TimeUnit.SECONDS));
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread caller = new Thread(() -> {
+            try {
+                action.run();
+            } catch (Throwable e) {
+                failure.set(e);
+            }
+        }, "test-busy-lock-caller");
+        caller.setDaemon(true);
+        boolean waitedForLock = false;
+        boolean returned;
         try {
-            action.run();
+            caller.start();
+            long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (caller.isAlive() && !waitedForLock && System.nanoTime() < limit) {
+                waitedForLock = lifecycle.hasQueuedThread(caller);
+                Thread.onSpinWait();
+            }
+            returned = !caller.isAlive();
         } finally {
             letGo.countDown();
         }
         holder.join(5_000);
+        caller.join(5_000);
         assertFalse(holder.isAlive());
+        assertFalse(waitedForLock, "a ação esperou pelo lock do snapshot em vez de só tentar");
+        assertTrue(returned, "a ação não retornou com o lock do snapshot ocupado");
+        assertNull(failure.get(), "a ação falhou");
     }
 
     // ------------------------------------------------------------------ apoio
