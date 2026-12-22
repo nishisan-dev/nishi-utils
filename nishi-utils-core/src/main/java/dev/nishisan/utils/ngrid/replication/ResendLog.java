@@ -157,6 +157,7 @@ final class ResendLog implements Closeable {
     /** Scans existing segments on disk, rebuilding the in-memory index and truncating any torn tail. */
     private void open() {
         lock.lock();
+        boolean opened = false;
         try {
             Files.createDirectories(dir);
             try (var stream = Files.newDirectoryStream(dir, SEGMENT_PREFIX + "*" + SEGMENT_SUFFIX)) {
@@ -177,9 +178,14 @@ final class ResendLog implements Closeable {
                 }
             }
             active = segments.isEmpty() ? null : segments.get(segments.size() - 1);
+            opened = true;
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to open resend log at " + dir, e);
         } finally {
+            if (!opened) {
+                // The caller retries on every append and fetch: each attempt would leave these files open.
+                segments.forEach(Segment::close);
+            }
             lock.unlock();
         }
     }
@@ -519,24 +525,38 @@ final class ResendLog implements Closeable {
         }
 
         static Segment create(Path file, boolean fsync) throws IOException {
-            RandomAccessFile raf = new RandomAccessFile(file.toFile(), "rw");
-            Segment segment = new Segment(file, raf, fsync);
-            if (raf.length() > 0L) {
-                // Only for leftovers: ext4 answers a truncate to zero, even of an empty file, by flushing
-                // the whole segment when it is closed, which stalls the append that drops it.
-                segment.truncateFile(0L);
+            Segment segment = new Segment(file, new RandomAccessFile(file.toFile(), "rw"), fsync);
+            try {
+                if (segment.raf.length() > 0L) {
+                    // Only for leftovers: ext4 answers a truncate to zero, even of an empty file, by flushing
+                    // the whole segment when it is closed, which stalls the append that drops it.
+                    segment.truncateFile(0L);
+                }
+                return segment;
+            } catch (IOException e) {
+                segment.close();
+                throw e;
             }
-            return segment;
         }
 
         static Segment recover(Path file, boolean fsync) throws IOException {
-            RandomAccessFile raf = new RandomAccessFile(file.toFile(), "rw");
-            Segment segment = new Segment(file, raf, fsync);
+            Segment segment = new Segment(file, new RandomAccessFile(file.toFile(), "rw"), fsync);
+            try {
+                segment.scan();
+                return segment;
+            } catch (IOException | RuntimeException e) {
+                segment.close();
+                throw e;
+            }
+        }
+
+        /** Rebuilds the index from the file and cuts a torn trailing record. */
+        private void scan() throws IOException {
             long size = raf.length();
             long pos = 0;
             ByteBuffer lenBuf = ByteBuffer.allocate(LEN_PREFIX);
             while (pos + LEN_PREFIX <= size) {
-                if (!segment.readFully(lenBuf.array(), pos)) {
+                if (!readFully(lenBuf.array(), pos)) {
                     break;
                 }
                 int recordLen = lenBuf.getInt(0);
@@ -544,21 +564,20 @@ final class ResendLog implements Closeable {
                     break; // torn tail
                 }
                 ByteBuffer record = ByteBuffer.allocate(recordLen);
-                if (!segment.readFully(record.array(), pos + LEN_PREFIX)) {
+                if (!readFully(record.array(), pos + LEN_PREFIX)) {
                     break;
                 }
                 long timestamp = record.getLong();
                 byte[] frame = new byte[recordLen - TIMESTAMP_BYTES];
                 record.get(frame);
                 RelayEntry entry = RelayEntryCodec.decode(frame);
-                segment.indexRecord(entry.sequence(), timestamp, pos, recordLen);
+                indexRecord(entry.sequence(), timestamp, pos, recordLen);
                 pos += LEN_PREFIX + recordLen;
             }
             if (pos < size) {
-                segment.truncateFile(pos); // drop the torn trailing record
+                truncateFile(pos); // drop the torn trailing record
             }
-            segment.writePosition = pos;
-            return segment;
+            writePosition = pos;
         }
 
         boolean shouldRollByAge(long maxAgeMillis) {

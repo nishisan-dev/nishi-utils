@@ -64,6 +64,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -627,6 +628,25 @@ class ResendLogFileIoTest {
         assertReopenedContent(tempDir, 1_000, expected);
     }
 
+    /** Quem chama tenta abrir de novo a cada gravação e a cada busca: cada tentativa vazaria os arquivos. */
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    @DisplayName("Abertura que falha não deixa arquivos abertos")
+    void aberturaQueFalhaNaoDeixaArquivosAbertos() throws Exception {
+        try (ResendLog log = open(tempDir, 1, false)) {
+            assertTrue(log.append(1L, TIMESTAMP, frame(1L, 40)));
+            assertTrue(log.append(2L, TIMESTAMP, frame(2L, 40)));
+        }
+        Path second = segments(tempDir).get(1);
+        byte[] bytes = Files.readAllBytes(second);
+        bytes[Integer.BYTES + Long.BYTES] = 0x7F; // versão do registro: a leitura do segundo segmento lança
+        Files.write(second, bytes);
+
+        assertThrows(IllegalArgumentException.class, () -> open(tempDir, 1, false));
+
+        assertEquals(List.of(), openFilesUnder(tempDir));
+    }
+
     @Test
     @DisplayName("Segmento novo não herda o conteúdo de um arquivo que já existia")
     void segmentoNovoNaoHerdaConteudoDeArquivoExistente() throws Exception {
@@ -938,6 +958,25 @@ class ResendLogFileIoTest {
         Field active = ResendLog.class.getDeclaredField("active");
         active.setAccessible(true);
         return active.get(log);
+    }
+
+    /** Arquivos de {@code dir} que este processo mantém abertos. */
+    private static List<Path> openFilesUnder(Path dir) throws IOException {
+        Path root = dir.toRealPath();
+        List<Path> open = new ArrayList<>();
+        try (Stream<Path> descriptors = Files.list(Path.of("/proc/self/fd"))) {
+            for (Path descriptor : descriptors.toList()) {
+                try {
+                    Path target = Files.readSymbolicLink(descriptor);
+                    if (target.startsWith(root)) {
+                        open.add(target);
+                    }
+                } catch (IOException e) {
+                    // fechado entre a listagem e a leitura
+                }
+            }
+        }
+        return open;
     }
 
     private static void refuse(ResendLog log, FailingFile file, long sequence, boolean cutFails) {
