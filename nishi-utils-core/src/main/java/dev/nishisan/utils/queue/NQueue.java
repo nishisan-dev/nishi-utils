@@ -1042,7 +1042,7 @@ public class NQueue<T> implements Closeable {
      * <p>
      * This is a destructive operation: all records, metadata, and consumer
      * progress are permanently lost. The queue is left open and ready for
-     * new enqueues with indices starting from 1.
+     * new enqueues with indices starting from 0, as in a new queue.
      * <p>
      * The queue <b>must</b> be closed (via {@link #close()}) before calling
      * this method. Intended for snapshot-install scenarios where the entire
@@ -1070,8 +1070,8 @@ public class NQueue<T> implements Closeable {
         this.consumerOffset = 0;
         this.producerOffset = 0;
         this.recordCount = 0;
-        this.lastIndex = 0;
-        this.globalSequence.set(0);
+        this.lastIndex = -1;
+        this.globalSequence.set(-1);
         this.approximateSize.set(0);
         this.lastDeliveredIndex = -1;
         this.outOfOrderCount = 0;

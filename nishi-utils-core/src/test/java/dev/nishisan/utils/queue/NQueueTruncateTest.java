@@ -137,8 +137,8 @@ class NQueueTruncateTest {
         queue.offer("my-key".getBytes(), headers, "data-after");
 
         // Read via readRecordAtIndex to verify metadata is preserved
-        Optional<NQueueReadResult> result = queue.readRecordAtIndex(1);
-        assertTrue(result.isPresent(), "Should find record at index 1");
+        Optional<NQueueReadResult> result = queue.readRecordAtIndex(0);
+        assertTrue(result.isPresent(), "Should find record at index 0");
 
         NQueueRecord record = result.get().getRecord();
         assertNotNull(record.meta().getKey(), "Key should be preserved");

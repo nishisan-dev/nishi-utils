@@ -837,7 +837,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         readPositionCache.clear();
         forgetUndelivered();
         // Also clear the distributed offset store. After a snapshot install the
-        // queue index counter restarts from 0 (or 1). Any stale per-consumer
+        // queue index counter restarts from 0. Any stale per-consumer
         // offset that survives in the distributed map would cause the leader to
         // "fast-forward" the client past messages that were never delivered from
         // the new epoch, producing duplicate deliveries (INDEX-N-0 x2).
