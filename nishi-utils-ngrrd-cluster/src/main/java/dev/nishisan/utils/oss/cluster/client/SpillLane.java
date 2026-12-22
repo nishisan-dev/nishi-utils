@@ -118,6 +118,11 @@ final class SpillLane {
         return samplesByRoute.containsKey(routeId);
     }
 
+    /** Amostras da rota na faixa. */
+    int samplesOf(long routeId) {
+        return samplesByRoute.getOrDefault(routeId, 0);
+    }
+
     /** Rotas com amostra na faixa. */
     Set<Long> routes() {
         return samplesByRoute.keySet();

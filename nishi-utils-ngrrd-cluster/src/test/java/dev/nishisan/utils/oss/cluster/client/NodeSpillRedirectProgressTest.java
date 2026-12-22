@@ -259,6 +259,47 @@ class NodeSpillRedirectProgressTest {
                 () -> assertSweeps(1L, report));
     }
 
+    /**
+     * A no ar, com mais de 10 s de dado em disco, e uma série dele (1/21 das amostras) com geração nova: a antiga não
+     * vale uma varredura e sai no ritmo de A, quando a cabeça chega nela. Nada é regravado, e nada fica para trás.
+     */
+    @Test
+    void comONoNoArPoucaAmostraSemDonoSaiPelaCabecaSemVarredura() throws Exception {
+        SpillClusterModel model = backlogOfOwnSeries();
+        SpillClusterModel.Route old = model.current.get(1);
+        model.onStep = () -> {
+            if (model.steps == 500L) {
+                model.replaceGeneration(1);
+            }
+        };
+        Report report = run(model, () -> model.steps > 500L && model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "tudo entregue ou descartado: " + report),
+                () -> assertTrue(old.dropped.cardinality() > 0, "geração antiga descartada: " + report),
+                () -> assertSweeps(0L, report),
+                () -> assertEquals(report.dataSamples(), report.samplesWritten(), "nada regravado: " + report));
+    }
+
+    /** O mesmo com 4 de 21 séries, mais de um oitavo das amostras: uma varredura as descarta em segundos. */
+    @Test
+    void comONoNoArMuitaAmostraSemDonoSaiPorVarredura() throws Exception {
+        SpillClusterModel model = backlogOfOwnSeries();
+        List<SpillClusterModel.Route> old = List.copyOf(model.current.subList(1, 5));
+        model.onStep = () -> {
+            if (model.steps == 500L) {
+                for (int i = 1; i <= old.size(); i++) {
+                    model.replaceGeneration(i);
+                }
+            }
+        };
+        Report report = run(model, () -> model.steps > 500L && old.stream().allMatch(route -> route.pending == 0L));
+        assertAll(
+                () -> assertTrue(report.goalReached(), "gerações antigas descartadas: " + report),
+                () -> assertTrue(report.goalStep() <= 3_000L, "sem esperar a cabeça, que levaria 15 s: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertSweeps(1L, report));
+    }
+
     /** A e B parados: nada anda, e o spill não fica se regravando. */
     @Test
     void comONoEODonoNovoParadosNaoHaVarredura() throws Exception {
@@ -689,6 +730,15 @@ class NodeSpillRedirectProgressTest {
     /** A e B no ar, com o mesmo ritmo; x é uma em cada cinco amostras. */
     static SpillClusterModel healthyNode() {
         return new SpillClusterModel(400, 0.2, 1);
+    }
+
+    /** A no ar, a 20 lotes por segundo, com 300 blocos (15 s) de 21 séries dele, por igual. */
+    private static SpillClusterModel backlogOfOwnSeries() {
+        SpillClusterModel model = new SpillClusterModel(300, 0.0, 20);
+        model.current.forEach(route -> route.owner = model.nodeA);
+        model.spreadLoad = true;
+        model.nodeA.period = 50;
+        return model;
     }
 
     /** A parado com a memória tomada; B no ar, com memória de dois lotes e um lote a cada {@code periodB} passadas. */

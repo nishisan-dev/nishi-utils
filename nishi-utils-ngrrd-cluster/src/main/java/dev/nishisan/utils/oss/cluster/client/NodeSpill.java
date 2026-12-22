@@ -107,9 +107,11 @@ import java.util.logging.Logger;
  * faixa.</p>
  *
  * <p>Só começa se há na faixa uma rota que ela possa soltar: de outro destino, não parado, ou sem dono (geração
- * trocada), que é descartada. Na principal, soltar é entregar ou mudar para a faixa do destino, com espaço nele ou não,
- * então o que a varredura leu não pede outra. Entre duas da mesma faixa há uma pausa de {@value #SWEEP_PAUSE_FACTOR}
- * vezes a duração da anterior: varrer toma no máximo um quinto do tempo, dure o que durar a lentidão.</p>
+ * trocada), que é descartada. Com o nó da cabeça no ar, as sem dono só contam a partir de um oitavo da faixa ({@link
+ * #OWNERLESS_SHARE}): abaixo disso, saem quando a cabeça chega nelas. Na principal, soltar é entregar ou mudar para a
+ * faixa do destino, com espaço nele ou não, então o que a varredura leu não pede outra. Entre duas da mesma faixa há
+ * uma pausa de {@value #SWEEP_PAUSE_FACTOR} vezes a duração da anterior: varrer toma no máximo um quinto do tempo, dure
+ * o que durar a lentidão.</p>
  *
  * <p><strong>Teto</strong> (D29). Um registro de {@code b} bytes só é admitido em disco se
  * {@code físico + vivo + 2b ≤ teto} (do nó e da soma dos spills); senão, fica na memória e o spill é marcado
@@ -146,6 +148,12 @@ final class NodeSpill {
     private static final long PACE_WINDOW_MS = 1_000L;
     /** Tempo para esvaziar uma faixa, no ritmo atual da cabeça, acima do qual o nó dela é lento. */
     private static final long MAX_DRAIN_MS = 10_000L;
+    /**
+     * Com o nó da cabeça no ar, as rotas sem dono só pedem varredura a partir de um oitavo das amostras da faixa. Cada
+     * amostra descartada custa então no máximo a leitura de 8 e a regravação de 7, e o que fica à espera ocupa menos de
+     * um oitavo do vivo, dentro da folga de 1,25 do teto {@code auto}.
+     */
+    private static final long OWNERLESS_SHARE = 8L;
     /** Espera seguida de uma varredura por espaço num destino que não está parado. */
     private static final long MAX_SWEEP_WAIT_MS = 1_000L;
     /** Intervalo entre duas consultas de {@link #sweepDue} da mesma faixa, que percorre as rotas dela. */
@@ -873,19 +881,24 @@ final class NodeSpill {
     }
 
     /**
-     * Há na faixa rota que uma varredura pode soltar: sem amostra já regravada na que está em curso, e que saiu do mapa
-     * ou é de um nó não parado que não é o da cabeça.
+     * Há na faixa rota que valha uma varredura, entre as sem amostra já regravada na que está em curso: uma de um nó
+     * não parado que não é o da cabeça ou, sem dono, com o nó da cabeça parado ou a partir de 1/{@value
+     * #OWNERLESS_SHARE} das amostras da faixa.
      */
     private boolean hasRouteToRelease(SpillLane lane, LaneState state) {
+        long ownerless = 0L;
         for (Long route : lane == main ? sink.redirectedRoutes() : lane.routes()) {
             if (lane.contains(route) && !lane.isKept(route)) {
                 String destination = sink.destination(route);
-                if (destination == null || (!destination.equals(state.stuckOn) && !sink.stalled(destination))) {
+                if (destination == null) {
+                    ownerless += lane.samplesOf(route);
+                } else if (!destination.equals(state.stuckOn) && !sink.stalled(destination)) {
                     return true;
                 }
             }
         }
-        return false;
+        return ownerless > 0L && ((state.stuckOn != null && sink.stalled(state.stuckOn))
+                || ownerless * OWNERLESS_SHARE >= lane.samples());
     }
 
     private void startSweep(SpillLane lane, LaneState state) {
