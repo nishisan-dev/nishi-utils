@@ -8,13 +8,6 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.io.Serializable;
 import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
-import java.nio.ByteBuffer;
-import java.nio.MappedByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.channels.ReadableByteChannel;
-import java.nio.channels.WritableByteChannel;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -595,10 +588,12 @@ class NQueueMemoryBufferTest {
                 .withFsync(false);
 
         try (NQueue<Integer> queue = track(NQueue.open(tempDir, "drain-retry", options))) {
-            Field dataChannelField = NQueue.class.getDeclaredField("dataChannel");
-            dataChannelField.setAccessible(true);
-            FileChannel original = (FileChannel) dataChannelField.get(queue);
-            dataChannelField.set(queue, new FailingFileChannel(original));
+            AtomicBoolean failNext = new AtomicBoolean(true);
+            queue.testSetIoHook((step, completed) -> {
+                if (step == QueueIoProbe.Step.DATA_WRITE && !completed && failNext.getAndSet(false)) {
+                    throw new IOException("forced failure");
+                }
+            });
 
             queue.testActivateMemoryMode(System.nanoTime() + TimeUnit.SECONDS.toNanos(2));
             queue.testSetCompactionState(NQueue.CompactionState.RUNNING);
@@ -689,104 +684,5 @@ class NQueueMemoryBufferTest {
             Thread.sleep(10);
         }
         fail("Condition not satisfied within timeout");
-    }
-
-    private static final class FailingFileChannel extends FileChannel {
-        private final FileChannel delegate;
-        private final AtomicBoolean failNext = new AtomicBoolean(true);
-
-        FailingFileChannel(FileChannel delegate) {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public int read(ByteBuffer dst) throws IOException {
-            return delegate.read(dst);
-        }
-
-        @Override
-        public int read(ByteBuffer dst, long position) throws IOException {
-            return delegate.read(dst, position);
-        }
-
-        @Override
-        public long read(ByteBuffer[] dsts, int offset, int length) throws IOException {
-            return delegate.read(dsts, offset, length);
-        }
-
-        @Override
-        public int write(ByteBuffer src) throws IOException {
-            return delegate.write(src);
-        }
-
-        @Override
-        public int write(ByteBuffer src, long position) throws IOException {
-            if (failNext.getAndSet(false)) {
-                throw new IOException("forced failure");
-            }
-            return delegate.write(src, position);
-        }
-
-        @Override
-        public long write(ByteBuffer[] srcs, int offset, int length) throws IOException {
-            return delegate.write(srcs, offset, length);
-        }
-
-        @Override
-        public long position() throws IOException {
-            return delegate.position();
-        }
-
-        @Override
-        public FileChannel position(long newPosition) throws IOException {
-            delegate.position(newPosition);
-            return this;
-        }
-
-        @Override
-        public long size() throws IOException {
-            return delegate.size();
-        }
-
-        @Override
-        public FileChannel truncate(long size) throws IOException {
-            delegate.truncate(size);
-            return this;
-        }
-
-        @Override
-        public void force(boolean metaData) throws IOException {
-            delegate.force(metaData);
-        }
-
-        @Override
-        public long transferTo(long position, long count, WritableByteChannel target) throws IOException {
-            return delegate.transferTo(position, count, target);
-        }
-
-        @Override
-        public long transferFrom(ReadableByteChannel src, long position, long count) throws IOException {
-            return delegate.transferFrom(src, position, count);
-        }
-
-        @Override
-        public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException {
-            return delegate.map(mode, position, size);
-        }
-
-        @Override
-        public FileLock tryLock(long position, long size, boolean shared) throws IOException {
-            return delegate.tryLock(position, size, shared);
-        }
-
-        @Override
-        public FileLock lock(long position, long size, boolean shared) throws IOException {
-            return delegate.lock(position, size, shared);
-        }
-
-        @Override
-        protected void implCloseChannel() throws IOException {
-            delegate.close();
-        }
     }
 }

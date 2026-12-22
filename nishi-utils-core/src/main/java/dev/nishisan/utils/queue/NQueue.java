@@ -27,10 +27,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
-import java.io.RandomAccessFile;
 import java.io.Serializable;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -38,6 +35,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -152,10 +150,13 @@ public class NQueue<T> implements Closeable {
 
     private final StatsUtils statsUtils = new StatsUtils();
     private final Path dataPath, metaPath, tempDataPath;
-    private volatile RandomAccessFile raf;
-    private volatile FileChannel dataChannel;
-    private volatile RandomAccessFile metaRaf;
-    private volatile FileChannel metaChannel;
+    /** Accessed under {@code lock}. */
+    private volatile QueueFile dataFile;
+    /** Written under {@code lock} and {@link #metaWriteLock}. */
+    private volatile QueueFile metaFile;
+    private final QueueIoProbe ioProbe;
+    private final RecordReader recordReader;
+    private final RecordAppender recordAppender;
     private final ReentrantLock lock;
     private final Condition notEmpty;
     /**
@@ -188,17 +189,17 @@ public class NQueue<T> implements Closeable {
      * Constructs a queue instance bound to the supplied directory and I/O handles,
      * restoring the persisted state and applying the chosen options.
      */
-    private NQueue(Path queueDir, RandomAccessFile raf, FileChannel dataChannel, QueueState state, Options options)
-            throws IOException {
+    private NQueue(Path queueDir, QueueFile dataFile, QueueFile metaFile, QueueState state, Options options,
+            QueueIoProbe ioProbe) {
 
         this.dataPath = queueDir.resolve(DATA_FILE);
         this.metaPath = queueDir.resolve(META_FILE);
         this.tempDataPath = queueDir.resolve(DATA_FILE + ".compacting");
-        this.raf = raf;
-        this.dataChannel = dataChannel;
-
-        this.metaRaf = new RandomAccessFile(this.metaPath.toFile(), "rw");
-        this.metaChannel = this.metaRaf.getChannel();
+        this.dataFile = dataFile;
+        this.metaFile = metaFile;
+        this.ioProbe = ioProbe;
+        this.recordReader = new RecordReader(ioProbe);
+        this.recordAppender = new RecordAppender(ioProbe);
 
         this.lock = new ReentrantLock();
         this.notEmpty = this.lock.newCondition();
@@ -228,7 +229,9 @@ public class NQueue<T> implements Closeable {
                 this.dataPath,
                 this.tempDataPath,
                 this.lock,
+                this.ioProbe,
                 this::currentState,
+                this::oldestRecordTimestampLocked,
                 this::applyCompactionResult,
                 compactionRunning -> {
                     if (this.stager != null) {
@@ -251,12 +254,10 @@ public class NQueue<T> implements Closeable {
      */
     private void applyCompactionResult(CompactionEngine.CompactionResult result) throws IOException {
         try {
-            this.dataChannel.close();
-            this.raf.close();
+            this.dataFile.close();
         } catch (IOException ignored) {
         }
-        this.raf = result.newRaf();
-        this.dataChannel = result.newChannel();
+        this.dataFile = result.newFile();
         this.layoutGeneration++;
         this.consumerOffset = result.newConsumerOffset();
         this.producerOffset = result.newProducerOffset();
@@ -267,7 +268,7 @@ public class NQueue<T> implements Closeable {
         // getRecordCount() and the persisted meta honest. Cheap: only the post-compaction
         // live records are scanned (headers only). Benign for DELETE_ON_CONSUME (it only
         // reclaims the already-consumed prefix, so the count is unchanged).
-        this.recordCount = countRecordsInRange(this.dataChannel, this.consumerOffset, this.producerOffset);
+        this.recordCount = countRecordsInRange(this.dataFile, this.consumerOffset, this.producerOffset);
         this.approximateSize.set(this.recordCount);
         persistCurrentStateLocked();
         if (stager != null) {
@@ -345,19 +346,39 @@ public class NQueue<T> implements Closeable {
      */
     public static <T> NQueue<T> open(Path baseDir, String queueName, Options options)
             throws IOException {
+        return open(baseDir, queueName, options, new QueueIoProbe());
+    }
+
+    /** Same as the public variant, with a probe that already observes the recovery steps. */
+    static <T> NQueue<T> open(Path baseDir, String queueName, Options options, QueueIoProbe ioProbe)
+            throws IOException {
         Objects.requireNonNull(baseDir);
         Objects.requireNonNull(queueName);
         Objects.requireNonNull(options);
         Path qDir = baseDir.resolve(queueName);
         Files.createDirectories(qDir);
-        RandomAccessFile raf = new RandomAccessFile(qDir.resolve(DATA_FILE).toFile(), "rw");
-        FileChannel ch = raf.getChannel();
-        QueueState state = loadOrRebuildState(ch, qDir.resolve(META_FILE), options);
-        if (ch.size() > state.producerOffset) {
-            ch.truncate(state.producerOffset);
-            ch.force(options.withFsync);
+        Path metaPath = qDir.resolve(META_FILE);
+        QueueFile dataFile = QueueFile.open(qDir.resolve(DATA_FILE), QueueFile.READ_WRITE);
+        try {
+            QueueState state = loadOrRebuildState(dataFile, metaPath, options, ioProbe);
+            if (dataFile.length() > state.producerOffset) {
+                dataFile.truncate(state.producerOffset);
+                dataFile.sync();
+            }
+            return new NQueue<>(qDir, dataFile, openMetaFile(metaPath, options), state, options, ioProbe);
+        } catch (IOException | RuntimeException e) {
+            try {
+                dataFile.close();
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
         }
-        return new NQueue<>(qDir, raf, ch, state, options);
+    }
+
+    /** With fsync on, each write of the metadata returns already durable: a single sync per operation. */
+    private static QueueFile openMetaFile(Path metaPath, Options options) throws IOException {
+        return QueueFile.open(metaPath, options.withFsync ? QueueFile.READ_WRITE_DURABLE : QueueFile.READ_WRITE);
     }
 
     public StatsUtils getStats() {
@@ -839,21 +860,21 @@ public class NQueue<T> implements Closeable {
      * call {@code sync()} periodically — bounding the crash loss window without paying an
      * fsync on every {@code offer}.
      *
-     * @throws IOException if forcing the channels fails
+     * @throws IOException if forcing the files fails
      */
     public void sync() throws IOException {
         lock.lock();
         try {
-            if (dataChannel != null && dataChannel.isOpen()) {
-                dataChannel.force(true);
+            if (dataFile.isOpen()) {
+                syncDataLocked();
             }
         } finally {
             lock.unlock();
         }
         metaWriteLock.lock();
         try {
-            if (metaChannel != null && metaChannel.isOpen()) {
-                metaChannel.force(true);
+            if (metaFile.isOpen()) {
+                metaFile.sync();
             }
         } finally {
             metaWriteLock.unlock();
@@ -886,7 +907,7 @@ public class NQueue<T> implements Closeable {
      * Shuts down the queue gracefully, flushing staged records and closing all
      * resources.
      *
-     * @throws IOException if underlying channels cannot be closed cleanly
+     * @throws IOException if the underlying files cannot be closed cleanly
      */
     public void close() throws IOException {
         maintenanceExecutor.shutdownNow();
@@ -913,14 +934,8 @@ public class NQueue<T> implements Closeable {
         }
         lock.lock();
         try {
-            if (dataChannel.isOpen())
-                dataChannel.close();
-            if (raf != null)
-                raf.close();
-            if (metaChannel != null && metaChannel.isOpen())
-                metaChannel.close();
-            if (metaRaf != null)
-                metaRaf.close();
+            dataFile.close();
+            metaFile.close();
             closed = true;
         } finally {
             lock.unlock();
@@ -952,13 +967,8 @@ public class NQueue<T> implements Closeable {
         Files.deleteIfExists(tempDataPath);
 
         // Reopen with fresh I/O handles
-        RandomAccessFile newRaf = new RandomAccessFile(dataPath.toFile(), "rw");
-        FileChannel newCh = newRaf.getChannel();
-
-        this.raf = newRaf;
-        this.dataChannel = newCh;
-        this.metaRaf = new RandomAccessFile(metaPath.toFile(), "rw");
-        this.metaChannel = this.metaRaf.getChannel();
+        this.dataFile = QueueFile.open(dataPath, QueueFile.READ_WRITE);
+        this.metaFile = openMetaFile(metaPath, options);
 
         // Reset all cursors to zero
         this.layoutGeneration++;
@@ -984,8 +994,9 @@ public class NQueue<T> implements Closeable {
 
         // Reinitialize CompactionEngine (fresh state, no pending compaction)
         this.compactionEngine = new CompactionEngine(
-                options, dataPath, tempDataPath, lock,
+                options, dataPath, tempDataPath, lock, ioProbe,
                 this::currentState,
+                this::oldestRecordTimestampLocked,
                 this::applyCompactionResult,
                 compactionRunning -> {
                     if (this.stager != null) {
@@ -1048,26 +1059,15 @@ public class NQueue<T> implements Closeable {
         lock.lock();
         try {
             long offset = 0;
-            long size = dataChannel.size();
-            while (offset < size) {
-                NQueueRecordMetaData.HeaderPrefix pref = NQueueRecordMetaData.readPrefix(dataChannel, offset);
-                NQueueRecordMetaData meta = NQueueRecordMetaData.fromBuffer(dataChannel, offset, pref.headerLen);
-
-                if (meta.getIndex() == index) {
-                    long hEnd = offset + NQueueRecordMetaData.fixedPrefixSize() + pref.headerLen;
-                    long pEnd = hEnd + meta.getPayloadLen();
-                    byte[] payload = new byte[meta.getPayloadLen()];
-                    ByteBuffer pb = ByteBuffer.wrap(payload);
-                    while (pb.hasRemaining()) {
-                        if (dataChannel.read(pb, hEnd + (long) pb.position()) < 0)
-                            throw new EOFException();
-                    }
-                    return Optional.of(new NQueueReadResult(new NQueueRecord(meta, payload), offset, pEnd));
-                } else if (meta.getIndex() > index) {
+            while (offset < producerOffset) {
+                NQueueRecordMetaData meta = recordReader.readHeader(dataFile, offset, producerOffset);
+                if (meta == null)
+                    throw new EOFException("Incomplete record at offset " + offset);
+                if (meta.getIndex() == index)
+                    return readAtInternal(offset);
+                if (meta.getIndex() > index)
                     return Optional.empty();
-                }
-
-                offset += NQueueRecordMetaData.fixedPrefixSize() + pref.headerLen + meta.getPayloadLen();
+                offset += meta.totalHeaderSize() + (long) meta.getPayloadLen();
             }
             return Optional.empty();
         } finally {
@@ -1155,7 +1155,8 @@ public class NQueue<T> implements Closeable {
     long offerBatchLocked(List<PreIndexedItem<T>> items, boolean fsync) throws IOException {
         if (items.isEmpty())
             return -1;
-        long writePos = producerOffset, firstStart = -1, initialCount = recordCount;
+        long firstStart = producerOffset, initialCount = recordCount;
+        recordAppender.begin(dataFile, firstStart);
         for (PreIndexedItem<T> pItem : items) {
             T obj = pItem.item();
             byte[] payload = toBytes(obj);
@@ -1169,24 +1170,16 @@ public class NQueue<T> implements Closeable {
                     pItem.headers(),
                     payload.length,
                     obj.getClass().getCanonicalName());
-            ByteBuffer hb = meta.toByteBuffer();
-            long rStart = writePos;
-            while (hb.hasRemaining())
-                writePos += dataChannel.write(hb, writePos);
-            ByteBuffer pb = ByteBuffer.wrap(payload);
-            while (pb.hasRemaining())
-                writePos += dataChannel.write(pb, writePos);
-            if (firstStart < 0)
-                firstStart = rStart;
+            recordAppender.append(meta.toByteBuffer(), payload);
         }
-        producerOffset = writePos;
+        producerOffset = recordAppender.finish();
         recordCount += items.size();
         approximateSize.addAndGet(items.size());
         if (initialCount == 0)
             consumerOffset = firstStart;
         persistCurrentStateLocked();
         if (fsync && options.withFsync)
-            dataChannel.force(true);
+            syncDataLocked();
         compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
         notEmpty.signalAll();
         statsUtils.notifyHitCounter(NQueueMetrics.OFFERED_EVENT);
@@ -1196,24 +1189,19 @@ public class NQueue<T> implements Closeable {
     // ── Internal Read Path ───────────────────────────────────────────────────
 
     private Optional<NQueueReadResult> readAtInternal(long offset) throws IOException {
-        long size = dataChannel.size();
-        if (offset + NQueueRecordMetaData.fixedPrefixSize() > size)
-            return Optional.empty();
-        NQueueRecordMetaData.HeaderPrefix pref = NQueueRecordMetaData.readPrefix(dataChannel, offset);
-        long hEnd = offset + NQueueRecordMetaData.fixedPrefixSize() + pref.headerLen;
-        if (hEnd > size)
-            return Optional.empty();
-        NQueueRecordMetaData meta = NQueueRecordMetaData.fromBuffer(dataChannel, offset, pref.headerLen);
-        long pEnd = hEnd + meta.getPayloadLen();
-        if (pEnd > size)
-            return Optional.empty();
-        byte[] payload = new byte[meta.getPayloadLen()];
-        ByteBuffer pb = ByteBuffer.wrap(payload);
-        while (pb.hasRemaining()) {
-            if (dataChannel.read(pb, hEnd + (long) pb.position()) < 0)
-                throw new EOFException();
-        }
-        return Optional.of(new NQueueReadResult(new NQueueRecord(meta, payload), offset, pEnd));
+        return Optional.ofNullable(recordReader.readRecord(dataFile, offset, producerOffset));
+    }
+
+    /** Timestamp of the first record still in the log file, consumed or not; empty for an empty log. */
+    private OptionalLong oldestRecordTimestampLocked() throws IOException {
+        NQueueRecordMetaData oldest = recordReader.readHeader(dataFile, 0L, producerOffset);
+        return oldest == null ? OptionalLong.empty() : OptionalLong.of(oldest.getTimestamp());
+    }
+
+    private void syncDataLocked() throws IOException {
+        ioProbe.before(QueueIoProbe.Step.DATA_SYNC);
+        dataFile.sync();
+        ioProbe.after(QueueIoProbe.Step.DATA_SYNC);
     }
 
     private Optional<NQueueRecord> consumeNextRecordLocked() throws IOException {
@@ -1259,20 +1247,20 @@ public class NQueue<T> implements Closeable {
         long discarded = 0;
 
         while (recordCount > 0) {
-            NQueueRecordMetaData.HeaderPrefix pref;
             NQueueRecordMetaData meta;
             try {
-                pref = NQueueRecordMetaData.readPrefix(dataChannel, consumerOffset);
-                meta = NQueueRecordMetaData.fromBuffer(dataChannel, consumerOffset, pref.headerLen);
+                meta = recordReader.readHeader(dataFile, consumerOffset, producerOffset);
             } catch (IOException e) {
                 // Tolerant scan: stop on a truncated/corrupt head and let the normal
                 // read/recovery path handle it (mirrors findTimeBasedCutoff).
                 break;
             }
+            if (meta == null)
+                break;
             if (now - meta.getTimestamp() <= expireMillis)
                 break; // head still valid; expired prefix exhausted
 
-            consumerOffset += NQueueRecordMetaData.fixedPrefixSize() + pref.headerLen + meta.getPayloadLen();
+            consumerOffset += meta.totalHeaderSize() + (long) meta.getPayloadLen();
             recordCount--;
             approximateSize.decrementAndGet();
             discarded++;
@@ -1291,8 +1279,9 @@ public class NQueue<T> implements Closeable {
     private void persistCurrentStateLocked() throws IOException {
         metaWriteLock.lock();
         try {
-            NQueueQueueMeta.update(metaChannel, consumerOffset, producerOffset, recordCount, lastIndex,
-                    options.withFsync);
+            ioProbe.before(QueueIoProbe.Step.META_WRITE);
+            NQueueQueueMeta.update(metaFile, consumerOffset, producerOffset, recordCount, lastIndex);
+            ioProbe.after(QueueIoProbe.Step.META_WRITE);
         } finally {
             metaWriteLock.unlock();
         }
@@ -1300,9 +1289,10 @@ public class NQueue<T> implements Closeable {
 
     // ── Recovery ─────────────────────────────────────────────────────────────
 
-    private static QueueState loadOrRebuildState(FileChannel ch, Path metaPath, Options options) throws IOException {
+    private static QueueState loadOrRebuildState(QueueFile dataFile, Path metaPath, Options options,
+            QueueIoProbe ioProbe) throws IOException {
         if (options.resetOnRestart) {
-            QueueState s = rebuildStateFromLog(ch);
+            QueueState s = rebuildStateFromLog(dataFile, ioProbe);
             NQueueQueueMeta.write(metaPath, s.consumerOffset, s.producerOffset, s.recordCount, s.lastIndex);
             return s;
         }
@@ -1311,50 +1301,59 @@ public class NQueue<T> implements Closeable {
                 NQueueQueueMeta meta = NQueueQueueMeta.read(metaPath);
                 QueueState s = new QueueState(meta.getConsumerOffset(), meta.getProducerOffset(), meta.getRecordCount(),
                         meta.getLastIndex());
-                if (s.consumerOffset >= 0 && s.producerOffset >= s.consumerOffset && ch.size() >= s.producerOffset)
+                if (s.consumerOffset >= 0 && s.producerOffset >= s.consumerOffset
+                        && dataFile.length() >= s.producerOffset)
                     return s;
             } catch (IOException ignored) {
             }
         }
-        QueueState s = rebuildStateFromLog(ch);
+        QueueState s = rebuildStateFromLog(dataFile, ioProbe);
         NQueueQueueMeta.write(metaPath, s.consumerOffset, s.producerOffset, s.recordCount, s.lastIndex);
         return s;
     }
 
-    private static QueueState rebuildStateFromLog(FileChannel ch) throws IOException {
-        long offset = 0, count = 0, lastIdx = -1, size = ch.size();
+    /**
+     * Rebuilds the state by scanning the log, cutting it at the first bytes that do not form a complete
+     * record. A read that fails for any other reason aborts the scan and leaves the log untouched: cutting
+     * there would destroy records that may be readable on the next attempt.
+     */
+    private static QueueState rebuildStateFromLog(QueueFile dataFile, QueueIoProbe ioProbe) throws IOException {
+        RecordReader reader = new RecordReader(ioProbe);
+        long offset = 0, count = 0, lastIdx = -1, size = dataFile.length();
         while (offset < size) {
+            NQueueRecordMetaData meta;
             try {
-                NQueueRecordMetaData.HeaderPrefix pref = NQueueRecordMetaData.readPrefix(ch, offset);
-                NQueueRecordMetaData meta = NQueueRecordMetaData.fromBuffer(ch, offset, pref.headerLen);
-                offset = offset + NQueueRecordMetaData.fixedPrefixSize() + pref.headerLen + meta.getPayloadLen();
-                if (offset > size)
-                    throw new EOFException();
-                count++;
-                lastIdx = meta.getIndex();
-            } catch (Exception e) {
-                ch.truncate(offset);
+                meta = reader.readHeader(dataFile, offset, size);
+            } catch (RecordReader.CorruptRecordException | EOFException | RuntimeException e) {
+                meta = null;
+            }
+            long end = meta == null ? Long.MAX_VALUE : offset + meta.totalHeaderSize() + meta.getPayloadLen();
+            if (end > size) {
+                dataFile.truncate(offset);
                 size = offset;
                 break;
             }
+            offset = end;
+            count++;
+            lastIdx = meta.getIndex();
         }
-        ch.force(true);
+        dataFile.sync();
         return new QueueState(count > 0 ? 0 : size, size, count, lastIdx);
     }
 
     /**
-     * Counts the complete records contained in {@code [start, end)} of the given
-     * channel by scanning record headers only. Used to recompute {@code recordCount}
-     * after a compaction that may have physically discarded records from the head
-     * (TIME_BASED retention), where cursor-delta arithmetic cannot tell how many
-     * records survived. A torn/partial trailing record stops the scan.
+     * Counts the complete records contained in {@code [start, end)} of the given file by scanning record
+     * headers only. Used to recompute {@code recordCount} after a compaction that may have physically
+     * discarded records from the head (TIME_BASED retention), where cursor-delta arithmetic cannot tell how
+     * many records survived. A torn/partial trailing record stops the scan.
      */
-    private static long countRecordsInRange(FileChannel ch, long start, long end) throws IOException {
+    private long countRecordsInRange(QueueFile file, long start, long end) throws IOException {
         long offset = start, count = 0;
         while (offset < end) {
-            NQueueRecordMetaData.HeaderPrefix pref = NQueueRecordMetaData.readPrefix(ch, offset);
-            NQueueRecordMetaData meta = NQueueRecordMetaData.fromBuffer(ch, offset, pref.headerLen);
-            offset = offset + NQueueRecordMetaData.fixedPrefixSize() + pref.headerLen + meta.getPayloadLen();
+            NQueueRecordMetaData meta = recordReader.readHeader(file, offset, end);
+            if (meta == null)
+                break;
+            offset += meta.totalHeaderSize() + (long) meta.getPayloadLen();
             if (offset > end)
                 break;
             count++;
@@ -1445,6 +1444,13 @@ public class NQueue<T> implements Closeable {
      */
     java.util.concurrent.atomic.AtomicLong testGetMemoryBufferModeUntil() {
         return stager != null ? stager.memoryBufferModeUntil : null;
+    }
+
+    /**
+     * For testing only. Installs the hook called around every disk step; {@code null} removes it.
+     */
+    void testSetIoHook(QueueIoProbe.Hook hook) {
+        ioProbe.install(hook);
     }
 
     /**

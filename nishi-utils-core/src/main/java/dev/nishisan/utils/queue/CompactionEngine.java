@@ -26,6 +26,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.OptionalLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -43,9 +44,8 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 class CompactionEngine {
 
-    /** Result of a successful compaction: new file handles ready to be adopted. */
-    record CompactionResult(RandomAccessFile newRaf, FileChannel newChannel,
-            long newConsumerOffset, long newProducerOffset) {
+    /** Result of a successful compaction: the new file, ready to be adopted. */
+    record CompactionResult(QueueFile newFile, long newConsumerOffset, long newProducerOffset) {
     }
 
     /** Called when compaction finishes to let the stager reconcile its mode. */
@@ -59,6 +59,12 @@ class CompactionEngine {
         NQueue.QueueState get();
     }
 
+    /** Timestamp of the first record in the log file; called under the queue lock. */
+    @FunctionalInterface
+    interface OldestRecordTimestampSupplier {
+        OptionalLong get() throws IOException;
+    }
+
     @FunctionalInterface
     interface CompactionApplyCallback {
         void apply(CompactionResult result) throws IOException;
@@ -68,7 +74,9 @@ class CompactionEngine {
     private final Path dataPath;
     private final Path tempDataPath;
     private final ReentrantLock queueLock;
+    private final QueueIoProbe ioProbe;
     private final StateSnapshotProvider snapshotProvider;
+    private final OldestRecordTimestampSupplier oldestRecordTimestamp;
     private final CompactionApplyCallback applyCallback;
     private final CompactionFinishedCallback finishedCallback;
 
@@ -79,14 +87,18 @@ class CompactionEngine {
     private final ExecutorService compactionExecutor;
 
     CompactionEngine(NQueue.Options options, Path dataPath, Path tempDataPath, ReentrantLock queueLock,
+            QueueIoProbe ioProbe,
             StateSnapshotProvider snapshotProvider,
+            OldestRecordTimestampSupplier oldestRecordTimestamp,
             CompactionApplyCallback applyCallback,
             CompactionFinishedCallback finishedCallback) {
         this.options = options;
         this.dataPath = dataPath;
         this.tempDataPath = tempDataPath;
         this.queueLock = queueLock;
+        this.ioProbe = ioProbe;
         this.snapshotProvider = snapshotProvider;
+        this.oldestRecordTimestamp = oldestRecordTimestamp;
         this.applyCallback = applyCallback;
         this.finishedCallback = finishedCallback;
         this.compactionExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -110,17 +122,14 @@ class CompactionEngine {
 
         if (options.retentionPolicy == NQueue.Options.RetentionPolicy.TIME_BASED) {
             if (options.retentionTimeNanos > 0 && recordCount > 0) {
-                try (RandomAccessFile peekRaf = new RandomAccessFile(dataPath.toFile(), "r");
-                        FileChannel peekCh = peekRaf.getChannel()) {
-                    if (peekCh.size() > NQueueRecordMetaData.fixedPrefixSize()) {
-                        NQueueRecordMetaData.HeaderPrefix pref = NQueueRecordMetaData.readPrefix(peekCh, 0);
-                        NQueueRecordMetaData meta = NQueueRecordMetaData.fromBuffer(peekCh, 0, pref.headerLen);
-                        long recordAge = System.currentTimeMillis() - meta.getTimestamp();
-                        if (recordAge > TimeUnit.NANOSECONDS.toMillis(options.retentionTimeNanos)) {
-                            shouldCompact = true;
-                        }
-                    }
-                } catch (IOException ignored) {
+                // Through the queue's own file: this runs on the caller's thread, where opening a channel
+                // would fail under interruption and leave the queue without compaction.
+                try {
+                    OptionalLong oldest = oldestRecordTimestamp.get();
+                    shouldCompact = oldest.isPresent() && System.currentTimeMillis()
+                            - oldest.getAsLong() > TimeUnit.NANOSECONDS.toMillis(options.retentionTimeNanos);
+                } catch (IOException | RuntimeException ignored) {
+                    // Only delays the compaction; the caller's operation has already completed.
                 }
             }
         } else {
@@ -161,6 +170,9 @@ class CompactionEngine {
      * rather than via try-with-resources to avoid double-close issues when the
      * channel is closed inside {@code finalizeCompaction} and then again by the
      * ARM block.
+     * <p>
+     * The copy uses {@link FileChannel} because it runs only on the compaction worker, which nobody
+     * interrupts, and on files of its own.
      */
     private void runCompactionTask(NQueue.QueueState snap) {
         RandomAccessFile tmpRaf = null;
@@ -188,7 +200,7 @@ class CompactionEngine {
             }
 
             // Open a separate read-only handle for the background copy so we don't
-            // interfere with NQueue's own dataChannel.
+            // interfere with NQueue's own data file.
             try (RandomAccessFile srcRaf = new RandomAccessFile(dataPath.toFile(), "r");
                     FileChannel srcCh = srcRaf.getChannel()) {
 
@@ -256,11 +268,10 @@ class CompactionEngine {
                     Files.move(tempDataPath, dataPath, StandardCopyOption.REPLACE_EXISTING);
                 }
 
-                RandomAccessFile nRaf = new RandomAccessFile(dataPath.toFile(), "rw");
-                FileChannel nCh = nRaf.getChannel();
+                QueueFile newFile = QueueFile.open(dataPath, QueueFile.READ_WRITE);
 
                 state = NQueue.CompactionState.IDLE;
-                applyCallback.apply(new CompactionResult(nRaf, nCh, newCO, newPO));
+                applyCallback.apply(new CompactionResult(newFile, newCO, newPO));
             } finally {
                 queueLock.unlock();
             }

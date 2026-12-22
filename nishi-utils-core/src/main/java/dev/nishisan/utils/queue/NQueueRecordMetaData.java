@@ -202,18 +202,24 @@ public class NQueueRecordMetaData {
             throw new EOFException("Incomplete record prefix at offset " + offset);
         }
         prefix.flip();
+        return parsePrefix(prefix, offset);
+    }
+
+    /** Parses and validates a complete prefix; {@code offset} only identifies the record in error messages. */
+    static HeaderPrefix parsePrefix(ByteBuffer prefix, long offset) throws RecordReader.CorruptRecordException {
         int magic = prefix.getInt();
         if (magic != MAGIC) {
-            throw new IOException("Invalid MAGIC at offset " + offset + ": 0x" + Integer.toHexString(magic));
+            throw new RecordReader.CorruptRecordException(
+                    "Invalid MAGIC at offset " + offset + ": 0x" + Integer.toHexString(magic));
         }
         byte ver = prefix.get();
         if (ver != VERSION_3) {
-            throw new IOException("Unsupported NQueue record format version " + (ver & 0xFF)
+            throw new RecordReader.CorruptRecordException("Unsupported NQueue record format version " + (ver & 0xFF)
                     + " at offset " + offset + ". Only V3 is supported. Rebuild required.");
         }
         int headerLen = prefix.getInt();
         if (headerLen < MIN_HEADER_LEN || headerLen > MAX_HEADER_LEN) {
-            throw new IOException("Invalid HEADER_LEN at offset " + offset + ": " + headerLen);
+            throw new RecordReader.CorruptRecordException("Invalid HEADER_LEN at offset " + offset + ": " + headerLen);
         }
         return new HeaderPrefix(ver, headerLen);
     }
@@ -236,7 +242,11 @@ public class NQueueRecordMetaData {
             throw new EOFException("Incomplete variable header at offset " + offset);
         }
         hb.flip();
+        return parseHeader(hb, headerLen);
+    }
 
+    /** Parses a complete variable header block, from the position to the limit of {@code hb}. */
+    static NQueueRecordMetaData parseHeader(ByteBuffer hb, int headerLen) throws RecordReader.CorruptRecordException {
         NQueueRecordMetaData m = new NQueueRecordMetaData();
         m.headerLen = headerLen;
 
@@ -246,7 +256,7 @@ public class NQueueRecordMetaData {
         // key
         int keyLen = hb.getInt();
         if (keyLen < 0 || keyLen > MAX_KEY_BYTES) {
-            throw new IOException("Invalid KEY_LEN: " + keyLen);
+            throw new RecordReader.CorruptRecordException("Invalid KEY_LEN: " + keyLen);
         }
         if (keyLen > 0) {
             m.key = new byte[keyLen];
@@ -256,7 +266,11 @@ public class NQueueRecordMetaData {
         }
 
         // headers
-        m.headers = NQueueHeaders.readFrom(hb);
+        try {
+            m.headers = NQueueHeaders.readFrom(hb);
+        } catch (IOException e) {
+            throw new RecordReader.CorruptRecordException("Invalid record headers: " + e.getMessage(), e);
+        }
 
         // payload length
         m.payloadLen = hb.getInt();
@@ -264,7 +278,7 @@ public class NQueueRecordMetaData {
         // class name
         int nameLen = Short.toUnsignedInt(hb.getShort());
         if (nameLen <= 0 || nameLen > MAX_CLASSNAME_LEN) {
-            throw new IOException("Invalid CLASSNAME_LEN: " + nameLen);
+            throw new RecordReader.CorruptRecordException("Invalid CLASSNAME_LEN: " + nameLen);
         }
         byte[] nameBytes = new byte[nameLen];
         hb.get(nameBytes);

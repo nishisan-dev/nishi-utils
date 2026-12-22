@@ -20,11 +20,9 @@ package dev.nishisan.utils.queue;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 
 /**
  * Represents metadata for a queue system, providing access to the consumer offset, producer offset,
@@ -44,6 +42,7 @@ import java.nio.file.StandardOpenOption;
 final class NQueueQueueMeta {
     private static final int MAGIC = 0x4E_51_4D_54; // 'NQMT'
     private static final short VERSION = 1;
+    private static final int SIZE = Integer.BYTES + Short.BYTES + Long.BYTES * 4;
 
     private final long consumerOffset;
     private final long producerOffset;
@@ -82,13 +81,12 @@ final class NQueueQueueMeta {
      *                     if the file is incomplete, or if the content is invalid
      */
     static NQueueQueueMeta read(Path path) throws IOException {
-        try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ)) {
-            ByteBuffer buf = ByteBuffer.allocate(Integer.BYTES + Short.BYTES + Long.BYTES * 4);
-            int read = ch.read(buf);
-            if (read < buf.capacity()) {
+        try (QueueFile file = QueueFile.open(path, QueueFile.READ_ONLY)) {
+            byte[] bytes = new byte[SIZE];
+            if (file.read(0, bytes, 0, SIZE) < SIZE) {
                 throw new EOFException("queue.meta incompleto");
             }
-            buf.flip();
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
             int magic = buf.getInt();
             if (magic != MAGIC) {
                 throw new IOException("MAGIC inválido em queue.meta: " + Integer.toHexString(magic));
@@ -119,56 +117,42 @@ final class NQueueQueueMeta {
      */
     static void write(Path path, long consumerOffset, long producerOffset, long recordCount, long lastIndex) throws IOException {
         Path tmp = path.resolveSibling(path.getFileName().toString() + ".tmp");
-        ByteBuffer buf = ByteBuffer.allocate(Integer.BYTES + Short.BYTES + Long.BYTES * 4);
-        buf.putInt(MAGIC);
-        buf.putShort(VERSION);
-        buf.putLong(consumerOffset);
-        buf.putLong(producerOffset);
-        buf.putLong(recordCount);
-        buf.putLong(lastIndex);
-        buf.flip();
+        byte[] bytes = encode(consumerOffset, producerOffset, recordCount, lastIndex);
 
         Files.createDirectories(path.getParent());
-        try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-            while (buf.hasRemaining()) {
-                ch.write(buf);
-            }
-            ch.force(true);
+        try (QueueFile file = QueueFile.open(tmp, QueueFile.READ_WRITE)) {
+            file.truncate(0);
+            file.write(0, bytes, 0, bytes.length);
+            file.sync();
         }
         Files.move(tmp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     /**
-     * Updates metadata information in the specified file channel. This method writes
-     * metadata such as consumer offset, producer offset, record count, and last index
-     * to the beginning of the file channel and optionally performs an fsync to ensure
-     * data persistence.
+     * Overwrites the metadata in place with a single write. It is durable on return when {@code file} was
+     * opened with {@link QueueFile#READ_WRITE_DURABLE}, at the cost of one sync, which is why there is no
+     * separate sync here.
      *
-     * @param ch             the {@code FileChannel} to which metadata will be written
-     * @param consumerOffset the consumer offset to be updated in the metadata
-     * @param producerOffset the producer offset to be updated in the metadata
-     * @param recordCount    the record count to be updated in the metadata
-     * @param lastIndex      the last index to be updated in the metadata
-     * @param fsync          a boolean indicating whether to force synchronization of
-     *                       file data to the underlying storage
-     * @throws IOException   if an I/O error occurs during writing or syncing
+     * @param file           the open metadata file
+     * @param consumerOffset the consumer offset to be stored in the metadata
+     * @param producerOffset the producer offset to be stored in the metadata
+     * @param recordCount    the record count to be stored in the metadata
+     * @param lastIndex      the last index to be stored in the metadata
+     * @throws IOException   if writing fails; the new contents may have reached the disk even so
      */
-    static void update(FileChannel ch, long consumerOffset, long producerOffset, long recordCount, long lastIndex, boolean fsync) throws IOException {
-        ByteBuffer buf = ByteBuffer.allocate(Integer.BYTES + Short.BYTES + Long.BYTES * 4);
-        buf.putInt(MAGIC);
-        buf.putShort(VERSION);
-        buf.putLong(consumerOffset);
-        buf.putLong(producerOffset);
-        buf.putLong(recordCount);
-        buf.putLong(lastIndex);
-        buf.flip();
+    static void update(QueueFile file, long consumerOffset, long producerOffset, long recordCount, long lastIndex)
+            throws IOException {
+        file.write(0, encode(consumerOffset, producerOffset, recordCount, lastIndex), 0, SIZE);
+    }
 
-        ch.position(0);
-        while (buf.hasRemaining()) {
-            ch.write(buf);
-        }
-        if (fsync) {
-            ch.force(false); // Metadata update doesn't necessarily need metadata of the file itself updated if size is constant
-        }
+    private static byte[] encode(long consumerOffset, long producerOffset, long recordCount, long lastIndex) {
+        return ByteBuffer.allocate(SIZE)
+                .putInt(MAGIC)
+                .putShort(VERSION)
+                .putLong(consumerOffset)
+                .putLong(producerOffset)
+                .putLong(recordCount)
+                .putLong(lastIndex)
+                .array();
     }
 }
