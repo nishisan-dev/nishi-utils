@@ -110,7 +110,13 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Buffer por nó dimensionado em amostras, bytes ou tempo e política `SPILL` (transbordo para disco, `dataDir`
   explícito).
   - O spill grava em arquivos sequenciais próprios (pedaços de `teto / 1024`, até 16 MiB), apagados inteiros depois de
-    lidos, sem compactação. São efêmeros: apagados na subida e no `close()`. No máximo 8 ficam abertos por spill.
+    lidos, sem compactação. No máximo 8 ficam abertos por spill.
+  - **O spill não sobrevive ao reinício do cliente.** Na subida com `SPILL`, o cliente apaga `<dataDir>/spill`, e as
+    amostras da execução anterior não são entregues. Se a exclusão falhar, o cliente não sobe. No `close()`, ele tenta
+    entregar tudo até `client.closeTimeout` (padrão `30s`), soma o que sobrar em `samplesFailed` e apaga o diretório. A
+    garantia para a aplicação são as marcas (`client.writeFailureReporting: marks`): o que não foi confirmado, ela
+    reenvia. Antes de reiniciar um cliente com um nó parado, espere `spillSamples` (por nó, em `bufferByNode`: as
+    amostras no spill, em disco e nos blocos dele em memória) chegar a `0`, ou esteja pronto para reenviar.
   - Amostras de séries que mudaram de dono saem para uma faixa do dono novo (até 32 por spill), e um destino fora do ar
     não segura as amostras dos outros. Uma faixa presa num nó parado é relida por uma varredura, que solta as séries de
     donos vivos e regrava o resto. Ela não depende de espaço livre no teto e tem pausa mínima entre duas da mesma faixa.

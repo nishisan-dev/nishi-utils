@@ -31,6 +31,7 @@ import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
 import dev.nishisan.utils.oss.cluster.protocol.WriteBatchRequest;
 import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
+import dev.nishisan.utils.queue.NQueue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -254,6 +255,33 @@ class WriteDispatcherSpillTest {
         Await.untilTrue("entregues", AWAIT, () -> cluster.deliveredCount() == 50);
         assertInOrder(cluster.delivered("s1", "g1"), 0, 49);
         assertTrue(cluster.delivered("ghost", "g-ghost").isEmpty(), "spill residual reexposto");
+    }
+
+    /** Sobra no formato anterior do spill (uma NQueue por segmento): é apagada na subida e nada dela é entregue. */
+    @Test
+    @Timeout(30)
+    void sobraDoSpillEmNQueueEApagadaNaSubidaENaoEReexposta() throws Exception {
+        Path residual = spillRoot().resolve(WriteDispatcher.spillDirName(A));
+        Files.createDirectories(residual);
+        try (NQueue<byte[]> queue = NQueue.open(residual, "seg-0", NQueue.Options.defaults().withFsync(false))) {
+            queue.offer(SpillBlockCodec.encode(List.of(
+                    new Sample(new SeriesWrite("ghost", "in", 1L, 1.0, "g-ghost"), 0L, 1L, 1L))));
+        }
+        assertTrue(Files.exists(residual.resolve("seg-0")), "a sobra existe antes da subida");
+
+        newDispatcher(10, 5);
+        assertFalse(Files.exists(spillRoot()), "a raiz do spill é apagada na subida");
+
+        cluster.down.add(A);
+        open("s1", "g1", A);
+        for (long ts = 0; ts < 50; ts++) {
+            write("s1", ts);
+        }
+        awaitSpilledOnDisk(A, 50);
+        cluster.down.remove(A);
+        Await.untilTrue("entregues", AWAIT, () -> cluster.deliveredCount() == 50);
+        assertInOrder(cluster.delivered("s1", "g1"), 0, 49);
+        assertTrue(cluster.delivered("ghost", "g-ghost").isEmpty(), "sobra do spill reexposta");
     }
 
     @Test

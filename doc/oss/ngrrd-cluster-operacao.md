@@ -1488,6 +1488,8 @@ hold de tópico contra um líder que não tem o tópico. Referência técnica em
    Este passo é **obrigatório**, não precaução.
 3. **Clientes preparados para a parada de cada nó:** `bufferFullPolicy: SPILL` com `dataDir` explícito, ou um
    buffer por tempo que cubra a parada; e `client.maintenanceTimeout` (padrão `15m`) maior que o restart esperado.
+   Não reinicie um cliente com amostras no spill sem poder reenviá-las: o spill não sobrevive ao reinício do cliente
+   (ver "O spill não sobrevive ao reinício do cliente", adiante).
    Esses ajustes só valem depois que os clientes estão na 8.16; no primeiro rolling, com clientes 8.15, o
    comportamento na parada é o da 8.15.
 
@@ -1798,6 +1800,29 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   bloco por spill concorrente. Com blocos de ~880 B, o excesso medido antes da troca do armazenamento do spill foi de
   +186 a +640 B, sem o disco real passar do total; a medição não foi repetida depois da troca. A
   serialização da admissão contra o total fica para a próxima versão.
+
+- **O spill não sobrevive ao reinício do cliente.** Ele guarda amostras só enquanto o processo vive:
+
+  - **Na subida**, com `bufferFullPolicy: SPILL`, o cliente apaga `<dataDir>/spill` inteiro. As amostras que uma
+    execução anterior deixou ali não são entregues nem contadas. Se a exclusão falhar (permissão, disco com erro), o
+    cliente não sobe: `connect` lança a exceção com `falha ao apagar o spill residual em <caminho>`. Corrija o acesso
+    ou apague o diretório à mão. Com outra política, ou com outro `dataDir`, as sobras ficam no disco até serem apagadas
+    à mão.
+  - **No `close()`**, o cliente tenta entregar tudo, memória e spill, dentro de `client.closeTimeout` (padrão `30s`).
+    O prazo é um só para o cliente inteiro, e a manutenção de um nó não o estende. O que sobrar é descartado e somado em
+    `samplesFailed` (`ClientMetricsSnapshot`), com um `SEVERE` por nó, e o diretório é apagado. Se essa exclusão falhar,
+    sai um `WARNING`, e a subida seguinte apaga as sobras. Numa queda do processo não há contagem.
+  - **A garantia para a aplicação são as marcas** ([seção 5.2](ngrrd-cluster.md#52-marcas-de-escrita-8120)), que exigem
+    `client.writeFailureReporting: marks`. Guarde a posição de origem só depois de a marca concluir e reenvie o que veio
+    depois da última concluída. As marcas ainda abertas no `close()` falham com `CLOSED`. Uma marca concluída também
+    pode trazer falhas (`samplesFailed` do resultado), e ela confirma a resposta do dono, sem `fsync`. No modo padrão
+    (`barrier`) não há marcas: o equivalente é um `flushAll()` que volta sem exceção.
+  - **Antes de reiniciar um cliente com um nó parado**, espere o spill esvaziar ou esteja pronto para reenviar. A
+    métrica é `spillSamples`, por nó, em `bufferByNode`. Ela conta as amostras no spill daquele nó, em disco e nos
+    blocos dele ainda em memória, inclusive as de séries que já mudaram de dono. Não conta as do buffer
+    (`bufferSamples`) nem as que já saíram num lote sem resposta. Por isso, `spillSamples` em `0` em todos os nós ainda
+    não prova a entrega: quem confirma é a marca ou o `flushAll()`. Com o nó parado, o spill só esvazia quando ele volta
+    ou quando as séries mudam de dono.
 
 ### Hold de tópico do NGrid (runbook)
 
