@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -61,7 +62,7 @@ class SegmentOffloadIoFailureTest {
     }
 
     private static SegmentOffloadStrategy.IoFaultInjector failing(IoStep failingStep) {
-        return (step, path) -> {
+        return (step, path, offset) -> {
             if (step == failingStep) {
                 throw new IOException("injected " + step + " failure");
             }
@@ -69,7 +70,7 @@ class SegmentOffloadIoFailureTest {
     }
 
     private static void restoreDisk(SegmentOffloadStrategy<String, String> segments) {
-        segments.ioFaultInjector((step, path) -> { });
+        segments.ioFaultInjector((step, path, offset) -> { });
     }
 
     private static Map<String, String> contents(SegmentOffloadStrategy<String, String> segments) {
@@ -102,15 +103,111 @@ class SegmentOffloadIoFailureTest {
             segments.ioFaultInjector(failing(IoStep.READ));
 
             assertThrows(UncheckedIOException.class, () -> segments.get("a"));
-            assertThrows(UncheckedIOException.class, () -> segments.put("a", "lost"));
-            assertThrows(UncheckedIOException.class, () -> segments.remove("a"));
             assertThrows(UncheckedIOException.class, () -> segments.forEach((key, value) -> { }));
             assertThrows(UncheckedIOException.class, () -> new HashMap<>(segments.asMap()));
             assertNull(segments.get("missing"), "chave ausente não depende do disco");
 
             restoreDisk(segments);
-            assertEquals(size, Files.size(file("seg-000.log")), "operação que falhou não grava");
+            assertEquals(size, Files.size(file("seg-000.log")));
             assertEquals(Map.of("a", "1", "b", "2"), contents(segments));
+        }
+    }
+
+    /**
+     * Makes the record at the start of the current log file permanently unreadable. The new file
+     * installed by a compaction is healthy: a bad sector belongs to the old one.
+     */
+    private static CountDownLatch breakFirstRecord(SegmentOffloadStrategy<String, String> segments,
+            CountDownLatch failedCompaction) {
+        CountDownLatch swapped = new CountDownLatch(1);
+        segments.ioFaultInjector((step, path, offset) -> {
+            if (step == IoStep.READ && offset == 0 && swapped.getCount() == 1) {
+                if (Thread.currentThread().getName().equals("nmap-segment-compaction")) {
+                    failedCompaction.countDown();
+                }
+                throw new IOException("injected bad sector");
+            }
+            if (step == IoStep.SWAP) {
+                swapped.countDown();
+            }
+        });
+        return swapped;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void registroPermanentementeIlegivelPodeSerSubstituidoOuRemovido(boolean remove) throws Exception {
+        try (SegmentOffloadStrategy<String, String> segments = open(1, 1.0)) {
+            segments.put("a", "1");
+            segments.put("b", "old");
+            segments.put("b", "2");
+            breakFirstRecord(segments, new CountDownLatch(1));
+            long size = Files.size(file("seg-000.log"));
+            assertThrows(UncheckedIOException.class, () -> segments.get("a"));
+            assertThrows(UncheckedIOException.class, () -> contents(segments));
+            assertThrows(UncheckedIOException.class, () -> new HashMap<>(segments.asMap()));
+            segments.compactNow(0);
+            assertEquals(size, Files.size(file("seg-000.log")), "o registro ilegível ainda está vivo");
+
+            Map<String, String> expected = new HashMap<>(Map.of("b", "2"));
+            if (remove) {
+                assertNull(segments.remove("a"), "o valor anterior não pôde ser lido");
+                assertFalse(segments.containsKey("a"));
+            } else {
+                assertNull(segments.put("a", "new"), "o valor anterior não pôde ser lido");
+                expected.put("a", "new");
+                assertEquals("new", segments.get("a"));
+            }
+            assertEquals(expected, contents(segments));
+
+            segments.compactNow(0);
+            assertTrue(Files.size(file("seg-000.log")) < size, "o segmento deve voltar a compactar");
+            assertEquals(expected, contents(segments));
+            assertEquals(expected, recoverWithoutClose(1));
+        }
+    }
+
+    @Test
+    void compactacaoAutomaticaVoltaAoSubstituirORegistroIlegivel() throws Exception {
+        try (SegmentOffloadStrategy<String, String> segments = open(1, 0.5)) {
+            segments.put("a", "1");
+            CountDownLatch failedCompaction = new CountDownLatch(1);
+            CountDownLatch swapped = breakFirstRecord(segments, failedCompaction);
+            String value = "x".repeat(1_000);
+            for (int i = 0; i < 70; i++) {
+                segments.put("k", value);
+            }
+            assertTrue(failedCompaction.await(10, TimeUnit.SECONDS));
+            assertEquals(1, swapped.getCount());
+
+            assertNull(segments.put("a", "2")); // far less than what a failed compaction waits for
+
+            assertTrue(swapped.await(10, TimeUnit.SECONDS));
+            assertEquals(Map.of("a", "2", "k", value), contents(segments));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void falhaAoGravarContinuaLancandoMesmoSemOValorAnterior(boolean remove) throws Exception {
+        try (SegmentOffloadStrategy<String, String> segments = open(1, 1.0)) {
+            segments.put("a", "1");
+            segments.ioFaultInjector((step, path, offset) -> {
+                if (step == IoStep.READ || step == IoStep.WRITE) {
+                    throw new IOException("injected " + step + " failure");
+                }
+            });
+            UncheckedIOException failure = assertThrows(UncheckedIOException.class,
+                    () -> {
+                        if (remove) {
+                            segments.remove("a");
+                        } else {
+                            segments.put("a", "2");
+                        }
+                    });
+            assertEquals("injected WRITE failure", failure.getCause().getMessage());
+            restoreDisk(segments);
+            assertEquals(Map.of("a", "1"), contents(segments));
         }
     }
 
@@ -139,7 +236,7 @@ class SegmentOffloadIoFailureTest {
                 expected.put("k" + i, "v" + i);
             }
             AtomicInteger reads = new AtomicInteger();
-            segments.ioFaultInjector((step, path) -> {
+            segments.ioFaultInjector((step, path, offset) -> {
                 if (step == IoStep.READ && reads.incrementAndGet() % 3 == 0) {
                     throw new IOException("injected READ failure");
                 }
@@ -174,7 +271,7 @@ class SegmentOffloadIoFailureTest {
                 }
             }
             assertTrue(!kept.isEmpty() && kept.size() < 100);
-            segments.ioFaultInjector((step, path) -> {
+            segments.ioFaultInjector((step, path, offset) -> {
                 if (step == IoStep.TRUNCATE && path.equals(file("seg-002.log"))) {
                     throw new IOException("injected TRUNCATE failure");
                 }
@@ -216,7 +313,7 @@ class SegmentOffloadIoFailureTest {
             segments.put("b", "2");
             Path log = file("seg-000.log");
             long size = Files.size(log);
-            segments.ioFaultInjector((step, path) -> {
+            segments.ioFaultInjector((step, path, offset) -> {
                 if (step == failingStep) {
                     if (step == IoStep.WRITE) { // a write cut short by a full disk
                         Files.write(path, new byte[] {0x4E, 0x4D, 0x53, 0x47, 1, 0}, StandardOpenOption.APPEND);
@@ -244,7 +341,7 @@ class SegmentOffloadIoFailureTest {
     void sobraQueNaoPodeSerCortadaBloqueiaAGravacaoSeguinte() throws Exception {
         try (SegmentOffloadStrategy<String, String> segments = open(1, 1.0)) {
             segments.put("a", "1");
-            segments.ioFaultInjector((step, path) -> {
+            segments.ioFaultInjector((step, path, offset) -> {
                 if (step == IoStep.SYNC || step == IoStep.TRUNCATE) {
                     throw new IOException("injected " + step + " failure");
                 }
@@ -270,7 +367,7 @@ class SegmentOffloadIoFailureTest {
     void fechamentoCortaASobraPendente() {
         SegmentOffloadStrategy<String, String> segments = open(1, 1.0);
         segments.put("a", "1");
-        segments.ioFaultInjector((step, path) -> {
+        segments.ioFaultInjector((step, path, offset) -> {
             if (step == IoStep.SYNC || step == IoStep.TRUNCATE) {
                 throw new IOException("injected " + step + " failure");
             }
@@ -332,7 +429,7 @@ class SegmentOffloadIoFailureTest {
     void compactacaoQueFalhaNaoERepetidaACadaGravacao() {
         SegmentOffloadStrategy<String, String> segments = open(1, 0.5);
         AtomicInteger attempts = new AtomicInteger();
-        segments.ioFaultInjector((step, path) -> {
+        segments.ioFaultInjector((step, path, offset) -> {
             if (step == IoStep.SWAP) {
                 attempts.incrementAndGet();
                 throw new IOException("injected SWAP failure");
@@ -361,7 +458,7 @@ class SegmentOffloadIoFailureTest {
     void falhaOriginalDaGravacaoChegaComoCausa() {
         try (SegmentOffloadStrategy<String, String> segments = open(1, 1.0)) {
             IOException diskFull = new IOException("No space left on device");
-            segments.ioFaultInjector((step, path) -> {
+            segments.ioFaultInjector((step, path, offset) -> {
                 if (step == IoStep.WRITE) {
                     throw diskFull;
                 }
@@ -378,7 +475,7 @@ class SegmentOffloadIoFailureTest {
         CountDownLatch swapping = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         AtomicBoolean compactionInterrupted = new AtomicBoolean();
-        segments.ioFaultInjector((step, path) -> {
+        segments.ioFaultInjector((step, path, offset) -> {
             if (step == IoStep.SWAP) {
                 swapping.countDown();
                 try {

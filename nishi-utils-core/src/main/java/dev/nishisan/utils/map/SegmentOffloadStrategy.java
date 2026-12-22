@@ -79,11 +79,17 @@ import java.util.zip.CRC32;
  * concurrently. The key index is a {@link ConcurrentHashMap}.
  *
  * <h2>Failures and interruption</h2>
- * Thread interruption does not affect I/O. A disk error while reading, writing or
- * clearing is thrown as {@link UncheckedIOException}: a failed {@code put} or
- * {@code remove} changes nothing, and a failed {@code clear} keeps every segment it
- * could not truncate. A record that was read but cannot be decoded is still reported
- * as an absent value.
+ * Thread interruption does not affect I/O. A disk error is thrown as
+ * {@link UncheckedIOException} by {@code get}, iteration and copies of the map, which would
+ * otherwise report an existing key as absent, and by any write that fails: a {@code put} or
+ * {@code remove} that throws changes nothing, and a failed {@code clear} keeps every
+ * segment it could not truncate. A record that was read but cannot be decoded is still
+ * reported as an absent value.
+ * <p>
+ * {@code put} and {@code remove} do not depend on the value they replace: if it cannot be
+ * read, they log a warning, complete, and return {@code null}. That is the way out of a
+ * permanently unreadable record. While it is live, iteration and copies fail, and its
+ * segment cannot be compacted, so the log of every key routed there keeps growing.
  *
  * <h2>Known limitation: unreadable record in the middle of a log</h2>
  * Opening replays the log from the point covered by the hint file, or from the start
@@ -144,10 +150,11 @@ public final class SegmentOffloadStrategy<K, V>
 
     @FunctionalInterface
     interface IoFaultInjector {
-        void before(IoStep step, Path path) throws IOException;
+        /** @param offset where in the file the step acts */
+        void before(IoStep step, Path path, long offset) throws IOException;
     }
 
-    private volatile IoFaultInjector ioFaultInjector = (step, path) -> { };
+    private volatile IoFaultInjector ioFaultInjector = (step, path, offset) -> { };
 
     void ioFaultInjector(IoFaultInjector injector) {
         ioFaultInjector = Objects.requireNonNull(injector, "injector");
@@ -271,6 +278,9 @@ public final class SegmentOffloadStrategy<K, V>
                 seg.cachePut(key, value);
             }
             return value;
+        } catch (IOException e) {
+            LOGGER.log(Level.WARNING, "Failed to read record from " + seg.logPath, e);
+            throw new UncheckedIOException("Failed to read record", e);
         } finally {
             seg.lock.writeLock().unlock();
         }
@@ -281,7 +291,7 @@ public final class SegmentOffloadStrategy<K, V>
         Segment seg = segments.get(segmentFor(key));
         seg.lock.writeLock().lock();
         try {
-            V previous = seg.currentValue(key);
+            V previous = seg.previousValue(key, index.get(key));
             seg.append(key, value);
             seg.cachePut(key, value);
             return previous;
@@ -303,10 +313,7 @@ public final class SegmentOffloadStrategy<K, V>
             if (loc == null) {
                 return null;
             }
-            V previous = seg.cacheGet(key);
-            if (previous == null) {
-                previous = seg.readValue(loc);
-            }
+            V previous = seg.previousValue(key, loc);
             seg.appendTombstone(key, loc);
             seg.cacheRemove(key);
             return previous;
@@ -773,11 +780,11 @@ public final class SegmentOffloadStrategy<K, V>
         private void writeRecord(byte[] record) throws IOException {
             discardFailedTail();
             try {
-                ioFaultInjector.before(IoStep.WRITE, logPath);
+                ioFaultInjector.before(IoStep.WRITE, logPath, appendOffset);
                 log.seek(appendOffset);
                 log.write(record);
                 if (fsyncOnWrite) {
-                    ioFaultInjector.before(IoStep.SYNC, logPath);
+                    ioFaultInjector.before(IoStep.SYNC, logPath, appendOffset);
                     log.getFD().sync();
                 }
             } catch (IOException | RuntimeException | Error e) {
@@ -794,7 +801,7 @@ public final class SegmentOffloadStrategy<K, V>
         /** Cuts off what a failed append left past the append offset. Caller holds the write lock. */
         void discardFailedTail() throws IOException {
             if (failedTail) {
-                ioFaultInjector.before(IoStep.TRUNCATE, logPath);
+                ioFaultInjector.before(IoStep.TRUNCATE, logPath, appendOffset);
                 if (log.length() > appendOffset) {
                     log.setLength(appendOffset);
                 }
@@ -802,17 +809,26 @@ public final class SegmentOffloadStrategy<K, V>
             }
         }
 
-        /** Reads the current value from cache or disk. Caller holds the write lock. */
-        V currentValue(K key) {
+        /**
+         * Value about to be replaced or removed, from cache or disk. Caller holds the write lock.
+         * A disk error does not stop the mutation: it is what gets rid of an unreadable record.
+         */
+        V previousValue(K key, EntryLocation loc) {
             V cached = cacheGet(key);
             if (cached != null) {
                 return cached;
             }
-            EntryLocation loc = index.get(key);
             if (loc == null || loc.segmentId() != id) {
                 return null;
             }
-            return readValue(loc);
+            try {
+                return readValue(loc);
+            } catch (IOException e) {
+                LOGGER.log(Level.WARNING, "Previous value could not be read from " + logPath
+                        + "; replacing or removing it anyway", e);
+                compactionRetryOffset = 0; // this record may be what made compaction fail
+                return null;
+            }
         }
 
         /**
@@ -820,16 +836,10 @@ public final class SegmentOffloadStrategy<K, V>
          * Returns {@code null} for a truncated or undecodable record; a disk error is thrown,
          * since the key exists and an absent value would be wrong.
          */
-        V readValue(EntryLocation loc) {
-            byte[] record = new byte[loc.recordLength()];
-            try {
-                ioFaultInjector.before(IoStep.READ, logPath);
-                if (!SegmentRecord.readFully(log, record, loc.offset())) {
-                    return null;
-                }
-            } catch (IOException e) {
-                LOGGER.log(Level.WARNING, "Failed to read record from " + logPath, e);
-                throw new UncheckedIOException("Failed to read record", e);
+        V readValue(EntryLocation loc) throws IOException {
+            byte[] record = readRecord(loc);
+            if (record == null) {
+                return null;
             }
             try {
                 SegmentRecord.Decoded decoded = SegmentRecord.decode(record);
@@ -847,6 +857,13 @@ public final class SegmentOffloadStrategy<K, V>
                 LOGGER.log(Level.WARNING, "Failed to decode record from " + logPath, e);
                 return null;
             }
+        }
+
+        /** Returns the raw record, or {@code null} if the log ends before it does. */
+        private byte[] readRecord(EntryLocation loc) throws IOException {
+            ioFaultInjector.before(IoStep.READ, logPath, loc.offset());
+            byte[] record = new byte[loc.recordLength()];
+            return SegmentRecord.readFully(log, record, loc.offset()) ? record : null;
         }
 
         V cacheGet(K key) {
@@ -871,7 +888,7 @@ public final class SegmentOffloadStrategy<K, V>
          */
         void truncateLog() throws IOException {
             Files.deleteIfExists(hintPath);
-            ioFaultInjector.before(IoStep.TRUNCATE, logPath);
+            ioFaultInjector.before(IoStep.TRUNCATE, logPath, 0);
             log.setLength(0);
             hotCache.clear();
             deadBytes = 0;
@@ -884,7 +901,7 @@ public final class SegmentOffloadStrategy<K, V>
         /** Makes the emptied log durable when every write is. Caller holds the write lock. */
         void syncTruncatedLog() throws IOException {
             if (fsyncOnWrite) {
-                ioFaultInjector.before(IoStep.SYNC, logPath);
+                ioFaultInjector.before(IoStep.SYNC, logPath, 0);
                 log.getFD().sync();
             }
         }
@@ -946,10 +963,10 @@ public final class SegmentOffloadStrategy<K, V>
                     if (loc.segmentId() != id) {
                         continue;
                     }
-                    byte[] record = new byte[loc.recordLength()];
+                    byte[] record = readRecord(loc);
                     // Leaving the record out would keep its key in the index with the old offset,
                     // which points at some other record, or at nothing, in the new log.
-                    if (!SegmentRecord.readFully(log, record, loc.offset())) {
+                    if (record == null) {
                         throw new IOException("Incomplete read of a live record at offset " + loc.offset()
                                 + "; keeping the current log");
                     }
@@ -962,7 +979,7 @@ public final class SegmentOffloadStrategy<K, V>
                 // Invalidate the stale hint BEFORE swapping the log, so a crash in the
                 // swap window leaves no hint and recovery safely replays the new log.
                 Files.deleteIfExists(hintPath);
-                ioFaultInjector.before(IoStep.SWAP, logPath);
+                ioFaultInjector.before(IoStep.SWAP, logPath, 0);
                 // Strictly atomic: a copying fallback would leave the descriptor on the deleted file.
                 Files.move(tempPath, logPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                 swapped = true;
