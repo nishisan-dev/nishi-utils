@@ -450,8 +450,9 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
                 LOGGER.warning("NGRRD_NODE_DRAINED_MIGRATING nodeId=" + nodeId + " series=" + stranded.count()
                         + " exemplo=" + stranded.exampleSeries() + " destino=" + stranded.exampleTarget()
                         + ": o nó foi promovido a DRAINED, mas ainda é dono de série(s) em MIGRATING que este líder não"
-                        + " conduz. Não o desligue nem apague os dados dele. Se o líder mudou há menos de 1 min, aguarde;"
-                        + " senão, siga \"Migração parada em MIGRATING\" no guia de operação");
+                        + " conduz. Não o desligue nem apague os dados dele. Se o líder mudou há menos de 1 min, aguarde e"
+                        + " confira SERIES no status: a série pode voltar para este nó, já DRAINED, e então é preciso"
+                        + " refazer o drain. Se não, siga \"Migração parada em MIGRATING\" no guia de operação");
             }
         } catch (RuntimeException e) {
             LOGGER.log(Level.WARNING, "Não foi possível conferir se " + nodeId
