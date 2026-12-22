@@ -1,5 +1,9 @@
 # nishi-utils
 
+**Java library for persistent and distributed data structures** — `NMap` (persistent map with WAL + snapshot), `NQueue` (persistent FIFO queue) and `NGrid` (distributed queue and map with leader election, replication and quorum).
+
+> Biblioteca Java de estruturas de dados persistentes e distribuídas: mapa persistente (`NMap`), fila persistente (`NQueue`) e fila/mapa distribuídos (`NGrid`).
+
 Coleção de utilitários em Java, com foco em:
 
 - **NMap**: mapa **persistente** standalone (WAL + snapshot), com **offloading plugável** (in-memory, disco, híbrido com LRU, log-structured por segmentos).
