@@ -211,6 +211,10 @@ class ReleaseHandoverClusterTest {
      * Confere as {@code steps} amostras de cada série (passos {@code 0 .. steps-1}), em paralelo. Antes, escreve uma
      * amostra sentinela no passo {@code steps}: a engine só publica a taxa do último passo quando chega a amostra
      * seguinte.
+     *
+     * <p>O {@code flushAll()} só confirma que o nó aceitou as amostras na fila do writer, e a leitura não drena essa
+     * fila. Por isso cada série recebe um {@code flush()} antes de ser lida. Ele vem depois de todas as escritas
+     * confirmadas: só espera o writer aplicá-las e não repõe amostra perdida.</p>
      */
     private static void assertNoSampleLost(NgrrdClusterClient client, Map<String, NgrrdHandle> handles, int steps)
             throws Exception {
@@ -221,7 +225,10 @@ class ReleaseHandoverClusterTest {
         ExecutorService pool = Executors.newFixedThreadPool(OPEN_CONCURRENCY);
         try {
             List<Future<?>> reads = new ArrayList<>(handles.size());
-            handles.forEach((key, handle) -> reads.add(pool.submit(() -> assertNoSampleLost(key, handle, steps))));
+            handles.forEach((key, handle) -> reads.add(pool.submit(() -> {
+                flushBeforeRead(key, handle);
+                assertNoSampleLost(key, handle, steps);
+            })));
             for (Future<?> read : reads) {
                 try {
                     read.get(AWAIT_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
@@ -234,6 +241,14 @@ class ReleaseHandoverClusterTest {
             }
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    private static void flushBeforeRead(String seriesKey, NgrrdHandle handle) {
+        try {
+            handle.flush();
+        } catch (RuntimeException e) {
+            throw new AssertionError(seriesKey + ": flush() antes da leitura falhou", e);
         }
     }
 

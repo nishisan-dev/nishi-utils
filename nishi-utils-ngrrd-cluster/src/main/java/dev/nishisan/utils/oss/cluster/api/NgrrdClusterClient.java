@@ -236,6 +236,11 @@ public interface NgrrdClusterClient extends Closeable {
      * (e continua lançando até o restart). Em {@link NgrrdClusterConfig.WriteFailureReporting#MARKS} só espera:
      * falhas de escrita chegam pelas marcas ({@link #mark()}).</p>
      *
+     * <p>A resposta do nó confirma que ele <em>aceitou</em> a amostra na fila do writer da série, não que ela já
+     * foi aplicada: a leitura não drena essa fila, e uma leitura logo depois deste método pode ainda não trazer as
+     * últimas amostras. Para lê-las, chame antes {@code flush()} ou {@code checkpoint()} no handle de escrita de
+     * cada série: os dois só retornam depois de o nó dono aplicar o que já havia aceitado da série.</p>
+     *
      * @throws NgrrdClusterException {@link ErrorCode#TIMEOUT} se o prazo esgotar
      */
     void flushAll();

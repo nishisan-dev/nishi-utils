@@ -227,7 +227,6 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Replicação assíncrona do NGrid: escrita confirmada pode se perder numa queda abrupta do líder; é a raiz das
   ressalvas do `FENCED` e da regressão do catálogo forte. Séries sem marca de custódia seguem expostas a ela.
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
-- Falha intermitente de um teste de entrega com `closeOnNode` (issue #218), anterior à 8.16 e sem causa conhecida.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
 - A admissão no spill pela soma dos spills (`client.spill.maxBytesTotal`) lê o uso dos outros spills sem
   coordenação. Com vários nós enchendo o spill ao mesmo tempo, o uso contabilizado pode passar do `maxBytesTotal` por
@@ -264,6 +263,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   isolada, passou 60 de 60 na 8.16.0 e 60 de 60 na base); `WriteDispatcherSpillTest` (liberação do spill da geração
   destacada, ~3–5% das execuções); `MigrationBandwidthTest#concurrentTransfersShareOneBudget`;
   `NgrrdStorageNodeDefinitionCloseTest`.
+- Falha intermitente do teste de entrega de séries (`ReleaseHandoverClusterTest`, issue #218), anterior à 8.16: era o
+  teste, que lia antes de o writer aplicar o que já estava confirmado. Corrigido no teste, com `flush()` por série
+  antes da leitura, sem perda de amostra; o evento original não foi instrumentado. O Javadoc de `flushAll()` e a
+  referência do ngrrd-cluster passam a dizer que a confirmação não garante leitura imediata.
 - Perfil `ngrrd-cluster` (testes de cluster em processo): 62 testes, 1 falha: `WeightedGeometryClusterTest`, instável
   conhecida da base; isolada, passou 3 de 3 na 8.16.0 e 3 de 3 na base.
 - `nishi-utils-core`: 912 testes, 2 falhas, 9 ignorados. As duas, `HalfOpenConnectionTest` e
