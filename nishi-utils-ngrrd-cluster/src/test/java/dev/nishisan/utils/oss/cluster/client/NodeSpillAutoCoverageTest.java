@@ -145,6 +145,16 @@ class NodeSpillAutoCoverageTest {
         }
 
         @Override
+        public String destination(long routeId) {
+            return "storage-a";
+        }
+
+        @Override
+        public boolean stalled(String node) {
+            return true;
+        }
+
+        @Override
         public Collection<Long> redirectedRoutes() {
             return List.of();
         }

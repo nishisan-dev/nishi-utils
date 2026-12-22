@@ -21,6 +21,7 @@ import dev.nishisan.utils.oss.cluster.client.SpillChunkStore.Chunk;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -38,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Pedaços em disco do spill: formato do registro, falhas de leitura e de gravação, descritores e uso físico. */
+@Timeout(30)
 class SpillChunkStoreTest {
 
     private static final int[] BLOCK_SIZES = {1, 36, 225, 1_100, 7_000, 70_000};
@@ -187,6 +189,7 @@ class SpillChunkStoreTest {
         for (int i = 0; i < 20; i++) {
             lane.append(block(60, i));
         }
+        lane.startSweep();
         for (int i = 0; i < 9; i++) {
             byte[] block = lane.poll();
             if (i % 3 != 0) {
@@ -195,7 +198,7 @@ class SpillChunkStoreTest {
         }
         lane.append(block(60, 20));
         assertEquals(18, lane.blocks());
-        lane.restoreRewritten();
+        lane.finishSweep();
         assertEquals(18, lane.blocks());
         for (int i : new int[] {1, 2, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}) {
             assertArrayEquals(block(60, i), lane.poll(), "bloco " + i);

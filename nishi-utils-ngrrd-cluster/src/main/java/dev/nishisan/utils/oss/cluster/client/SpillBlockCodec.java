@@ -99,7 +99,7 @@ final class SpillBlockCodec {
 
     /**
      * Codifica {@code samples} (não vazio, subconjunto de {@code dictionaryOrder}, na mesma ordem) com a base de
-     * timestamp e a ordem do dicionário de {@code dictionaryOrder}. A rotação regrava assim o subconjunto mantido de
+     * timestamp e a ordem do dicionário de {@code dictionaryOrder}. A varredura do spill regrava assim o subconjunto mantido de
      * um bloco: com a base e a ordem do dicionário do bloco de origem, cada amostra ocupa no máximo o que ocupava nele
      * (mesmo delta de timestamp; índices de série e de DS menores ou iguais, porque o dicionário do subconjunto é uma
      * subsequência do de origem; delta de sequência menor ou igual), e o bloco só pode crescer pela base de sequência

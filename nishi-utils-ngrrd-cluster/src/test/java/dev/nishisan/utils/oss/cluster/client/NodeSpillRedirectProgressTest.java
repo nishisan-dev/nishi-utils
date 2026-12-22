@@ -1,0 +1,603 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+package dev.nishisan.utils.oss.cluster.client;
+
+import dev.nishisan.utils.oss.cluster.client.SpillClusterModel.Fault;
+import dev.nishisan.utils.oss.cluster.client.SpillClusterModel.ModelNode;
+import dev.nishisan.utils.oss.cluster.client.SpillClusterModel.Report;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.function.BooleanSupplier;
+import java.util.stream.LongStream;
+
+import static dev.nishisan.utils.oss.cluster.client.SpillClusterModel.BATCH;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Trabalho e progresso do {@link NodeSpill} com séries redirecionadas, medidos em entregas, ordem, amostras gravadas e
+ * passadas da thread do spill, nunca em tempo de relógio. O cluster é o {@link SpillClusterModel}, que confere ordem,
+ * perda e teto em toda execução.
+ */
+@Timeout(90)
+class NodeSpillRedirectProgressTest {
+
+    /** Limite de passadas seguidas sem entrega de y havendo espaço em A. */
+    private static final long MAX_OWN_STALL = 20L;
+    private static final long CEILING = 1L << 20;
+
+    @TempDir
+    Path tempDir;
+
+    // ------------------------------------------------------------------ nó do spill saudável
+
+    /** Com A drenando e B vivo, cada amostra é gravada na admissão e no máximo mais uma vez. */
+    @Test
+    void comONoSaudavelOTrabalhoEProporcionalAoDado() throws Exception {
+        SpillClusterModel model = healthyNode();
+        Report report = run(model, () -> model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "x e y entregues: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertSweeps(0L, report));
+    }
+
+    /** Com A drenando, y não fica sem entrega enquanto há espaço na memória de A. */
+    @Test
+    void comONoSaudavelASerieDeleNaoFicaSemEntregaHavendoEspaco() throws Exception {
+        SpillClusterModel model = healthyNode();
+        Report report = run(model, () -> model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "x e y entregues: " + report),
+                () -> assertOwnStallBounded(report));
+    }
+
+    /** A parado, com x saindo para B, volta no meio disso: y volta a ser entregue sem esperar x terminar. */
+    @Test
+    void comONoDeVoltaASerieDeleAndaSemEsperarARedirecionada() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(400, 0.2, 1);
+        model.nodeA.memory = model.nodeA.capacity;
+        model.nodeA.stopped = true;
+        model.onStep = () -> {
+            if (model.nodeA.stopped && model.redirectedDelivered >= 2 * BATCH) {
+                model.nodeA.stopped = false;
+            }
+        };
+        Report report = run(model, () -> model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "x e y entregues: " + report),
+                () -> assertOwnStallBounded(report));
+    }
+
+    // ------------------------------------------------------------------ nó do spill parado
+
+    /** A parado e B vivo, com memória pequena: x sai toda com trabalho proporcional ao dado, seja qual for a fatia. */
+    @ParameterizedTest
+    @ValueSource(doubles = {0.05, 0.5, 0.95})
+    void comONoParadoODonoNovoVivoRecebeTudoComTrabalhoProporcional(double redirectedShare) throws Exception {
+        SpillClusterModel model = stoppedNode(200, redirectedShare, 1, 4);
+        Report report = run(model, () -> model.redirectedPending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "x entregue com A parado: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertSweeps(1L, report));
+    }
+
+    /** A parado e o spill dele perto do teto: x, com B vivo, sai mesmo sem espaço para copiar o spill inteiro. */
+    @ParameterizedTest
+    @ValueSource(doubles = {0.6, 1.0})
+    void comONoParadoEOSpillPertoDoTetoARedirecionadaSai(double fill) throws Exception {
+        SpillClusterModel model = stoppedNode(Integer.MAX_VALUE, 0.2, 1, 1);
+        model.nodeB.capacity = 10 * BATCH;
+        model.fillTo(CEILING, fill);
+        model.stepBudget = 10_000L;
+        Report report = run(model, () -> model.redirectedPending() == 0L);
+        assertTrue(report.goalReached(), "x entregue com A parado e o spill em " + fill + " do teto: " + report);
+    }
+
+    /**
+     * A vivo, mas lento, com a memória acima da metade: não está parado, então não há varredura, e x anda junto com y
+     * no ritmo de A, sem regravação.
+     */
+    @Test
+    void comONoLentoARedirecionadaAndaNoRitmoDeleSemVarredura() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(50, 0.2, 1);
+        model.nodeA.period = 50;
+        Report report = run(model, () -> model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "x e y entregues: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertSweeps(0L, report));
+    }
+
+    /** A e B parados: nada anda, e o spill não fica se regravando. */
+    @Test
+    void comONoEODonoNovoParadosNaoHaVarredura() throws Exception {
+        SpillClusterModel model = blockedHead(100);
+        model.nodeA.memory = model.nodeA.capacity;
+        model.nodeA.stopped = true;
+        Report report = run(model, () -> model.steps >= 4_000L);
+        assertAll(
+                () -> assertSweeps(0L, report),
+                () -> assertEquals(report.dataSamples(), report.samplesWritten(), "nada regravado: " + report));
+    }
+
+    /**
+     * A e B parados e x nova admitida depois do redirecionamento, com só y na principal: x fica na faixa de B e sai
+     * quando B volta, sem varredura.
+     */
+    @Test
+    void comONoParadoAAmostraNovaDaRedirecionadaNaoEntraNaPrincipal() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(100, 0.0, 1);
+        model.nodeA.memory = model.nodeA.capacity;
+        model.nodeA.stopped = true;
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.stopped = true;
+        model.admit(1.0, 10, 50);
+        model.onStep = () -> {
+            if (model.steps == 1_000L) {
+                model.nodeB.stopped = false;
+            }
+        };
+        Report report = run(model, () -> model.admissionsLeft == 0 && model.redirectedPending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "x entregue com A parado: " + report),
+                () -> assertSweeps(0L, report));
+    }
+
+    /** A parado e x que não para de mudar de dono: cada mudança é uma novidade, e a pausa limita as varreduras. */
+    @Test
+    void redirecionamentosSeguidosNaoFazemVarredurasSeguidas() throws Exception {
+        SpillClusterModel model = stoppedNode(200, 0.0, 200, 1);
+        model.nodeB.capacity = 100 * BATCH;
+        model.onStep = () -> {
+            // Uma série de A passa para B a cada 20 passadas.
+            if (model.steps % 20 == 0 && model.steps / 20 < 200) {
+                model.current.get((int) (model.steps / 20)).owner = model.nodeB;
+            }
+        };
+        model.current.forEach(route -> route.owner = model.nodeA);
+        model.spreadLoad = true;
+        Report report = run(model, () -> model.steps >= 6_000L);
+        assertAll(
+                () -> assertTrue(report.sweeps() >= 2L, "mais de uma varredura: " + report),
+                () -> assertTrue(report.sweeps() <= 6L, "no máximo uma por pausa de 1 s: " + report),
+                () -> assertEquals(0L, model.redirectedPending(), "x entregue: " + report));
+    }
+
+    /**
+     * A que para e volta muitas vezes, com séries dele passando para B: cada volta interrompe uma varredura noutro ponto
+     * do disco, e os pedaços lidos em parte não se acumulam.
+     */
+    @Test
+    void varredurasInterrompidasNaoAcumulamDesperdicio() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(1_500, 0.0, 200);
+        model.current.forEach(route -> route.owner = model.nodeA);
+        model.spreadLoad = true;
+        model.ceiling = 2L << 20;
+        model.nodeA.memory = model.nodeA.capacity;
+        model.nodeB.capacity = 1_000 * BATCH;
+        int cycle = 1_500;
+        model.onStep = () -> {
+            long inCycle = model.steps % cycle;
+            int number = (int) (model.steps / cycle);
+            // A volta no meio da varredura, cada vez um pouco mais adiante.
+            model.nodeA.stopped = number < 12 && inCycle < 1_150L + 25L * number;
+            if (inCycle == 1L && number < 12) {
+                for (int i = 1; i <= 10; i++) {
+                    model.current.get(10 * number + i).owner = model.nodeB;
+                }
+            }
+        };
+        Report report = run(model, () -> model.steps >= 12L * cycle && model.pending() == 0L);
+        long largestChunk = SpillChunkStore.chunkBytes(model.ceiling) + 1_024L;
+        assertAll(
+                () -> assertTrue(report.goalReached(), "x e y entregues: " + report),
+                () -> assertTrue(report.sweeps() >= 5L, "varreduras: " + report),
+                () -> assertTrue(model.maxWaste <= (model.maxLanes + 3) * largestChunk, "desperdício "
+                        + model.maxWaste + ": " + report));
+    }
+
+    // ------------------------------------------------------------------ caso inverso: dono novo parado ou lento
+
+    /**
+     * A drena, mas a cabeça do FIFO é de x, e B está fora do ar com a memória cheia. y não espera B, nem a que já
+     * estava no spill nem a admitida depois.
+     */
+    @Test
+    void comODonoNovoForaDoArASerieDoNoSaudavelNaoEspera() throws Exception {
+        SpillClusterModel model = blockedHead(200);
+        model.admit(0.0, 10, 50);
+        Report report = run(model, () -> model.ownPending() == 0L && model.admissionsLeft == 0);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "y entregue com B fora do ar: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertSweeps(0L, report),
+                () -> assertOwnStallBounded(report));
+    }
+
+    /** O mesmo, com B de volta: tudo chega, em ordem e sem perda. */
+    @Test
+    void comODonoNovoDeVoltaTudoChegaEmOrdem() throws Exception {
+        SpillClusterModel model = blockedHead(200);
+        model.admit(0.2, 10, 50);
+        model.stepBudget = 20_000L;
+        model.onStep = () -> {
+            if (model.steps == 1_500L) {
+                model.nodeB.stopped = false;
+            }
+        };
+        Report report = run(model, () -> model.pending() == 0L && model.admissionsLeft == 0);
+        assertTrue(report.goalReached(), "x e y entregues depois da volta de B: " + report);
+    }
+
+    /** O mesmo, com o spill de A em 60% do teto e no teto: não há espaço para copiar o spill. */
+    @ParameterizedTest
+    @ValueSource(doubles = {0.6, 1.0})
+    void comODonoNovoForaDoAreOSpillPertoDoTetoASerieDoNoSaudavelNaoEspera(double fill) throws Exception {
+        SpillClusterModel model = blockedHead(Integer.MAX_VALUE);
+        model.fillTo(CEILING, fill);
+        Report report = run(model, () -> model.ownDelivered >= 5L * model.nodeA.capacity);
+        assertTrue(report.goalReached(), "y andando com B fora do ar e o spill em " + fill + " do teto: " + report);
+    }
+
+    /**
+     * B fora do ar o tempo todo, com A alternando entre parado (y nova vai para o disco, atrás de x) e drenando: em
+     * todos os ciclos y sai, e o trabalho não cresce com o número de ciclos.
+     */
+    @Test
+    void comODonoNovoForaDoArOTempoTodoASerieDoNoQueEncheEEsvaziaContinuaSaindo() throws Exception {
+        SpillClusterModel model = blockedHead(100);
+        int cycle = 200;
+        int cycles = 10;
+        model.admit(0.2, 20, cycle * cycles / 20);
+        long[] deliveredAtCycle = new long[cycles + 1];
+        model.onStep = () -> {
+            model.nodeA.stopped = model.steps < (long) cycle * cycles && model.steps % cycle < cycle / 2;
+            if (model.steps % cycle == 0 && model.steps / cycle <= cycles) {
+                deliveredAtCycle[(int) (model.steps / cycle)] = model.ownDelivered;
+            }
+        };
+        Report report = run(model, () -> model.steps >= (long) cycle * cycles && model.ownPending() == 0L
+                && model.admissionsLeft == 0);
+        int stalledCycles = 0;
+        for (int i = 1; i <= cycles; i++) {
+            stalledCycles += deliveredAtCycle[i] == deliveredAtCycle[i - 1] ? 1 : 0;
+        }
+        int withoutDelivery = stalledCycles;
+        assertAll(
+                () -> assertTrue(report.goalReached(), "y entregue com B fora do ar: " + report),
+                () -> assertEquals(0, withoutDelivery, "ciclos de " + cycles + " sem entrega de y: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertSweeps(0L, report),
+                () -> assertOwnStallBounded(report));
+    }
+
+    /** B vivo, mas lento (um lote por segundo) e com a memória cheia: y não anda no ritmo de B. */
+    @Test
+    void comODonoNovoLentoASerieDoNoSaudavelNaoAndaNoRitmoDele() throws Exception {
+        SpillClusterModel model = blockedHead(200);
+        model.nodeB.stopped = false;
+        model.nodeB.period = 1_000;
+        Report report = run(model, () -> model.ownPending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "y entregue com B em um lote por segundo: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertSweeps(0L, report),
+                () -> assertOwnStallBounded(report));
+    }
+
+    // ------------------------------------------------------------------ ordem por série
+
+    static LongStream seeds() {
+        return LongStream.rangeClosed(1L, 20L);
+    }
+
+    /**
+     * Propriedade: séries andando entre A, B e C (com volta a A), nós que param e voltam e trocas de geração. Cada
+     * rota sai em ordem e sem duplicata, e nada some.
+     */
+    @ParameterizedTest
+    @MethodSource("seeds")
+    void ordemPorSerieComRedirecionamentosETrocaDeGeracao(long seed) throws Exception {
+        runRandom(seed, null, 0);
+    }
+
+    /** A mesma propriedade com uma falha no meio: o que não sai é exatamente o reportado como perdido. */
+    @ParameterizedTest
+    @MethodSource("seeds")
+    void ordemPorSerieComRedirecionamentosTrocaDeGeracaoEFalhaDeIo(long seed) throws Exception {
+        runRandom(seed, Fault.values()[(int) (seed % Fault.values().length)], 0);
+    }
+
+    /** A mesma propriedade com 80 destinos para 32 faixas: séries de donos diferentes dividem faixa. */
+    @ParameterizedTest
+    @MethodSource("seeds")
+    void ordemPorSerieComMaisDestinosQueFaixas(long seed) throws Exception {
+        runRandom(seed, seed % 4 == 0 ? Fault.CORRUPT : null, 78);
+    }
+
+    private void runRandom(long seed, Fault fault, int moreNodes) throws Exception {
+        Random random = new Random(seed);
+        SpillClusterModel model = new SpillClusterModel(60 + 2 * moreNodes, 0.5, 5 + 2 * moreNodes);
+        for (int i = 0; i < moreNodes; i++) {
+            model.nodes.add(new ModelNode("storage-" + i));
+        }
+        for (ModelNode node : model.nodes) {
+            if (node != model.nodeA) {
+                node.capacity = 3 * BATCH;
+            }
+        }
+        long chaosSteps = 2_500L;
+        model.stepBudget = chaosSteps + 5_000L;
+        long failStep = fault != null ? 200L + random.nextInt(1_500) : -1L;
+        model.onStep = () -> {
+            if (model.steps >= chaosSteps) {
+                for (ModelNode node : model.nodes) {
+                    node.stopped = false;
+                }
+                return;
+            }
+            // Os destinos a mais param e voltam na mesma cadência que os outros, um por um.
+            for (int i = 0; i < model.nodes.size(); i += 3) {
+                if (random.nextInt(40) == 0) {
+                    ModelNode node = model.nodes.get(random.nextInt(model.nodes.size()));
+                    node.stopped = !node.stopped;
+                }
+                if (random.nextInt(30) == 0) {
+                    model.currentRoute(random).owner = model.nodes.get(random.nextInt(model.nodes.size()));
+                }
+            }
+            if (random.nextInt(250) == 0) {
+                model.replaceGeneration(random.nextInt(model.current.size()));
+            }
+            if (model.steps == failStep) {
+                model.disk.fault = fault;
+            }
+            if (random.nextInt(6) == 0) {
+                model.admitRandom(random, 1 + random.nextInt(BATCH));
+            }
+        };
+        Report report = run(model, () -> model.steps > chaosSteps && model.pending() == 0L);
+        String context = "semente=" + seed + " falha=" + fault + " " + report;
+        assertTrue(report.goalReached(), "pendentes no fim: " + context);
+        assertEquals(fault != null, model.failedSpill, "falha simulada: " + context);
+        if (fault == null) {
+            assertEquals(0L, model.lostSamples, "perda sem falha: " + context);
+        }
+        assertTrue(moreNodes == 0 || fault != null || model.maxLanes == NodeSpill.MAX_LANES, "faixas divididas: "
+                + model.maxLanes + " " + context);
+    }
+
+    /**
+     * Falha com x numa faixa, presa em B, e y na principal: a perda é a das sequências em disco dos dois recipientes, e
+     * o que estava em memória sai em ordem depois que B volta.
+     */
+    @ParameterizedTest
+    @EnumSource(Fault.class)
+    void falhaDeIoPerdeSoOQueEstavaEmDiscoNasFaixas(Fault fault) throws Exception {
+        SpillClusterModel model = blockedHead(100);
+        model.nodeA.period = 20;
+        model.admit(0.5, 5, 100);
+        model.onStep = () -> {
+            if (model.steps == 200L) {
+                model.disk.fault = fault;
+            }
+            if (model.steps == 1_000L) {
+                model.nodeB.stopped = false;
+            }
+        };
+        Report report = run(model, () -> model.steps > 1_000L && model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "tudo com desfecho: " + report),
+                () -> assertTrue(model.failedSpill, "falha simulada: " + report),
+                () -> assertEquals(1, model.disk.applied, "uma falha"),
+                () -> assertTrue(model.lostSamples > 0L, "perda contada: " + report),
+                () -> assertTrue(model.redirectedDelivered > 0L, "x em memória entregue: " + report));
+    }
+
+    // ------------------------------------------------------------------ muitos destinos
+
+    /**
+     * Spill no teto, com x espalhada por destinos fora do ar, mais do que as faixas: y sai toda, o uso real, o
+     * desperdício, a memória e os descritores ficam no limite, e, com os destinos de volta, tudo sai em ordem.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {48, 64})
+    void comMuitosDestinosForaDoArOSpillFicaNosLimitesEEscoa(int destinations) throws Exception {
+        SpillClusterModel model = manyDestinations(Integer.MAX_VALUE, destinations, 0.8);
+        model.dataSource = "d".repeat(200);
+        model.fillTo(CEILING, 1.0);
+        long back = 6_000L;
+        long[] ownLeftWhenBack = {-1L};
+        model.onStep = () -> {
+            if (model.steps == back) {
+                ownLeftWhenBack[0] = model.ownPending();
+                model.nodes.forEach(node -> node.stopped = false);
+            }
+        };
+        Report report = run(model, () -> model.steps > back && model.pending() == 0L);
+        long largestChunk = SpillChunkStore.chunkBytes(CEILING) + 1_024L;
+        assertAll(
+                () -> assertTrue(report.goalReached(), "tudo entregue: " + report),
+                () -> assertEquals(0L, ownLeftWhenBack[0], "y entregue com os destinos fora do ar: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertTrue(model.maxWaste <= (NodeSpill.MAX_LANES + 3) * largestChunk, "desperdício "
+                        + model.maxWaste + ": " + report),
+                () -> assertTrue(model.maxInMemory <= (NodeSpill.SEALED_CAPACITY + 2 + 9) * (long) BATCH,
+                        "amostras em memória " + model.maxInMemory + ": " + report),
+                () -> assertTrue(model.maxOpenFiles <= SpillChunkStore.MAX_OPEN_FILES, "arquivos abertos "
+                        + model.maxOpenFiles + ": " + report));
+    }
+
+    /**
+     * Faixa dividida por um destino parado e um que volta a andar: as amostras do vivo, inclusive as admitidas depois,
+     * atrás da cabeça presa, saem por varredura, dentro da pausa entre duas, e o trabalho fica limitado por ela.
+     */
+    @Test
+    void naFaixaDivididaODestinoVivoNaoEsperaOParado() throws Exception {
+        SpillClusterModel model = manyDestinations(200, NodeSpill.MAX_LANES + 1, 0.8);
+        // O último destino a aparecer na principal: ele não acha faixa livre.
+        ModelNode live = model.nodeB;
+        List<Integer> liveRoutes = new ArrayList<>();
+        model.current.forEach(route -> {
+            if (route.owner == live) {
+                liveRoutes.add(route.id);
+            }
+        });
+        long resume = 1_000L;
+        model.onStep = () -> {
+            if (model.steps == resume) {
+                live.stopped = false;
+                live.liveSince = resume;
+            }
+            if (model.steps < 5_000L && model.steps % 50 == 0) {
+                model.admitFrom(liveRoutes, BATCH);
+            }
+        };
+        Report report = run(model, () -> model.steps > 5_000L
+                && liveRoutes.stream().allMatch(id -> model.routes.get(id).pending == 0L));
+        assertAll(
+                () -> assertTrue(report.goalReached(), "destino vivo entregue: " + report),
+                () -> assertTrue(live.maxWait <= 1_500L, "espera do destino vivo: " + live.maxWait + " " + report),
+                () -> assertTrue(report.sweeps() >= 2L && report.sweeps() <= 6L, "varreduras: " + report),
+                () -> assertTrue(report.redirectedLeft() > 0L, "os parados continuam no spill: " + report));
+    }
+
+    /**
+     * Faixa dividida, com a varredura esperando um destino vivo e lento: quando o parado que prendia a cabeça volta, a
+     * varredura é interrompida, e ele recebe sem esperar o lento.
+     */
+    @Test
+    void naFaixaDivididaAVoltaDoParadoInterrompeAVarredura() throws Exception {
+        SpillClusterModel model = manyDestinations(200, NodeSpill.MAX_LANES + 1, 0.8);
+        ModelNode slow = model.nodeB;
+        slow.period = 1_000;
+        long back = 1_500L;
+        model.onStep = () -> {
+            if (model.steps == 500L) {
+                slow.stopped = false;
+            }
+            if (model.steps == back) {
+                model.nodes.forEach(node -> node.stopped = false);
+            }
+        };
+        Report report = run(model, () -> model.steps >= back + 200L);
+        List<String> withoutDelivery = new ArrayList<>();
+        for (ModelNode node : model.nodes) {
+            if (node != model.nodeA && node != slow && node.received == 0L) {
+                withoutDelivery.add(node.name);
+            }
+        }
+        assertAll(
+                () -> assertTrue(report.redirectedLeft() > 0L, "o lento ainda tem o que receber: " + report),
+                () -> assertEquals(List.of(), withoutDelivery, "destinos de volta sem entrega: " + report));
+    }
+
+    /** Com as faixas todas abertas, um destino vivo divide a de outro vivo, e não a presa num parado. */
+    @Test
+    void naPartilhaODestinoVivoEvitaAsFaixasPresas() throws Exception {
+        SpillClusterModel model = manyDestinations(200, NodeSpill.MAX_LANES + 1, 0.8);
+        // Metade dos destinos no ar, mas cheia e lenta; os parados ficam com menos amostras.
+        for (int i = 1; i < model.nodes.size(); i++) {
+            ModelNode node = model.nodes.get(i);
+            if (i == 1 || i % 2 == 0) {
+                node.stopped = false;
+                node.period = 200;
+            }
+        }
+        model.current.stream().filter(route -> route.id > NodeSpill.MAX_LANES + 1 && route.owner.stopped)
+                .forEach(route -> route.owner = model.nodes.get(2));
+        Report report = run(model, () -> model.steps >= 3_000L);
+        assertAll(
+                () -> assertEquals(NodeSpill.MAX_LANES, model.maxLanes, "faixas: " + report),
+                () -> assertSweeps(0L, report));
+    }
+
+    // ------------------------------------------------------------------ cenários
+
+    private Report run(SpillClusterModel model, BooleanSupplier goal) throws Exception {
+        return model.run(tempDir, goal);
+    }
+
+    private static void assertSweeps(long expected, Report report) {
+        assertEquals(expected, report.sweeps(), "varreduras: " + report);
+    }
+
+    private static void assertWorkBounded(Report report) {
+        assertTrue(report.samplesWritten() <= 2L * report.dataSamples(), "amostras gravadas por amostra de dado: "
+                + report);
+    }
+
+    private static void assertOwnStallBounded(Report report) {
+        assertTrue(report.maxOwnStall() <= MAX_OWN_STALL, "passadas seguidas sem entrega de y com espaço em A: "
+                + report);
+    }
+
+    /** A e B no ar, com o mesmo ritmo; x é uma em cada cinco amostras. */
+    static SpillClusterModel healthyNode() {
+        return new SpillClusterModel(400, 0.2, 1);
+    }
+
+    /** A parado com a memória tomada; B no ar, com memória de dois lotes e um lote a cada {@code periodB} passadas. */
+    static SpillClusterModel stoppedNode(int dataBlocks, double redirectedShare, int redirectedSeries, int periodB) {
+        SpillClusterModel model = new SpillClusterModel(dataBlocks, redirectedShare, redirectedSeries);
+        model.nodeA.memory = model.nodeA.capacity;
+        model.nodeA.stopped = true;
+        model.nodeB.capacity = 2 * BATCH;
+        model.nodeB.period = periodB;
+        return model;
+    }
+
+    /** A no ar e x espalhada por igual entre {@code destinations} nós fora do ar, com a memória cheia. */
+    private static SpillClusterModel manyDestinations(int dataBlocks, int destinations, double redirectedShare) {
+        SpillClusterModel model = new SpillClusterModel(dataBlocks, redirectedShare, 2 * destinations);
+        for (int i = model.nodes.size() - 1; i < destinations; i++) {
+            model.nodes.add(new ModelNode("storage-" + i));
+        }
+        for (int i = 1; i < model.nodes.size(); i++) {
+            ModelNode node = model.nodes.get(i);
+            node.capacity = 2 * BATCH;
+            node.memory = node.capacity;
+            node.stopped = true;
+        }
+        for (int i = 1; i < model.current.size(); i++) {
+            model.current.get(i).owner = model.nodes.get(1 + i % destinations);
+        }
+        return model;
+    }
+
+    /** A no ar, B fora do ar com a memória cheia e x na cabeça do FIFO. */
+    static SpillClusterModel blockedHead(int dataBlocks) {
+        SpillClusterModel model = new SpillClusterModel(dataBlocks, 0.2, 1);
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.stopped = true;
+        model.stepBudget = 5_000L;
+        return model;
+    }
+}

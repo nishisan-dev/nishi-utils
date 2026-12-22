@@ -34,6 +34,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -47,8 +48,37 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Spill em disco de um nó de destino (política {@code SPILL}, spec 8.16.0, §5.3.2): um FIFO de blocos, na ordem
- * bloco em mão → blocos em disco → blocos selados em memória → bloco em formação.
+ * Spill de um nó (política {@code SPILL}): com a memória do nó cheia, as amostras seguem para o disco, sem perder a
+ * ordem de cada série.
+ *
+ * <p><strong>Recipientes.</strong> Uma amostra admitida passa, nesta ordem, por {@code em formação → selados → faixa
+ * principal}, e daí sai para a memória do dono da série. Quando a série já é de outro nó e ele não a absorve, a amostra
+ * vai para uma <em>faixa</em> à parte ({@link SpillLane}), que escoa sozinha para esse dono: a faixa principal só
+ * espera por este nó, nunca por outro. A série fica com aquela faixa como <em>casa</em> enquanto tiver amostra nela,
+ * mesmo que o dono mude de novo.</p>
+ *
+ * <p><strong>Invariante I.</strong> Para cada rota {@code r}, o conteúdo do spill, do mais antigo ao mais novo, é
+ * {@code casa(r) → principal(r) → selados → em formação}, cada recipiente em ordem FIFO e com o bloco em mão na cabeça
+ * do recipiente de onde foi lido. Só se entrega amostra de {@code r} do recipiente não vazio mais antigo. Cada
+ * transição o mantém:</p>
+ * <ul>
+ *   <li>T1, selado → principal: há {@code r} na principal, ou {@code r} é deste nó e não tem casa; vai para o fim.</li>
+ *   <li>T2, selado → casa: não há {@code r} na principal; vai para o fim da casa (que nasce aqui, se {@code r} é de
+ *       outro nó).</li>
+ *   <li>T3, selado → entrega direta: não há {@code r} na principal, na casa nem retida antes num selado.</li>
+ *   <li>T4, principal → casa existente: a cabeça da principal é a mais antiga de {@code r} fora da casa.</li>
+ *   <li>T5, principal → casa nova: não há {@code r} em faixa, e a casa nasce com a mais antiga. Só série de outro
+ *       nó.</li>
+ *   <li>T6, principal → memória do dono: só sem casa.</li>
+ *   <li>T7, casa → memória do dono atual, seja ele qual for: a casa é o recipiente mais antigo.</li>
+ *   <li>T8 e T9, varredura da principal e de uma faixa: uma rota regravada uma vez segue regravada até o fim, e
+ *       {@code regravados ++ em mão ++ não lidos} é o FIFO original menos o que saiu. Uma varredura não muda amostra de
+ *       uma faixa para outra.</li>
+ *   <li>T10, interrupção: regrava o resto do pedaço em leitura; {@code regravados ++ não lidos} é um FIFO válido.</li>
+ *   <li>T11, dono que muda no meio: só o destino muda; com amostra já regravada, a rota segue regravada.</li>
+ *   <li>T12, geração nova: é outro {@code routeId}; as amostras da antiga são descartadas ao sair.</li>
+ *   <li>T13, falha de I/O: o disco de todos os recipientes é perdido, e o que está em memória segue a mesma ordem.</li>
+ * </ul>
  *
  * <p><strong>Thread própria</strong> (M6, D21). Só a thread de plataforma {@code ngrrd-spill-<nó>} faz I/O: ela cria,
  * grava, lê e apaga os pedaços do {@link SpillChunkStore} ({@link #assertSpillThread} confere isso a cada
@@ -56,26 +86,30 @@ import java.util.logging.Logger;
  * ({@link #addLocked}); o bloco é selado quando enche ou quando passa {@code batchMaxDelay} da primeira amostra, e
  * vai para uma fila limitada de {@value #SEALED_CAPACITY} blocos selados.</p>
  *
- * <p><strong>Reabastecimento.</strong> Com a memória do nó abaixo de 50% ({@link Sink#refillable}), a
- * cabeça do FIFO volta para a memória pela rota atual de cada série ({@link Sink#drain}); com o disco vazio, os
- * blocos de memória vão direto, sem passar pelo disco. Um destino cheio deixa o resto do bloco em mão, na cabeça.</p>
+ * <p><strong>Reabastecimento.</strong> Com a memória do nó abaixo da metade ({@link Sink#refillable()}), a cabeça da
+ * principal volta para a memória pela rota atual de cada série ({@link Sink#drain}). Uma amostra deste nó que não cabe
+ * espera, com o bloco em mão; a de outro nó que não cabe lá vai para a casa dela. Um selado sem nada à frente vai
+ * direto, sem passar pelo disco.</p>
  *
- * <p><strong>Rotação</strong> (D20). Com o nó parado (memória acima de 50%, que é onde um nó em backoff ou em
- * manutenção para depois do reabastecimento) e amostras em disco de séries que já têm outro dono
- * ({@link Sink#redirectedRoutes}), a thread lê o spill até o fim, entrega as amostras das séries redirecionadas e
- * regrava as demais, na mesma ordem, na frente ({@link SpillLane#appendRewritten}); os blocos selados durante a rotação
- * vão para a cauda e também passam por ela. Uma série que teve uma amostra regravada continua sendo regravada até o
- * fim da rotação, para nenhuma amostra dela passar à frente de outra; uma série redirecionada cujo destino está cheio
- * ou parado também é regravada, em vez de prender a rotação, e sai do {@code keptSeries} no fim dela. Cada pedaço lido
- * é apagado, então a rotação cabe com o spill em qualquer nível. Fora da rotação, com o nó parado, uma amostra selada
- * de série redirecionada sem nada à frente dela no spill vai direto para o dono novo, em vez de ir para o disco.</p>
+ * <p><strong>Faixas.</strong> A cada passada, cada faixa entrega um bloco até o destino da cabeça não ter espaço. A
+ * cauda fica em memória até um lote, para uma série redirecionada não virar um bloco por bloco de origem. São no máximo
+ * {@value #MAX_LANES}; do destino seguinte em diante, ele divide uma faixa existente ({@link #laneFor}).</p>
  *
- * <p><strong>Teto</strong> (D29). Um bloco de {@code b} bytes só é gravado se
+ * <p><strong>Varredura</strong> (D20). A cabeça de uma faixa pode ficar presa num nó <em>parado</em>
+ * ({@link Sink#stalled}) com amostras de destinos vivos atrás dela: na principal, com este nó parado e séries que já têm
+ * outro dono; nas outras, num destino parado. A varredura lê a faixa em ordem, solta o que anda e regrava o resto. Ela
+ * termina no que estava em disco quando começou, então sempre termina, e é interrompida se a cabeça volta a andar. Só
+ * começa se há na faixa uma rota de destino vivo: depois de uma varredura completa não sobra nenhuma, então a próxima
+ * exige um redirecionamento, um destino que voltou ou uma amostra nova. Entre duas da mesma faixa há uma pausa de
+ * {@value #SWEEP_PAUSE_FACTOR} vezes a duração da anterior.</p>
+ *
+ * <p><strong>Teto</strong> (D29). Um registro de {@code b} bytes só é admitido em disco se
  * {@code físico + vivo + 2b ≤ teto} (do nó e da soma dos spills); senão, fica na memória e o spill é marcado
  * cheio ({@link #isFull()}), e o dispatcher trata o nó como {@code BLOCK}, com um WARN
- * {@code NGRRD_CLIENT_SPILL_FULL} por episódio. Uma falha de I/O ({@link #isFailed()}) também encerra a admissão,
- * com {@code SEVERE}; o que estava em disco é dado como perdido ({@link Sink#lost}) e o que está em memória segue
- * para o reabastecimento.</p>
+ * {@code NGRRD_CLIENT_SPILL_FULL} por episódio. Mudar uma amostra de faixa ou regravá-la não passa pela admissão: o
+ * vivo fica em até metade do teto, e a outra metade cobre os pedaços lidos em parte. Uma falha de I/O
+ * ({@link #isFailed()}) também encerra a admissão, com {@code SEVERE}; o que estava em disco é dado como perdido
+ * ({@link Sink#lost}) e o que está em memória segue sendo entregue.</p>
  *
  * <p><strong>Efêmero</strong> (D13). O diretório do nó é apagado antes de abrir, com o que um processo que caiu
  * tenha deixado, e de novo ao parar; nada é sincronizado com {@code fsync}.</p>
@@ -91,6 +125,18 @@ final class NodeSpill {
     private static final long ERROR_PAUSE_MS = 100L;
     /** Intervalo mínimo entre dois SEVERE de falha do mesmo spill. */
     private static final long FAILURE_LOG_INTERVAL_MS = 60_000L;
+    /** Faixas além da principal. */
+    static final int MAX_LANES = 32;
+    /** Lotes em memória somados nas caudas das faixas; acima disso, a maior vai para o disco. */
+    private static final int MAX_TAIL_BATCHES = 8;
+    /** Blocos lidos por passada numa varredura. */
+    private static final int SWEEP_BLOCKS_PER_STEP = 2;
+    /** Pausa entre duas varreduras da mesma faixa, em durações da anterior. */
+    private static final long SWEEP_PAUSE_FACTOR = 4L;
+    private static final long MIN_SWEEP_PAUSE_MS = 1_000L;
+    /** Intervalo entre duas consultas de {@link #sweepDue} da mesma faixa, que percorre as rotas dela. */
+    private static final long SWEEP_CHECK_INTERVAL_MS = 100L;
+
     /** Desfecho de uma amostra entregue a {@link Sink#drain}. */
     enum Outcome {
         /** Entrou na memória de um nó. */
@@ -114,8 +160,17 @@ final class NodeSpill {
         /** A memória do nó está abaixo de 50% da capacidade. */
         boolean refillable();
 
-        /** Rotas ({@code routeId}) com amostras neste spill que hoje têm outro dono (pausadas no dono novo). */
+        /** Rotas ({@code routeId}) com amostras neste spill que hoje têm outro dono, com espaço e no ar. */
         Collection<Long> redirectedRoutes();
+
+        /** Dono atual da rota, ou {@code null} se ela saiu do mapa. Só uma dica: quem decide é {@link #drain}. */
+        String destination(long routeId);
+
+        /**
+         * O nó está parado: com ao menos um lote esperando na memória dele, menos de um lote teve desfecho definitivo
+         * no último segundo.
+         */
+        boolean stalled(String node);
 
         /** As amostras em disco de cada rota ({@code routeId → sequências}) foram perdidas por falha de I/O. */
         void lost(Map<Long, SequenceRanges> lostByRoute);
@@ -160,34 +215,32 @@ final class NodeSpill {
     private volatile boolean full;
     private volatile long physicalBytes;
     private volatile long liveBytes;
-    /** Blocos vivos em disco, com os regravados por uma rotação em curso. */
+    /** Blocos vivos em disco, com os regravados por varreduras em curso. */
     private volatile long liveBlocks;
     private final AtomicLong liveSamples = new AtomicLong();
     private final AtomicLong fullEpisodes = new AtomicLong();
-    private final AtomicLong rotations = new AtomicLong();
+    private final AtomicLong sweeps = new AtomicLong();
     private final AtomicLong blocksWritten = new AtomicLong();
     private final AtomicLong threadViolations = new AtomicLong();
     private final AtomicLong ceilingViolations = new AtomicLong();
-    private volatile long lastRotationMillis = -1L;
-    /** Espelho publicado de {@link #rotating} (métricas e testes). */
-    private volatile boolean rotatingPublished;
+    private volatile long lastSweepMillis = -1L;
+    /** Varreduras em curso (testes). */
+    private volatile int activeSweeps;
+    /** Amostras nas caudas das faixas, ainda não gravadas. */
+    private volatile long tailSamples;
 
     // ---- confinado à thread do spill
     private final SpillChunkStore store;
-    private final SpillLane lane;
-    private boolean rotating;
-    private final Set<Long> keptSeries = new HashSet<>();
-    private final List<Sample> keptForming = new ArrayList<>();
-    private List<Sample> inHand;
-    private int inHandCursor;
-    /** Base de timestamp do bloco em mão (a do bloco de origem, mantida ao regravar o subconjunto dele). */
-    private long inHandTsBase;
-    private long rotationStartNanos;
+    private final SpillLane main;
+    private final Map<SpillLane, LaneState> lanes = new LinkedHashMap<>();
+    /** Faixa aberta para cada destino. */
+    private final Map<String, SpillLane> laneByNode = new HashMap<>();
+    /** Faixa de cada rota que tem amostra numa faixa além da principal. */
+    private final Map<Long, SpillLane> homes = new HashMap<>();
+    private final LaneState mainState = new LaneState();
     private long lastCeilingLogMs = Long.MIN_VALUE;
     /** Maior teto em vigor desde que o spill esteve vazio: um recálculo para baixo não torna excesso o que já entrou. */
     private long admittedCeiling;
-    /** Amostras de cada rota à frente dos blocos selados: em disco, em mão ou regravadas na rotação. */
-    private final Map<Long, Integer> ahead = new HashMap<>();
     /** Sequências de cada rota gravadas em disco e ainda não lidas de volta. */
     private final Map<Long, SequenceRanges> onDisk = new HashMap<>();
     private long lastFailureLogMs = Long.MIN_VALUE;
@@ -206,8 +259,26 @@ final class NodeSpill {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.sink = Objects.requireNonNull(sink, "sink");
         this.store = new SpillChunkStore(dir, Objects.requireNonNull(disk, "disk"));
-        this.lane = new SpillLane(store, () -> SpillChunkStore.chunkBytes(sink.ceilingBytes()));
+        this.main = newLane();
         this.thread = Thread.ofPlatform().daemon(true).name("ngrrd-spill-" + nodeId).unstarted(this::run);
+    }
+
+    /** Estado da varredura de uma faixa, além do que está nela. */
+    private static final class LaneState {
+        /** Destino em que a cabeça da faixa está presa, ou {@code null}. */
+        private String stuckOn;
+        private long nextSweepMs = Long.MIN_VALUE;
+        private long nextCheckMs = Long.MIN_VALUE;
+        private long sweepStartMs;
+        /** Tempo desta varredura esperando um destino vivo sem espaço; não conta na duração dela. */
+        private long waitedMs;
+        private long waitingSinceMs = Long.MIN_VALUE;
+        /** A varredura foi interrompida e só regrava até o fim do pedaço em leitura. */
+        private boolean interrupted;
+    }
+
+    private SpillLane newLane() {
+        return new SpillLane(store, () -> SpillChunkStore.chunkBytes(sink.ceilingBytes()));
     }
 
     void start() {
@@ -263,11 +334,11 @@ final class NodeSpill {
         return liveSamples.get();
     }
 
-    /** Amostras ainda nos blocos em memória (em formação e selados, não gravados). */
+    /** Amostras ainda em memória (em formação, seladas e nas caudas das faixas, não gravadas). */
     long samplesInMemory() {
         lock.lock();
         try {
-            long total = forming.size();
+            long total = forming.size() + tailSamples;
             for (List<Sample> block : sealed) {
                 total += block.size();
             }
@@ -312,8 +383,9 @@ final class NodeSpill {
         return fullEpisodes.get();
     }
 
-    long rotations() {
-        return rotations.get();
+    /** Varreduras terminadas, de todas as faixas, com as interrompidas. */
+    long sweeps() {
+        return sweeps.get();
     }
 
     long blocksWritten() {
@@ -325,24 +397,24 @@ final class NodeSpill {
         return ceilingViolations.get();
     }
 
-    /** Sempre 0: a rotação cabe com o spill em qualquer nível, então nunca é adiada. */
-    long rotationDeferred() {
-        return 0L;
-    }
-
     /** Pedaços do spill abertos ao mesmo tempo, no máximo até agora. */
     int maxOpenFiles() {
         return store.maxOpenFiles();
     }
 
-    /** Há uma rotação em curso. */
-    boolean isRotating() {
-        return rotatingPublished;
+    /** Faixas abertas, sem a principal; só na thread do spill (testes). */
+    int laneCount() {
+        return lanes.size();
     }
 
-    /** Duração da última rotação concluída, em ms; {@code -1} sem rotação. */
-    long lastRotationMillis() {
-        return lastRotationMillis;
+    /** Há uma varredura em curso. */
+    boolean isSweeping() {
+        return activeSweeps > 0;
+    }
+
+    /** Duração da última varredura, em ms, sem as esperas por destino; {@code -1} sem varredura. */
+    long lastSweepMillis() {
+        return lastSweepMillis;
     }
 
     /** Acessos ao disco do spill fora da thread dele (sempre 0; asserção de M6). */
@@ -419,21 +491,19 @@ final class NodeSpill {
     private boolean step() {
         refreshFull();
         boolean refill = sink.refillable();
-        boolean progressed = false;
-        if (rotating) {
-            // Até dois blocos lidos por passo, contra no máximo um bloco admitido gravado na cauda (writeSealed): os
-            // não lidos perdem ao menos um bloco por passo, e a rotação termina mesmo com admissões contínuas.
-            progressed |= rotateStep();
-            if (rotating) {
-                progressed |= rotateStep();
+        boolean progressed;
+        if (failed) {
+            progressed = drainMemory(refill);
+        } else {
+            progressed = drainLanes();
+            if (main.isSweeping()) {
+                progressed |= sweep(main, mainState, refill);
+            } else if (refill) {
+                progressed |= refill();
+            } else if (sweepDue(main, mainState)) {
+                startSweep(main, mainState);
+                progressed = true;
             }
-        } else if (refill) {
-            progressed |= refillStep();
-        } else if (failed) {
-            progressed |= redirectFromMemory();
-        } else if (rotationWanted()) {
-            startRotation();
-            progressed = true;
         }
         progressed |= sealAged(refill);
         progressed |= writeSealed(refill);
@@ -488,7 +558,7 @@ final class NodeSpill {
 
     /** Sela o bloco em formação por idade, ou de imediato quando ele é a cabeça de um reabastecimento. */
     private boolean sealAged(boolean refill) {
-        boolean headForRefill = refill && !rotating && inHand == null && lane.blocks() == 0;
+        boolean headForRefill = refill && main.isEmpty();
         lock.lock();
         try {
             if (forming.isEmpty() || sealed.size() >= SEALED_CAPACITY) {
@@ -504,156 +574,338 @@ final class NodeSpill {
         }
     }
 
-    // ---- reabastecimento
+    // ---- saída da principal e das faixas
 
-    private boolean refillStep() {
-        if (inHand == null && !takeHead()) {
+    /** Entrega um bloco da principal pela rota atual de cada série (T4 a T6); para numa amostra deste nó sem espaço. */
+    private boolean refill() {
+        if (!takeHead(main)) {
             return false;
         }
-        return processInHand(false);
-    }
-
-    /** Põe em mão a cabeça do FIFO: o próximo bloco do disco ou, com o disco vazio, o primeiro selado. */
-    private boolean takeHead() {
-        if (lane.blocks() > 0) {
-            // pollBlock põe o bloco em mão; numa falha de leitura, o que estava em memória volta para a mão.
-            pollBlock();
-            return inHand != null;
-        }
-        List<Sample> block;
-        lock.lock();
-        try {
-            block = sealed.pollFirst();
-            if (block != null) {
-                spaceAvailable.signalAll();
+        boolean moved = false;
+        Sample sample;
+        while (!failed && (sample = main.head()) != null) {
+            if (!leaveMain(sample, false)) {
+                return moved;
             }
-        } finally {
-            lock.unlock();
+            moved = true;
         }
-        if (block == null) {
-            return false;
-        }
-        for (Sample sample : block) {
-            incAhead(sample.routeId(), 1);
-        }
-        setInHand(block, block.get(0).write().tsEpochMs());
         return true;
-    }
-
-    private void setInHand(List<Sample> block, long tsBase) {
-        inHand = block;
-        inHandCursor = 0;
-        inHandTsBase = tsBase;
     }
 
     /**
-     * Entrega as amostras em mão a partir do cursor. Na rotação ({@code rotation}), uma série deste nó (ou que já
-     * teve amostra regravada nesta rotação) é regravada na frente. Devolve {@code true} se andou.
+     * Tira da principal a amostra da cabeça dela: entrega ou, se a série é de outro nó e não anda, põe na casa dela.
+     * Devolve {@code false} se a amostra é deste nó e fica.
      */
-    private boolean processInHand(boolean rotation) {
-        boolean moved = false;
-        while (inHandCursor < inHand.size()) {
-            Sample sample = inHand.get(inHandCursor);
-            long key = sample.routeId();
-            if (rotation && keptSeries.contains(key)) {
-                keptForming.add(sample);
-            } else {
-                Outcome outcome = sink.drain(sample, rotation);
-                if (outcome == Outcome.WAIT && !rotation) {
-                    return moved;
-                }
-                if (outcome == Outcome.KEPT || outcome == Outcome.WAIT) {
-                    // Na rotação, um destino cheio ou parado (WAIT) não a prende: a série é regravada como as deste
-                    // nó, pela mesma regra de ordem, e sai do keptSeries no fim da rotação.
-                    keptSeries.add(key);
-                    keptForming.add(sample);
-                } else {
-                    decAhead(key, 1);
-                    liveSamples.decrementAndGet();
-                }
+    private boolean leaveMain(Sample sample, boolean onlyRedirected) {
+        SpillLane home = homes.get(sample.routeId());
+        if (home == null) {
+            Outcome outcome = sink.drain(sample, onlyRedirected);
+            if (outcome == Outcome.DELIVERED || outcome == Outcome.DROPPED) {
+                main.removeHead();
+                liveSamples.decrementAndGet();
+                return true;
             }
-            inHandCursor++;
-            moved = true;
+            String destination = outcome == Outcome.KEPT ? null : sink.destination(sample.routeId());
+            if (destination == null || destination.equals(nodeId)) {
+                return false;
+            }
+            home = laneFor(destination);
         }
-        if (rotation && !flushKeptBlock()) {
-            return moved;
+        main.removeHead();
+        moveToTail(home, sample);
+        if (home.tail().size() >= batchMaxSamples || tailSamples > (long) MAX_TAIL_BATCHES * batchMaxSamples) {
+            flushTails();
         }
-        inHand = null;
-        inHandCursor = 0;
         return true;
     }
 
-    // ---- rotação
-
-    private boolean rotationWanted() {
-        if (failed || (lane.blocks() == 0 && inHand == null)) {
+    /** Põe em mão o próximo bloco da faixa: do disco ou, com ele vazio, a cauda. {@code false} se não há. */
+    private boolean takeHead(SpillLane lane) {
+        if (!lane.handExhausted()) {
+            return true;
+        }
+        if (lane.unreadBlocks() > 0) {
+            return pollBlock(lane);
+        }
+        long before = lane.tail().size();
+        if (!lane.takeTail()) {
             return false;
         }
-        for (Long key : sink.redirectedRoutes()) {
-            if (ahead.getOrDefault(key, 0) > 0) {
+        tailSamples -= before;
+        return true;
+    }
+
+    /** Uma passada por todas as faixas: entrega um bloco de cada, ou segue a varredura dela. */
+    private boolean drainLanes() {
+        boolean progressed = false;
+        for (Map.Entry<SpillLane, LaneState> entry : List.copyOf(lanes.entrySet())) {
+            SpillLane lane = entry.getKey();
+            LaneState state = entry.getValue();
+            if (lane.isSweeping()) {
+                progressed |= sweep(lane, state, false);
+            } else {
+                progressed |= drainLane(lane, state);
+                if (!failed && state.stuckOn != null && sweepDue(lane, state)) {
+                    startSweep(lane, state);
+                    progressed = true;
+                }
+            }
+            if (failed) {
+                return true;
+            }
+            if (lane.isEmpty()) {
+                lanes.remove(lane);
+                laneByNode.values().remove(lane);
+                progressed = true;
+            }
+        }
+        return progressed;
+    }
+
+    /** Entrega um bloco da faixa pela rota atual de cada série (T7); para na primeira amostra sem espaço no destino. */
+    private boolean drainLane(SpillLane lane, LaneState state) {
+        state.stuckOn = null;
+        if (!takeHead(lane)) {
+            return false;
+        }
+        boolean moved = false;
+        Sample sample;
+        while ((sample = lane.head()) != null) {
+            if (sink.drain(sample, false) == Outcome.WAIT) {
+                state.stuckOn = sink.destination(sample.routeId());
+                return moved;
+            }
+            leaveLane(lane, sample);
+            moved = true;
+        }
+        return true;
+    }
+
+    /** A cabeça da faixa foi entregue ou descartada; sem mais amostras dela ali, a rota deixa de ter casa. */
+    private void leaveLane(SpillLane lane, Sample sample) {
+        lane.removeHead();
+        liveSamples.decrementAndGet();
+        if (!lane.contains(sample.routeId())) {
+            homes.remove(sample.routeId());
+        }
+    }
+
+    /**
+     * Faixa de um destino que ainda não tem a dele. Com {@value #MAX_LANES} abertas, ele divide uma: um destino que
+     * escoa evita as que têm a cabeça presa num nó parado, e um parado prefere essas; entre as que servem, a de menos
+     * amostras. A ordem não depende da escolha (Invariante I).
+     */
+    private SpillLane laneFor(String destination) {
+        SpillLane lane = laneByNode.get(destination);
+        if (lane != null) {
+            return lane;
+        }
+        if (lanes.size() < MAX_LANES) {
+            lane = newLane();
+            lanes.put(lane, new LaneState());
+            laneByNode.put(destination, lane);
+            return lane;
+        }
+        boolean stalled = sink.stalled(destination);
+        SpillLane best = null;
+        boolean bestSuits = false;
+        for (Map.Entry<SpillLane, LaneState> entry : lanes.entrySet()) {
+            SpillLane candidate = entry.getKey();
+            String stuckOn = entry.getValue().stuckOn;
+            boolean suits = stalled == (stuckOn != null && sink.stalled(stuckOn));
+            if (best == null || (suits && !bestSuits) || (suits == bestSuits && candidate.samples() < best.samples())) {
+                best = candidate;
+                bestSuits = suits;
+            }
+        }
+        return best;
+    }
+
+    /** Fim da faixa, em memória; a rota passa a ter casa nela. */
+    private void moveToTail(SpillLane lane, Sample sample) {
+        lane.addToTail(sample);
+        tailSamples++;
+        homes.put(sample.routeId(), lane);
+    }
+
+    /** Grava as caudas que chegaram a um lote e, com muitas amostras somadas nelas, as maiores. */
+    private void flushTails() {
+        for (SpillLane lane : lanes.keySet()) {
+            if (lane.tail().size() >= batchMaxSamples && !flushTail(lane)) {
+                return;
+            }
+        }
+        while (tailSamples > (long) MAX_TAIL_BATCHES * batchMaxSamples) {
+            SpillLane largest = null;
+            for (SpillLane lane : lanes.keySet()) {
+                if (largest == null || lane.tail().size() > largest.tail().size()) {
+                    largest = lane;
+                }
+            }
+            if (!flushTail(largest)) {
+                return;
+            }
+        }
+    }
+
+    /** Grava a cauda da faixa num bloco; {@code false} se a gravação falhou. */
+    private boolean flushTail(SpillLane lane) {
+        List<Sample> tail = lane.tail();
+        if (tail.isEmpty()) {
+            return true;
+        }
+        byte[] bytes = SpillBlockCodec.encode(tail);
+        try {
+            assertSpillThread();
+            lane.append(bytes);
+        } catch (IOException e) {
+            fail("gravar uma faixa do spill", e);
+            return false;
+        }
+        lane.clearTail();
+        tailSamples -= tail.size();
+        recordWritten(bytes, tail);
+        return true;
+    }
+
+    // ---- varredura
+
+    /**
+     * A faixa pede varredura: a cabeça está presa num nó parado, há nela rota de destino vivo e a pausa desde a
+     * anterior passou.
+     */
+    private boolean sweepDue(SpillLane lane, LaneState state) {
+        long now = clock.millis();
+        if (lane.isEmpty() || now < state.nextSweepMs || now < state.nextCheckMs) {
+            return false;
+        }
+        state.nextCheckMs = now + SWEEP_CHECK_INTERVAL_MS;
+        if (lane == main) {
+            if (!sink.stalled(nodeId)) {
+                return false;
+            }
+            for (Long route : sink.redirectedRoutes()) {
+                if (lane.contains(route) && isLive(route)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!sink.stalled(state.stuckOn)) {
+            return false;
+        }
+        for (Long route : lane.routes()) {
+            if (isLive(route)) {
                 return true;
             }
         }
         return false;
     }
 
-    private void startRotation() {
-        rotationStartNanos = System.nanoTime();
-        rotating = true;
-        rotatingPublished = true;
-        keptSeries.clear();
-        keptForming.clear();
+    /** O dono atual da rota não está parado. */
+    private boolean isLive(long routeId) {
+        String destination = sink.destination(routeId);
+        return destination != null && !sink.stalled(destination);
+    }
+
+    private void startSweep(SpillLane lane, LaneState state) {
+        if (!flushTail(lane)) {
+            return;
+        }
+        state.sweepStartMs = clock.millis();
+        state.waitedMs = 0L;
+        state.waitingSinceMs = Long.MIN_VALUE;
+        state.interrupted = false;
+        lane.startSweep();
+        activeSweeps++;
     }
 
     /**
-     * Um passo da rotação (D20): lê um bloco, entrega o que anda e regrava o resto na frente. Cada passada lê até dois
-     * blocos e grava na cauda no máximo um admitido (ver {@link #step}), então os não lidos perdem ao menos um bloco
-     * por passada e a rotação termina mesmo com admissões contínuas. Uma série redirecionada com o destino cheio ou
-     * parado é regravada, não espera.
+     * Um passo da varredura (T8 a T10): lê até {@value #SWEEP_BLOCKS_PER_STEP} blocos, solta o que anda e regrava o
+     * resto de cada um. Numa faixa, uma amostra de destino vivo sem espaço espera com o bloco em mão, em vez de ser
+     * regravada e lida de novo; na principal, ela vai para a casa da rota.
      */
-    private boolean rotateStep() {
-        if (inHand == null && lane.unreadBlocks() > 0) {
-            pollBlock();
-            if (inHand == null) {
-                return !rotating;
+    private boolean sweep(SpillLane lane, LaneState state, boolean refill) {
+        // Na principal, só a volta do nó interrompe: um nó parado também passa por menos da metade da memória, quando
+        // um lote dele sai para mais uma tentativa.
+        if (!state.interrupted && (lane == main ? refill && !sink.stalled(nodeId)
+                : state.stuckOn == null || !sink.stalled(state.stuckOn))) {
+            state.interrupted = true;
+        }
+        boolean moved = false;
+        for (int i = 0; i < SWEEP_BLOCKS_PER_STEP; i++) {
+            if (lane.handExhausted()) {
+                if (!lane.hasBlocksToSweep() || (state.interrupted && lane.atChunkBoundary())) {
+                    finishSweep(lane, state);
+                    return true;
+                }
+                if (!pollBlock(lane)) {
+                    return true;
+                }
+            }
+            while (!lane.handExhausted()) {
+                Sample sample = lane.head();
+                if (state.interrupted || lane.isKept(sample.routeId())) {
+                    lane.keepHead();
+                } else if (lane == main) {
+                    if (!leaveMain(sample, true)) {
+                        lane.keepHead();
+                    }
+                } else if (sink.drain(sample, false) != Outcome.WAIT) {
+                    leaveLane(lane, sample);
+                } else if (isLive(sample.routeId())) {
+                    if (state.waitingSinceMs == Long.MIN_VALUE) {
+                        state.waitingSinceMs = clock.millis();
+                    }
+                    return moved;
+                } else {
+                    lane.keepHead();
+                }
+                if (failed) {
+                    return true;
+                }
+                moved = true;
+                if (state.waitingSinceMs != Long.MIN_VALUE) {
+                    state.waitedMs += clock.millis() - state.waitingSinceMs;
+                    state.waitingSinceMs = Long.MIN_VALUE;
+                }
+            }
+            if (!rewriteKept(lane)) {
+                return true;
             }
         }
-        if (inHand != null) {
-            return processInHand(true);
-        }
-        // Tudo lido: fecha a rotação.
-        lane.restoreRewritten();
-        rotating = false;
-        rotatingPublished = false;
-        keptSeries.clear();
-        lastRotationMillis = (System.nanoTime() - rotationStartNanos) / 1_000_000L;
-        rotations.incrementAndGet();
         return true;
     }
 
-    /**
-     * Regrava o que foi mantido do bloco em mão, com a base de timestamp do bloco de origem (um bloco regravado por
-     * bloco lido).
-     */
-    private boolean flushKeptBlock() {
-        if (keptForming.isEmpty()) {
-            return true;
+    private void finishSweep(SpillLane lane, LaneState state) {
+        lane.finishSweep();
+        activeSweeps--;
+        long now = clock.millis();
+        long elapsed = Math.max(0L, now - state.sweepStartMs - state.waitedMs);
+        state.nextSweepMs = now + Math.max(MIN_SWEEP_PAUSE_MS, SWEEP_PAUSE_FACTOR * elapsed);
+        lastSweepMillis = elapsed;
+        sweeps.incrementAndGet();
+    }
+
+    /** Regrava o que ficou do bloco em mão, num bloco só; {@code false} se a gravação falhou. */
+    private boolean rewriteKept(SpillLane lane) {
+        List<Sample> kept = lane.keptSamples();
+        if (!kept.isEmpty()) {
+            byte[] bytes = lane.encodeKept();
+            try {
+                assertSpillThread();
+                lane.appendRewritten(bytes);
+            } catch (IOException e) {
+                fail("regravar um bloco do spill", e);
+                return false;
+            }
+            recordWritten(bytes, kept);
         }
-        if (!rotating || failed) {
-            return false;
-        }
-        byte[] bytes = SpillBlockCodec.encode(keptForming, inHandTsBase, inHand);
-        try {
-            assertSpillThread();
-            lane.appendRewritten(bytes);
-        } catch (IOException e) {
-            fail("regravar um bloco do spill", e);
-            return false;
-        }
-        recordWritten(bytes, keptForming);
-        keptForming.clear();
+        lane.releaseHand();
         return true;
     }
+
+    // ---- gravações
 
     /** Contas de um bloco gravado, admitido ou regravado. */
     private void recordWritten(byte[] bytes, List<Sample> samples) {
@@ -671,7 +923,7 @@ final class NodeSpill {
      */
     private void checkCeiling() {
         long ceiling = sink.ceilingBytes();
-        admittedCeiling = lane.blocks() > 1 ? Math.max(admittedCeiling, ceiling) : ceiling;
+        admittedCeiling = liveBlocks > 1 ? Math.max(admittedCeiling, ceiling) : ceiling;
         if (physicalBytes > admittedCeiling) {
             ceilingViolation("físico=" + physicalBytes + " vivo=" + recordedLiveBytes() + " vivoDados=" + liveBytes
                     + " teto=" + admittedCeiling);
@@ -687,19 +939,16 @@ final class NodeSpill {
         }
     }
 
-    // ---- gravação dos blocos selados
+    // ---- blocos selados
 
     /**
-     * Grava os blocos selados na cauda. Com o nó parado, entrega antes as amostras de séries redirecionadas que não
-     * têm nada à frente no spill. Num reabastecimento, só grava quando a
-     * fila de selados passa da metade ou a cabeça está esperando, porque o reabastecimento consome os selados direto.
+     * Destino dos blocos selados, em ordem: o que pode sai direto para a memória do dono (T3) e o resto, se couber no
+     * teto, vai para a principal (T1) e para as casas (T2). Com o nó absorvendo, o resto de séries dele espera na fila
+     * de selados enquanto ela não passa da metade, porque sai direto quando a principal esvaziar.
      */
     private boolean writeSealed(boolean refill) {
-        if (failed) {
-            return false;
-        }
         boolean progressed = false;
-        for (;;) {
+        for (int i = 0; i < SEALED_CAPACITY && !failed; i++) {
             List<Sample> head;
             int sealedCount;
             lock.lock();
@@ -712,108 +961,136 @@ final class NodeSpill {
             if (head == null) {
                 return progressed;
             }
-            if (refill && !rotating && inHand == null && sealedCount < SEALED_CAPACITY / 2) {
-                return progressed;
-            }
-            List<Sample> toWrite = refill ? head : filterRedirected(head, new HashSet<>());
-            if (toWrite.isEmpty()) {
-                removeSealedHead(head);
+            List<Sample> rest = deliverDirect(head, new HashSet<>(), refill && main.isEmpty());
+            if (rest != head) {
+                replaceSealedHead(head, rest);
                 progressed = true;
-                continue;
+                if (rest.isEmpty()) {
+                    continue;
+                }
             }
-            if (toWrite != head) {
-                replaceSealedHead(head, toWrite);
-                progressed = true;
-            }
-            byte[] bytes = SpillBlockCodec.encode(toWrite);
-            lastBlockBytes = bytes.length + SpillChunkStore.RECORD_BYTES;
-            if (!admits(lastBlockBytes)) {
-                setFull(true);
+            if (refill && sealedCount < SEALED_CAPACITY / 2 && allForMain(rest)) {
                 return progressed;
             }
-            try {
-                assertSpillThread();
-                lane.append(bytes);
-            } catch (IOException e) {
-                fail("gravar o spill", e);
-                return progressed;
+            if (!admitSealed(rest)) {
+                // Cheio: os blocos seguintes ainda podem ter o que entregar direto.
+                return progressed | deliverSealedFromMemory(new HashSet<>(), refill && main.isEmpty());
             }
-            for (Sample sample : toWrite) {
-                incAhead(sample.routeId(), 1);
-            }
-            removeSealedHead(toWrite);
-            recordWritten(bytes, toWrite);
             progressed = true;
-            if (rotating) {
-                // Um bloco admitido por passo durante a rotação (ver step); o resto espera na fila de selados.
-                return true;
-            }
         }
+        return progressed;
     }
 
-    /** Tira do bloco as amostras entregues direto ao dono novo; as que ficam, na ordem, vão para o disco. */
-    private List<Sample> filterRedirected(List<Sample> block, Set<Long> keptHere) {
-        List<Sample> kept = null;
-        for (int i = 0; i < block.size(); i++) {
-            Sample sample = block.get(i);
-            long key = sample.routeId();
-            boolean mustKeep = ahead.getOrDefault(key, 0) > 0 || keptHere.contains(key);
-            Outcome outcome = mustKeep ? Outcome.KEPT : sink.drain(sample, true);
-            if (outcome == Outcome.DELIVERED || outcome == Outcome.DROPPED) {
-                liveSamples.decrementAndGet();
-                if (kept == null) {
-                    kept = new ArrayList<>(block.subList(0, i));
+    /** Faixa em que uma amostra selada entra: {@code null} para a principal. */
+    private SpillLane laneForSealed(long routeId) {
+        if (main.contains(routeId)) {
+            return null;
+        }
+        SpillLane home = homes.get(routeId);
+        if (home != null) {
+            return home;
+        }
+        String destination = sink.destination(routeId);
+        return destination == null || destination.equals(nodeId) ? null : laneFor(destination);
+    }
+
+    private boolean allForMain(List<Sample> block) {
+        for (Sample sample : block) {
+            long route = sample.routeId();
+            if (!main.contains(route)) {
+                if (homes.containsKey(route)) {
+                    return false;
                 }
-                continue;
-            }
-            // KEPT ou WAIT: fica no bloco, e as amostras seguintes da série também.
-            keptHere.add(key);
-            if (kept != null) {
-                kept.add(sample);
+                String destination = sink.destination(route);
+                if (destination != null && !destination.equals(nodeId)) {
+                    return false;
+                }
             }
         }
-        return kept == null ? block : kept;
+        return true;
     }
 
     /**
-     * Spill em falha com o nó parado (R1): o disco não é mais usado, mas o que está em memória (em mão e selado)
-     * continua indo para o dono novo das séries redirecionadas, como no {@code BLOCK} puro, em que a série seguiria
-     * com o backlog. Mesma regra de ordem do filtro de gravação: uma amostra de série redirecionada só sai se nenhuma
-     * outra da mesma série ficou à frente dela (em mão ou num bloco anterior); as que ficam, e as seguintes da série,
-     * esperam o reabastecimento. Devolve {@code true} se entregou algo.
+     * Admite no disco o primeiro bloco selado: a parte da principal é gravada agora, e a das faixas vai para as caudas
+     * delas. Só depois da gravação o bloco sai da fila e as contas mudam. {@code false} se ele não coube no teto.
      */
-    private boolean redirectFromMemory() {
-        if (sink.redirectedRoutes().isEmpty()) {
+    private boolean admitSealed(List<Sample> block) {
+        byte[] bytes = SpillBlockCodec.encode(block);
+        lastBlockBytes = bytes.length + SpillChunkStore.RECORD_BYTES;
+        if (!admits(lastBlockBytes)) {
+            setFull(true);
             return false;
         }
-        boolean progressed = false;
-        Set<Long> blocked = new HashSet<>();
-        if (inHand != null) {
-            List<Sample> rest = new ArrayList<>();
-            boolean changed = false;
-            for (int i = inHandCursor; i < inHand.size(); i++) {
-                Sample sample = inHand.get(i);
-                long key = sample.routeId();
-                Outcome outcome = blocked.contains(key) ? Outcome.KEPT : sink.drain(sample, true);
-                if (outcome == Outcome.DELIVERED || outcome == Outcome.DROPPED) {
-                    decAhead(key, 1);
-                    liveSamples.decrementAndGet();
-                    changed = true;
-                } else {
-                    blocked.add(key);
-                    rest.add(sample);
-                }
+        // O recipiente é escolhido uma vez por rota, para o bloco inteiro: o dono pode mudar no meio.
+        Map<Long, SpillLane> targets = new HashMap<>();
+        List<Sample> forMain = new ArrayList<>(block.size());
+        for (Sample sample : block) {
+            long route = sample.routeId();
+            if (!targets.containsKey(route)) {
+                targets.put(route, laneForSealed(route));
             }
-            if (changed) {
-                progressed = true;
-                if (rest.isEmpty()) {
-                    inHand = null;
-                    inHandCursor = 0;
-                } else {
-                    setInHand(rest, inHandTsBase);
-                }
+            if (targets.get(route) == null) {
+                forMain.add(sample);
             }
         }
+        if (!forMain.isEmpty()) {
+            if (forMain.size() < block.size()) {
+                bytes = SpillBlockCodec.encode(forMain);
+            }
+            try {
+                assertSpillThread();
+                main.append(bytes);
+            } catch (IOException e) {
+                fail("gravar o spill", e);
+                return true;
+            }
+        }
+        removeSealedHead(block);
+        for (Sample sample : block) {
+            SpillLane target = targets.get(sample.routeId());
+            if (target == null) {
+                main.added(sample);
+            } else {
+                moveToTail(target, sample);
+            }
+        }
+        if (!forMain.isEmpty()) {
+            recordWritten(bytes, forMain);
+        }
+        flushTails();
+        return true;
+    }
+
+    /**
+     * Entrega direto as amostras do bloco sem nada da mesma rota à frente (T3) e devolve as que ficam, na ordem (o
+     * próprio bloco, se ficam todas). {@code blocked} tem as rotas retidas em blocos anteriores e ganha as deste. Sem
+     * {@code own}, uma série deste nó fica.
+     */
+    private List<Sample> deliverDirect(List<Sample> block, Set<Long> blocked, boolean own) {
+        List<Sample> rest = null;
+        for (int i = 0; i < block.size(); i++) {
+            Sample sample = block.get(i);
+            long route = sample.routeId();
+            if (!blocked.contains(route) && !main.contains(route) && !homes.containsKey(route)) {
+                Outcome outcome = sink.drain(sample, !own);
+                if (outcome == Outcome.DELIVERED || outcome == Outcome.DROPPED) {
+                    liveSamples.decrementAndGet();
+                    if (rest == null) {
+                        rest = new ArrayList<>(block.subList(0, i));
+                    }
+                    continue;
+                }
+            }
+            blocked.add(route);
+            if (rest != null) {
+                rest.add(sample);
+            }
+        }
+        return rest == null ? block : rest;
+    }
+
+    /** {@link #deliverDirect} em todos os blocos selados; as rotas retidas num bloco seguem retidas nos seguintes. */
+    private boolean deliverSealedFromMemory(Set<Long> blocked, boolean own) {
         List<List<Sample>> snapshot;
         lock.lock();
         try {
@@ -823,30 +1100,69 @@ final class NodeSpill {
         }
         Map<List<Sample>, List<Sample>> replaced = new IdentityHashMap<>();
         for (List<Sample> block : snapshot) {
-            List<Sample> kept = filterRedirected(block, blocked);
-            if (kept != block) {
-                replaced.put(block, kept);
+            List<Sample> rest = deliverDirect(block, blocked, own);
+            if (rest != block) {
+                replaced.put(block, rest);
             }
         }
-        if (!replaced.isEmpty()) {
-            progressed = true;
-            lock.lock();
-            try {
-                // Só a thread do spill tira blocos da fila; as admissões só acrescentam no fim.
-                List<List<Sample>> current = new ArrayList<>(sealed);
-                sealed.clear();
-                for (List<Sample> block : current) {
-                    List<Sample> replacement = replaced.getOrDefault(block, block);
-                    if (!replacement.isEmpty()) {
-                        sealed.addLast(replacement);
-                    }
+        if (replaced.isEmpty()) {
+            return false;
+        }
+        lock.lock();
+        try {
+            // Só a thread do spill tira blocos da fila; as admissões só acrescentam no fim.
+            List<List<Sample>> current = new ArrayList<>(sealed);
+            sealed.clear();
+            for (List<Sample> block : current) {
+                List<Sample> replacement = replaced.getOrDefault(block, block);
+                if (!replacement.isEmpty()) {
+                    sealed.addLast(replacement);
                 }
-                spaceAvailable.signalAll();
-            } finally {
-                lock.unlock();
+            }
+            spaceAvailable.signalAll();
+        } finally {
+            lock.unlock();
+        }
+        return true;
+    }
+
+    /**
+     * Spill em falha (R1): o disco não é mais usado, mas o que está em memória continua saindo, na ordem faixas →
+     * principal → selados. Uma rota que não anda fica retida, e as amostras seguintes dela também; as outras passam.
+     * Com este nó parado, isso leva ao dono novo as séries redirecionadas, como no {@code BLOCK} puro.
+     */
+    private boolean drainMemory(boolean refill) {
+        boolean progressed = false;
+        Set<Long> blocked = new HashSet<>();
+        for (SpillLane lane : List.copyOf(lanes.keySet())) {
+            progressed |= drainMemory(lane, blocked, false);
+            if (lane.isEmpty()) {
+                lanes.remove(lane);
             }
         }
+        progressed |= drainMemory(main, blocked, !refill);
+        progressed |= deliverSealedFromMemory(blocked, refill && main.isEmpty());
         return progressed;
+    }
+
+    private boolean drainMemory(SpillLane lane, Set<Long> blocked, boolean onlyRedirected) {
+        List<Sample> memory = lane.memory();
+        List<Sample> rest = new ArrayList<>();
+        for (Sample sample : memory) {
+            long route = sample.routeId();
+            Outcome outcome = blocked.contains(route) ? Outcome.KEPT : sink.drain(sample, onlyRedirected);
+            if (outcome == Outcome.DELIVERED || outcome == Outcome.DROPPED) {
+                liveSamples.decrementAndGet();
+            } else {
+                blocked.add(route);
+                rest.add(sample);
+            }
+        }
+        if (rest.size() == memory.size()) {
+            return false;
+        }
+        lane.replaceMemory(rest);
+        return true;
     }
 
     private void removeSealedHead(List<Sample> expected) {
@@ -866,15 +1182,22 @@ final class NodeSpill {
         try {
             if (sealed.peekFirst() == expected) {
                 sealed.pollFirst();
-                sealed.addFirst(replacement);
+                if (!replacement.isEmpty()) {
+                    sealed.addFirst(replacement);
+                }
             }
+            spaceAvailable.signalAll();
         } finally {
             lock.unlock();
         }
     }
 
     private void publishUsage() {
-        liveBlocks = lane.blocks();
+        long blocks = main.blocks();
+        for (SpillLane lane : lanes.keySet()) {
+            blocks += lane.blocks();
+        }
+        liveBlocks = blocks;
         physicalBytes = store.physicalBytes();
     }
 
@@ -886,8 +1209,8 @@ final class NodeSpill {
 
     // ---- leitura e falhas
 
-    /** Lê o próximo bloco do disco; numa falha, dá o disco como perdido e devolve {@code null}. */
-    private List<Sample> pollBlock() {
+    /** Põe em mão o próximo bloco em disco da faixa; numa falha, dá o disco como perdido e devolve {@code false}. */
+    private boolean pollBlock(SpillLane lane) {
         byte[] bytes;
         SpillBlockCodec.Block block;
         try {
@@ -896,45 +1219,36 @@ final class NodeSpill {
             block = SpillBlockCodec.decodeBlock(bytes);
         } catch (IOException | IllegalArgumentException e) {
             fail("ler o spill", e);
-            return null;
+            return false;
         }
         unmarkOnDisk(block.samples());
         liveBytes -= bytes.length;
-        setInHand(block.samples(), block.tsBase());
+        lane.setInHand(block.samples(), block.tsBase());
         publishUsage();
-        return block.samples();
+        return true;
     }
 
     /**
      * Falha de I/O (ou defeito inesperado na thread): o spill deixa de gravar e de ler o disco. As amostras em
-     * disco são perdidas e reportadas pelas sequências exatas de cada rota; o que está em
-     * memória (em mão, regravando e selado) segue para o reabastecimento. O SEVERE tem taxa limitada.
+     * disco são perdidas e reportadas pelas sequências exatas de cada rota; o que está em memória (em mão, regravando,
+     * nas caudas e selado) segue na mesma ordem ({@link #drainMemory}). O SEVERE tem taxa limitada.
      */
     private void fail(String operation, Exception cause) {
         logFailure(operation, cause);
         failed = true;
-        List<Sample> rest = new ArrayList<>(keptForming);
-        if (inHand != null) {
-            rest.addAll(inHand.subList(inHandCursor, inHand.size()));
-        }
         Map<Long, SequenceRanges> lost = new HashMap<>(onDisk);
         onDisk.clear();
-        for (Map.Entry<Long, SequenceRanges> entry : lost.entrySet()) {
-            long count = entry.getValue().count();
-            decAhead(entry.getKey(), (int) Math.min(Integer.MAX_VALUE, count));
-            liveSamples.addAndGet(-count);
+        for (SequenceRanges ranges : lost.values()) {
+            liveSamples.addAndGet(-ranges.count());
         }
-        keptForming.clear();
-        keptSeries.clear();
-        if (rest.isEmpty()) {
-            inHand = null;
-        } else {
-            setInHand(rest, inHandTsBase);
+        for (SpillLane lane : lanes.keySet()) {
+            lane.loseDisk();
         }
-        inHandCursor = 0;
-        rotating = false;
-        rotatingPublished = false;
-        lane.clear();
+        main.loseDisk();
+        homes.clear();
+        laneByNode.clear();
+        tailSamples = 0L;
+        activeSweeps = 0;
         store.close();
         liveBytes = 0L;
         liveBlocks = 0L;
@@ -977,14 +1291,6 @@ final class NodeSpill {
         LOGGER.log(Level.SEVERE, "NGRRD_CLIENT_SPILL_FAILURE nó=" + nodeId + " falha ao " + operation
                 + (suppressed > 0 ? " (" + suppressed + " falha(s) anterior(es) suprimida(s))" : "")
                 + "; o disco deixa de ser usado e as admissões do nó passam a bloquear (BLOCK)", cause);
-    }
-
-    private void incAhead(long key, int count) {
-        ahead.merge(key, count, Integer::sum);
-    }
-
-    private void decAhead(long key, int count) {
-        ahead.computeIfPresent(key, (ignored, value) -> value - count <= 0 ? null : value - count);
     }
 
     private void markOnDisk(List<Sample> block) {

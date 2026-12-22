@@ -20,6 +20,7 @@ package dev.nishisan.utils.oss.cluster.client;
 import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -45,8 +46,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Teto do spill (D29, {@code físico + vivo + 2b ≤ teto}) contra o uso real do disco: a cada entrega e a cada passada
  * da thread do spill, com ela parada no gancho, o tamanho dos arquivos do diretório é somado e tem de ficar dentro do
- * teto. O reabastecimento e a rotação rodam com o spill cheio e com admissões que mantêm a regra no limite.
+ * teto. O reabastecimento e a varredura rodam com o spill cheio e com admissões que mantêm a regra no limite.
  */
+@Timeout(90)
 class NodeSpillCeilingTest {
 
     private static final long ROUTE_X = 1L;
@@ -79,17 +81,17 @@ class NodeSpillCeilingTest {
         refill(500, 50, 1L << 20, true);
     }
 
-    /** Spill cheio: a rotação não precisa de espaço reservado, começa e termina dentro do teto. */
+    /** Spill cheio: a varredura não precisa de espaço reservado, começa e termina dentro do teto. */
     @Test
-    void rotacaoComOSpillCheioTerminaSemPassarDoTeto() throws Exception {
-        rotate(10, 256L << 10, 0);
+    void varreduraComOSpillCheioTerminaSemPassarDoTeto() throws Exception {
+        sweep(10, 256L << 10, 0);
     }
 
-    /** Muitos blocos de uma amostra, e admissões de blocos maiores que eles durante a rotação. */
+    /** Muitos blocos de uma amostra, e admissões de blocos maiores que eles durante a varredura. */
     @ParameterizedTest
     @ValueSource(ints = {300, 3_000})
-    void rotacaoComBlocosPequenosEAdmissoesMaioresNaoPassaDoTeto(int bigKeyLength) throws Exception {
-        rotate(1, 256L << 10, bigKeyLength);
+    void varreduraComBlocosPequenosEAdmissoesMaioresNaoPassaDoTeto(int bigKeyLength) throws Exception {
+        sweep(1, 256L << 10, bigKeyLength);
     }
 
     private void refill(int batch, int series, long ceiling, boolean admitting) throws Exception {
@@ -110,15 +112,15 @@ class NodeSpillCeilingTest {
         }
     }
 
-    private void rotate(int batch, long ceiling, int bigKeyLength) throws Exception {
+    private void sweep(int batch, long ceiling, int bigKeyLength) throws Exception {
         try (Fixture fixture = new Fixture(batch, 10, ceiling)) {
             fixture.fillToCeiling();
             fixture.sink.bigKey = bigKeyLength == 0 ? null : "b".repeat(bigKeyLength);
             fixture.sink.redirected = true;
             fixture.signalWork();
-            assertTrue(fixture.sink.rotated.await(WAIT_SECONDS, TimeUnit.SECONDS), "rotação concluída: " + fixture);
-            assertTrue(fixture.sink.xDelivered.get() > 0L, "a rotação entregou x: " + fixture);
-            assertTrue(bigKeyLength == 0 || fixture.sink.bigAdmitted.get() > 0L, "admissões na rotação: " + fixture);
+            assertTrue(fixture.sink.swept.await(WAIT_SECONDS, TimeUnit.SECONDS), "varredura concluída: " + fixture);
+            assertTrue(fixture.sink.xDelivered.get() > 0L, "a varredura entregou x: " + fixture);
+            assertTrue(bigKeyLength == 0 || fixture.sink.bigAdmitted.get() > 0L, "admissões na varredura: " + fixture);
             fixture.assertWithinCeiling();
         }
     }
@@ -184,7 +186,7 @@ class NodeSpillCeilingTest {
         public String toString() {
             return "maiorUsoReal=" + sink.maxOnDisk.get() + " teto=" + sink.ceiling + " físico="
                     + spill.physicalBytes() + " vivo=" + spill.recordedLiveBytes() + " amostras=" + spill.liveSamples()
-                    + " cheio=" + spill.isFull() + " rotações=" + spill.rotations();
+                    + " cheio=" + spill.isFull() + " varreduras=" + spill.sweeps();
         }
 
         @Override
@@ -208,7 +210,7 @@ class NodeSpillCeilingTest {
         final AtomicLong xDelivered = new AtomicLong();
         final AtomicLong bigAdmitted = new AtomicLong();
         final CountDownLatch delivered = new CountDownLatch(1);
-        final CountDownLatch rotated = new CountDownLatch(1);
+        final CountDownLatch swept = new CountDownLatch(1);
         volatile NodeSpill spill;
         volatile boolean refill;
         volatile boolean admitting;
@@ -294,6 +296,16 @@ class NodeSpillCeilingTest {
         }
 
         @Override
+        public String destination(long routeId) {
+            return redirected && routeId == ROUTE_X ? "storage-b" : "storage-a";
+        }
+
+        @Override
+        public boolean stalled(String node) {
+            return !refill && node.equals("storage-a");
+        }
+
+        @Override
         public Collection<Long> redirectedRoutes() {
             return redirected ? List.of(ROUTE_X) : List.of();
         }
@@ -320,11 +332,11 @@ class NodeSpillCeilingTest {
         public void afterProgress() {
             // Fim de uma passada: o uso publicado tem de ser o do disco.
             miscounted.accumulateAndGet(Math.abs(measure() - spill.physicalBytes()), Math::max);
-            if (redirected && spill.rotations() == 0L && bigKey != null) {
+            if (redirected && spill.sweeps() == 0L && bigKey != null) {
                 admit(bigKey);
             }
-            if (spill.rotations() > 0L) {
-                rotated.countDown();
+            if (spill.sweeps() > 0L) {
+                swept.countDown();
             }
         }
     }

@@ -33,6 +33,7 @@ import dev.nishisan.utils.oss.cluster.protocol.WriteBatchRequest;
 import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -1211,6 +1212,7 @@ class WriteDispatcherSpillTest {
      * perdidos, e o que estava em memória segue para o reabastecimento.
      */
     @Test
+    @Timeout(90)
     void erroInesperadoNaLeituraNaoSomeComOBloco() throws Exception {
         RecordingDisk probe = new RecordingDisk();
         newDispatcher(10, 5, 64 * MIB, probe, key -> true);
@@ -1352,7 +1354,7 @@ class WriteDispatcherSpillTest {
             }
         });
         cluster.down.remove(A);
-        Await.untilTrue("rotação em curso", Duration.ofSeconds(60), () -> dispatcher.nodeSpill(A).isRotating()
+        Await.untilTrue("rotação em curso", Duration.ofSeconds(60), () -> dispatcher.nodeSpill(A).isSweeping()
                 || metrics(A).spillRotations() >= 1);
         long roundAtStart = round.get();
         Await.untilTrue("rotação concluída com admissões contínuas", Duration.ofSeconds(60),
@@ -1374,9 +1376,9 @@ class WriteDispatcherSpillTest {
     }
 
     /**
-     * F1, WAIT → KEPT: B (dono novo de x) fica fora do ar com a memória cheia durante a rotação. As amostras de x
-     * que não cabem em B são regravadas em vez de prender a rotação, que termina; com B cheio, x sai das séries que
-     * pedem rotação (sem rotação a cada passo). Quando B volta, x volta ao fluxo normal e chega toda, em ordem.
+     * F1, WAIT: B (dono novo de x) fica fora do ar com a memória cheia durante a varredura. As amostras de x que não
+     * cabem em B vão para a faixa dele em vez de prender a varredura, que termina; com B cheio, x sai das séries que
+     * pedem varredura (sem varredura a cada passo). Quando B volta, x volta ao fluxo normal e chega toda, em ordem.
      */
     @Test
     void destinoForaDoArDuranteARotacaoNaoAPrendeEASerieVoltaQuandoEleLibera() throws Exception {
@@ -1403,7 +1405,7 @@ class WriteDispatcherSpillTest {
         long rotations = metrics(A).spillRotations();
         sleepQuietly(1_000);
         assertEquals(rotations, metrics(A).spillRotations(), "rotação a cada passo com o destino cheio");
-        assertTrue(dispatcher.spilledPending("x") > 0L, "o resto de x ficou regravado no spill de A");
+        assertTrue(dispatcher.spilledPending("x") > 0L, "o resto de x ficou no spill de A");
         assertTrue(cluster.delivered("x", "gx").isEmpty());
 
         cluster.down.remove(B);
@@ -1416,12 +1418,122 @@ class WriteDispatcherSpillTest {
     }
 
     /**
+     * Caso inverso: A drena, mas a cabeça do spill dele é de x, que passou para B, fora do ar e com a memória cheia. y,
+     * de A, está atrás de x no disco e não espera B.
+     */
+    @Test
+    @Timeout(90)
+    void donoNovoForaDoArNaoPrendeASerieDoNoDoSpillSaudavel() {
+        blockSpillHeadOn(B, 64 * MIB, false);
+        awaitOwnSeriesDelivered(200);
+    }
+
+    /** O mesmo, com B no ar e x presa em {@code MIGRATING}: o transporte funciona, mas nada de x sai da memória. */
+    @Test
+    @Timeout(90)
+    void donoNovoComSerieEmMigracaoNaoPrendeASerieDoNoDoSpillSaudavel() {
+        blockSpillHeadOn(B, 64 * MIB, true);
+        awaitOwnSeriesDelivered(200);
+    }
+
+    /** O mesmo, com o spill de A pequeno: as admissões novas de y não bloqueiam no teto enquanto B está fora do ar. */
+    @Test
+    @Timeout(90)
+    void donoNovoForaDoArNaoBloqueiaAsAdmissoesDoNoDoSpillSaudavel() throws Exception {
+        blockSpillHeadOn(B, 64 * 1024L, false);
+        AtomicLong admitted = new AtomicLong(200);
+        Thread writer = Thread.ofPlatform().daemon(true).start(() -> {
+            try {
+                for (long ts = 200; ts < 3_000; ts++) {
+                    write("y", ts);
+                    admitted.incrementAndGet();
+                }
+            } catch (NgrrdClusterException closed) {
+                // Dispatcher fechado com o escritor bloqueado: a asserção abaixo já falhou.
+            }
+        });
+        writer.join(HEALTHY_WAIT.toMillis());
+        assertFalse(writer.isAlive(), "admissões de y bloqueadas com A no ar, admitidas=" + admitted.get() + " "
+                + spillState());
+        awaitOwnSeriesDelivered(3_000);
+    }
+
+    /** O mesmo, com B de volta: x e y chegam inteiras, em ordem, e o spill esvazia. */
+    @Test
+    @Timeout(90)
+    void donoNovoQueVoltaRecebeTudoEmOrdemEOSpillEsvazia() throws Exception {
+        blockSpillHeadOn(B, 64 * MIB, false);
+        Await.untilTrue("B cheio", AWAIT, () -> metrics(B) != null && metrics(B).bufferSamples() >= 10);
+        for (long ts = 200; ts < 400; ts++) {
+            write("y", ts);
+            write("x", ts - 170);
+        }
+        sleepQuietly(500);
+        cluster.down.remove(B);
+        Await.untilTrue("x entregue", AWAIT, () -> cluster.delivered("x", "gx").size() == 230);
+        Await.untilTrue("y entregue", AWAIT, () -> cluster.delivered("y", "gy").size() == 400);
+        assertInOrder(cluster.delivered("x", "gx"), 0, 229);
+        assertInOrder(cluster.delivered("y", "gy"), 0, 399);
+        Await.untilTrue("spill de A vazio", AWAIT, () -> dispatcher.nodeSpill(A).liveSamples() == 0L
+                && !metrics(A).spillActive());
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    /** Folga para A entregar o que é dele: com o nó no ar são milissegundos. */
+    private static final Duration HEALTHY_WAIT = Duration.ofSeconds(10);
+
+    /** x0..x29 e depois y0..y199 no spill de A, parado; x passa para {@code newOwner}, preso, e A volta ao ar. */
+    private void blockSpillHeadOn(String newOwner, long maxBytesPerNode, boolean migrating) {
+        newDispatcher(10, 2, maxBytesPerNode, new RecordingDisk(), key -> true);
+        cluster.down.add(A);
+        open("x", "gx", A);
+        open("y", "gy", A);
+        for (long ts = 0; ts < 30; ts++) {
+            write("x", ts);
+        }
+        for (long ts = 0; ts < 200; ts++) {
+            write("y", ts);
+        }
+        awaitSpilledOnDisk(A, 230);
+        if (migrating) {
+            cluster.forced.put(newOwner + "/x", SeriesStatus.MIGRATING);
+        } else {
+            cluster.down.add(newOwner);
+        }
+        cluster.owner.put("x", newOwner);
+        cluster.down.remove(A);
+    }
+
+    private void awaitOwnSeriesDelivered(int expected) {
+        long deadline = System.nanoTime() + HEALTHY_WAIT.toNanos();
+        while (cluster.delivered("y", "gy").size() < expected && System.nanoTime() < deadline) {
+            sleepQuietlyUnchecked(10L);
+        }
+        assertEquals(expected, cluster.delivered("y", "gy").size(), "y, de A no ar, presa atrás de x: "
+                + spillState());
+        assertInOrder(cluster.delivered("y", "gy"), 0, expected - 1);
+    }
+
+    private String spillState() {
+        NodeSpill spill = dispatcher.nodeSpill(A);
+        return "[A: mem=" + metrics(A).bufferSamples() + " noSpill=" + spill.liveSamples() + " cheio="
+                + spill.isFull() + " episodios=" + spill.fullEpisodes() + " varreduras=" + spill.sweeps()
+                + " fisico=" + spill.physicalBytes() + " vivo=" + spill.recordedLiveBytes() + " teto="
+                + metrics(A).spillEffectiveMaxBytes() + "; B: mem=" + metrics(B).bufferSamples() + " chamadas="
+                + cluster.calls.getOrDefault(B, new AtomicInteger()).get() + " prefixosPausados="
+                + metrics(B).spillPausedPrefixes() + " liberacoes=" + dispatcher.spillPausesReleased()
+                + "; entregues x=" + cluster.delivered("x", "gx").size() + " y="
+                + cluster.delivered("y", "gy").size() + "]";
+    }
+
+    /**
      * Medição (não roda na suíte): duração de uma rotação com disco real, em que quase tudo é regravado (y presa em
      * MIGRATING) e só x é entregue. Ativa com {@code -Dngrrd.spill.benchmark=true} e o volume em
      * {@code -Dngrrd.spill.benchmark.mib} (padrão 128). Como a saída dos testes não chega ao log do Maven, o resultado
      * sai na mensagem de uma falha proposital.
      */
     @Test
+    @Timeout(420)
     @EnabledIfSystemProperty(named = "ngrrd.spill.benchmark", matches = "true")
     void medicaoDaDuracaoDaRotacaoComDiscoReal() throws Exception {
         long targetBytes = Long.getLong("ngrrd.spill.benchmark.mib", 128L) << 20;
@@ -1465,7 +1577,7 @@ class WriteDispatcherSpillTest {
         while (metrics(A).spillRotations() < 1 && System.currentTimeMillis() < deadline) {
             Thread.sleep(50);
         }
-        long rotationMillis = spill.lastRotationMillis();
+        long rotationMillis = spill.lastSweepMillis();
         double mib = live / (double) (1L << 20);
         double secondsPerGib = rotationMillis / 1000.0 * 1024.0 / mib;
         String report = String.format(Locale.ROOT,
@@ -1558,6 +1670,7 @@ class WriteDispatcherSpillTest {
      * parados, porque a rotação não depende de espaço livre no teto.
      */
     @Test
+    @Timeout(90)
     void spillPertoDoTetoNaoPrendeODestinoCheioDeBacklogPausado() {
         List<String> nodes = pauseThreeSeriesOnB(16 * 1024L);
         cluster.owner.put("w", B);
