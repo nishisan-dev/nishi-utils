@@ -220,6 +220,48 @@ class RebalancerCloseTest {
     }
 
     @Test
+    void avisoDeMigracaoParadaSaiComOLockDeStatusDoNoLivre() {
+        SeriesPlacement active = catalog.placementStrong(SERIES).orElseThrow();
+        catalog.putPlacement(SERIES, SeriesPlacement.migrating(active, "storage-b", "m-parada", 2_000L));
+        List<Boolean> lockWasFree = new CopyOnWriteArrayList<>();
+        Handler probe = new Handler() {
+            @Override public void publish(LogRecord record) {
+                if (record.getMessage().startsWith("NGRRD_NODE_DRAINED_MIGRATING ")) {
+                    lockWasFree.add(statusLockIsFree("storage-a"));
+                }
+            }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        Logger logger = Logger.getLogger(Rebalancer.class.getName());
+        logger.addHandler(probe);
+        try {
+            rebalancer.triggerNow();
+        } finally {
+            logger.removeHandler(probe);
+        }
+        assertEquals(List.of(true), lockWasFree, "o aviso copia o catálogo inteiro: fora do lock de status do nó");
+    }
+
+    /** Se outra thread consegue o lock de status do nó enquanto quem chama está parado aqui. */
+    private boolean statusLockIsFree(String nodeId) {
+        CountDownLatch acquired = new CountDownLatch(1);
+        Thread contender = new Thread(() -> {
+            try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(nodeId))) {
+                acquired.countDown();
+            }
+        }, "test-status-lock");
+        contender.setDaemon(true);
+        contender.start();
+        try {
+            return acquired.await(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    @Test
     void semFechamentoONoEsvaziadoEPromovido() throws Exception {
         assertEquals(1, rebalancer.triggerNow().started());
         awaitMigrationHeld();

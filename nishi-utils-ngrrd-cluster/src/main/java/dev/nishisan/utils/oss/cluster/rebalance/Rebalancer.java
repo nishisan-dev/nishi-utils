@@ -409,6 +409,7 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
             if (hasOwnedSeries || migratingSources.contains(status.nodeId())) {
                 continue;
             }
+            boolean promoted = false;
             try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(status.nodeId()))) {
                 // Relê sob o lock do nó: entre a varredura acima e aqui o admin pode ter feito activate
                 // (reverteria) ou marcado manutenção (seria apagada). Só promove quem segue DRAINING, e
@@ -422,11 +423,14 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
                     return; // o nó começou a fechar enquanto esta thread esperava o lock: a decisão fica para o próximo líder
                 }
                 catalog.putNodeStatus(fresh.get().withState(NodeState.DRAINED, now));
+                promoted = true;
                 LOGGER.info("NGRRD_NODE_DRAINED nodeId=" + status.nodeId());
-                warnStrandedMigrations(status.nodeId());
             } catch (RuntimeException e) {
                 LOGGER.log(Level.FINE, "Falha ao promover " + status.nodeId() + " para DRAINED "
                         + "(o próximo ciclo tenta de novo)", e);
+            }
+            if (promoted) {
+                warnStrandedMigrations(status.nodeId());
             }
         }
     }
@@ -435,6 +439,9 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
      * Avisa que o nó recém-promovido ainda é dono de séries {@code MIGRATING} que ninguém conduz: {@code DRAINED} não basta
      * para desligá-lo, a cópia dele pode ser a única. Roda uma vez por promoção, porque só um nó {@code DRAINING} chega
      * até aqui. Só informa: uma falha ao ler o catálogo não desfaz nem interrompe as promoções.
+     *
+     * <p>Chamado depois de soltar o lock de status do nó: a leitura copia o catálogo de séries inteiro, e sob o lock ela
+     * seguraria o relatório de status e os comandos de admin que dividem a mesma faixa.</p>
      */
     private void warnStrandedMigrations(String nodeId) {
         try {
