@@ -703,6 +703,48 @@ class AdminRequestHandlerTest {
     }
 
     @Test
+    void forgetRecusaNoQueAindaEDonoDeSerieMigrando() {
+        leaderView.leader = true;
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        // Registros parados: nenhuma condução em curso neste líder. A série de outro dono não conta.
+        catalog.putPlacement("series-2", SeriesPlacement.migrating(
+                SeriesPlacement.active("storage-old", 1_000L), "storage-b", "m-2", 1_000L));
+        catalog.putPlacement("series-1", SeriesPlacement.migrating(
+                SeriesPlacement.active("storage-old", 1_000L), "storage-a", "m-1", 1_000L));
+        catalog.putPlacement("series-0", SeriesPlacement.migrating(
+                SeriesPlacement.active("storage-a", 1_000L), "storage-b", "m-0", 1_000L));
+
+        AdminForgetResponse response = (AdminForgetResponse) forgetHandler(decommissioned)
+                .handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(response.message().contains("2 série(s) em MIGRATING (ex.: series-1 -> storage-a)"),
+                response.message());
+        assertTrue(response.message().contains("reinicie o líder"), response.message());
+        assertTrue(decommissioned.isEmpty());
+        assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "o catálogo não é tocado numa recusa");
+    }
+
+    @Test
+    void forgetDizSeriesAtivasEMigrandoNaMesmaRecusa() {
+        leaderView.leader = true;
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+        catalog.putPlacement("series-1", SeriesPlacement.active("storage-old", 1_000L));
+        catalog.putPlacement("series-2", SeriesPlacement.migrating(
+                SeriesPlacement.active("storage-old", 1_000L), "storage-a", "m-2", 1_000L));
+
+        AdminForgetResponse response = (AdminForgetResponse) forgetHandler(decommissioned)
+                .handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(response.message().contains("nó ainda tem 1 série(s) e 0 migração(ões) de entrada"), response.message());
+        assertTrue(response.message().contains("1 série(s) em MIGRATING (ex.: series-2 -> storage-a)"),
+                response.message());
+        assertTrue(decommissioned.isEmpty());
+    }
+
+    @Test
     void forgetRecusaOProprioLider() {
         leaderView.leader = true;
         List<String> decommissioned = new CopyOnWriteArrayList<>();

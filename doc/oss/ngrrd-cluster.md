@@ -1177,7 +1177,8 @@ ACTIVE(src) --[migrate()]--> catálogo := MIGRATING(owner=src, target=dst)
   esquece um votante por conta própria (um LEAVE só o marca inativo), então um storage substituído
   sob outro id inflava a maioria de votantes para sempre. `forget-node` vai ao líder
   (`ngrrd.admin.forget`), que recusa enquanto o nó ainda estiver alcançável ou tiver séries/migrações
-  de entrada no catálogo (drene e pare o processo antes); senão propaga a ordem a todos os storages
+  de entrada no catálogo (drene e pare o processo antes) e, desde a 8.16.0, enquanto ele for dono de
+  série em `MIGRATING` ([saída](ngrrd-cluster-operacao.md#migração-parada-em-migrating)); senão propaga a ordem a todos os storages
   alcançáveis (cada um esquece o peer no transporte: `NGridNode.decommissionPeer`, tombstone de 24 h
   contra o gossip de quem ainda o lista), esquece-o localmente e remove o nó do catálogo. A CLI lista
   `esquecido em: <nó>` e, para os storages que não confirmaram (caídos no momento), devolve 1 com

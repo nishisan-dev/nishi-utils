@@ -23,6 +23,7 @@ import dev.nishisan.utils.oss.cluster.admin.AdminService;
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.metrics.NodeMetricsSnapshot;
@@ -45,6 +46,7 @@ import dev.nishisan.utils.oss.cluster.protocol.NodeStatusView;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.protocol.WriterEpochConfig;
 import dev.nishisan.utils.oss.cluster.rebalance.MigrationCoordinator;
+import dev.nishisan.utils.oss.cluster.rebalance.OutboundMigrations;
 import dev.nishisan.utils.oss.cluster.rebalance.Rebalancer;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
@@ -348,13 +350,16 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
                     "nó ainda alcançável; pare o processo (drenado) antes de esquecê-lo");
         }
+        // Lido antes do catálogo: uma condução que termine entre as duas leituras só muda a orientação, não a recusa.
+        boolean driving = migrationCoordinator.activeSourceNodeIds().contains(target);
+        Map<String, SeriesPlacement> placements = catalog.placementsLocal();
         long owned = catalog.seriesByOwnerLocal().getOrDefault(target, List.of()).size();
-        long inbound = catalog.placementsLocal().values().stream()
+        long inbound = placements.values().stream()
                 .filter(placement -> target.equals(placement.targetNodeId())).count();
-        if (owned > 0 || inbound > 0) {
+        OutboundMigrations outbound = OutboundMigrations.of(placements, target);
+        if (owned > 0 || inbound > 0 || !outbound.isEmpty()) {
             return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
-                    "nó ainda tem " + owned + " série(s) e " + inbound + " migração(ões) de entrada no catálogo;"
-                            + " drene-o (ngrrd.admin.drain) e aguarde DRAINED antes de esquecê-lo");
+                    forgetRefusal(owned, inbound, outbound, driving));
         }
         WriterEpochAllocator allocator = writerEpochAllocator;
         if (allocator == null) {
@@ -369,6 +374,34 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
                     "teto de época não propagado: " + e.getMessage());
         }
+    }
+
+    /**
+     * Texto da recusa de {@link #handleForget} para um nó que o catálogo ainda cita. Uma série {@code MIGRATING} dele
+     * não aparece em {@code owned}, que só conta as {@code ACTIVE}, e esquecer o nó deixaria o registro apontando para um
+     * dono que não existe. Se este líder não a conduz, nada no cluster a resolve até um nó assumir a liderança.
+     */
+    private String forgetRefusal(long owned, long inbound, OutboundMigrations outbound, boolean driving) {
+        StringBuilder text = new StringBuilder();
+        if (owned > 0 || inbound > 0) {
+            text.append("nó ainda tem ").append(owned).append(" série(s) e ").append(inbound)
+                    .append(" migração(ões) de entrada no catálogo;")
+                    .append(" drene-o (ngrrd.admin.drain) e aguarde DRAINED antes de esquecê-lo");
+        }
+        if (outbound.isEmpty()) {
+            return text.toString();
+        }
+        if (!text.isEmpty()) {
+            text.append(". Além disso, o ");
+        }
+        text.append("nó ainda é dono de ").append(outbound.describe());
+        if (driving) {
+            return text.append(": o líder está conduzindo migração de saída dele; aguarde e repita o comando").toString();
+        }
+        return text.append(" que o líder ").append(self.value()).append(" não está conduzindo; não apague os dados do nó.")
+                .append(" Se o líder mudou há menos de 1 min, aguarde e repita. Senão, suba o nó de novo, reinicie o líder")
+                .append(" atual, refaça o drain e só então pare o nó e repita (guia de operação, \"Migração parada em")
+                .append(" MIGRATING\")").toString();
     }
 
     /** Propaga o esquecimento aos storages alcançáveis, esquece o peer localmente e tira o nó do catálogo. */

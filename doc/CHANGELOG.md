@@ -228,6 +228,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   outra thread, espera a primeira terminar (até 2 min), em vez de fechar journal e volume enquanto a primeira ainda espera
   uma gravação. A interrupção da thread que fecha não encurta mais essas esperas: é guardada, com aviso no log, e devolvida
   no fim. A falha ao sinalizar a parada de um componente não impede o fechamento dos demais.
+- **`forget-node` de um nó que ainda é dono de série em migração:** o líder só conferia as séries `ACTIVE` do nó e as
+  migrações de entrada, e aceitava esquecer um nó com séries em `MIGRATING`. Agora recusa, diz quantas são, dá um exemplo
+  e indica a saída. O registro só anda quando um nó assume a liderança; o procedimento está no guia de operação, em
+  "Migração parada em `MIGRATING`". O defeito já existia na 8.15.
 - **O que estas correções não cobrem:** o fechamento ainda interrompe o serviço de geometria, o rebalanceador, o
   reconciliador de custódia, o relatório de status (só depois de 5 s) e os pedidos de outros nós em atendimento.
 

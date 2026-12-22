@@ -416,6 +416,10 @@ CLI devolve `1` com `NAO confirmado em: <nó>`: repita o comando quando ele volt
 continua a contar `storage-4` na sua maioria. O id fica em tombstone por 24 h contra o gossip; subir
 de novo um nó com o **mesmo** id o readmite pelo handshake direto (o status volta a ser publicado).
 
+**Desde a 8.16.0** o líder também recusa um nó que ainda é **dono** de série em `MIGRATING`. Antes ele aceitava, e o
+registro ficava apontando para um dono que não existe mais. A recusa diz quantas são e dá um exemplo. **Não apague os
+dados do nó**: a cópia dele pode ser a única. Siga [Migração parada em `MIGRATING`](#migração-parada-em-migrating).
+
 **Desde a 8.16.0** o `forget-node` também passa pelo registrador de época do escritor. Num cluster que nunca rodou
 `writer-epoch-init` (todo cluster vindo da 8.15, até alguém rodá-lo), o comando acima é recusado e a recusa ensina
 `forget-node storage-4 --assume-uninitialized`; com o registrador formado, o nó só sai da configuração de votantes
@@ -423,6 +427,33 @@ com a maioria dela. Ver [Registrador de época do escritor](#registrador-de-épo
 
 Para uma parada curta (restart ou upgrade), sem tirar as séries do nó, use `maintenance <nó>` em vez de `drain`
 (8.16.0, [Manutenção de nó](#manutenção-de-nó)).
+
+### Migração parada em `MIGRATING`
+
+Se o líder para no meio de uma migração, ou não consegue gravar o resultado dela, o registro da série fica em
+`MIGRATING` no catálogo. Nenhum ciclo do rebalanceador volta a esse registro: só um nó que **assume a liderança** o
+resolve. Ele pergunta ao destino se a cópia foi confirmada; se foi, conclui a migração, e se não foi, ou se o destino
+não responde, devolve a série ao dono de origem. Logo depois de uma troca de líder, espere cerca de 1 min antes de
+concluir que o registro está parado.
+
+Não há comando para trocar o líder. A troca se faz reiniciando o processo dele:
+
+1. Suba de novo o nó de origem (`storage-4` no exemplo), com o **mesmo** id e os mesmos diretórios, se ele estiver
+   parado. Em `ngrrd_admin status`, confirme `REACHABLE=true` nele e no destino citado na mensagem. Sem o destino, a
+   migração é desfeita mesmo que ele já tenha a cópia; sem a origem, a série volta para um nó parado e fica
+   indisponível.
+2. Reinicie o nó que aparece em `LIDER:`. Isso serve mesmo que o mesmo nó volte a ser o líder. Se o líder for o
+   próprio `storage-4`, reinicie-o do mesmo jeito.
+3. Em `ngrrd_admin status`, veja o novo `LIDER:` e procure no log dele, para cada série,
+   `resumeInFlight: retomando a migração de <série>`. A procura pelos registros leva até 40 s depois da eleição. Se a
+   migração foi desfeita, sai também `Migração de <série> (<origem> -> <destino>) abortada: resumeInFlight: ...`, e a
+   série continua no nó. A conclusão bem-sucedida não tem linha própria.
+4. Refaça `ngrrd_admin drain storage-4`, mesmo que ele esteja `DRAINED`: ele volta a `DRAINING` e o que foi devolvido
+   sai de novo. Faça as conferências do passo 4 da drenagem.
+5. Pare o nó. Se for retirá-lo de vez, repita o `forget-node`: o comando aceito é a confirmação de que não restou
+   registro. Se vier a mesma recusa, repita a partir do passo 1.
+
+A mesma saída vale quando a recusa cita migrações de **entrada** que não terminam.
 
 ### Reativar um nó drenado
 
@@ -469,7 +500,7 @@ equilíbrio: também pode não haver movimentos elegíveis, haver falhas ou falt
 | Série não migra e o log cita `maxSeriesBytes` | Compare o tamanho da imagem com o limite padrão de 64 MiB. Ajuste somente após dimensionar memória e transferência nos participantes; uma imagem maior pode impedir a drenagem completa. |
 | Latência ou backlog aumentam na expansão | Confira disco/rede, `bufferedSamples` e latência das confirmações. Dimensione `maxBytesPerSecond` pela folga disponível e reduza a concorrência para limitar memória e I/O das cópias; não é necessário parar a ingestão para rebalancear. |
 | `series changed too fast for a bounded cutover` | A cópia incremental acumulou mais de 256 KiB para a troca final. A tentativa preserva a origem. Ajuste banda de migração e concorrência conforme a folga do destino e acompanhe a próxima tentativa; não aumente a carga além da capacidade física disponível. |
-| `MIGRATING` dura além do esperado | Confira logs de origem, destino e líder, conectividade e prazos do storage e cliente. Não há duração fixa garantida por série. |
+| `MIGRATING` dura além do esperado | Confira logs de origem, destino e líder, conectividade e prazos do storage e cliente. Não há duração fixa garantida por série. Se o líder não a conduz mais, siga [Migração parada em `MIGRATING`](#migração-parada-em-migrating). |
 | Administração não responde durante uma queda | Verifique maioria e eleição. `status`, `drain`, `activate` e `rebalance` dependem do líder. O protocolo de métricas do nó é local, mas a descoberta/conexão da ferramenta também precisa funcionar. |
 | `WRONG_OWNER` alternando entre nós (issue #177) | Confira `CAT_LAG` no `status`: um destino recém-promovido com lag alto, `sync` ou `boot` responde pela réplica atrasada até confirmar no líder. Compare `REDIRECT_OVERRIDES`/`REDIRECT_CONFIRMATIONS`/`REDIRECT_CONFIRMATION_FAILURES` (`ngrrd_admin metrics <nodeId>`) — `REDIRECT_CONFIRMATION_FAILURES` alto indica líder inacessível ou lento a partir daquele nó; `ownerLookups()` alto em `client.metrics()` (`ClientMetricsSnapshot`) indica dicas contraditórias sendo resolvidas no líder, não um laço quente sem controle — compare com `redirectCycles()` para ver quantas dicas foram classificadas como contraditórias. Ajustar `maxDestinationCatalogLag` para baixo reduz a janela em que um destino atrasado é escolhido, à custa de menos destinos elegíveis por ciclo. |
 
