@@ -20,7 +20,6 @@ package dev.nishisan.utils.oss.cluster.client;
 import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
