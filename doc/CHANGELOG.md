@@ -212,10 +212,18 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   voltar depois do restart, e o resto de uma gravação parcial podia ficar atrás de um registro mais curto e impedir a
   reabertura do op-log do tópico. Se o corte também falhar, ele é repetido antes da próxima gravação e no fechamento, e
   as escritas do tópico são recusadas com `Replication operation failed` até ele funcionar. Antes, o tópico voltava a
-  aceitar escritas com o resto no arquivo. O log marca o começo com `NGRID_OPLOG_WRITES_REFUSED` (no máximo uma linha
-  por minuto e por tópico) e o fim com `NGRID_OPLOG_WRITES_RESUMED`. Confira o espaço e a saúde do disco; não é preciso
-  reiniciar o nó. Com `relayDurability(ALWAYS)`, reiniciar antes de o corte funcionar ainda pode trazer de volta o
-  registro recusado. Ver "Tópico que recusa escritas por falha no op-log" no guia do NGrid.
+  aceitar escritas com o resto no arquivo. Com `relayDurability(ALWAYS)`, reiniciar antes de o corte funcionar ainda
+  pode trazer de volta o registro recusado. Vale para o que for gravado a partir desta versão: um arquivo deixado por uma
+  versão anterior já com o registro recusado, ou com o resto dele, mantém o defeito antigo no reinício da atualização.
+- **Recusa de escrita do op-log com marcador próprio:** as gravações recusadas aparecem no log do líder como
+  `NGRID_OPLOG_WRITES_REFUSED`, no máximo uma linha por minuto e por tópico, com o arquivo, a causa e, em `tail=`, se o
+  registro recusado foi cortado do arquivo. `refused=` soma também as recusas que ficaram sem linha. A volta sai como
+  `NGRID_OPLOG_WRITES_RESUMED`, se a recusa teve linha. Antes saía um aviso genérico por escrita, com stack trace. Se o
+  op-log do tópico nem abre, continua saindo um WARNING por escrita. Confira o espaço e a saúde do disco; só é preciso
+  reiniciar o nó se o sistema de arquivos tiver passado a somente leitura. Ver "Tópico que recusa escritas por falha no
+  op-log" no guia do NGrid.
+- **Abertura do op-log que falha não deixa arquivos abertos:** a abertura é repetida a cada escrita e a cada busca de
+  seguidor, e cada tentativa vazava os segmentos já lidos.
 - **`Replication operation interrupted` quer dizer resultado desconhecido, não recusa:** a escrita pode ter sido
   gravada e replicada, e repeti-la grava de novo (numa fila, o item duplica). A ambiguidade não é nova: já acontecia
   quando a interrupção chegava durante a espera da confirmação. Com a correção acima, vale também para a thread que já
