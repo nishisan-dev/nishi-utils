@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -53,6 +54,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -88,7 +90,10 @@ class HandbackCutoverLockOrderTest {
     private ClusterCoordinator coordinator;
     private ReplicationManager manager;
     private final AtomicReference<Thread> rival = new AtomicReference<>();
+    private final List<NodeId> leadersSetByRival = new CopyOnWriteArrayList<>();
     private volatile Runnable rivalAction;
+    /** {@code null} enquanto o corte não chegou à janela; depois, se a rival agiu dentro dela. */
+    private volatile Boolean windowOpened;
     private volatile long[] deadlockedThreads;
 
     @BeforeEach
@@ -121,6 +126,11 @@ class HandbackCutoverLockOrderTest {
         manager.registerHandler(TOPIC, new CutoverWindowHandler());
         manager.start();
         coordinator.start();
+        coordinator.addLeadershipListener(newLeader -> {
+            if (Thread.currentThread() == rival.get()) {
+                leadersSetByRival.add(newLeader);
+            }
+        });
     }
 
     @AfterEach
@@ -158,6 +168,7 @@ class HandbackCutoverLockOrderTest {
 
         runHandbackCutover();
 
+        assertEquals(List.of(OTHER), leadersSetByRival, "a rival deve mudar a visão de líder dentro da janela");
         assertHandbackCompleteSent();
     }
 
@@ -211,12 +222,19 @@ class HandbackCutoverLockOrderTest {
                 new SyncResponsePayload(TOPIC, WATERMARK, new byte[0])));
 
         awaitWithoutDeadlock(() -> rivalDone() && installTaskLeft(), 20_000);
+        assertWindowOpened();
     }
 
     /** O corte passou por {@code completeHandbackAsCandidate}: prova que o caminho B2 rodou. */
     private void assertHandbackCompleteSent() {
         assertFalse(transport.sentOfType(MessageType.HANDBACK_COMPLETE).isEmpty(),
                 "o corte do handback deve enviar o HANDBACK_COMPLETE");
+    }
+
+    /** Sem isto, uma rival que não age dentro da janela deixaria um verde vazio. */
+    private void assertWindowOpened() {
+        assertEquals(Boolean.TRUE, windowOpened, "a janela do corte não abriu: a thread rival não terminou nem entrou "
+                + "na fila do lock do snapshot enquanto o corte o segurava");
     }
 
     private void interimHeartbeat() {
@@ -255,12 +273,16 @@ class HandbackCutoverLockOrderTest {
                 }
                 fail(detail.toString());
             }
+            if (windowOpened != null) {
+                assertWindowOpened();
+            }
             if (condition.getAsBoolean()) {
                 return;
             }
             Thread.sleep(10);
         }
-        fail("a condição não se cumpriu em " + timeoutMs + " ms (thread rival viva: " + !rivalDone() + ")");
+        fail("a condição não se cumpriu em " + timeoutMs + " ms (thread rival terminou: " + rivalDone()
+                + ", janela aberta: " + windowOpened + ")");
     }
 
     private static void awaitCondition(BooleanSupplier condition, long timeoutMs, String message) throws Exception {
@@ -325,6 +347,7 @@ class HandbackCutoverLockOrderTest {
             while (thread.isAlive() && !lifecycle.hasQueuedThread(thread) && System.nanoTime() < limit) {
                 Thread.onSpinWait();
             }
+            windowOpened = !thread.isAlive() || lifecycle.hasQueuedThread(thread);
         }
     }
 }
