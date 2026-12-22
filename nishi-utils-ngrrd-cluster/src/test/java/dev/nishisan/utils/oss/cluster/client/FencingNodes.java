@@ -72,6 +72,15 @@ final class FencingNodes {
     private volatile CountDownLatch gate;
     private volatile CountDownLatch gateEntered;
     private final List<CountDownLatch> gates = new CopyOnWriteArrayList<>();
+    private final Map<String, CountDownLatch> nodeGates = new ConcurrentHashMap<>();
+
+    /** Segura a resposta de todo {@code WRITE_BATCH} enviado a {@code node} até o latch devolvido abrir. */
+    CountDownLatch holdBatchesTo(String node) {
+        CountDownLatch latch = new CountDownLatch(1);
+        gates.add(latch);
+        nodeGates.put(node, latch);
+        return latch;
+    }
 
     /** Segura o próximo {@code WRITE_BATCH} até o latch devolvido abrir. */
     CountDownLatch holdNextBatch() {
@@ -156,16 +165,24 @@ final class FencingNodes {
         return new SeriesStatusResponse(SeriesStatus.OK, node, null, readOnlyHonored, Boolean.TRUE, epoch);
     }
 
+    private static void awaitGate(CountDownLatch latch) {
+        try {
+            latch.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private WriteBatchResponse writeBatch(String node, WriteBatchRequest request) {
         CountDownLatch held = gate;
         if (held != null) {
             gate = null;
             gateEntered.countDown();
-            try {
-                held.await(30, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            awaitGate(held);
+        }
+        CountDownLatch nodeGate = nodeGates.get(node);
+        if (nodeGate != null) {
+            awaitGate(nodeGate);
         }
         Map<String, SeriesStatus> status = new LinkedHashMap<>();
         Map<String, String> owners = new LinkedHashMap<>();

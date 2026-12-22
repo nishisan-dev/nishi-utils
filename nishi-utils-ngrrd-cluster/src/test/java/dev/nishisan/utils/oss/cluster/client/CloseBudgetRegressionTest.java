@@ -29,7 +29,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.lang.reflect.Field;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -112,8 +111,7 @@ class CloseBudgetRegressionTest {
         assertTrue(rpc.callCount() >= 1, "esperava ao menos uma tentativa de CLOSE remoto (dono conectado)");
     }
 
-    private static List<RemoteSeriesHandle> newHandles(ClusterRpc rpc, Duration requestTimeout, Duration closeTimeout)
-            throws Exception {
+    private static List<RemoteSeriesHandle> newHandles(ClusterRpc rpc, Duration requestTimeout, Duration closeTimeout) {
         RetryPolicy retryPolicy = new RetryPolicy(Duration.ofSeconds(60), Duration.ofMillis(10), Duration.ofMillis(100));
         UnusedPlacementLookup resolver = new UnusedPlacementLookup();
         List<RemoteSeriesHandle> result = new ArrayList<>(HANDLE_COUNT);
@@ -125,23 +123,17 @@ class CloseBudgetRegressionTest {
                     () -> false);
             // open() não é usado de propósito: o fake de RPC nunca responde OK a nada, então open()
             // ficaria preso na própria retentativa dele. O dono é o que interessa testar aqui (close);
-            // setado direto via reflexão, mesmo padrão já usado em StorageRequestHandlerTest.
-            setOwner(handle, DEAD_OWNER);
+            // informado como numa troca de dono avisada pelo dispatcher.
+            handle.ownerChanged(DEAD_OWNER);
             result.add(handle);
         }
         return result;
     }
 
-    private static void setOwner(RemoteSeriesHandle handle, String owner) throws Exception {
-        Field field = RemoteSeriesHandle.class.getDeclaredField("owner");
-        field.setAccessible(true);
-        field.set(handle, owner);
-    }
-
     private static WriteDispatcher newDispatcher(ClusterRpc rpc, Duration closeTimeout) {
         RetryPolicy retryPolicy = new RetryPolicy(Duration.ofSeconds(60), Duration.ofMillis(10), Duration.ofMillis(100));
         return new WriteDispatcher(rpc, new UnusedPlacementLookup(), retryPolicy, 500, Duration.ofMillis(50),
-                100_000L, NgrrdClusterConfig.BufferFullPolicy.BLOCK, closeTimeout, key -> false, Clock.systemUTC());
+                100_000L, NgrrdClusterConfig.BufferFullPolicy.BLOCK, closeTimeout, Clock.systemUTC());
     }
 
     /**
@@ -252,7 +244,7 @@ class CloseBudgetRegressionTest {
     /** {@link WriteBuffer} fake: sem pendências — o foco é o CLOSE remoto do handle, não o flush. */
     private static final class NoOpWriteBuffer implements WriteBuffer {
         @Override
-        public void enqueue(String ownerNodeId, SeriesWrite write) {
+        public void enqueue(String ownerNodeId, SeriesWrite write, WriterContext context) {
             throw new UnsupportedOperationException("não usado neste teste");
         }
 

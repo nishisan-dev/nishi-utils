@@ -405,7 +405,7 @@ class RemoteSeriesRetryBudgetTest {
             public Optional<NodeId> leaderId() { return Optional.of(NodeId.of("leader")); }
         };
         var buffer = new WriteBuffer() {
-            public void enqueue(String owner, SeriesWrite write) { }
+            public void enqueue(String owner, SeriesWrite write, WriterContext context) { }
             public void flushNodeSync(String owner) { throw new AssertionError("unbounded flush"); }
             public void flushNodeSync(String owner, Duration maxWait) {
                 assertEquals(Duration.ofMillis(100), maxWait);

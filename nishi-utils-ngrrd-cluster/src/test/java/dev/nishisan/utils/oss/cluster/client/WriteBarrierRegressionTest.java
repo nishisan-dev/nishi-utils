@@ -73,8 +73,8 @@ class WriteBarrierRegressionTest {
         };
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(20));
         dispatcher = new WriteDispatcher(rpc, lookup, retry, 1, Duration.ofMillis(10), 100,
-                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(3), key -> true,
-                (key, owner) -> handle.ownerChanged(owner), Clock.systemUTC(), null, null);
+                NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(3),
+                Clock.systemUTC(), null, null);
         handle = new RemoteSeriesHandle("s", "unused", "unused", Map.of(), null, lookup, rpc, dispatcher,
                 retry, Duration.ofSeconds(3), Duration.ofSeconds(3), Clock.systemUTC(), (key, h) -> { },
                 CapabilityFixtures.advertisingAll(), () -> false);
@@ -330,7 +330,8 @@ class WriteBarrierRegressionTest {
         assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
         // O enqueue não cria rota: "fast" é aberta como um handle faria.
         dispatcher.beginGeneration("fast", null, "B");
-        dispatcher.enqueue("B", new dev.nishisan.utils.oss.cluster.protocol.SeriesWrite("fast", "ds", 2, 2));
+        dispatcher.enqueue("B", new dev.nishisan.utils.oss.cluster.protocol.SeriesWrite("fast", "ds", 2, 2),
+                new FakeWriterContext());
         Await.untilTrue("other node acknowledged", Duration.ofSeconds(5), () -> dispatcher.samplesSent() == 1);
         var flush = CompletableFuture.runAsync(dispatcher::flushAllSync);
         assertThrows(TimeoutException.class, () -> flush.get(100, TimeUnit.MILLISECONDS));

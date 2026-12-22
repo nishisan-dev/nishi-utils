@@ -315,7 +315,7 @@ class RemoteSeriesHandleOpenByRefTest {
     /** {@link WriteBuffer} que não envia nada: os cenários só abrem o handle. */
     private static final class IgnoringWriteBuffer implements WriteBuffer {
         @Override
-        public void enqueue(String ownerNodeId, SeriesWrite write) {
+        public void enqueue(String ownerNodeId, SeriesWrite write, WriterContext context) {
             throw new AssertionError("nenhuma escrita nestes cenários");
         }
 

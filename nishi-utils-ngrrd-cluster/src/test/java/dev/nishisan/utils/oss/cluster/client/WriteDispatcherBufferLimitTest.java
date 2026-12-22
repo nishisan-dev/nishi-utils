@@ -62,6 +62,7 @@ class WriteDispatcherBufferLimitTest {
     private RecordingClusterRpc rpc;
     private WriteDispatcher dispatcher;
     private final MutableClock clock = new MutableClock();
+    private final FakeWriterContext writer = new FakeWriterContext();
 
     @AfterEach
     void tearDown() {
@@ -73,11 +74,12 @@ class WriteDispatcherBufferLimitTest {
     }
 
     private WriteDispatcher newDispatcher(BufferLimit limit, NgrrdClusterConfig.BufferFullPolicy policy,
-            int batchMaxSamples, int reopenParallelism, java.util.function.Function<String, Boolean> reopener) {
+            int batchMaxSamples, int reopenParallelism, java.util.function.Predicate<String> reopener) {
+        writer.reopener(reopener);
         rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, batchMaxSamples,
-                Duration.ofSeconds(30), limit, policy, Duration.ofSeconds(5), reopener, (key, owner) -> { }, clock,
-                null, null, NgrrdClusterConfig.WriteFailureReporting.BARRIER, reopenParallelism);
+                Duration.ofSeconds(30), limit, policy, Duration.ofSeconds(5), clock, null, null,
+                NgrrdClusterConfig.WriteFailureReporting.BARRIER, reopenParallelism);
         return dispatcher;
     }
 
@@ -90,7 +92,7 @@ class WriteDispatcherBufferLimitTest {
         if (!dispatcher.hasRoute(key)) {
             dispatcher.beginGeneration(key, write.generationId(), OWNER);
         }
-        dispatcher.enqueue(OWNER, write);
+        dispatcher.enqueue(OWNER, write, writer);
     }
 
     private void enqueueIgnoringFull(String key, long ts) {
@@ -129,7 +131,7 @@ class WriteDispatcherBufferLimitTest {
 
         rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, 1_000_000, Duration.ofSeconds(30), 7L,
-                NgrrdClusterConfig.BufferFullPolicy.FAIL, Duration.ofSeconds(5), key -> true, clock);
+                NgrrdClusterConfig.BufferFullPolicy.FAIL, Duration.ofSeconds(5), clock);
         int viaLegacyLong = acceptedBeforeFull();
 
         assertEquals(7, viaLimit);

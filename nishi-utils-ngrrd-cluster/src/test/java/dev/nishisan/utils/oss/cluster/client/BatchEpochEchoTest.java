@@ -34,6 +34,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
@@ -59,7 +60,8 @@ class BatchEpochEchoTest {
             Duration.ofMillis(40));
 
     private final BatchEpochNodes nodes = new BatchEpochNodes();
-    private final Object holder = new Object();
+    /** Um escritor por série: cada uma tem a própria época. */
+    private final Map<String, FakeWriterContext> writers = new ConcurrentHashMap<>();
     private final List<NgrrdClusterException> terminals = new CopyOnWriteArrayList<>();
     private WriteDispatcher dispatcher;
     private WriteDispatcherSpillTest.CapturedLog log;
@@ -317,10 +319,9 @@ class BatchEpochEchoTest {
         RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         rpc.respondByTarget(nodes::respond);
         dispatcher = new WriteDispatcher(rpc, new FixedPlacementLookup(A, GEN), RETRY, 100, Duration.ofMinutes(10),
-                10_000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5), key -> false,
-                (key, owner) -> { }, Clock.systemUTC(), null, null,
-                NgrrdClusterConfig.WriteFailureReporting.BARRIER);
-        dispatcher.terminalListener((write, failure) -> terminals.add(failure));
+                10_000, NgrrdClusterConfig.BufferFullPolicy.BLOCK, Duration.ofSeconds(5),
+                Clock.systemUTC(), null, null, NgrrdClusterConfig.WriteFailureReporting.BARRIER);
+        dispatcher.routeProbe(FakeWriterContext.recordingTerminals(terminals));
         dispatcher.batchEpochSupport(nodes.support());
         log = WriteDispatcherSpillTest.CapturedLog.on(WriteDispatcher.class);
     }
@@ -338,12 +339,14 @@ class BatchEpochEchoTest {
     }
 
     private void open(String key, long epoch) {
-        dispatcher.beginGeneration(key, GEN, A, holder, epoch);
+        FakeWriterContext writer = writers.computeIfAbsent(key,
+                ignored -> new FakeWriterContext().reopener(series -> false)).epoch(epoch);
+        dispatcher.beginGeneration(key, GEN, A, writer, epoch);
     }
 
     private void writeAll(String... keys) {
         for (String key : keys) {
-            dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, GEN));
+            dispatcher.enqueue(A, new SeriesWrite(key, "in", ts, ts, GEN), writers.get(key));
             ts++;
         }
     }

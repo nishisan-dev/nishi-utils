@@ -30,26 +30,33 @@ import java.time.Duration;
  */
 public interface WriteBuffer {
 
-    /** Enfileira {@code write} no buffer do nó {@code ownerNodeId}. */
-    void enqueue(String ownerNodeId, SeriesWrite write);
+    /**
+     * Enfileira {@code write}, admitida por {@code context}, no buffer do dono da série. {@code ownerNodeId} é o dono que
+     * o escritor conhece: só uma dica, porque a rota da série pode já ter outro. A amostra leva a época de
+     * {@code context} no instante da admissão, e o contexto fica ligado à rota. A rota é efêmera: sem nada em andamento
+     * ela sai sozinha, e esta chamada a recria.
+     *
+     * @throws NgrrdClusterException {@link ErrorCode#CLOSED} se {@code context} não admite mais escrita
+     */
+    void enqueue(String ownerNodeId, SeriesWrite write, WriterContext context);
 
     /** Explicit open starts a distinct admission/barrier generation. */
     default void beginGeneration(String key, String generation, String owner) { }
 
     /**
-     * Como {@link #beginGeneration(String, String, String)}, registrando {@code holder} como dono da rota da
-     * série. Só handles graváveis são holders; um handle somente leitura passa {@code null} e nunca cria rota.
+     * Como {@link #beginGeneration(String, String, String)}, ligando {@code holder} à rota da série. Só escritores são
+     * holders; um handle somente leitura passa {@code null} e nunca cria rota.
      */
-    default void beginGeneration(String key, String generation, String owner, Object holder) {
+    default void beginGeneration(String key, String generation, String owner, WriterContext holder) {
         beginGeneration(key, generation, owner);
     }
 
     /**
-     * Como {@link #beginGeneration(String, String, String, Object)}, depois de um {@code OPEN} aceito com o epoch do
-     * escritor {@code writerEpoch} ({@code 0} = sem epoch; 8.16.0, cerca por escritor). Um epoch maior que o da rota
-     * passa a valer nas admissões seguintes e limpa a rota terminal pela cerca; nunca abaixa o epoch da rota.
+     * Como {@link #beginGeneration(String, String, String, WriterContext)}, depois de um {@code OPEN} aceito com o epoch
+     * do escritor {@code writerEpoch} ({@code 0} = sem epoch; 8.16.0, cerca por escritor). Um epoch maior que o da rota
+     * passa a ser o dela e limpa a rota terminal pela cerca; nunca abaixa o epoch da rota.
      */
-    default void beginGeneration(String key, String generation, String owner, Object holder, long writerEpoch) {
+    default void beginGeneration(String key, String generation, String owner, WriterContext holder, long writerEpoch) {
         beginGeneration(key, generation, owner, holder);
     }
 
@@ -78,10 +85,16 @@ public interface WriteBuffer {
         return false;
     }
 
-    /** O holder deixou de usar a rota; rota sem holder e ociosa sai do mapa. */
-    default void endGeneration(String key, String generation, Object holder) { }
+    /**
+     * O holder deixou de usar a rota atual da série; rota sem holder e ociosa sai do mapa na hora. Quem fecha precisa
+     * deixar o contexto inadmissível antes, senão uma escrita concorrente dele recria a rota.
+     */
+    default void endGeneration(String key, String generation, WriterContext holder) { }
 
-    default void checkGeneration(String key, String generation) { }
+    /**
+     * Espera as escritas já admitidas da geração. Sem rota no mapa porque ela saiu ociosa, não há nenhuma pendente e volta
+     * na hora; se ela saiu por troca de geração e os contextos dela ainda estão sendo avisados, lança {@code CLOSED}.
+     */
     default void flushGenerationSync(String key, String generation, String owner, Duration wait) {
         flushSeriesSync(key, owner, wait);
     }
