@@ -965,6 +965,19 @@ operações do tópico esperam aplicação.
    tópico parado perde o que estava no op-log e ainda não tinha sido aplicado**: não há de quem copiar. Quem fez essas
    escritas recebeu timeout ou erro, nunca sucesso.
 
+**Quando o nó parado deixa de ser o líder.** Ele termina as próprias operações antes de seguir o líder novo, só nesse
+tópico. `role=demoted` no `NGRID_APPLY_LANE_STALLED` indica essa situação. Enquanto a parada durar, para esse tópico
+nesse nó:
+
+- o nó não copia o que o líder novo produz. Num cluster de dois nós, o tópico fica com uma cópia só: se o líder novo cair
+  nesse intervalo, o que ele produziu no tópico se perde;
+- o detector que reinstala um nó que está à frente do líder (`NGRID_FOLLOWER_AHEAD_OF_LEADER`) não roda. Se o líder antigo
+  tinha escritas que o novo não recebeu, a diferença pode não ser percebida quando o tópico voltar. Compare os dois nós.
+
+A parada termina quando o disco volta, quando um snapshot do tópico é instalado com sucesso ou quando o nó é parado. Se o nó
+voltar a liderar ainda parado, só esse tópico recusa escritas. Um pedido de handback feito a um líder com tópico parado é
+recusado com `local apply stalled for [...]` e repetido pelo candidato mais tarde.
+
 ### Nós que já divergiram
 
 Até a 8.15.0, o líder podia aplicar escritas próximas do mesmo tópico fora da ordem do op-log. O líder ficava com um valor

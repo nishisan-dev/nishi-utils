@@ -319,6 +319,11 @@ public class ReplicationManager
         volatile boolean started;
         volatile boolean failed;
         boolean bootstrapBeforeInstall;
+        /**
+         * 8.16.0: the install dropped operations this node had accepted as leader and not applied yet. They are in its
+         * op-log and not in its state, so only another install can make the topic whole again.
+         */
+        volatile boolean discardedLocalApplies;
         SnapshotInstall(NodeId source, long handbackAttempt, long watermark) {
             this.source = source;
             this.handbackAttempt = handbackAttempt;
@@ -1512,6 +1517,23 @@ public class ReplicationManager
         return applyLanes.computeIfAbsent(topic, TopicApplyLane::new);
     }
 
+    /** Whether operations this node accepted as leader of the topic still wait for their local apply. */
+    private boolean hasPendingLaneApplies(String topic) {
+        TopicApplyLane lane = applyLanes.get(topic);
+        return lane != null && lane.hasPending();
+    }
+
+    /** Topics whose apply lane is stopped by a storage failure. */
+    private Set<String> topicsStalledOnStorage() {
+        Set<String> stalled = new TreeSet<>();
+        applyLanes.forEach((topic, lane) -> {
+            if (lane.status().stall() != null) {
+                stalled.add(topic);
+            }
+        });
+        return stalled;
+    }
+
     /**
      * Hands an emitted operation to its lane. The only caller path is the emission itself, under the topic's emission
      * lock, so the lane order is the sequence order. The sequence is tracked until the apply returns, even if the
@@ -1532,6 +1554,8 @@ public class ReplicationManager
     private static final class ApplyLaneReport {
         private boolean announced;
         private long announcedAtNanos;
+        /** Whether the node led when the lane was announced: a change of role is announced at once. */
+        private boolean announcedAsLeader;
         /** Start of the latest stall already seen, so one shorter than the inspection period is not missed. */
         private TopicApplyLane.Stall seenStall;
     }
@@ -1573,22 +1597,28 @@ public class ReplicationManager
             return;
         }
         long now = System.nanoTime();
-        if (report.announcedAtNanos != 0L && now - report.announcedAtNanos
+        boolean leading = coordinator.isLeader();
+        boolean roleChanged = report.announced && report.announcedAsLeader != leading;
+        if (!roleChanged && report.announcedAtNanos != 0L && now - report.announcedAtNanos
                 < TimeUnit.MILLISECONDS.toNanos(APPLY_LANE_LOG_INTERVAL_MS)) {
             return;
         }
         report.announced = true;
         report.announcedAtNanos = now;
+        report.announcedAsLeader = leading;
         boolean ioError = reason.equals("io-error");
         LOGGER.log(Level.SEVERE, "NGRID_APPLY_LANE_STALLED topic=" + topic
                 + " seq=" + (ioError ? stall.sequence() : status.runningSequence())
-                + " role=" + (coordinator.isLeader() ? "leader" : "demoted")
+                + " role=" + (leading ? "leader" : "demoted")
                 + " reason=" + reason
                 + " sinceMs=" + (ioError ? TimeUnit.NANOSECONDS.toMillis(now - stall.sinceNanos()) : runningMs)
                 + " attempts=" + (ioError ? stall.attempts() : 1)
                 + " queued=" + status.queued() + " refused=" + status.refused()
                 + " cause=" + (ioError ? stall.cause() : "none")
-                + ": the local state of the topic does not advance until this operation is applied",
+                + (leading
+                        ? ": the local state of the topic does not advance until this operation is applied"
+                        : ": until this operation is applied, this node neither follows the leader on the topic nor"
+                                + " keeps a copy of its writes"),
                 ioError ? stall.cause() : null);
     }
 
@@ -1645,8 +1675,8 @@ public class ReplicationManager
 
         @Override
         public void discarded() {
-            failOperation(operation, new IllegalStateException("ReplicationManager stopped before the local apply of"
-                    + " sequence " + operation.sequence + " of topic " + operation.topic));
+            failOperation(operation, new IllegalStateException("Sequence " + operation.sequence + " of topic "
+                    + operation.topic + " was dropped before its local apply: the node stopped or installed a snapshot"));
             inFlight.remove(operation.sequence);
         }
     }
@@ -1838,6 +1868,7 @@ public class ReplicationManager
                 java.util.concurrent.locks.ReentrantLock lock = snapshotInstallLocks.computeIfAbsent(topic,
                     key -> new java.util.concurrent.locks.ReentrantLock());
                 lock.lock();
+                TopicApplyLane suspendedLane = null;
                 try {
                     snapshotLifecycleLock.lock();
                     try {
@@ -1868,6 +1899,23 @@ public class ReplicationManager
                         return;
                     }
                     if (payload.chunkIndex() == 0) {
+                        // 8.16.0: an operation this node accepted as leader must not be applied over the snapshot, nor
+                        // reported after the cutover. Nothing of the topic was touched yet: if the apply in progress
+                        // does not end in time, this attempt ends here and the topic stays as it was.
+                        TopicApplyLane lane = applyLane(topic);
+                        if (!lane.suspend(System.nanoTime()
+                                + TimeUnit.MILLISECONDS.toNanos(APPLY_LANE_DRAIN_TIMEOUT_MS))) {
+                            LOGGER.warning(() -> "Snapshot of " + topic + " not installed: a local apply is still"
+                                    + " running; the request will be repeated");
+                            snapshotLifecycleLock.lock();
+                            try {
+                                if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);
+                            } finally {
+                                snapshotLifecycleLock.unlock();
+                            }
+                            return;
+                        }
+                        suspendedLane = lane;
                         labelZeroStreakByTopic.remove(topic);
                         SnapshotInstall previous = physicalSnapshotInstalls.get(topic);
                         if (previous != null && previous != install) restoreSnapshotInstallation(topic, previous);
@@ -1914,6 +1962,13 @@ public class ReplicationManager
                         Runnable beforeReset = BEFORE_SNAPSHOT_RESET_FOR_TEST;
                         if (beforeReset != null) {
                             beforeReset.run();
+                        }
+                        // Only now, with the bootstrap armed: the dropped operations leave a hole until the cutover.
+                        int discarded = lane.discardPending();
+                        if (discarded > 0) {
+                            install.discardedLocalApplies = true;
+                            LOGGER.warning(() -> "Snapshot of " + topic + " replaces " + discarded
+                                    + " operations accepted as leader and not applied yet");
                         }
                         handler.resetState();
                     }
@@ -1973,6 +2028,9 @@ public class ReplicationManager
                     }
                 } finally {
                     install.checkpointing = false;
+                    if (suspendedLane != null) {
+                        suspendedLane.resume();
+                    }
                     lock.unlock();
                 }
             });
@@ -2677,7 +2735,9 @@ public class ReplicationManager
             if (!snapshotInstalls.containsKey(topic) && !physicalSnapshotInstalls.containsKey(topic)) {
                 if (!install.failed) failedSnapshotInstalls.remove(topic);
                 syncingTopics.remove(topic);
-                if (!install.failed && !install.bootstrapBeforeInstall) relayPendingBootstrap.remove(topic);
+                if (!install.failed && !install.bootstrapBeforeInstall && !install.discardedLocalApplies) {
+                    relayPendingBootstrap.remove(topic);
+                }
             }
         } finally {
             snapshotLifecycleLock.unlock();
@@ -2964,6 +3024,9 @@ public class ReplicationManager
         }
         if (syncingTopics.contains(topic) || relayPendingBootstrap.contains(topic)) {
             return; // a snapshot/bootstrap is installing; do not stream over it
+        }
+        if (hasPendingLaneApplies(topic)) {
+            return; // 8.16.0: the cursor still moves with the operations this node accepted as leader
         }
         NodeId leaderId = coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null);
         if (leaderId == null) {
@@ -3543,6 +3606,13 @@ public class ReplicationManager
         }
         if (syncingTopics.contains(topic)) {
             return false; // a sync/bootstrap is installing a snapshot for this topic; pause apply
+        }
+        if (!coordinator.isLeader() && hasPendingLaneApplies(topic)) {
+            // 8.16.0: a demoted node finishes the operations it accepted as leader before it applies the new
+            // leader's. It comes after the bootstrap and sync checks, so a snapshot can still replace the topic, and it
+            // never holds a leader: that one must reach maybeReleaseRelayDrainGate, or a topic stopped by storage
+            // would keep the write gate of every topic closed.
+            return false;
         }
 
         ReplicationHandler handler = handlers.get(topic);
@@ -5104,6 +5174,13 @@ public class ReplicationManager
                 .filter(m -> m.nodeId().equals(candidate)).findFirst().orElse(null);
         if (candidateInfo == null || !LeadershipAffinity.outranks(candidateInfo, local)) {
             sendHandbackAbort(candidate, "candidate is not higher-affinity");
+            return;
+        }
+        Set<String> stalledTopics = topicsStalledOnStorage();
+        if (!stalledTopics.isEmpty()) {
+            // 8.16.0: the grant waits for the local applies, and these do not end until the storage is back. Refusing
+            // here keeps the other topics producing, instead of freezing them all until the deadline at every request.
+            sendHandbackAbort(candidate, "local apply stalled for " + stalledTopics);
             return;
         }
         if (!handbackRole.compareAndSet(HandbackRole.NONE, HandbackRole.LEADER_PREPARING)) {

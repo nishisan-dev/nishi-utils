@@ -19,9 +19,12 @@ package dev.nishisan.utils.ngrid.replication;
 import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinator;
 import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinatorConfig;
 import dev.nishisan.utils.ngrid.common.ClusterMessage;
+import dev.nishisan.utils.ngrid.common.HeartbeatPayload;
 import dev.nishisan.utils.ngrid.common.MessageType;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.ngrid.common.NodeInfo;
+import dev.nishisan.utils.ngrid.common.RelayStreamBatchPayload;
+import dev.nishisan.utils.ngrid.common.RelayStreamFetchPayload;
 import dev.nishisan.utils.ngrid.common.SyncRequestPayload;
 import dev.nishisan.utils.ngrid.common.SyncResponsePayload;
 
@@ -41,6 +44,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -55,6 +59,10 @@ final class LeaderApplyTestNode implements AutoCloseable {
 
     static final NodeId LOCAL = NodeId.of("aaa-leader");
     static final NodeId REQUESTER = NodeId.of("mmm-requester");
+    /** Par de maior afinidade: lidera no lugar deste nó quando anuncia estar à frente. */
+    static final NodeId RIVAL = NodeId.of("zzz-rival");
+    /** Fronteira anunciada pelo rival depois de tomar a liderança. */
+    static final long RIVAL_WATERMARK = 1_000L;
 
     final ScriptedTransport transport;
     final ClusterCoordinator coordinator;
@@ -62,16 +70,21 @@ final class LeaderApplyTestNode implements AutoCloseable {
     private final Map<String, GatedHandler> handlers;
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
 
+    private volatile long rivalWatermark;
+    private volatile boolean rivalLeads;
+    private volatile ScheduledFuture<?> rivalHeartbeats;
+
     private LeaderApplyTestNode(Path data, Duration operationTimeout, boolean leaderLocalApply,
-            Map<String, GatedHandler> handlers) {
+            boolean handback, Map<String, GatedHandler> handlers) {
         this.handlers = handlers;
-        this.transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1), List.of());
+        this.transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1, Set.of(), 50), List.of());
         this.coordinator = new ClusterCoordinator(transport,
                 ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(5),
                         Duration.ofSeconds(60), 1, null).withPairMode(true), scheduler);
         this.manager = new ReplicationManager(transport, coordinator,
                 ReplicationConfig.builder(1).strictConsistency(false).leaderLocalApply(leaderLocalApply)
                         .followerIngestMode(FollowerIngestMode.RELAY_STREAM)
+                        .affinityHandbackMode(handback)
                         .operationTimeout(operationTimeout).dataDirectory(data).build());
         handlers.forEach(manager::registerHandler);
     }
@@ -79,11 +92,23 @@ final class LeaderApplyTestNode implements AutoCloseable {
     /** Sobe o nó com um handler por tópico e espera ele liderar e aceitar escritas. */
     static LeaderApplyTestNode start(Path data, Duration operationTimeout, boolean leaderLocalApply,
             String... topics) throws InterruptedException {
+        return start(data, operationTimeout, leaderLocalApply, false, topics);
+    }
+
+    /** Como {@link #start(Path, Duration, String...)}, com o handback por afinidade ligado. */
+    static LeaderApplyTestNode startWithHandback(Path data, Duration operationTimeout, String... topics)
+            throws InterruptedException {
+        return start(data, operationTimeout, true, true, topics);
+    }
+
+    private static LeaderApplyTestNode start(Path data, Duration operationTimeout, boolean leaderLocalApply,
+            boolean handback, String... topics) throws InterruptedException {
         Map<String, GatedHandler> handlers = new ConcurrentHashMap<>();
         for (String topic : topics) {
             handlers.put(topic, new GatedHandler());
         }
-        LeaderApplyTestNode node = new LeaderApplyTestNode(data, operationTimeout, leaderLocalApply, handlers);
+        LeaderApplyTestNode node = new LeaderApplyTestNode(data, operationTimeout, leaderLocalApply, handback,
+                handlers);
         node.manager.start();
         node.coordinator.start();
         TopicHoldTestSupport.awaitCondition(
@@ -103,6 +128,59 @@ final class LeaderApplyTestNode implements AutoCloseable {
 
     CompletableFuture<ReplicationResult> write(String topic, String value) {
         return manager.replicate(topic, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Conecta o rival, atrás deste nó: ele não toma a liderança. */
+    void connectRivalBehind() throws InterruptedException {
+        rivalWatermark = 0L;
+        rivalLeads = false;
+        transport.connect(new NodeInfo(RIVAL, "127.0.0.1", 2, Set.of(), 100));
+        rivalHeartbeats = scheduler.scheduleAtFixedRate(this::deliverRivalHeartbeat, 0, 50, TimeUnit.MILLISECONDS);
+    }
+
+    private void deliverRivalHeartbeat() {
+        transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", RIVAL, null,
+                HeartbeatPayload.now(rivalWatermark, coordinator.getLeaderEpoch(), rivalLeads)));
+    }
+
+    /** Rebaixa este nó: o rival anuncia estar à frente e passa a liderar. */
+    void demote() throws InterruptedException {
+        if (rivalHeartbeats == null) {
+            connectRivalBehind();
+        }
+        rivalWatermark = RIVAL_WATERMARK;
+        TopicHoldTestSupport.awaitCondition(() -> !coordinator.isLeader()
+                && RIVAL.equals(coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null)), 15_000,
+                "o nó deve ceder a liderança ao rival que está à frente");
+        rivalLeads = true;
+    }
+
+    /** Derruba o rival e espera este nó liderar de novo. */
+    void promoteAgain() throws InterruptedException {
+        rivalHeartbeats.cancel(true);
+        rivalHeartbeats = null;
+        transport.disconnect(RIVAL);
+        TopicHoldTestSupport.awaitCondition(coordinator::isLeader, 20_000, "o nó sozinho deve voltar a liderar");
+    }
+
+    /** Entrega um lote do stream do rival com as sequências {@code first..last} do tópico. */
+    void deliverRivalFrames(String topic, int first, int last, String prefix) {
+        transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", RIVAL, LOCAL,
+                new RelayStreamBatchPayload(topic, first,
+                        TopicHoldTestSupport.frames(topic, coordinator.getLeaderEpoch(), RIVAL, first, last, prefix),
+                        RIVAL_WATERMARK, 1L, false)));
+    }
+
+    /** O rival responde que o pedido está abaixo da retenção: o nó tem de pedir um snapshot. */
+    void deliverNeedSnapshot(String topic) {
+        transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", RIVAL, LOCAL,
+                new RelayStreamBatchPayload(topic, 1L, List.of(), RIVAL_WATERMARK, 500L, true)));
+    }
+
+    /** Pedidos de stream enviados para o tópico. */
+    long fetches(String topic) {
+        return transport.sentOfType(MessageType.RELAY_STREAM_FETCH).stream()
+                .filter(message -> message.payload(RelayStreamFetchPayload.class).topic().equals(topic)).count();
     }
 
     /** Fronteira aplicada do tópico. */
@@ -132,6 +210,10 @@ final class LeaderApplyTestNode implements AutoCloseable {
     @Override
     public void close() throws Exception {
         handlers.values().forEach(GatedHandler::releaseAll);
+        ScheduledFuture<?> heartbeats = rivalHeartbeats;
+        if (heartbeats != null) {
+            heartbeats.cancel(true);
+        }
         try {
             manager.close();
         } finally {

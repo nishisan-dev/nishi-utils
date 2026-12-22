@@ -61,6 +61,15 @@ final class ScriptedTransport implements Transport {
         }
     }
 
+    /** Desconecta um peer e avisa os listeners. */
+    void disconnect(NodeId peerId) {
+        peers.removeIf(p -> p.nodeId().equals(peerId));
+        connected.remove(peerId);
+        for (TransportListener listener : listeners) {
+            listener.onPeerDisconnected(peerId);
+        }
+    }
+
     /** Entrega uma mensagem a todos os listeners, como se tivesse chegado da rede. */
     void deliver(ClusterMessage message) {
         for (TransportListener listener : listeners) {

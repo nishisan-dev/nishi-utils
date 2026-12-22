@@ -44,6 +44,10 @@ import java.util.logging.Logger;
  * same operation, in its turn and with no limit of attempts, and refuses new operations until it goes through. Any
  * other error fails the operation and the lane moves on.
  *
+ * <p>A snapshot install replaces the local state, so what the lane still holds must neither run over the new state nor
+ * be reported after it. The install {@link #suspend(long) suspends} the lane, which waits for the attempt in progress
+ * and starts no other, then {@link #discardPending() discards} what is pending, and then resumes the lane.
+ *
  * <p>Locking: the lane lock is a leaf. No callback of an {@link Operation} runs under it, and enqueuing never waits
  * for an apply. The lane thread holds no lock of its own while it applies.
  */
@@ -120,6 +124,13 @@ final class TopicApplyLane {
     private final ArrayDeque<Operation> queued = new ArrayDeque<>();
     /** The operation taken from the queue, until its last callback returned. */
     private Operation running;
+    /** Whether an attempt of {@link #running}, or the callback that ends it, is executing right now. */
+    private boolean attempting;
+    /** No attempt starts while set. */
+    private boolean suspended;
+    /** Raised by {@link #discardPending()}; an operation taken under an older generation must not run any more. */
+    private long generation;
+    private long runningGeneration;
     private Thread thread;
     private boolean closed;
     /** Set by {@link #shutdownNow()}: no further attempt, not even the last one of an orderly close. */
@@ -198,6 +209,84 @@ final class TopicApplyLane {
         } finally {
             lock.unlock();
         }
+    }
+
+    /** Whether some operation is queued, being applied or being retried. */
+    boolean hasPending() {
+        lock.lock();
+        try {
+            return running != null || !queued.isEmpty();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Keeps the lane from starting another attempt and waits for the one in progress, up to {@code deadlineNanos}
+     * ({@link System#nanoTime()}). Nothing is dropped. The caller must {@link #resume()} a suspended lane.
+     *
+     * @return whether the lane is suspended; on {@code false} it goes on as before
+     */
+    boolean suspend(long deadlineNanos) throws InterruptedException {
+        lock.lockInterruptibly();
+        boolean idle = false;
+        try {
+            suspended = true;
+            while (attempting) {
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0L) {
+                    return false;
+                }
+                changed.awaitNanos(remaining);
+            }
+            idle = true;
+            return true;
+        } finally {
+            if (!idle) {
+                suspended = false;
+                changed.signalAll();
+            }
+            lock.unlock();
+        }
+    }
+
+    /** Lets a suspended lane go on. */
+    void resume() {
+        lock.lock();
+        try {
+            suspended = false;
+            changed.signalAll();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Drops everything a suspended lane holds, including an operation between two attempts.
+     *
+     * @return how many operations were dropped
+     */
+    int discardPending() {
+        List<Operation> dropped = new ArrayList<>();
+        lock.lock();
+        try {
+            if (!suspended || attempting) {
+                throw new IllegalStateException("Apply lane of topic " + topic + " is not suspended");
+            }
+            generation++;
+            if (running != null) {
+                dropped.add(running);
+                running = null;
+            }
+            dropped.addAll(queued);
+            queued.clear();
+            stall = null;
+            changed.signalAll();
+        } finally {
+            lock.unlock();
+        }
+        dropped.forEach(this::discard);
+        return dropped.size();
     }
 
     /**
@@ -291,7 +380,7 @@ final class TopicApplyLane {
 
     private void process(Operation operation) {
         long delayMs = FIRST_RETRY_DELAY_MS;
-        while (true) {
+        while (beginAttempt()) {
             Throwable error = tryApply(operation);
             if (error == null) {
                 endStall();
@@ -308,6 +397,26 @@ final class TopicApplyLane {
                 return;
             }
             delayMs = Math.min(delayMs * 2, MAX_RETRY_DELAY_MS);
+        }
+    }
+
+    /**
+     * Waits out a suspension and claims the next attempt of the running operation. Until {@link #awaitRetry} or
+     * {@link #finish()} ends the attempt, nobody can suspend the lane, so the operation cannot be discarded between
+     * its apply and the callback that reports it.
+     *
+     * @return {@code false} when the operation was discarded meanwhile
+     */
+    private boolean beginAttempt() {
+        lock.lock();
+        try {
+            while (suspended) {
+                changed.awaitUninterruptibly();
+            }
+            attempting = generation == runningGeneration;
+            return attempting;
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -343,7 +452,12 @@ final class TopicApplyLane {
                     ? new Stall(operation.sequence(), error, 1, System.nanoTime())
                     : new Stall(stall.sequence(), error, stall.attempts() + 1, stall.sinceNanos());
             lastStall = stall;
+            attempting = false;
+            changed.signalAll();
             while (!closed) {
+                if (generation != runningGeneration) {
+                    return true; // discarded: beginAttempt() ends it
+                }
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0L) {
                     return true;
@@ -379,8 +493,12 @@ final class TopicApplyLane {
         List<Operation> dropped;
         lock.lock();
         try {
+            if (generation != runningGeneration) {
+                return; // discarded meanwhile, together with what was behind it
+            }
             dropped = new ArrayList<>(queued);
             queued.clear();
+            running = null;
             incomplete = true;
         } finally {
             lock.unlock();
@@ -420,6 +538,7 @@ final class TopicApplyLane {
             Thread.interrupted();
             running = queued.pollFirst();
             runningSinceNanos = System.nanoTime();
+            runningGeneration = generation;
             return running;
         } finally {
             lock.unlock();
@@ -430,6 +549,7 @@ final class TopicApplyLane {
         lock.lock();
         try {
             running = null;
+            attempting = false;
             changed.signalAll();
         } finally {
             lock.unlock();
