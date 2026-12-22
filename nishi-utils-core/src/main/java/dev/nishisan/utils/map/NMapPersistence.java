@@ -796,6 +796,8 @@ public final class NMapPersistence<K, V> implements Closeable {
      * Syncs a directory. Only a channel can open one, and an interrupt closes a channel that is
      * blocked in I/O, so the interrupt status is cleared during the sync and restored at the end.
      * An interrupt that lands inside an attempt closes that channel, and the sync is redone.
+     * If that very sync had also failed on the disk, the interrupt hides the failure: the channel
+     * reports only its own closing, and the redone sync may succeed. The API offers no way to tell.
      */
     private void forceDirectory(Path path) throws IOException {
         checkpointFaultInjector.beforeForce(path);

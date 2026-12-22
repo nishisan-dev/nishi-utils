@@ -128,6 +128,9 @@ public final class SegmentOffloadStrategy<K, V>
     /** Segments below this size are never compacted (avoids churn on tiny logs). */
     private static final long MIN_COMPACT_BYTES = 64 * 1024;
 
+    /** However large the log, a failed compaction is retried after it grows by this much. */
+    private static final long MAX_COMPACTION_RETRY_BYTES = 64L * 1024 * 1024;
+
     /** Minimum number of segments. */
     static final int MIN_SEGMENTS = 1;
     /** Maximum number of segments. */
@@ -584,6 +587,11 @@ public final class SegmentOffloadStrategy<K, V>
         }
     }
 
+    /** How much a log of the given size must grow before a failed compaction is retried. */
+    static long compactionRetryGrowth(long logBytes) {
+        return Math.min(MAX_COMPACTION_RETRY_BYTES, Math.max(MIN_COMPACT_BYTES, logBytes / 8));
+    }
+
     /**
      * Compacts the given segment synchronously. Package-private for tests.
      *
@@ -967,7 +975,7 @@ public final class SegmentOffloadStrategy<K, V>
             } catch (IOException e) {
                 // The dead ratio still asks for compaction: let the log grow a little first, or
                 // every append would copy the whole segment again only to fail.
-                compactionRetryOffset = appendOffset + Math.max(MIN_COMPACT_BYTES, appendOffset / 8);
+                compactionRetryOffset = appendOffset + compactionRetryGrowth(appendOffset);
                 LOGGER.log(Level.WARNING, "Compaction failed for " + logPath, e);
             } finally {
                 compacting = false;

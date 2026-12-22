@@ -471,6 +471,15 @@ class SegmentOffloadIoFailureTest {
     }
 
     @Test
+    void esperaParaRepetirACompactacaoTemPisoETeto() {
+        long kib = 1024;
+        long mib = 1024 * kib;
+        assertEquals(64 * kib, SegmentOffloadStrategy.compactionRetryGrowth(100 * kib));
+        assertEquals(10 * mib, SegmentOffloadStrategy.compactionRetryGrowth(80 * mib));
+        assertEquals(64 * mib, SegmentOffloadStrategy.compactionRetryGrowth(8 * 1024 * mib));
+    }
+
+    @Test
     void destroyApagaOsArquivosMesmoSemConseguirTruncar() throws Exception {
         SegmentOffloadStrategy<String, String> segments = open(2, 1.0);
         segments.put("a", "1");
