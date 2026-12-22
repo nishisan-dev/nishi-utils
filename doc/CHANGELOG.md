@@ -199,6 +199,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   seguidor com prazo, sem reenvio.
 - `NQueue` pode ser fechada sem a compactação final.
 
+### Correções (`nishi-utils-ngrrd-cluster`)
+- **Fechamento do nó com gravação no journal em andamento:** o fechamento interrompia a thread do trabalho de custódia
+  e a da transferência de migração. Se uma delas estivesse gravando no journal de lifecycle, a interrupção fechava o
+  arquivo, o journal entrava em falha e os vínculos de definição ainda pendentes se perdiam no restart. Agora o
+  fechamento sinaliza a parada, acorda só as esperas por resposta de outro nó e aguarda até 5 s cada uma das duas
+  threads, com aviso no log se o prazo passar. Uma thread que sobreviva ao prazo não começa gravação nova. O defeito não
+  existia na 8.15: a gravação no journal por essas duas threads é nova da 8.16.
+
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
   leader" ao `CLIENT_REQUEST` de mapa em vez de descartá-lo em silêncio. O chamador repete o pedido, como já fazia,
