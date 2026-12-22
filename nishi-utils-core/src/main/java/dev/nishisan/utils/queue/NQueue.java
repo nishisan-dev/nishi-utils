@@ -174,7 +174,10 @@ public class NQueue<T> implements Closeable {
     /**
      * Index of the last record written or handed off. Only read and written under {@code lock}: a record gets
      * its index when it is written, so that the log holds consecutive indexes in order even when a write
-     * fails and is repeated, or when staged and direct elements interleave.
+     * fails and is repeated, or when staged and direct elements interleave. Direct hand-offs are the
+     * exception: the index of an element handed off is never written, so it leaves a gap, and it is given
+     * again after reopening. Whoever reads by index has to turn the short circuit off, as the distributed
+     * queue does.
      */
     private final AtomicLong globalSequence;
 
@@ -1567,7 +1570,10 @@ public class NQueue<T> implements Closeable {
         QueueState s = rebuildStateFromLog(dataFile, ioProbe);
         if (s.recordCount == 0 && previousLastIndex > s.lastIndex) {
             // An empty log does not say where the numbering stopped: a compaction of an empty queue that
-            // crashed before writing its metadata would make the indexes start over.
+            // crashed before writing its metadata would make the indexes start over. Only an empty one: with
+            // records in the log, going on from a higher number would leave a gap, and whoever reads by exact
+            // index stops there. The price is that a log that came back shorter than its metadata, after a
+            // power loss without fsync, gives again the numbers of the records it lost.
             s = new QueueState(s.consumerOffset, s.producerOffset, 0, previousLastIndex);
         }
         replaceMeta(metaPath, s, ioProbe, directorySyncSupported);
