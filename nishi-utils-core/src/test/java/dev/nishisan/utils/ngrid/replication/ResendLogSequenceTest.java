@@ -22,7 +22,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -33,13 +35,15 @@ import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * O que o {@link ReplicationManager} precisa do {@link ResendLog} para numerar depois de uma queda do processo
- * (8.16.0): a maior sequência gravada e o aviso de número já repetido.
+ * (8.16.0): a maior sequência gravada, o aviso de número já repetido e o corte que diz se apagou tudo.
  */
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
 class ResendLogSequenceTest {
@@ -120,6 +124,46 @@ class ResendLogSequenceTest {
         }
     }
 
+    @Test
+    @DisplayName("Corte que não apaga tudo avisa quem chamou, preserva o começo e recusa gravações até terminar")
+    void corteIncompletoApagaDoMaisNovoParaOMaisAntigo() throws Exception {
+        try (LogCapture capture = LogCapture.attach(); ResendLog log = open(2, 0)) {
+            for (long seq = 1; seq <= 6; seq++) {
+                append(log, seq, "a" + seq);
+            }
+            List<Path> old = segmentFiles();
+            assertEquals(3, old.size());
+            // Um diretório com conteúdo no lugar do segmento mais novo: a exclusão dele falha para qualquer usuário.
+            Path stuck = Files.createDirectories(tempDir.resolve("seg-0000000099.dat"));
+            Path inside = Files.createFile(stuck.resolve("inside"));
+
+            assertFalse(log.truncate(), "sobrou arquivo da linhagem substituída");
+            assertTrue(segmentFiles().containsAll(old), "o mais novo falhou: nenhum mais antigo pode ter saído antes");
+            assertEquals(-1L, log.newestSequence());
+            assertEquals(List.of(), log.read(1L, 6L), "nada do que foi cortado pode ser servido");
+            assertFalse(log.append(10L, TIMESTAMP, frame(10L, "b10")), "gravação por cima do que sobrou");
+            assertEquals(1, capture.records.stream()
+                    .filter(record -> record.getMessage().startsWith("NGRID_OPLOG_WRITES_REFUSED")).count());
+
+            Files.delete(inside);
+            append(log, 10L, "b10");
+            assertEquals(10L, log.oldestSequence());
+            assertEquals(1, segmentFiles().size(), "só o segmento novo");
+        }
+        try (ResendLog reopened = open(2, 0)) {
+            assertEquals(10L, reopened.oldestSequence());
+            assertEquals(10L, reopened.newestSequence());
+            assertTrue(reopened.truncate());
+            assertEquals(List.of(), segmentFiles());
+        }
+    }
+
+    private List<Path> segmentFiles() throws IOException {
+        try (Stream<Path> files = Files.list(tempDir)) {
+            return files.sorted().toList();
+        }
+    }
+
     private ResendLog open(int segmentMaxEntries, int maxSegments) {
         return open(tempDir, segmentMaxEntries, maxSegments);
     }
@@ -129,11 +173,14 @@ class ResendLogSequenceTest {
                 false);
     }
 
-    /** O id da operação sai do valor: valores iguais são a mesma operação. */
     private static void append(ResendLog log, long sequence, String value) {
+        assertTrue(log.append(sequence, TIMESTAMP, frame(sequence, value)));
+    }
+
+    /** O id da operação sai do valor: valores iguais são a mesma operação. */
+    private static byte[] frame(long sequence, String value) {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        assertTrue(log.append(sequence, TIMESTAMP, RelayEntryCodec.encode(
-                new RelayEntry(1L, sequence, TOPIC, UUID.nameUUIDFromBytes(bytes), bytes))));
+        return RelayEntryCodec.encode(new RelayEntry(1L, sequence, TOPIC, UUID.nameUUIDFromBytes(bytes), bytes));
     }
 
     /** Captura o que o {@link ResendLog} escreve no log. */

@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -128,6 +129,8 @@ final class ResendLog implements Closeable {
     private long totalEntries;
     private long nextSegmentId;
     private boolean closed;
+    /** Whether {@link #truncate} left segment files behind; appends are refused until they are gone. */
+    private boolean truncationPending;
     /** Whether a {@link #WRITES_REFUSED_MARKER} line went out and still lacks its {@link #WRITES_RESUMED_MARKER}. */
     private boolean refusalLogged;
     /** Appends refused since the last {@link #WRITES_RESUMED_MARKER} line, those with no line of their own included. */
@@ -164,22 +167,17 @@ final class ResendLog implements Closeable {
         SequenceAudit audit = new SequenceAudit();
         try {
             Files.createDirectories(dir);
-            try (var stream = Files.newDirectoryStream(dir, SEGMENT_PREFIX + "*" + SEGMENT_SUFFIX)) {
-                List<Path> files = new ArrayList<>();
-                stream.forEach(files::add);
-                files.sort((a, b) -> Long.compare(segmentIdOf(a), segmentIdOf(b)));
-                for (Path file : files) {
-                    long id = segmentIdOf(file);
-                    Segment segment = Segment.recover(file, fsync, audit::inspect);
-                    if (segment.count == 0) {
-                        segment.close();
-                        Files.deleteIfExists(file);
-                        continue;
-                    }
-                    segments.add(segment);
-                    totalEntries += segment.count;
-                    nextSegmentId = Math.max(nextSegmentId, id + 1);
+            for (Path file : segmentFiles()) {
+                long id = segmentIdOf(file);
+                Segment segment = Segment.recover(file, fsync, audit::inspect);
+                if (segment.count == 0) {
+                    segment.close();
+                    Files.deleteIfExists(file);
+                    continue;
                 }
+                segments.add(segment);
+                totalEntries += segment.count;
+                nextSegmentId = Math.max(nextSegmentId, id + 1);
             }
             active = segments.isEmpty() ? null : segments.get(segments.size() - 1);
             opened = true;
@@ -269,6 +267,7 @@ final class ResendLog implements Closeable {
 
     private boolean appendLocked(long sequence, long timestamp, byte[] frame) {
         try {
+            finishTruncation();
             if (active != null) {
                 // Before the roll check: a segment that is no longer active is never cut again.
                 active.dropRefusedTail();
@@ -484,24 +483,57 @@ final class ResendLog implements Closeable {
      * holds the dead-lineage tail (sequences above the incumbent's watermark that were never
      * replicated) and must never be served to a follower after the cutover re-anchors the
      * counters on the new lineage.
+     *
+     * <p>The files go from the newest to the oldest, so a crash or a failure halfway leaves the beginning of the old
+     * log, never its end alone. After a failure this log serves nothing and refuses appends until the files left are
+     * deleted, which each append and each call here tries again. A reopening finds them, though.
+     *
+     * @return whether nothing of the log is left on disk
      */
-    void truncate() {
+    boolean truncate() {
         lock.lock();
         try {
+            if (closed) {
+                return false;
+            }
             for (Segment segment : segments) {
                 segment.close();
-                try {
-                    Files.deleteIfExists(segment.file);
-                } catch (IOException e) {
-                    log(Level.WARNING, "Failed to drop resend-log segment " + segment.file, e);
-                }
             }
             segments.clear();
             active = null;
             totalEntries = 0;
+            truncationPending = true;
+            finishTruncation();
+            return true;
+        } catch (IOException e) {
+            log(Level.WARNING, "Failed to drop the resend-log segments of topic " + topic, e);
+            return false;
         } finally {
             lock.unlock();
         }
+    }
+
+    private void finishTruncation() throws IOException {
+        if (!truncationPending) {
+            return;
+        }
+        List<Path> files = segmentFiles();
+        for (int i = files.size() - 1; i >= 0; i--) {
+            Files.deleteIfExists(files.get(i));
+        }
+        truncationPending = false;
+    }
+
+    /** Segment files on disk, from the oldest to the newest. */
+    private List<Path> segmentFiles() throws IOException {
+        List<Path> files = new ArrayList<>();
+        try (var stream = Files.newDirectoryStream(dir, SEGMENT_PREFIX + "*" + SEGMENT_SUFFIX)) {
+            stream.forEach(files::add);
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
+        }
+        files.sort((a, b) -> Long.compare(segmentIdOf(a), segmentIdOf(b)));
+        return files;
     }
 
     @Override
