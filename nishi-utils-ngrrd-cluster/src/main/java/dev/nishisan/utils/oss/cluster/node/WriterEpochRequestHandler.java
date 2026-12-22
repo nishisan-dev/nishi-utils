@@ -161,12 +161,26 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
      *
      * <p><b>Espelho e troca de líder.</b> A gravação assíncrona só faz o {@code put} da marca se este nó ainda for o
      * líder, conferido sob o lock do status do nó. Resta uma janela: a liderança pode mudar entre a conferência e o
-     * {@code put}, e o {@code put} retenta seguindo o líder novo. Um líder deposto ainda pode, então, gravar a
-     * configuração antiga depois de um {@code writer-epoch-reset} feito no líder novo, e a marca de votante volta.
-     * O espelho não decide voto, logo nenhuma época errada é concedida; o efeito é o {@code writer-epoch-init}
-     * recusado pela marca e o {@code forget-node --assume-uninitialized} também, até outro
-     * {@code writer-epoch-reset} com esses nós no {@code --expect}. No sentido contrário, a marca que o líder deposto
-     * apagar volta na alocação seguinte. Fechar a janela exige uma marca com termo ou época.</p>
+     * {@code put}, que então retenta seguindo o líder novo e pode chegar segundos depois. O {@code put} leva o
+     * {@link StorageNodeStatus} inteiro, copiado da réplica do líder deposto, e o líder novo o aplica sem comparar.
+     * Um {@code put} atrasado pode, então:</p>
+     * <ul>
+     *   <li>recolocar a marca de votante depois de um {@code writer-epoch-reset} feito no líder novo: o
+     *       {@code writer-epoch-init} e o {@code forget-node --assume-uninitialized} passam a ser recusados. Saída,
+     *       ainda antes do {@code init}: repetir o {@code writer-epoch-reset} com os nós alcançáveis no
+     *       {@code --expect}. Um nó inalcançável não entra ali (o comando é recusado); a marca dele sai nesse mesmo
+     *       reset, que limpa a de todo nó inalcançável do catálogo;</li>
+     *   <li>tirar a marca de um votante admitido no líder novo. A alocação seguinte a repõe; até lá, falta a recusa
+     *       que protege de um {@code forget-node --assume-uninitialized} ou {@code init --absent} indevido;</li>
+     *   <li>desfazer um drain, um activate ou uma manutenção feitos no líder novo. O report do nó preserva o estado
+     *       errado, até o operador repetir o comando;</li>
+     *   <li>recriar no catálogo um nó recém-esquecido, até um novo {@code forget-node}. Enquanto ele estiver lá, o
+     *       {@code init} o recusa como inalcançável;</li>
+     *   <li>regredir os números medidos do nó, que o report seguinte corrige.</li>
+     * </ul>
+     * <p>Depois de uma troca de líder próxima de um desses comandos, o operador confere o {@code status} e repete o
+     * comando se preciso. O espelho não decide voto: nenhuma época errada é concedida. Fechar a janela exige gravação
+     * condicional no líder.</p>
      */
     static WriterEpochLeader.Environment environment(String self, CatalogView catalog, Supplier<Set<String>> mesh,
             PlacementRequestHandler.LeaderView leaderView, BooleanSupplier nodesCaughtUp, Clock clock,
