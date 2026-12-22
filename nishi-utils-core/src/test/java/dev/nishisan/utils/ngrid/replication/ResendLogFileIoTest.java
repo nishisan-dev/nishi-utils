@@ -64,6 +64,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -413,7 +414,8 @@ class ResendLogFileIoTest {
             assertFalse(store.append(topic, 2L, TIMESTAMP, frame(2L, 40)));
             assertEquals(2, capture.records.size(), capture.messages().toString());
             String second = capture.records.get(1).getMessage();
-            assertTrue(second.startsWith("NGRID_OPLOG_WRITES_REFUSED" + where + "refused=7 tail=pending cause="), second);
+            assertTrue(second.startsWith("NGRID_OPLOG_WRITES_REFUSED" + where + "refused=7 tail=pending cause="),
+                    second);
 
             file.failTruncate = false;
             appendExpecting(log, expected, 2L, 40);
@@ -518,6 +520,48 @@ class ResendLogFileIoTest {
             assertContent(log, expected);
             assertFileHoldsExactly(onlySegment(tempDir), expected);
         }
+    }
+
+    /** Um {@link Error} não passa pelo tratamento da falha de E/S: quem corta a sobra é a gravação seguinte. */
+    @Test
+    @DisplayName("Error no meio da gravação não deixa sobra atrás da seguinte")
+    void errorNoMeioDaGravacaoNaoDeixaSobra() throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (ResendLog log = open(tempDir, 1_000, false)) {
+            appendExpecting(log, expected, 1L, 40);
+            FailingFile file = new FailingFile(onlySegment(tempDir));
+            replaceFile(activeSegment(log), file);
+
+            Error error = new InternalError("falha simulada na gravação");
+            file.errorOnNextWrite = error;
+            assertSame(error, assertThrows(InternalError.class, () -> log.append(2L, TIMESTAMP, frame(2L, 400))));
+
+            appendExpecting(log, expected, 2L, 0);
+            assertFileHoldsExactly(onlySegment(tempDir), expected);
+            assertContent(log, expected);
+        }
+        assertReopenedContent(tempDir, 1_000, expected);
+    }
+
+    /** O truncate apaga o arquivo com a sobra, então a recusa acaba junto. */
+    @Test
+    @DisplayName("Truncar o log com o corte pendente encerra a recusa")
+    void truncateComCortePendenteEncerraARecusa() throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (LogCapture capture = LogCapture.attach(); ResendLog log = open(tempDir, 1_000, false)) {
+            assertTrue(log.append(1L, TIMESTAMP, frame(1L, 40)));
+            FailingFile file = new FailingFile(onlySegment(tempDir));
+            replaceFile(activeSegment(log), file);
+            refuse(log, file, 2L, true);
+
+            log.truncate();
+            appendExpecting(log, expected, 9L, 40);
+
+            assertEquals(2, capture.records.size(), capture.messages().toString());
+            assertTrue(capture.messages().get(1).startsWith("NGRID_OPLOG_WRITES_RESUMED"), capture.messages().get(1));
+            assertFileHoldsExactly(onlySegment(tempDir), expected);
+        }
+        assertReopenedContent(tempDir, 1_000, expected);
     }
 
     /** O corte pendente funciona e a gravação seguinte falha de novo: a linha não pode culpar o corte. */
@@ -874,6 +918,7 @@ class ResendLogFileIoTest {
         private boolean failNextWrite;
         private boolean wholeBeforeFailure;
         private boolean failTruncate;
+        private Error errorOnNextWrite;
 
         FailingFile(Path file) throws IOException {
             super(file.toFile(), "rw");
@@ -881,6 +926,12 @@ class ResendLogFileIoTest {
 
         @Override
         public void write(byte[] bytes) throws IOException {
+            if (errorOnNextWrite != null) {
+                Error error = errorOnNextWrite;
+                errorOnNextWrite = null;
+                super.write(bytes, 0, bytes.length / 2);
+                throw error;
+            }
             if (failNextWrite) {
                 failNextWrite = false;
                 super.write(bytes, 0, wholeBeforeFailure ? bytes.length : bytes.length / 2);
