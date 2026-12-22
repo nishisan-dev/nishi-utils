@@ -37,7 +37,11 @@ import java.util.function.Supplier;
  * todo o nó. Por isso {@link #cancel()} só interrompe a thread que está dentro de uma chamada <strong>remota</strong>
  * deste objeto, onde ela apenas espera a resposta da rede, e a flag de interrupção é limpa antes de a chamada devolver o
  * controle. Entrada, saída e cancelamento passam pelo mesmo lock: uma interrupção nunca chega depois da saída. A chamada
- * ao próprio nó roda o handler na thread de quem chama, que pode gravar em disco, e nunca é interrompida.</p>
+ * ao próprio nó roda o handler na thread de quem chama, que pode gravar em disco: a que está em curso nunca é
+ * interrompida, e a que ainda não começou é recusada como as remotas.</p>
+ *
+ * <p>Uma interrupção de fora que chegue junto com o cancelamento se perde com a flag que ele limpa: depois de uma falha,
+ * quem chama confere o próprio fechamento, não a flag.</p>
  */
 public final class CancellableRpc implements ClusterRpc {
     private final ClusterRpc delegate;
@@ -50,7 +54,7 @@ public final class CancellableRpc implements ClusterRpc {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
     }
 
-    /** Acorda as chamadas remotas em curso, que falham, e recusa as seguintes. Idempotente. */
+    /** Acorda as chamadas remotas em curso, que falham, e recusa as seguintes, inclusive ao próprio nó. Idempotente. */
     public void cancel() {
         lock.lock();
         try {
@@ -73,9 +77,7 @@ public final class CancellableRpc implements ClusterRpc {
     }
 
     private <R> R cancellable(NodeId target, String command, Supplier<R> call) {
-        if (target.equals(delegate.localId())) {
-            return call.get();
-        }
+        boolean local = target.equals(delegate.localId());
         Thread current = Thread.currentThread();
         lock.lock();
         try {
@@ -83,9 +85,14 @@ public final class CancellableRpc implements ClusterRpc {
                 throw new NgrrdClusterException(ErrorCode.CLOSED, command + " para " + target
                         + " cancelado: componente em fechamento");
             }
-            waiting.add(current);
+            if (!local) {
+                waiting.add(current);
+            }
         } finally {
             lock.unlock();
+        }
+        if (local) {
+            return call.get();
         }
         try {
             return call.get();

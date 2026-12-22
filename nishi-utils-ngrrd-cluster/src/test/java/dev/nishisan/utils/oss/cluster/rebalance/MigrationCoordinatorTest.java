@@ -889,22 +889,16 @@ class MigrationCoordinatorTest {
     /**
      * Um coordenador fechado no meio de uma condução (o líder está sendo derrubado) PARA sem efeitos
      * colaterais: nem {@code MIGRATE_START} nem flip/abort do catálogo — o {@code MIGRATING} fica para o
-     * próximo líder resolver. Antes, o {@code shutdownNow} do {@code close()} interrompia a thread
-     * bloqueada no hook, o hook devolvia e a condução seguia (START, chunks, COMMIT, ACTIVE(dst)) por
-     * cima do encerramento do nó.
+     * próximo líder resolver. A condução é solta do hook com o {@code close()} já sinalizado; sem a checagem,
+     * ela seguiria (START, chunks, COMMIT, ACTIVE(dst)) por cima do encerramento do nó.
      */
     @Test
     void closeDuranteAConducaoParaSemEnviarStartNemTocarOCatalogo() throws Exception {
-        CountDownLatch reachedHook = new CountDownLatch(1);
+        ThreadGate gate = new ThreadGate();
         MigrationCoordinator.MigrationHooks blockingHook = new MigrationCoordinator.MigrationHooks() {
             @Override
             public void beforeStart(String seriesKey, String migrationId) {
-                reachedHook.countDown();
-                try {
-                    new CountDownLatch(1).await(); // bloqueia até o close() interromper
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
+                gate.run();
             }
         };
         coordinator = new MigrationCoordinator(catalog, rpc, leaderView, 2, Duration.ofMillis(20),
@@ -916,10 +910,12 @@ class MigrationCoordinatorTest {
         rpc.respond(DST, Commands.MIGRATE_ABORT, (target, body) -> MigrateResponse.of(MigrateStatus.OK, null));
 
         CompletableFuture<MigrationResult> future = coordinator.migrate("s1", SRC, DST);
-        assertTrue(reachedHook.await(AWAIT_TIMEOUT.toSeconds(), TimeUnit.SECONDS), "condução deveria chegar ao hook");
+        gate.awaitHolder();
         assertEquals(PlacementState.MIGRATING, catalog.placementStrong("s1").orElseThrow().state());
 
-        coordinator.close();
+        Thread closer = ThreadGate.closing(coordinator::close);
+        gate.open();
+        ThreadGate.join(closer);
 
         awaitTrue("condução encerrada", () -> future.isDone() || future.isCancelled());
         assertEquals(0L, rpc.callsTo(SRC, Commands.MIGRATE_START), "nenhum MIGRATE_START após o close()");
@@ -973,7 +969,9 @@ class MigrationCoordinatorTest {
         rpc.respond(DST, Commands.MIGRATE_STATUS,
                 (target, body) -> new MigrateResponse(MigrateStatus.COMMITTED, null, 1_234L));
         rpc.respond(SRC, Commands.MIGRATE_FINISH, (target, body) -> MigrateResponse.of(MigrateStatus.OK, null));
-        // O close() acontece exatamente na gravação que flipa o catálogo para ACTIVE(dst).
+        // O close() acontece exatamente na gravação que flipa o catálogo para ACTIVE(dst), na própria thread da
+        // condução: a espera por ela só pode acabar no limite.
+        coordinator.closeTimeoutForTests(Duration.ofMillis(50));
         catalog.afterPut = () -> {
             SeriesPlacement current = catalog.placementStrong("s1").orElseThrow();
             if (current.state() == PlacementState.ACTIVE && current.ownerNodeId().equals(DST)) {

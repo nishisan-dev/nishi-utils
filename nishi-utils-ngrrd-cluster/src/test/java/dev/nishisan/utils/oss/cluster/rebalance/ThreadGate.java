@@ -11,13 +11,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * se perde: a flag volta ligada na saída, como acontece com uma thread parada dentro de uma chamada de sistema. As threads
  * seguintes passam direto.
  */
-final class ThreadGate implements Runnable {
+public final class ThreadGate implements Runnable {
     private static final long LIMIT_SECONDS = 60L;
 
     private final AtomicBoolean taken = new AtomicBoolean();
     private final CountDownLatch reached = new CountDownLatch(1);
     private final CountDownLatch opened = new CountDownLatch(1);
     private volatile Thread holder;
+    private volatile boolean wasInterrupted;
 
     @Override
     public void run() {
@@ -38,22 +39,28 @@ final class ThreadGate implements Runnable {
                 }
             }
         } finally {
+            wasInterrupted = interrupted || Thread.currentThread().isInterrupted();
             if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
     /** Espera uma thread chegar ao portão e a devolve. */
-    Thread awaitHolder() throws InterruptedException {
+    public Thread awaitHolder() throws InterruptedException {
         assertTrue(reached.await(CustodyHarness.AWAIT.toSeconds(), TimeUnit.SECONDS), "nenhuma thread chegou ao portão");
         return holder;
     }
 
-    void open() {
+    /** Se a thread presa foi interrompida enquanto esperava; vale depois que ela sai do portão. */
+    public boolean wasInterrupted() {
+        return wasInterrupted;
+    }
+
+    public void open() {
         opened.countDown();
     }
 
     /** Roda {@code close} noutra thread e volta quando ele já sinalizou o encerramento: na espera limitada, ou terminado. */
-    static Thread closing(Runnable close) throws InterruptedException {
+    public static Thread closing(Runnable close) throws InterruptedException {
         Thread closer = new Thread(close, "test-closer");
         closer.setDaemon(true);
         closer.start();
@@ -62,7 +69,7 @@ final class ThreadGate implements Runnable {
         return closer;
     }
 
-    static void join(Thread thread) throws InterruptedException {
+    public static void join(Thread thread) throws InterruptedException {
         thread.join(CustodyHarness.AWAIT);
         assertTrue(!thread.isAlive(), "a thread " + thread.getName() + " não terminou");
     }

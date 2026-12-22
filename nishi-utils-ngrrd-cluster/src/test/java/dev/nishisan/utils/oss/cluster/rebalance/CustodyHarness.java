@@ -35,6 +35,8 @@ import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 import dev.nishisan.utils.oss.cluster.rpc.LocalRequestHandler;
 
 import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -56,6 +58,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -299,6 +302,32 @@ final class CustodyHarness implements AutoCloseable {
             return volume.storage().exists(objectKey(key));
         }
 
+        /**
+         * Se a série aparece no volume aberto a partir do que está gravado agora, como depois de uma queda: o volume atual
+         * não é fechado, porque o fechamento grava o catálogo inteiro e esconderia uma gravação que faltou.
+         */
+        boolean hasObjectAfterCrash(String key) throws IOException {
+            Path source = base.resolve(id).resolve("volume");
+            Path copy = Files.createTempDirectory(base, "crash-");
+            try (Stream<Path> files = Files.walk(source)) {
+                for (Path file : files.toList()) {
+                    Path target = copy.resolve(source.relativize(file).toString());
+                    if (Files.isDirectory(file)) Files.createDirectories(target);
+                    else if (Files.size(file) <= (1L << 20)) Files.copy(file, target);
+                    else {
+                        // Shards são esparsos (64 de 1 GiB): bastam o superblock e o tamanho, o conteúdo não é lido aqui.
+                        try (var in = Files.newInputStream(file); var sparse = new RandomAccessFile(target.toFile(), "rw")) {
+                            sparse.write(in.readNBytes(1 << 16));
+                            sparse.setLength(Files.size(file));
+                        }
+                    }
+                }
+            }
+            try (BlobVolumeRegistry reopened = NgrrdBlob.registry().basePath(copy).volume("ngrrd").build()) {
+                return reopened.require("ngrrd").storage().exists(objectKey(key));
+            }
+        }
+
         private dev.nishisan.utils.oss.cluster.node.StorageRequestHandler storageHandler;
 
         /** {@code StorageRequestHandler} real deste nó, com a réplica local e o forte do catálogo do harness. */
@@ -360,6 +389,8 @@ final class CustodyHarness implements AutoCloseable {
         final AtomicInteger strongReads = new AtomicInteger();
         /** Leitura forte de número {@code n} (1 = primeira) passa a lançar; {@code 0} desliga. */
         volatile int failStrongFrom;
+        /** Roda no começo de cada leitura forte, na thread que lê. */
+        volatile Runnable beforeStrongRead = () -> { };
         /** Réplica local que diverge do forte (null = igual ao forte). */
         final Map<String, SeriesPlacement> localOverride = new ConcurrentHashMap<>();
         private final Object lock = new Object();
@@ -370,6 +401,7 @@ final class CustodyHarness implements AutoCloseable {
 
         @Override public Optional<SeriesPlacement> placementStrong(String seriesKey) {
             int read = strongReads.incrementAndGet();
+            beforeStrongRead.run();
             if (failStrongFrom > 0 && read >= failStrongFrom) {
                 throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "leitura forte indisponível");
             }
@@ -386,6 +418,7 @@ final class CustodyHarness implements AutoCloseable {
         @Override public Collection<StorageNodeStatus> nodesLocal() { return List.of(); }
         @Override public Map<String, SeriesPlacement> placementsLocal() { return Map.copyOf(placements); }
         @Override public void putPlacement(String seriesKey, SeriesPlacement placement) { placements.put(seriesKey, placement); }
+        @Override public void removePlacement(String seriesKey) { placements.remove(seriesKey); }
         @Override public Object placementLock(String seriesKey) { return lock; }
 
         boolean isActive(String key, String owner) {
@@ -491,6 +524,43 @@ final class CustodyHarness implements AutoCloseable {
         @Override public Optional<NodeId> leaderId() {
             return leaderId == null ? Optional.empty() : Optional.of(NodeId.of(leaderId));
         }
+    }
+
+    /**
+     * A RPC vista do nó {@code self}, como no {@code TransportClusterRpc}: a chamada ao próprio nó roda o handler na thread
+     * de quem chama. {@link #local} atende o que o executor de migração do nó não atende.
+     */
+    final class NodeRpc implements ClusterRpc {
+        private final NodeId self;
+        final List<LocalRequestHandler> local = new CopyOnWriteArrayList<>();
+
+        NodeRpc(String self) {
+            this.self = NodeId.of(self);
+        }
+
+        @Override
+        public <R> R call(NodeId target, String command, Object body, Class<R> responseType) {
+            if (target.equals(self)) {
+                for (LocalRequestHandler handler : local) {
+                    if (!handler.handles(command)) continue;
+                    try {
+                        rpc.interceptor.before(target, command, body);
+                    } catch (Exception e) {
+                        throw new IllegalStateException(e);
+                    }
+                    return responseType.cast(handler.handleLocal(command, body));
+                }
+            }
+            return rpc.call(target, command, body, responseType);
+        }
+
+        @Override
+        public <R> R call(NodeId target, String command, Object body, Class<R> responseType, Duration timeout) {
+            return call(target, command, body, responseType);
+        }
+
+        @Override public NodeId localId() { return self; }
+        @Override public Optional<NodeId> leaderId() { return rpc.leaderId(); }
     }
 
     /** {@link Transport} mínimo: só {@code local()} é usado por {@code RequestHandlerSupport}. */

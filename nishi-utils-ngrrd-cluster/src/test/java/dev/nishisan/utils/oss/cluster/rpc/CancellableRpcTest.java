@@ -110,4 +110,12 @@ class CancellableRpcTest {
                 () -> rpc.call(PEER, "c", null, String.class));
         assertEquals(ErrorCode.CLOSED, refused.code());
     }
+
+    @Test
+    void depoisDeCanceladoAChamadaAoProprioNoTambemERecusadaSemRodarOHandler() {
+        CancellableRpc rpc = rpc(() -> fail("o handler local não pode começar"));
+        rpc.cancel();
+        assertEquals(ErrorCode.CLOSED, assertThrows(NgrrdClusterException.class,
+                () -> rpc.call(SELF, "c", null, String.class)).code());
+    }
 }

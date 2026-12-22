@@ -36,6 +36,7 @@ import dev.nishisan.utils.oss.cluster.protocol.MigrateControlRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateResponse;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateStartRequest;
 import dev.nishisan.utils.oss.cluster.protocol.MigrateStatus;
+import dev.nishisan.utils.oss.cluster.rpc.CancellableRpc;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 
 import java.time.Clock;
@@ -47,9 +48,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
@@ -175,8 +178,11 @@ public final class MigrationCoordinator implements LeadershipListener {
      */
     private static final Duration SOURCE_FAILURE_DESTINATION_GRACE = Duration.ofSeconds(10);
 
+    /** Teto da espera do {@link #close()} pelas conduções em curso. */
+    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
+
     private final CatalogView catalog;
-    private final ClusterRpc rpc;
+    private final CancellableRpc rpc;
     private final PlacementRequestHandler.LeaderView leaderView;
     private final Duration migrationStatusPollInterval;
     private final Duration migrationTimeout;
@@ -237,6 +243,9 @@ public final class MigrationCoordinator implements LeadershipListener {
     private volatile java.util.function.Consumer<String> custodyReconcile = key -> { };
     /** Ligado por {@link #close()}: nenhuma condução prossegue depois disto (ver {@link #driving()}). */
     private volatile boolean closed;
+    /** Aberto por {@link #close()}: acorda as esperas entre tentativas ({@link #pause}) sem interromper a thread. */
+    private final CountDownLatch closing = new CountDownLatch(1);
+    private volatile Duration closeTimeout = CLOSE_TIMEOUT;
 
     public MigrationCoordinator(CatalogView catalog, ClusterRpc rpc, PlacementRequestHandler.LeaderView leaderView,
             int maxConcurrentMigrations, Duration migrationStatusPollInterval, Duration migrationTimeout,
@@ -296,7 +305,7 @@ public final class MigrationCoordinator implements LeadershipListener {
         this.resumeFence = Objects.requireNonNull(resumeFence, "resumeFence");
         this.resumeFenceTimeout = Objects.requireNonNull(resumeFenceTimeout, "resumeFenceTimeout");
         this.catalog = Objects.requireNonNull(catalog, "catalog");
-        this.rpc = Objects.requireNonNull(rpc, "rpc");
+        this.rpc = new CancellableRpc(rpc);
         this.leaderView = Objects.requireNonNull(leaderView, "leaderView");
         if (maxConcurrentMigrations <= 0) {
             throw new IllegalArgumentException("maxConcurrentMigrations deve ser > 0: " + maxConcurrentMigrations);
@@ -383,8 +392,9 @@ public final class MigrationCoordinator implements LeadershipListener {
                     0L, 0L);
         }
         try {
-            if (!leaderView.isLeader()) {
-                return new MigrationResult(MigrationOutcome.SKIPPED, "este nó não é mais líder", 0L, 0L);
+            if (!driving()) {
+                // Também é por aqui que sai a fila do semáforo no close(): cada vaga liberada acorda a próxima.
+                return new MigrationResult(MigrationOutcome.SKIPPED, "este nó não é mais líder ou está fechando", 0L, 0L);
             }
             Optional<SeriesPlacement> current = catalog.placementStrong(seriesKey);
             if (current.isEmpty() || current.get().deletion() != null || current.get().state() != PlacementState.ACTIVE
@@ -518,7 +528,7 @@ public final class MigrationCoordinator implements LeadershipListener {
                 // líder a resolve via resumeInFlight() ao assumir. Abortar aqui poderia contradizer um
                 // COMMIT que já aconteceu (ou vai acontecer) no destino.
                 return new MigrationResult(MigrationOutcome.FAILED,
-                        "liderança perdida durante o poll de " + seriesKey + "; o próximo líder resolve via "
+                        "condução parada durante o poll de " + seriesKey + "; o próximo líder resolve via "
                                 + "resumeInFlight", 0L, clock.millis() - startedAt);
             }
             MigrateResponse pollResponse = pollStatusQuietly(dst, seriesKey, migrationId);
@@ -591,7 +601,7 @@ public final class MigrationCoordinator implements LeadershipListener {
                 return abort(seriesKey, migratingPlacement, src, dst,
                         "timeout (" + migrationTimeout + ") aguardando COMMITTED no destino " + dst, startedAt);
             }
-            sleepQuietly(migrationStatusPollInterval);
+            pause(migrationStatusPollInterval);
         }
     }
 
@@ -629,7 +639,7 @@ public final class MigrationCoordinator implements LeadershipListener {
                     0L, clock.millis() - startedAt);
         }
         if (!driving()) {
-            // Catálogo já em ACTIVE(dst), mas o coordenador foi fechado/interrompido antes do FINISH: NÃO
+            // Catálogo já em ACTIVE(dst), mas o coordenador foi fechado (ou perdeu a liderança) antes do FINISH: NÃO
             // apaga a origem daqui. Nada fica MIGRATING para o resumeInFlight (que só olha MIGRATING);
             // a cópia da origem vira órfã de migração e é apagada pelo LocalReconciler (placement forte
             // ACTIVE noutro dono há mais de orphanGrace + SERIES_EXISTS confirmado no dono).
@@ -640,8 +650,9 @@ public final class MigrationCoordinator implements LeadershipListener {
         boolean finished = callWithRetries(NodeId.of(src), Commands.MIGRATE_FINISH,
                 new MigrateControlRequest(seriesKey, migrationId), FINISH_RETRY_ATTEMPTS, FINISH_RETRY_BACKOFF);
         if (!finished) {
-            LOGGER.log(Level.WARNING, "MIGRATE_FINISH falhou após " + FINISH_RETRY_ATTEMPTS + " tentativas para "
-                    + seriesKey + " em " + src + " — a cópia órfã fica para o reconciliador (M4)");
+            LOGGER.log(Level.WARNING, "MIGRATE_FINISH não confirmado " + (closed ? "antes do fechamento" : "após "
+                    + FINISH_RETRY_ATTEMPTS + " tentativas") + " para " + seriesKey + " em " + src
+                    + " — a cópia órfã fica para o reconciliador (M4)");
         }
         migrationsCompleted.increment();
         backoffLevels.remove(seriesKey);
@@ -676,7 +687,7 @@ public final class MigrationCoordinator implements LeadershipListener {
     private MigrationResult abort(String seriesKey, SeriesPlacement migratingPlacement, String src, String dst,
             String reason, long startedAt) {
         if (!driving()) {
-            // Fechado/interrompido: nem reverte o catálogo nem manda MIGRATE_ABORT — o próximo líder
+            // Fechado ou sem liderança: nem reverte o catálogo nem manda MIGRATE_ABORT — o próximo líder
             // resolve pelo resumeInFlight (o MIGRATING fica).
             return stoppedDriving(seriesKey, startedAt, clock);
         }
@@ -743,7 +754,7 @@ public final class MigrationCoordinator implements LeadershipListener {
             } catch (RuntimeException e) {
                 lastFailure = e;
                 if (attempt < PLACEMENT_WRITE_ATTEMPTS) {
-                    sleepQuietly(PLACEMENT_WRITE_BACKOFF);
+                    pause(PLACEMENT_WRITE_BACKOFF);
                 }
             }
         }
@@ -764,16 +775,17 @@ public final class MigrationCoordinator implements LeadershipListener {
         }
     }
 
+    /** Reenvia até {@code attempts} vezes; {@code false} se nenhuma respondeu ou se o coordenador fechou antes. */
     private boolean callWithRetries(NodeId target, String command, Object body, int attempts, Duration backoff) {
         for (int attempt = 1; attempt <= attempts; attempt++) {
             try {
                 rpc.call(target, command, body, MigrateResponse.class);
                 return true;
             } catch (NgrrdClusterException e) {
-                if (attempt >= attempts) {
+                if (attempt >= attempts || closed) {
                     return false;
                 }
-                sleepQuietly(backoff);
+                pause(backoff);
             }
         }
         return false;
@@ -791,7 +803,7 @@ public final class MigrationCoordinator implements LeadershipListener {
         // fonte de verdade faria esse nó nunca migrar nada, mesmo sendo líder de verdade.
         boolean wasLeaderLastSeen = leaderSeenAtLastChange;
         leaderSeenAtLastChange = leaderView.isLeader();
-        if (leaderSeenAtLastChange && !wasLeaderLastSeen) {
+        if (leaderSeenAtLastChange && !wasLeaderLastSeen && !closed) {
             pool.execute(() -> {
                 // (Refuter r3) uma exceção não capturada aqui mataria silenciosamente esta execução de
                 // resumeInFlight() sem log nenhum — mesmo padrão de proteção do tick() do
@@ -853,7 +865,7 @@ public final class MigrationCoordinator implements LeadershipListener {
                         + "(tentativa " + attempt + "/" + RESUME_SCAN_ATTEMPTS + ")", t);
             }
             if (attempt < RESUME_SCAN_ATTEMPTS) {
-                sleepQuietly(RESUME_SCAN_BACKOFF);
+                pause(RESUME_SCAN_BACKOFF);
             }
         }
     }
@@ -889,7 +901,7 @@ public final class MigrationCoordinator implements LeadershipListener {
                 return true;
             }
             waited = true;
-            sleepQuietly(RESUME_FENCE_POLL);
+            pause(RESUME_FENCE_POLL);
         }
         return false;
     }
@@ -908,7 +920,7 @@ public final class MigrationCoordinator implements LeadershipListener {
             if (response != null) {
                 break;
             }
-            sleepQuietly(Duration.ofMillis(200L * attempt));
+            pause(Duration.ofMillis(200L * attempt));
         }
         if (!driving()) {
             return;
@@ -962,23 +974,47 @@ public final class MigrationCoordinator implements LeadershipListener {
                 migrationBytes.sum(), migrationLatency.snapshot());
     }
 
-    /** Fecha o pool de coordenação ({@code ngrrd-migration-coord}). */
+    /**
+     * Fecha o pool de coordenação ({@code ngrrd-migration-coord}) sem interromper gravação: com este nó na origem ou no
+     * destino, a condução roda o {@code MIGRATE_FINISH}/{@code MIGRATE_ABORT} na própria thread, que apaga a cópia (WAL do
+     * volume) e grava no journal; uma interrupção ali fecharia o canal para o nó inteiro. Sinaliza a parada
+     * ({@link #driving()}), acorda as esperas entre tentativas ({@link #pause}) e a espera por outro nó
+     * ({@link CancellableRpc}), e espera até {@link #CLOSE_TIMEOUT}. Uma condução que passe do limite sai na próxima
+     * checagem, sem RPC nem escrita no catálogo. Idempotente: só a primeira chamada espera.
+     */
     public void close() {
+        if (closed) {
+            return;
+        }
         closed = true;
-        pool.shutdownNow();
+        closing.countDown();
+        rpc.cancel();
+        pool.shutdown();
+        try {
+            if (!pool.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
+                LOGGER.warning("Conduções de migração não pararam em " + closeTimeout.toMillis()
+                        + " ms; seguem sem interrupção e param na próxima checagem");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Gancho de teste: teto da espera do {@link #close()}. */
+    void closeTimeoutForTests(Duration timeout) {
+        this.closeTimeout = Objects.requireNonNull(timeout, "timeout");
     }
 
     /**
-     * Se este coordenador ainda deve conduzir migrações: não fechado, thread não interrompida (o
-     * {@code shutdownNow} do {@link #close()} interrompe a condução em curso) e nó ainda líder. Depois
-     * de um {@code false} a condução PARA sem efeitos colaterais — nada de RPC nem de escrita no
-     * catálogo: um líder em fechamento que continuasse (START, chunks, COMMIT, flip para ACTIVE(dst))
-     * concluía a migração por cima do próprio encerramento, e o próximo líder encontrava o catálogo
-     * num estado que ele nunca conduziu. O placement MIGRATING que ficou é resolvido pelo próximo
-     * líder via {@link #resumeInFlight()}.
+     * Se este coordenador ainda deve conduzir migrações: não fechado e nó ainda líder. Depois de um {@code false} a
+     * condução PARA sem efeitos colaterais — nada de RPC nem de escrita no catálogo: um líder em fechamento que
+     * continuasse (START, chunks, COMMIT, flip para ACTIVE(dst)) concluía a migração por cima do próprio encerramento, e o
+     * próximo líder encontrava o catálogo num estado que ele nunca conduziu. O placement MIGRATING que ficou é resolvido
+     * pelo próximo líder via {@link #resumeInFlight()}. A parada é só por esta checagem, nunca por interrupção da thread
+     * (ver {@link #close()}).
      */
     private boolean driving() {
-        return !closed && !Thread.currentThread().isInterrupted() && leaderView.isLeader();
+        return !closed && leaderView.isLeader();
     }
 
     private static MigrationResult stoppedDriving(String seriesKey, long startedAt, Clock clock) {
@@ -987,9 +1023,10 @@ public final class MigrationCoordinator implements LeadershipListener {
                 0L, clock.millis() - startedAt);
     }
 
-    private static void sleepQuietly(Duration duration) {
+    /** Espera {@code duration}, ou menos se o coordenador fechar. Quem chama confere {@link #driving()} em seguida. */
+    private void pause(Duration duration) {
         try {
-            Thread.sleep(Math.max(1L, duration.toMillis()));
+            closing.await(Math.max(1L, duration.toMillis()), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
