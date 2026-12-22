@@ -144,6 +144,13 @@ public final class SegmentOffloadStrategy<K, V>
     private final ConcurrentHashMap<K, EntryLocation> index = new ConcurrentHashMap<>();
     private final List<Segment> segments;
     private final ExecutorService compactionExecutor;
+    /** How long {@link #close()} lets a compaction finish; package-visible setter for tests. */
+    private volatile long compactionShutdownMillis = TimeUnit.SECONDS.toMillis(30);
+    /**
+     * Set by {@link #close()} once that time is over: compactions give up at the next record and
+     * keep the current log. A flag, and not an interrupt, because segment I/O ignores interrupts.
+     */
+    private volatile boolean compactionCancelled;
 
     /** I/O steps a test can make fail. */
     enum IoStep { READ, WRITE, SYNC, TRUNCATE, SWAP }
@@ -158,6 +165,14 @@ public final class SegmentOffloadStrategy<K, V>
 
     void ioFaultInjector(IoFaultInjector injector) {
         ioFaultInjector = Objects.requireNonNull(injector, "injector");
+    }
+
+    void compactionShutdownMillis(long millis) {
+        compactionShutdownMillis = millis;
+    }
+
+    boolean compactionCancelled() {
+        return compactionCancelled;
     }
 
     /** Location of a record within a segment log. */
@@ -504,10 +519,13 @@ public final class SegmentOffloadStrategy<K, V>
         }
     }
 
-    /** Interruption of the caller neither shortens the wait nor cancels a compaction. */
+    /**
+     * Waits for scheduled compactions, then cancels what is left. Interruption of the caller
+     * neither shortens the wait nor cancels anything.
+     */
     private void shutdownCompaction() {
         compactionExecutor.shutdown();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(compactionShutdownMillis);
         boolean interrupted = false;
         boolean terminated = false;
         for (long left; !terminated && (left = deadline - System.nanoTime()) > 0; ) {
@@ -518,7 +536,7 @@ public final class SegmentOffloadStrategy<K, V>
             }
         }
         if (!terminated) {
-            compactionExecutor.shutdownNow();
+            compactionCancelled = true;
         }
         if (interrupted) {
             Thread.currentThread().interrupt();
@@ -963,6 +981,7 @@ public final class SegmentOffloadStrategy<K, V>
                     if (loc.segmentId() != id) {
                         continue;
                     }
+                    failIfCancelled();
                     byte[] record = readRecord(loc);
                     // Leaving the record out would keep its key in the index with the old offset,
                     // which points at some other record, or at nothing, in the new log.
@@ -974,6 +993,7 @@ public final class SegmentOffloadStrategy<K, V>
                     live.put(e.getKey(), new EntryLocation(id, tempOffset, loc.recordLength()));
                     tempOffset += loc.recordLength();
                 }
+                failIfCancelled();
                 // Compaction is infrequent: make the compacted data durable before the swap.
                 compacted.getFD().sync();
                 // Invalidate the stale hint BEFORE swapping the log, so a crash in the
@@ -1008,6 +1028,12 @@ public final class SegmentOffloadStrategy<K, V>
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "Failed to write hint after compacting " + logPath
                         + "; the next open replays the log", e);
+            }
+        }
+
+        private void failIfCancelled() throws IOException {
+            if (compactionCancelled) {
+                throw new IOException("Cancelled by close()");
             }
         }
 

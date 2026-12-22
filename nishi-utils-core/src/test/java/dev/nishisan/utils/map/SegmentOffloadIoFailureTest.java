@@ -513,4 +513,55 @@ class SegmentOffloadIoFailureTest {
             assertEquals(Map.of("k", value), contents(reopened));
         }
     }
+
+    @Test
+    void closeCancelaACompactacaoQuePassaDoPrazoSemTocarNoLog() throws Exception {
+        SegmentOffloadStrategy<String, String> segments = open(1, 0.5);
+        segments.compactionShutdownMillis(100);
+        Map<String, String> expected = new HashMap<>();
+        for (int i = 0; i < 20; i++) {
+            segments.put("k" + i, "v" + i);
+            expected.put("k" + i, "v" + i);
+        }
+        CountDownLatch compacting = new CountDownLatch(1);
+        AtomicInteger recordsRead = new AtomicInteger();
+        AtomicInteger swaps = new AtomicInteger();
+        AtomicBoolean compactionInterrupted = new AtomicBoolean();
+        segments.ioFaultInjector((step, path, offset) -> {
+            if (step == IoStep.SWAP) {
+                swaps.incrementAndGet();
+            }
+            if (step == IoStep.READ && Thread.currentThread().getName().equals("nmap-segment-compaction")
+                    && recordsRead.incrementAndGet() == 1) {
+                compacting.countDown();
+                // The first record takes as long as close() is willing to wait, and a bit more.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                while (!segments.compactionCancelled() && System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(5);
+                    } catch (InterruptedException e) {
+                        compactionInterrupted.set(true);
+                    }
+                }
+            }
+        });
+        String value = "x".repeat(1_000);
+        while (Files.size(file("seg-000.log")) < 64 * 1024) { // the last append schedules the compaction
+            segments.put("big", value);
+        }
+        expected.put("big", value);
+        assertTrue(compacting.await(10, TimeUnit.SECONDS));
+        long size = Files.size(file("seg-000.log"));
+
+        segments.close();
+
+        assertEquals(1, recordsRead.get(), "deve desistir no registro seguinte");
+        assertEquals(0, swaps.get());
+        assertFalse(compactionInterrupted.get());
+        assertEquals(size, Files.size(file("seg-000.log")));
+        assertFalse(Files.exists(file("seg-000.log.compacting")));
+        try (SegmentOffloadStrategy<String, String> reopened = open(1, 0.5)) {
+            assertEquals(expected, contents(reopened));
+        }
+    }
 }
