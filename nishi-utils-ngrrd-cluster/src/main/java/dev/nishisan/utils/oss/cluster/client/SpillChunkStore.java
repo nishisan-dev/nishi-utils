@@ -78,11 +78,6 @@ final class SpillChunkStore {
         int unreadBlocks() {
             return unreadBlocks;
         }
-
-        /** Bytes já lidos, que só voltam ao disco quando o pedaço inteiro é apagado. */
-        long consumedBytes() {
-            return readPosition;
-        }
     }
 
     private final Path dir;

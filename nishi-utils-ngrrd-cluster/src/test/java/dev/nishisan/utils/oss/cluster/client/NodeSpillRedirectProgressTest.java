@@ -135,6 +135,35 @@ class NodeSpillRedirectProgressTest {
                 () -> assertSweeps(0L, report));
     }
 
+    /**
+     * Faixa de B com muito dele e, no fim, uma série que passou para C, no ar. B fica no limiar, alternando entre
+     * parado e não parado mais depressa do que uma varredura termina: ela chega ao fim da faixa mesmo assim, e a série
+     * não sai no ritmo de B.
+     */
+    @Test
+    void comODestinoNoLimiarAVarreduraDaFaixaChegaAoFim() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(2_000, 1.0, 2);
+        int last = 1_997 * BATCH;
+        model.loadPlan = i -> i < last ? 1 : 2;
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.period = 1_000;
+        model.nodeB.flapPeriod = 40;
+        // Até aqui, a principal já passou tudo para a faixa de B.
+        long redirect = 3_000L;
+        model.onStep = () -> {
+            if (model.steps == redirect) {
+                model.current.get(2).owner = model.nodeC;
+            }
+        };
+        model.stepBudget = 20_000L;
+        Report report = run(model, () -> model.steps > redirect && model.current.get(2).pending == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "série de C entregue: " + report),
+                () -> assertTrue(report.goalStep() <= redirect + 2_000L, "em uma varredura: " + report),
+                () -> assertTrue(model.current.get(1).pending > 0L, "B segue no ritmo dele: " + report),
+                () -> assertSweeps(1L, report));
+    }
+
     /** A e B parados: nada anda, e o spill não fica se regravando. */
     @Test
     void comONoEODonoNovoParadosNaoHaVarredura() throws Exception {
@@ -191,11 +220,11 @@ class NodeSpillRedirectProgressTest {
     }
 
     /**
-     * A que para e volta muitas vezes, com séries dele passando para B: cada volta interrompe uma varredura noutro ponto
-     * do disco, e os pedaços lidos em parte não se acumulam.
+     * A que para e volta muitas vezes, com séries dele passando para B: cada volta pega uma varredura noutro ponto do
+     * disco, com a cabeça e a varredura lendo ao mesmo tempo, e os pedaços lidos em parte não se acumulam.
      */
     @Test
-    void varredurasInterrompidasNaoAcumulamDesperdicio() throws Exception {
+    void aVoltaDoNoNoMeioDasVarredurasNaoAcumulaDesperdicio() throws Exception {
         SpillClusterModel model = new SpillClusterModel(1_500, 0.0, 200);
         model.current.forEach(route -> route.owner = model.nodeA);
         model.spreadLoad = true;
@@ -215,12 +244,10 @@ class NodeSpillRedirectProgressTest {
             }
         };
         Report report = run(model, () -> model.steps >= 12L * cycle && model.pending() == 0L);
-        long largestChunk = SpillChunkStore.chunkBytes(model.ceiling) + 1_024L;
         assertAll(
                 () -> assertTrue(report.goalReached(), "x e y entregues: " + report),
-                () -> assertTrue(report.sweeps() >= 5L, "varreduras: " + report),
-                () -> assertTrue(model.maxWaste <= (model.maxLanes + 3) * largestChunk, "desperdício "
-                        + model.maxWaste + ": " + report));
+                () -> assertTrue(report.sweeps() >= 3L, "varreduras: " + report),
+                () -> assertWasteBounded(model, model.maxLanes, report));
     }
 
     // ------------------------------------------------------------------ caso inverso: dono novo parado ou lento
@@ -442,13 +469,11 @@ class NodeSpillRedirectProgressTest {
             }
         };
         Report report = run(model, () -> model.steps > back && model.pending() == 0L);
-        long largestChunk = SpillChunkStore.chunkBytes(CEILING) + 1_024L;
         assertAll(
                 () -> assertTrue(report.goalReached(), "tudo entregue: " + report),
                 () -> assertEquals(0L, ownLeftWhenBack[0], "y entregue com os destinos fora do ar: " + report),
                 () -> assertWorkBounded(report),
-                () -> assertTrue(model.maxWaste <= (NodeSpill.MAX_LANES + 3) * largestChunk, "desperdício "
-                        + model.maxWaste + ": " + report),
+                () -> assertWasteBounded(model, NodeSpill.MAX_LANES, report),
                 () -> assertTrue(model.maxInMemory <= (NodeSpill.SEALED_CAPACITY + 2 + 9) * (long) BATCH,
                         "amostras em memória " + model.maxInMemory + ": " + report),
                 () -> assertTrue(model.maxOpenFiles <= SpillChunkStore.MAX_OPEN_FILES, "arquivos abertos "
@@ -457,7 +482,8 @@ class NodeSpillRedirectProgressTest {
 
     /**
      * Faixa dividida por um destino parado e um que volta a andar: as amostras do vivo, inclusive as admitidas depois,
-     * atrás da cabeça presa, saem por varredura, dentro da pausa entre duas, e o trabalho fica limitado por ela.
+     * atrás da cabeça presa, saem por varredura, dentro da pausa entre duas, e o trabalho fica limitado por ela. Uma
+     * varredura pode bastar, se alcançar as que entram durante ela.
      */
     @Test
     void naFaixaDivididaODestinoVivoNaoEsperaOParado() throws Exception {
@@ -485,16 +511,16 @@ class NodeSpillRedirectProgressTest {
         assertAll(
                 () -> assertTrue(report.goalReached(), "destino vivo entregue: " + report),
                 () -> assertTrue(live.maxWait <= 1_500L, "espera do destino vivo: " + live.maxWait + " " + report),
-                () -> assertTrue(report.sweeps() >= 2L && report.sweeps() <= 6L, "varreduras: " + report),
+                () -> assertTrue(report.sweeps() >= 1L && report.sweeps() <= 6L, "varreduras: " + report),
                 () -> assertTrue(report.redirectedLeft() > 0L, "os parados continuam no spill: " + report));
     }
 
     /**
      * Faixa dividida, com a varredura esperando um destino vivo e lento: quando o parado que prendia a cabeça volta, a
-     * varredura é interrompida, e ele recebe sem esperar o lento.
+     * cabeça segue saindo ao lado da varredura, e ele recebe sem esperar o lento.
      */
     @Test
-    void naFaixaDivididaAVoltaDoParadoInterrompeAVarredura() throws Exception {
+    void naFaixaDivididaOParadoQueVoltaNaoEsperaAVarredura() throws Exception {
         SpillClusterModel model = manyDestinations(200, NodeSpill.MAX_LANES + 1, 0.8);
         ModelNode slow = model.nodeB;
         slow.period = 1_000;
@@ -552,6 +578,12 @@ class NodeSpillRedirectProgressTest {
     private static void assertWorkBounded(Report report) {
         assertTrue(report.samplesWritten() <= 2L * report.dataSamples(), "amostras gravadas por amostra de dado: "
                 + report);
+    }
+
+    /** Dois pedaços lidos em parte por faixa, o da cabeça e o da varredura, contando a principal como faixa. */
+    private static void assertWasteBounded(SpillClusterModel model, int lanes, Report report) {
+        long largestChunk = SpillChunkStore.chunkBytes(model.ceiling) + 1_024L;
+        assertTrue(model.maxWaste <= 2L * (lanes + 1) * largestChunk, "desperdício " + model.maxWaste + ": " + report);
     }
 
     private static void assertOwnStallBounded(Report report) {

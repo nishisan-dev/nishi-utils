@@ -35,6 +35,7 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -182,7 +183,10 @@ class SpillChunkStoreTest {
         assertEquals(1L, SpillChunkStore.chunkBytes(100L));
     }
 
-    /** Fila de pedaços: a varredura interrompida deixa os regravados na frente dos não lidos, na ordem. */
+    /**
+     * Fila de pedaços: a cabeça lê os regravados enquanto a varredura segue adiante, e no fim o que sobrou deles fica
+     * na frente dos não lidos, na ordem.
+     */
     @Test
     void regravadosVoltamParaAFrenteDosNaoLidos() throws Exception {
         SpillLane lane = new SpillLane(store, () -> 200L);
@@ -190,22 +194,29 @@ class SpillChunkStoreTest {
             lane.append(block(60, i));
         }
         lane.startSweep();
+        assertFalse(lane.hasHeadBlock(), "nada regravado ainda");
         for (int i = 0; i < 9; i++) {
-            byte[] block = lane.poll();
+            byte[] block = lane.pollSweep();
             if (i % 3 != 0) {
                 lane.appendRewritten(block);
             }
         }
         lane.append(block(60, 20));
         assertEquals(18, lane.blocks());
+        assertArrayEquals(block(60, 1), lane.pollHead(), "a cabeça anda durante a varredura");
+        for (int i = 9; i < 20; i++) {
+            assertTrue(lane.hasBlocksToSweep(), "bloco " + i);
+            lane.appendRewritten(lane.pollSweep());
+        }
+        assertFalse(lane.hasBlocksToSweep(), "o que entrou depois do começo não é da varredura");
         lane.finishSweep();
-        assertEquals(18, lane.blocks());
-        for (int i : new int[] {1, 2, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}) {
-            assertArrayEquals(block(60, i), lane.poll(), "bloco " + i);
+        assertEquals(17, lane.blocks());
+        for (int i : new int[] {2, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}) {
+            assertArrayEquals(block(60, i), lane.pollHead(), "bloco " + i);
         }
         assertEquals(0, lane.blocks());
         assertEquals(0L, onDisk(), "cada pedaço lido foi apagado");
-        assertThrows(IOException.class, lane::poll);
+        assertThrows(IOException.class, lane::pollHead);
     }
 
     private Chunk twoBlocks() throws IOException {

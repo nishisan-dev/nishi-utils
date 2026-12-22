@@ -58,8 +58,8 @@ import java.util.logging.Logger;
  * mesmo que o dono mude de novo.</p>
  *
  * <p><strong>Invariante I.</strong> Para cada rota {@code r}, o conteúdo do spill, do mais antigo ao mais novo, é
- * {@code casa(r) → principal(r) → selados → em formação}, cada recipiente em ordem FIFO e com o bloco em mão na cabeça
- * do recipiente de onde foi lido. Só se entrega amostra de {@code r} do recipiente não vazio mais antigo. Cada
+ * {@code casa(r) → principal(r) → selados → em formação}, cada recipiente em ordem FIFO e com os blocos em mão no lugar
+ * de onde foram lidos. Só se entrega amostra de {@code r} do recipiente não vazio mais antigo. Cada
  * transição o mantém:</p>
  * <ul>
  *   <li>T1, selado → principal: há {@code r} na principal, ou {@code r} é deste nó e não tem casa; vai para o fim.</li>
@@ -72,9 +72,10 @@ import java.util.logging.Logger;
  *   <li>T6, principal → memória do dono: só sem casa.</li>
  *   <li>T7, casa → memória do dono atual, seja ele qual for: a casa é o recipiente mais antigo.</li>
  *   <li>T8 e T9, varredura da principal e de uma faixa: uma rota regravada uma vez segue regravada até o fim, e
- *       {@code regravados ++ em mão ++ não lidos} é o FIFO original menos o que saiu. Uma varredura não muda amostra de
- *       uma faixa para outra.</li>
- *   <li>T10, interrupção: regrava o resto do pedaço em leitura; {@code regravados ++ não lidos} é um FIFO válido.</li>
+ *       {@code cabeça ++ regravados ++ bloco da varredura ++ não lidos} é o FIFO original menos o que saiu. Uma
+ *       varredura não muda amostra de uma faixa para outra.</li>
+ *   <li>T10, cabeça que anda durante a varredura: só lê regravados, e toda rota com amostra neles segue regravada até o
+ *       fim. O que a varredura solta nunca tem amostra mais antiga à frente.</li>
  *   <li>T11, dono que muda no meio: só o destino muda; com amostra já regravada, a rota segue regravada.</li>
  *   <li>T12, geração nova: é outro {@code routeId}; as amostras da antiga são descartadas ao sair.</li>
  *   <li>T13, falha de I/O: o disco de todos os recipientes é perdido, e o que está em memória segue a mesma ordem.</li>
@@ -95,13 +96,15 @@ import java.util.logging.Logger;
  * cauda fica em memória até um lote, para uma série redirecionada não virar um bloco por bloco de origem. São no máximo
  * {@value #MAX_LANES}; do destino seguinte em diante, ele divide uma faixa existente ({@link #laneFor}).</p>
  *
- * <p><strong>Varredura</strong> (D20). A cabeça de uma faixa pode ficar presa num nó <em>parado</em>
- * ({@link Sink#stalled}) com amostras de destinos vivos atrás dela: na principal, com este nó parado e séries que já têm
- * outro dono; nas outras, num destino parado. A varredura lê a faixa em ordem, solta o que anda e regrava o resto. Ela
- * termina no que estava em disco quando começou, então sempre termina, e é interrompida se a cabeça volta a andar. Só
- * começa se há na faixa uma rota de destino vivo: depois de uma varredura completa não sobra nenhuma, então a próxima
- * exige um redirecionamento, um destino que voltou ou uma amostra nova. Entre duas da mesma faixa há uma pausa de
- * {@value #SWEEP_PAUSE_FACTOR} vezes a duração da anterior.</p>
+ * <p><strong>Varredura</strong> (D20). A cabeça de uma faixa pode esperar por um nó <em>parado</em>
+ * ({@link Sink#stalled}) com amostras de outros destinos atrás dela: na principal, séries deste nó à frente das que já
+ * têm outro dono; nas outras, as de um destino à frente das de outro. A varredura lê a faixa em ordem, solta o que anda
+ * e regrava o resto, sem parar a cabeça, que segue saindo pelo que já foi regravado; por isso não recomeça quando o nó
+ * da cabeça volta a andar. Lê o que estava em disco quando começou, então sempre termina.</p>
+ *
+ * <p>Só começa se há na faixa uma rota que ela possa soltar: de outro destino, não parado. Na principal, soltar é entregar ou mudar para a faixa do destino,
+ * então o que a varredura leu não pede outra. Entre duas da mesma faixa há uma pausa de {@value #SWEEP_PAUSE_FACTOR}
+ * vezes a duração da anterior.</p>
  *
  * <p><strong>Teto</strong> (D29). Um registro de {@code b} bytes só é admitido em disco se
  * {@code físico + vivo + 2b ≤ teto} (do nó e da soma dos spills); senão, fica na memória e o spill é marcado
@@ -134,6 +137,8 @@ final class NodeSpill {
     /** Pausa entre duas varreduras da mesma faixa, em durações da anterior. */
     private static final long SWEEP_PAUSE_FACTOR = 4L;
     private static final long MIN_SWEEP_PAUSE_MS = 1_000L;
+    /** Espera seguida de uma varredura por espaço num destino que não está parado. */
+    private static final long MAX_SWEEP_WAIT_MS = 1_000L;
     /** Intervalo entre duas consultas de {@link #sweepDue} da mesma faixa, que percorre as rotas dela. */
     private static final long SWEEP_CHECK_INTERVAL_MS = 100L;
 
@@ -260,12 +265,13 @@ final class NodeSpill {
         this.sink = Objects.requireNonNull(sink, "sink");
         this.store = new SpillChunkStore(dir, Objects.requireNonNull(disk, "disk"));
         this.main = newLane();
+        this.mainState.stuckOn = nodeId;
         this.thread = Thread.ofPlatform().daemon(true).name("ngrrd-spill-" + nodeId).unstarted(this::run);
     }
 
-    /** Estado da varredura de uma faixa, além do que está nela. */
+    /** Estado da cabeça e da varredura de uma faixa, além do que está nela. */
     private static final class LaneState {
-        /** Destino em que a cabeça da faixa está presa, ou {@code null}. */
+        /** Destino em que a cabeça da faixa está presa, ou {@code null}; na principal, sempre este nó. */
         private String stuckOn;
         private long nextSweepMs = Long.MIN_VALUE;
         private long nextCheckMs = Long.MIN_VALUE;
@@ -273,8 +279,8 @@ final class NodeSpill {
         /** Tempo desta varredura esperando um destino vivo sem espaço; não conta na duração dela. */
         private long waitedMs;
         private long waitingSinceMs = Long.MIN_VALUE;
-        /** A varredura foi interrompida e só regrava até o fim do pedaço em leitura. */
-        private boolean interrupted;
+        /** Destinos com amostra regravada nesta varredura por falta de espaço: ela não espera mais por eles. */
+        private final Set<String> passed = new HashSet<>();
     }
 
     private SpillLane newLane() {
@@ -383,7 +389,7 @@ final class NodeSpill {
         return fullEpisodes.get();
     }
 
-    /** Varreduras terminadas, de todas as faixas, com as interrompidas. */
+    /** Varreduras terminadas, de todas as faixas. */
     long sweeps() {
         return sweeps.get();
     }
@@ -500,14 +506,10 @@ final class NodeSpill {
                 // O que sobrou das faixas em memória vem antes da principal: a próxima passada segue essa ordem.
                 return true;
             }
-            if (main.isSweeping()) {
-                progressed |= sweep(main, mainState, refill);
-            } else if (refill) {
+            if (refill) {
                 progressed |= refill();
-            } else if (sweepDue(main, mainState)) {
-                startSweep(main, mainState);
-                progressed = true;
             }
+            progressed |= sweepLane(main, mainState);
         }
         progressed |= sealAged(refill);
         progressed |= writeSealed(refill);
@@ -580,9 +582,12 @@ final class NodeSpill {
 
     // ---- saída da principal e das faixas
 
-    /** Entrega um bloco da principal pela rota atual de cada série (T4 a T6); para numa amostra deste nó sem espaço. */
+    /**
+     * Entrega um bloco da cabeça da principal pela rota atual de cada série (T4 a T6); para numa amostra deste nó sem
+     * espaço.
+     */
     private boolean refill() {
-        if (!takeHead(main)) {
+        if (!takeHead(main, mainState)) {
             return false;
         }
         boolean moved = false;
@@ -597,15 +602,15 @@ final class NodeSpill {
     }
 
     /**
-     * Tira da principal a amostra da cabeça dela: entrega ou, se a série é de outro nó e não anda, põe na casa dela.
-     * Devolve {@code false} se a amostra é deste nó e fica.
+     * Tira da principal a amostra da cabeça ou, com {@code swept}, a da varredura: entrega ou, se a série é de outro nó
+     * e não anda, põe na casa dela. Devolve {@code false} se a amostra é deste nó e fica.
      */
-    private boolean leaveMain(Sample sample, boolean onlyRedirected) {
+    private boolean leaveMain(Sample sample, boolean swept) {
         SpillLane home = homes.get(sample.routeId());
         if (home == null) {
-            Outcome outcome = sink.drain(sample, onlyRedirected);
+            Outcome outcome = sink.drain(sample, swept);
             if (outcome == Outcome.DELIVERED || outcome == Outcome.DROPPED) {
-                main.removeHead();
+                remove(main, swept);
                 liveSamples.decrementAndGet();
                 return true;
             }
@@ -615,7 +620,7 @@ final class NodeSpill {
             }
             home = laneFor(destination);
         }
-        main.removeHead();
+        remove(main, swept);
         moveToTail(home, sample);
         if (home.tail().size() >= batchMaxSamples || tailSamples > (long) MAX_TAIL_BATCHES * batchMaxSamples) {
             flushTails();
@@ -623,13 +628,27 @@ final class NodeSpill {
         return true;
     }
 
-    /** Põe em mão o próximo bloco da faixa: do disco ou, com ele vazio, a cauda. {@code false} se não há. */
-    private boolean takeHead(SpillLane lane) {
-        if (!lane.handExhausted()) {
+    private static void remove(SpillLane lane, boolean swept) {
+        if (swept) {
+            lane.removeSweepHead();
+        } else {
+            lane.removeHead();
+        }
+    }
+
+    /**
+     * Garante um bloco na cabeça da faixa: do disco, do que ficou de uma varredura à espera de um destino ou, sem nada
+     * disso nem varredura em curso, a cauda. {@code false} se não há o que a cabeça possa ler.
+     */
+    private boolean takeHead(SpillLane lane, LaneState state) {
+        if (lane.head() != null) {
             return true;
         }
-        if (lane.unreadBlocks() > 0) {
-            return pollBlock(lane);
+        if (lane.hasHeadBlock()) {
+            return pollBlock(lane, false);
+        }
+        if (lane.isSweeping()) {
+            return lane.takeKept();
         }
         long before = lane.tail().size();
         if (!lane.takeTail()) {
@@ -639,21 +658,14 @@ final class NodeSpill {
         return true;
     }
 
-    /** Uma passada por todas as faixas: entrega um bloco de cada, ou segue a varredura dela. */
+    /** Uma passada por todas as faixas: entrega um bloco de cada e segue, ou começa, a varredura dela. */
     private boolean drainLanes() {
         boolean progressed = false;
         for (Map.Entry<SpillLane, LaneState> entry : List.copyOf(lanes.entrySet())) {
             SpillLane lane = entry.getKey();
             LaneState state = entry.getValue();
-            if (lane.isSweeping()) {
-                progressed |= sweep(lane, state, false);
-            } else {
-                progressed |= drainLane(lane, state);
-                if (!failed && state.stuckOn != null && sweepDue(lane, state)) {
-                    startSweep(lane, state);
-                    progressed = true;
-                }
-            }
+            progressed |= drainLane(lane, state);
+            progressed |= sweepLane(lane, state);
             if (failed) {
                 return true;
             }
@@ -672,10 +684,13 @@ final class NodeSpill {
 
     /** Entrega um bloco da faixa pela rota atual de cada série (T7); para na primeira amostra sem espaço no destino. */
     private boolean drainLane(SpillLane lane, LaneState state) {
-        state.stuckOn = null;
-        if (!takeHead(lane)) {
+        if (!takeHead(lane, state)) {
+            if (!lane.isSweeping()) {
+                state.stuckOn = null;
+            }
             return false;
         }
+        state.stuckOn = null;
         boolean moved = false;
         Sample sample;
         while ((sample = lane.head()) != null) {
@@ -683,15 +698,15 @@ final class NodeSpill {
                 state.stuckOn = sink.destination(sample.routeId());
                 return moved;
             }
-            leaveLane(lane, sample);
+            leaveLane(lane, sample, false);
             moved = true;
         }
         return true;
     }
 
-    /** A cabeça da faixa foi entregue ou descartada; sem mais amostras dela ali, a rota deixa de ter casa. */
-    private void leaveLane(SpillLane lane, Sample sample) {
-        lane.removeHead();
+    /** A amostra da faixa foi entregue ou descartada; sem mais nenhuma dela ali, a rota deixa de ter casa. */
+    private void leaveLane(SpillLane lane, Sample sample, boolean swept) {
+        remove(lane, swept);
         liveSamples.decrementAndGet();
         if (!lane.contains(sample.routeId())) {
             homes.remove(sample.routeId());
@@ -778,42 +793,47 @@ final class NodeSpill {
 
     // ---- varredura
 
+    /** Segue a varredura da faixa ou, se for hora, começa uma. */
+    private boolean sweepLane(SpillLane lane, LaneState state) {
+        if (failed) {
+            return false;
+        }
+        if (lane.isSweeping()) {
+            return sweep(lane, state);
+        }
+        if (!sweepDue(lane, state)) {
+            return false;
+        }
+        startSweep(lane, state);
+        return true;
+    }
+
     /**
-     * A faixa pede varredura: a cabeça está presa num nó parado, há nela rota de destino vivo e a pausa desde a
-     * anterior passou.
+     * A faixa pede varredura: a cabeça espera por um nó parado, há nela rota que a varredura possa soltar, e a
+     * pausa desde a anterior passou.
      */
     private boolean sweepDue(SpillLane lane, LaneState state) {
         long now = clock.millis();
-        if (lane.isEmpty() || now < state.nextSweepMs || now < state.nextCheckMs) {
+        if (state.stuckOn == null || lane.isEmpty() || now < state.nextSweepMs || now < state.nextCheckMs) {
             return false;
         }
         state.nextCheckMs = now + SWEEP_CHECK_INTERVAL_MS;
-        if (lane == main) {
-            if (!sink.stalled(nodeId)) {
-                return false;
-            }
-            for (Long route : sink.redirectedRoutes()) {
-                if (lane.contains(route) && isLive(route)) {
+        return sink.stalled(state.stuckOn) && hasRouteToRelease(lane, state);
+    }
+
+    /**
+     * Há na faixa rota que uma varredura pode soltar: de um nó não parado que não é o da cabeça.
+     */
+    private boolean hasRouteToRelease(SpillLane lane, LaneState state) {
+        for (Long route : lane == main ? sink.redirectedRoutes() : lane.routes()) {
+            if (lane.contains(route)) {
+                String destination = sink.destination(route);
+                if (destination != null && !destination.equals(state.stuckOn) && !sink.stalled(destination)) {
                     return true;
                 }
             }
-            return false;
-        }
-        if (!sink.stalled(state.stuckOn)) {
-            return false;
-        }
-        for (Long route : lane.routes()) {
-            if (isLive(route)) {
-                return true;
-            }
         }
         return false;
-    }
-
-    /** O dono atual da rota não está parado. */
-    private boolean isLive(long routeId) {
-        String destination = sink.destination(routeId);
-        return destination != null && !sink.stalled(destination);
     }
 
     private void startSweep(SpillLane lane, LaneState state) {
@@ -823,51 +843,43 @@ final class NodeSpill {
         state.sweepStartMs = clock.millis();
         state.waitedMs = 0L;
         state.waitingSinceMs = Long.MIN_VALUE;
-        state.interrupted = false;
+        state.passed.clear();
+        state.passed.add(state.stuckOn);
         lane.startSweep();
         activeSweeps++;
     }
 
     /**
      * Um passo da varredura (T8 a T10): lê até {@value #SWEEP_BLOCKS_PER_STEP} blocos, solta o que anda e regrava o
-     * resto de cada um. Numa faixa, uma amostra de destino vivo sem espaço espera com o bloco em mão, em vez de ser
-     * regravada e lida de novo; na principal, ela vai para a casa da rota.
+     * resto de cada um. Na principal, uma amostra de outro dono sem espaço vai para a casa da rota; nas faixas, espera
+     * ({@link #waitsFor}) ou é regravada.
      */
-    private boolean sweep(SpillLane lane, LaneState state, boolean refill) {
-        // Na principal, só a volta do nó interrompe: um nó parado também passa por menos da metade da memória, quando
-        // um lote dele sai para mais uma tentativa.
-        if (!state.interrupted && (lane == main ? refill && !sink.stalled(nodeId)
-                : state.stuckOn == null || !sink.stalled(state.stuckOn))) {
-            state.interrupted = true;
-        }
+    private boolean sweep(SpillLane lane, LaneState state) {
         boolean moved = false;
         for (int i = 0; i < SWEEP_BLOCKS_PER_STEP; i++) {
-            if (lane.handExhausted()) {
-                if (!lane.hasBlocksToSweep() || (state.interrupted && lane.atChunkBoundary())) {
+            if (lane.sweepHead() == null) {
+                if (!lane.hasBlocksToSweep()) {
                     finishSweep(lane, state);
                     return true;
                 }
-                if (!pollBlock(lane)) {
+                if (!pollBlock(lane, true)) {
                     return true;
                 }
             }
-            while (!lane.handExhausted()) {
-                Sample sample = lane.head();
-                if (state.interrupted || lane.isKept(sample.routeId())) {
-                    lane.keepHead();
+            Sample sample;
+            while ((sample = lane.sweepHead()) != null) {
+                if (lane.isKept(sample.routeId())) {
+                    lane.keepSweepHead();
                 } else if (lane == main) {
                     if (!leaveMain(sample, true)) {
-                        lane.keepHead();
+                        lane.keepSweepHead();
                     }
                 } else if (sink.drain(sample, false) != Outcome.WAIT) {
-                    leaveLane(lane, sample);
-                } else if (isLive(sample.routeId())) {
-                    if (state.waitingSinceMs == Long.MIN_VALUE) {
-                        state.waitingSinceMs = clock.millis();
-                    }
+                    leaveLane(lane, sample, true);
+                } else if (waitsFor(sink.destination(sample.routeId()), state)) {
                     return moved;
                 } else {
-                    lane.keepHead();
+                    lane.keepSweepHead();
                 }
                 if (failed) {
                     return true;
@@ -885,6 +897,24 @@ final class NodeSpill {
         return true;
     }
 
+    /**
+     * A varredura de uma faixa espera, com o bloco em mão, por espaço em {@code destination}, em vez de regravar e ler
+     * de novo o que é dele. Não espera pelo nó que prende a cabeça, por um parado, por um que já teve amostra regravada
+     * nesta varredura (a cabeça disputa com ela o espaço dele) nem por mais de {@value #MAX_SWEEP_WAIT_MS} ms seguidos.
+     */
+    private boolean waitsFor(String destination, LaneState state) {
+        long now = clock.millis();
+        if (state.waitingSinceMs == Long.MIN_VALUE) {
+            state.waitingSinceMs = now;
+        }
+        if (now - state.waitingSinceMs < MAX_SWEEP_WAIT_MS && (destination == null
+                || !(state.passed.contains(destination) || sink.stalled(destination)))) {
+            return true;
+        }
+        state.passed.add(destination);
+        return false;
+    }
+
     private void finishSweep(SpillLane lane, LaneState state) {
         lane.finishSweep();
         activeSweeps--;
@@ -895,7 +925,7 @@ final class NodeSpill {
         sweeps.incrementAndGet();
     }
 
-    /** Regrava o que ficou do bloco em mão, num bloco só; {@code false} se a gravação falhou. */
+    /** Regrava o que ficou do bloco da varredura, num bloco só; {@code false} se a gravação falhou. */
     private boolean rewriteKept(SpillLane lane) {
         List<Sample> kept = lane.keptSamples();
         if (!kept.isEmpty()) {
@@ -909,7 +939,7 @@ final class NodeSpill {
             }
             recordWritten(bytes, kept);
         }
-        lane.releaseHand();
+        lane.releaseSweepHand();
         return true;
     }
 
@@ -1217,13 +1247,16 @@ final class NodeSpill {
 
     // ---- leitura e falhas
 
-    /** Põe em mão o próximo bloco em disco da faixa; numa falha, dá o disco como perdido e devolve {@code false}. */
-    private boolean pollBlock(SpillLane lane) {
+    /**
+     * Lê o próximo bloco em disco da faixa para a cabeça ou, com {@code swept}, para a varredura; numa falha, dá o
+     * disco como perdido e devolve {@code false}.
+     */
+    private boolean pollBlock(SpillLane lane, boolean swept) {
         byte[] bytes;
         SpillBlockCodec.Block block;
         try {
             assertSpillThread();
-            bytes = lane.poll();
+            bytes = swept ? lane.pollSweep() : lane.pollHead();
             block = SpillBlockCodec.decodeBlock(bytes);
         } catch (IOException | IllegalArgumentException e) {
             fail("ler o spill", e);
@@ -1231,7 +1264,11 @@ final class NodeSpill {
         }
         unmarkOnDisk(block.samples());
         liveBytes -= bytes.length;
-        lane.setInHand(block.samples(), block.tsBase());
+        if (swept) {
+            lane.setSweepHead(block.samples(), block.tsBase());
+        } else {
+            lane.setHead(block.samples(), block.tsBase());
+        }
         publishUsage();
         return true;
     }

@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntUnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -48,13 +49,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Modelo do cluster visto por um {@link NodeSpill}: faz o papel do dispatcher, com as decisões do {@code SpillSink}
  * (espaço do dono, metade da memória de A para reabastecer e, em {@link #redirectedRoutes}, só destinos no ar e com
- * espaço). As séries x saíram do nó A (o do spill) para o nó B logo depois da carga, y continua em A, e cada nó tem
- * uma memória com capacidade. A rota 0 é y; as demais são x.
+ * espaço). As séries x saíram do nó A (o do spill) para o nó B logo depois da carga, y continua em A, e
+ * cada nó tem uma memória com capacidade. A rota 0 é y; as demais são x.
  *
  * <p>A unidade de tempo é a passada da thread do spill ({@code afterProgress}, chamada uma vez por passada): em cada
- * uma o relógio anda 1 ms e cada nó no ar absorve um lote a cada {@code period} passadas. Depois da carga, tudo roda
- * na própria thread do spill, então a sequência de decisões não depende da máquina. O modelo não reproduz a pausa de x
- * no dono novo (ver {@code WriteDispatcher#releaseStuckSpillPauses}): um nó no ar absorve qualquer amostra da memória
+ * uma o relógio anda 1 ms e cada nó no ar absorve um lote a cada {@code period} passadas. Depois da carga, tudo roda na
+ * própria thread do spill, então a sequência de decisões não depende da máquina. O modelo não reproduz a pausa de x no
+ * dono novo (ver {@code WriteDispatcher#releaseStuckSpillPauses}): um nó no ar absorve qualquer amostra da memória
  * dele.</p>
  *
  * <p>Toda execução confere, por sequência, que cada rota sai em ordem, que entregues, descartadas pela troca de
@@ -86,6 +87,9 @@ final class SpillClusterModel implements NodeSpill.Sink {
     private double fill;
     /** Na carga, reparte as amostras por igual entre todas as séries, y inclusive. */
     boolean spreadLoad;
+    /** Na carga, a série de cada amostra, pela posição dela; {@code null} para a repartição normal. */
+    IntUnaryOperator loadPlan;
+    private int loaded;
     String dataSource = "in";
     int admissionsLeft;
     private double admissionShare;
@@ -107,7 +111,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
     private NodeSpill spill;
     private Path dir;
     private BooleanSupplier goal;
-    /** Maior tamanho dos arquivos do spill no fim de uma passada. */
+    /** Maior uso do disco no fim de uma passada. */
     long maxOnDisk;
     /** Maior diferença entre o uso físico e o vivo com os cabeçalhos: o que já foi lido e ainda ocupa o disco. */
     long maxWaste;
@@ -156,6 +160,9 @@ final class SpillClusterModel implements NodeSpill.Sink {
     }
 
     private Sample nextLoaded() {
+        if (loadPlan != null) {
+            return admitted(current.get(loadPlan.applyAsInt(loaded++)));
+        }
         if (spreadLoad) {
             nextRedirected = (nextRedirected + 1) % current.size();
             return admitted(current.get(nextRedirected));
@@ -270,12 +277,13 @@ final class SpillClusterModel implements NodeSpill.Sink {
         return held ? nodeA.name : route.detached ? null : route.owner.name;
     }
 
-    /** Parado no modelo: fora do ar, com ao menos um lote esperando. */
+    /** Parado no modelo: fora do ar, com ao menos um lote esperando, ou na metade parada de {@code flapPeriod}. */
     @Override
     public boolean stalled(String node) {
         for (ModelNode candidate : nodes) {
             if (candidate.name.equals(node)) {
-                return candidate.stopped && candidate.memory >= BATCH;
+                return candidate.flapPeriod > 0 ? steps % candidate.flapPeriod < candidate.flapPeriod / 2
+                        : candidate.stopped && candidate.memory >= BATCH;
             }
         }
         return false;
@@ -285,8 +293,9 @@ final class SpillClusterModel implements NodeSpill.Sink {
     public Collection<Long> redirectedRoutes() {
         List<Long> ids = new ArrayList<>();
         if (!held) {
-            for (Route route : current) {
-                if (route.owner != nodeA && route.pending > 0 && !route.owner.stopped && route.owner.hasRoom()) {
+            for (Route route : routes) {
+                if (route.pending > 0 && !route.detached && route.owner != nodeA && !route.owner.stopped
+                        && route.owner.hasRoom()) {
                     ids.add((long) route.id);
                 }
             }
@@ -326,7 +335,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
         if (held) {
             return;
         }
-        // Com o spill vazio, a thread dele espera 200 ms por passada: o modelo avança sozinho até a próxima admissão.
+        // Com o spill vazio, uma passada da thread dele não faz nada: o modelo avança sozinho até a próxima admissão.
         do {
             advance();
         } while (!held && spill.liveSamples() == 0L);
@@ -455,7 +464,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
                     + steps);
             assertEquals(0L, orderViolations, "ordem por série violada: " + report);
             assertEquals(0L, spill.ceilingViolations(), "conta do teto violada: " + report);
-            assertTrue(maxOnDisk <= ceiling, "maior uso real do disco: " + maxOnDisk + " " + report);
+            assertTrue(maxOnDisk <= ceiling, "maior uso do disco: " + maxOnDisk + " " + report);
             assertAccounted();
             if (report.goalReached() && pending() == 0L) {
                 assertFalse(spill.isSweeping(), "varredura aberta com o spill vazio: " + report);
@@ -537,6 +546,8 @@ final class SpillClusterModel implements NodeSpill.Sink {
         int capacity = 10 * BATCH;
         int period = 4;
         boolean stopped;
+        /** Com valor, alterna entre parado e não parado a cada meio período, seja qual for o ritmo: o nó no limiar. */
+        int flapPeriod;
         int memory;
         /** Passada em que o nó voltou, para {@link #maxWait}. */
         long liveSince;

@@ -33,18 +33,21 @@ import java.util.Set;
 import java.util.function.LongSupplier;
 
 /**
- * Uma faixa do spill: um FIFO de amostras, do mais antigo para o mais novo {@code bloco em mão → regravados → blocos
- * em disco → cauda em memória}, com a contagem por rota e o estado da varredura dela. As regras de quem entra e quem
- * sai ficam em {@link NodeSpill}.
+ * Uma faixa do spill: um FIFO de amostras, do mais antigo para o mais novo {@code bloco da cabeça → regravados →
+ * bloco da varredura → blocos em disco → cauda em memória}, com a contagem por rota e o estado da varredura dela. As
+ * regras de quem entra e quem sai ficam em {@link NodeSpill}.
+ *
+ * <p><strong>Duas leituras.</strong> A cabeça sai pela frente da faixa. Uma varredura lê mais adiante, sem parar a
+ * cabeça: os blocos lidos que precisam ficar vão, na mesma ordem, para uma lista à parte ({@link #appendRewritten}), de
+ * onde a cabeça lê enquanto a varredura segue. Assim, ela nunca volta ao começo porque o nó da cabeça voltou a andar.
+ * {@link #finishSweep} junta os regravados na frente dos ainda não lidos.</p>
  *
  * <p>Os blocos em disco ficam em pedaços do {@link SpillChunkStore}: grava no último, lê do primeiro e apaga cada
- * pedaço inteiro quando o último bloco dele é lido. Não há compactação: o desperdício é a parte já lida do pedaço que
- * está sendo lido, no máximo um por faixa. Para isso valer com varreduras, uma varredura começa fechando o último
- * pedaço ({@link #startSweep}) e só termina num fim de pedaço ({@link #atChunkBoundary}).</p>
+ * pedaço inteiro quando o último bloco dele é lido. Não há compactação: o desperdício é a parte já lida dos pedaços em
+ * leitura, no máximo dois por faixa (o da cabeça e o da varredura). Para isso valer depois da varredura, ela começa
+ * fechando o último pedaço ({@link #startSweep}) e lê até o fim dele.</p>
  *
- * <p>Durante uma varredura, os blocos lidos que precisam ficar vão, na mesma ordem, para uma lista à parte
- * ({@link #appendRewritten}); {@link #finishSweep} a põe de volta na frente dos ainda não lidos. Não é thread-safe: só
- * a thread do spill usa esta classe.</p>
+ * <p>Não é thread-safe: só a thread do spill usa esta classe.</p>
  */
 final class SpillLane {
 
@@ -57,17 +60,39 @@ final class SpillLane {
     /** A próxima gravação abre um pedaço, mesmo com espaço no último. */
     private boolean tailClosed;
 
-    private List<Sample> inHand;
-    private int cursor;
-    private long inHandTsBase;
+    /** Bloco da cabeça, com ao menos uma amostra por sair, ou {@code null}. */
+    private Hand front;
     private List<Sample> tail = new ArrayList<>();
     private final Map<Long, Integer> samplesByRoute = new HashMap<>();
     private long samples;
 
     private boolean sweeping;
+    /** Blocos não lidos que ainda são desta varredura. */
     private int sweepBlocks;
+    /** Bloco da varredura, até o que ficou dele ser regravado, ou {@code null}. */
+    private Hand swept;
     private final Set<Long> keptRoutes = new HashSet<>();
     private final List<Sample> keptSamples = new ArrayList<>();
+
+    /** Um bloco lido: as amostras de {@code cursor} em diante ainda estão nele. */
+    private static final class Hand {
+        private final List<Sample> block;
+        private final long tsBase;
+        private int cursor;
+
+        private Hand(List<Sample> block, long tsBase) {
+            this.block = block;
+            this.tsBase = tsBase;
+        }
+
+        private Sample current() {
+            return cursor < block.size() ? block.get(cursor) : null;
+        }
+
+        private List<Sample> rest() {
+            return block.subList(cursor, block.size());
+        }
+    }
 
     /** @param chunkBytes tamanho dos pedaços novos, lido a cada pedaço aberto */
     SpillLane(SpillChunkStore store, LongSupplier chunkBytes) {
@@ -108,51 +133,50 @@ final class SpillLane {
         samples--;
     }
 
-    // ------------------------------------------------------------------ bloco em mão e cauda
+    // ------------------------------------------------------------------ cabeça e cauda
 
     /** A primeira amostra da faixa, ou {@code null} se é preciso ler um bloco antes. */
     Sample head() {
-        return inHand == null ? null : inHand.get(cursor);
+        return front == null ? null : front.current();
     }
 
     /** A primeira amostra saiu da faixa. */
     void removeHead() {
-        removed(inHand.get(cursor));
-        advance();
-    }
-
-    /** A primeira amostra fica: a varredura a regrava. */
-    void keepHead() {
-        Sample sample = inHand.get(cursor);
-        keptRoutes.add(sample.routeId());
-        keptSamples.add(sample);
-        advance();
-    }
-
-    private void advance() {
-        cursor++;
-        if (cursor == inHand.size() && !sweeping) {
-            inHand = null;
+        removed(front.current());
+        front.cursor++;
+        if (front.current() == null) {
+            front = null;
         }
     }
 
-    /** O bloco em mão foi todo percorrido (só numa varredura, que ainda regrava o que ficou dele). */
-    boolean handExhausted() {
-        return inHand == null || cursor == inHand.size();
+    void setHead(List<Sample> block, long tsBase) {
+        front = new Hand(block, tsBase);
     }
 
-    void setInHand(List<Sample> block, long tsBase) {
-        inHand = block;
-        cursor = 0;
-        inHandTsBase = tsBase;
+    /** A cabeça tem bloco em disco para ler: um regravado ou, sem varredura em curso, um não lido. */
+    boolean hasHeadBlock() {
+        return rewrittenBlocks > 0 || (!sweeping && unreadBlocks > 0);
     }
 
-    /** Põe em mão a cauda em memória; {@code false} sem cauda. */
+    /**
+     * Com a varredura parada no meio de um bloco e nada regravado à frente, põe na cabeça o que já ficou dele;
+     * {@code false} se não há.
+     */
+    boolean takeKept() {
+        if (rewrittenBlocks > 0 || keptSamples.isEmpty()) {
+            return false;
+        }
+        setHead(new ArrayList<>(keptSamples), swept.tsBase);
+        keptSamples.clear();
+        return true;
+    }
+
+    /** Põe na cabeça a cauda em memória; {@code false} sem cauda. Só sem varredura e sem bloco em disco. */
     boolean takeTail() {
         if (tail.isEmpty()) {
             return false;
         }
-        setInHand(tail, tail.get(0).write().tsEpochMs());
+        setHead(tail, tail.get(0).write().tsEpochMs());
         tail = new ArrayList<>();
         return true;
     }
@@ -174,23 +198,9 @@ final class SpillLane {
 
     // ------------------------------------------------------------------ disco
 
-    /** Blocos ainda não lidos, sem os regravados por uma varredura em curso. */
-    int unreadBlocks() {
-        return unreadBlocks;
-    }
-
     /** Blocos em disco, com os regravados. */
     int blocks() {
         return unreadBlocks + rewrittenBlocks;
-    }
-
-    /** Bytes já lidos de pedaços que ainda ocupam o disco. */
-    long consumedBytes() {
-        long total = 0L;
-        for (Chunk chunk : unread) {
-            total += chunk.consumedBytes();
-        }
-        return total;
     }
 
     void append(byte[] block) throws IOException {
@@ -204,20 +214,36 @@ final class SpillLane {
         unreadBlocks++;
     }
 
-    /** Lê o primeiro bloco em disco e apaga o pedaço dele se era o último. */
-    byte[] poll() throws IOException {
-        Chunk head = unread.peekFirst();
-        if (head == null) {
-            throw new IOException("spill sem o bloco esperado (" + unreadBlocks + " pendentes)");
+    /** Lê o próximo bloco da cabeça ({@link #hasHeadBlock}). */
+    byte[] pollHead() throws IOException {
+        if (rewrittenBlocks > 0) {
+            byte[] block = poll(rewritten);
+            rewrittenBlocks--;
+            return block;
         }
-        byte[] block = store.read(head);
+        byte[] block = poll(unread);
         unreadBlocks--;
-        if (sweeping) {
-            sweepBlocks--;
+        return block;
+    }
+
+    /** Lê o próximo bloco da varredura ({@link #hasBlocksToSweep}). */
+    byte[] pollSweep() throws IOException {
+        byte[] block = poll(unread);
+        unreadBlocks--;
+        sweepBlocks--;
+        return block;
+    }
+
+    /** Lê o primeiro bloco da lista e apaga o pedaço dele se era o último gravado nele. */
+    private byte[] poll(Deque<Chunk> chunks) throws IOException {
+        Chunk first = chunks.peekFirst();
+        if (first == null) {
+            throw new IOException("spill sem o bloco esperado (" + blocks() + " pendentes)");
         }
-        if (head.unreadBlocks() == 0) {
-            unread.pollFirst();
-            store.delete(head);
+        byte[] block = store.read(first);
+        if (first.unreadBlocks() == 0) {
+            chunks.pollFirst();
+            store.delete(first);
         }
         return block;
     }
@@ -228,9 +254,14 @@ final class SpillLane {
         return sweeping;
     }
 
-    /** Começa uma varredura do bloco em mão e dos blocos em disco agora; o que for gravado depois fica fora dela. */
+    /**
+     * Começa uma varredura do bloco da cabeça e dos blocos em disco agora; o que for gravado depois fica fora dela.
+     * A cabeça passa a ler o que a varredura deixa para trás.
+     */
     void startSweep() {
         sweeping = true;
+        swept = front;
+        front = null;
         sweepBlocks = unreadBlocks;
         tailClosed = true;
     }
@@ -240,9 +271,27 @@ final class SpillLane {
         return sweepBlocks > 0;
     }
 
-    /** Nenhum pedaço ficou lido pela metade: a varredura pode terminar aqui. */
-    boolean atChunkBoundary() {
-        return unread.isEmpty() || unread.peekFirst().consumedBytes() == 0L;
+    /** A próxima amostra da varredura, ou {@code null} se o bloco dela acabou. */
+    Sample sweepHead() {
+        return swept == null ? null : swept.current();
+    }
+
+    void setSweepHead(List<Sample> block, long tsBase) {
+        swept = new Hand(block, tsBase);
+    }
+
+    /** A amostra da varredura saiu da faixa. */
+    void removeSweepHead() {
+        removed(swept.current());
+        swept.cursor++;
+    }
+
+    /** A amostra da varredura fica: é regravada, e as seguintes da mesma rota também. */
+    void keepSweepHead() {
+        Sample sample = swept.current();
+        keptRoutes.add(sample.routeId());
+        keptSamples.add(sample);
+        swept.cursor++;
     }
 
     /** A rota já teve amostra regravada nesta varredura: as seguintes também têm de ser. */
@@ -250,17 +299,17 @@ final class SpillLane {
         return keptRoutes.contains(routeId);
     }
 
-    /** O que ficou do bloco em mão, à espera de {@link #appendRewritten}. */
+    /** O que ficou do bloco da varredura, à espera de {@link #appendRewritten}. */
     List<Sample> keptSamples() {
         return keptSamples;
     }
 
     /** {@link #keptSamples()} codificadas com a base e a ordem do bloco de origem, no máximo 13/12 dele. */
     byte[] encodeKept() {
-        return SpillBlockCodec.encode(keptSamples, inHandTsBase, inHand);
+        return SpillBlockCodec.encode(keptSamples, swept.tsBase, swept.block);
     }
 
-    /** Guarda, atrás dos já regravados, o bloco com o que ficou do bloco em mão. */
+    /** Guarda, atrás dos já regravados, o bloco com o que ficou do bloco da varredura. */
     void appendRewritten(byte[] block) throws IOException {
         Chunk last = rewritten.peekLast();
         if (last == null || last.isFull()) {
@@ -271,14 +320,13 @@ final class SpillLane {
         rewrittenBlocks++;
     }
 
-    /** O bloco em mão terminou, com o que ficou dele já regravado. */
-    void releaseHand() {
-        inHand = null;
-        cursor = 0;
+    /** O bloco da varredura terminou, com o que ficou dele já regravado. */
+    void releaseSweepHand() {
+        swept = null;
         keptSamples.clear();
     }
 
-    /** Fim ou interrupção da varredura: os regravados voltam para a frente dos não lidos. */
+    /** Fim da varredura: os regravados voltam para a frente dos não lidos. */
     void finishSweep() {
         for (Iterator<Chunk> it = rewritten.descendingIterator(); it.hasNext(); ) {
             unread.addFirst(it.next());
@@ -295,9 +343,10 @@ final class SpillLane {
 
     /** O disco foi perdido: a faixa fica só com o que está em memória, na mesma ordem. Os arquivos são do chamador. */
     void loseDisk() {
-        List<Sample> rest = new ArrayList<>(keptSamples);
-        if (inHand != null) {
-            rest.addAll(inHand.subList(cursor, inHand.size()));
+        List<Sample> rest = new ArrayList<>(memory());
+        rest.addAll(keptSamples);
+        if (swept != null) {
+            rest.addAll(swept.rest());
         }
         rest.addAll(tail);
         unread.clear();
@@ -306,6 +355,7 @@ final class SpillLane {
         rewrittenBlocks = 0;
         sweeping = false;
         sweepBlocks = 0;
+        swept = null;
         tailClosed = false;
         keptRoutes.clear();
         keptSamples.clear();
@@ -313,9 +363,9 @@ final class SpillLane {
         replaceMemory(rest);
     }
 
-    /** O que a faixa tem em memória, do mais antigo para o mais novo; só depois de {@link #loseDisk()}. */
+    /** O bloco da cabeça; depois de {@link #loseDisk()}, tudo o que a faixa tem, do mais antigo para o mais novo. */
     List<Sample> memory() {
-        return inHand == null ? List.of() : inHand.subList(cursor, inHand.size());
+        return front == null ? List.of() : front.rest();
     }
 
     /** Troca o conteúdo da faixa por {@code rest}; só depois de {@link #loseDisk()}. */
@@ -326,10 +376,9 @@ final class SpillLane {
             added(sample);
         }
         if (rest.isEmpty()) {
-            inHand = null;
-            cursor = 0;
+            front = null;
         } else {
-            setInHand(rest, rest.get(0).write().tsEpochMs());
+            setHead(rest, rest.get(0).write().tsEpochMs());
         }
     }
 }
