@@ -1716,7 +1716,7 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   soma dos spills (`client.spill.maxBytesTotal`) valem sobre o uso físico do disco. O spill grava em arquivos
   sequenciais (pedaços de `teto / 1024`, até 16 MiB), e cada pedaço é apagado inteiro depois de lido, sem compactação.
   Um bloco só é admitido se `físico + vivo + 2 × bloco ≤ teto`: o vivo só chega à metade do teto, e a outra metade é
-  folga para os pedaços lidos em parte (até ~3,4% do teto) e para os blocos que mudam de lugar no spill. Cada bloco
+  folga para os pedaços lidos em parte (até ~6,5% do teto) e para os blocos que mudam de lugar no spill. Cada bloco
   ocupa no disco, além dos próprios bytes, 8 B de cabeçalho do registro, que entram na conta. Eles só pesam em blocos
   pequenos:
 
@@ -1781,17 +1781,20 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   spills varia, o `motivo=total` de um nó em spill pode ir e voltar; o WARN segue no máximo um a cada 10 min por nó.
 
   **Séries que mudaram de dono.** Cada spill tem uma faixa principal e até 32 faixas por destino. Uma amostra de série
-  redirecionada que o dono novo não absorve vai para a faixa dele e deixa a principal seguir, então um destino fora do
-  ar não segura as amostras dos outros. Quando a cabeça de uma faixa está presa num nó parado (menos de um lote com
-  desfecho em 1 s) e atrás dela há séries de donos vivos, uma **varredura** relê a faixa, solta essas séries e regrava
-  o resto na mesma ordem. Ela não precisa de espaço livre no teto, é interrompida se o nó volta e respeita uma pausa
-  entre duas da mesma faixa: 4 vezes a duração da anterior, no mínimo 1 s. A métrica `spillSweeps` conta as terminadas,
-  com as interrompidas. O valor sobe devagar durante uma parada com redirecionamentos.
+  redirecionada que o dono novo não absorve vai para a faixa dele e deixa a principal seguir, então, com até 32
+  destinos, um que está fora do ar não segura as amostras dos outros.
+
+  A primeira amostra de uma faixa pode ser de um nó parado (menos de um lote com desfecho em 1 s) ou lento (no ritmo do
+  último segundo, levaria mais de 10 s para esvaziar o que a faixa tem em disco). Se atrás dela há séries de outros
+  destinos, que não estão parados, uma **varredura** relê a faixa, solta essas séries e regrava o resto na mesma ordem.
+  Enquanto isso, a faixa continua saindo para o nó parado ou lento, no ritmo dele. A varredura não precisa de espaço
+  livre no teto e respeita uma pausa entre duas da mesma faixa: 4 vezes a duração da anterior, no mínimo 1 s. Assim ela
+  ocupa no máximo um quinto do tempo da thread do spill, mesmo com um nó lento por horas. A métrica `spillSweeps`
+  conta as terminadas.
 
   - Com mais de 32 destinos ao mesmo tempo num spill, alguns dividem uma faixa e podem esperar um pelo outro. A ordem
     de cada série não muda.
-  - Com o nó do spill lento, mas não parado, as séries redirecionadas que já estavam gravadas saem no ritmo dele: a
-    varredura da faixa principal só começa com o nó parado.
+  - Uma varredura também descarta as amostras de gerações já substituídas, que ocupariam o teto até o nó voltar.
 
   Se o uso físico passar do teto, sai `NGRRD_CLIENT_SPILL_CEILING_VIOLATION` (`SEVERE`), que indica defeito na conta.
 

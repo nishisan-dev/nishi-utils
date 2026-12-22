@@ -117,10 +117,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     garantia para a aplicação são as marcas (`client.writeFailureReporting: marks`): o que não foi confirmado, ela
     reenvia. Antes de reiniciar um cliente com um nó parado, espere `spillSamples` (por nó, em `bufferByNode`: as
     amostras no spill, em disco e nos blocos dele em memória) chegar a `0`, ou esteja pronto para reenviar.
-  - Amostras de séries que mudaram de dono saem para uma faixa do dono novo (até 32 por spill), e um destino fora do ar
-    não segura as amostras dos outros. Uma faixa presa num nó parado é relida por uma varredura, que solta as séries de
-    donos vivos e regrava o resto. Ela não depende de espaço livre no teto e tem pausa mínima entre duas da mesma faixa.
-    Métrica `spillSweeps`.
+  - Amostras de séries que mudaram de dono saem para uma faixa do dono novo (até 32 por spill). Com até 32 destinos ao
+    mesmo tempo, um destino fora do ar não segura as amostras dos outros; acima disso, alguns dividem uma faixa e podem
+    esperar um pelo outro. Uma faixa presa num nó parado ou lento é relida por uma varredura, que solta as séries dos
+    outros destinos e regrava o resto. Ela não depende de espaço livre no teto e tem pausa mínima entre duas da mesma
+    faixa. Métrica `spillSweeps`.
   - O teto do spill (`client.spill.maxBytesPerNode` e `client.spill.maxBytesTotal`) vale sobre o uso físico. Um bloco
     só é admitido se `físico + vivo + 2 × bloco ≤ teto`, e a conta inclui os 8 B de cabeçalho de cada registro. Eles
     pesam só em blocos pequenos: 18% do uso com blocos de 36 B, 3,4% com 225 B e 0,1% com 7 KB.
@@ -225,8 +226,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
 - Falha intermitente de um teste de entrega com `closeOnNode` (issue #218), anterior à 8.16 e sem causa conhecida.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
-- Com o nó do spill lento, mas não parado, as séries redirecionadas que já estavam gravadas saem no ritmo dele: a
-  varredura da faixa principal só começa com o nó parado (menos de um lote com desfecho em 1 s).
+- Com mais de 32 destinos ao mesmo tempo no spill de um nó, alguns dividem uma faixa e podem esperar um pelo outro. A
+  ordem de cada série não muda.
 - A admissão no spill pela soma dos spills (`client.spill.maxBytesTotal`) lê o uso dos outros spills sem
   coordenação. Com vários nós enchendo o spill ao mesmo tempo, o uso contabilizado pode passar do `maxBytesTotal` por
   até cerca de um bloco por spill concorrente. Medido com blocos de ~880 B antes da troca do armazenamento do spill:
