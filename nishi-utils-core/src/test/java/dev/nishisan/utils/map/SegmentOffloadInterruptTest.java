@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -168,7 +169,10 @@ class SegmentOffloadInterruptTest {
     @Test
     void leitoresEscritorECompactacaoSimultaneosSobInterrupcao() throws Exception {
         int keys = 40;
-        int rounds = 30;
+        int minRounds = 30;
+        int readers = 3;
+        CountDownLatch firstLaps = new CountDownLatch(readers);
+        AtomicInteger lastRound = new AtomicInteger();
         AtomicBoolean done = new AtomicBoolean();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         AtomicInteger compactions = new AtomicInteger();
@@ -176,11 +180,10 @@ class SegmentOffloadInterruptTest {
         try (SegmentOffloadStrategy<String, String> segments = open(false)) {
             for (int k = 0; k < keys; k++) {
                 segments.put("k" + k, "k" + k + ":0");
-                expected.put("k" + k, "k" + k + ":" + rounds);
             }
             List<Thread> workers = new ArrayList<>();
-            for (int i = 0; i < 3; i++) {
-                workers.add(worker(done, failure, () -> readUntil(done, segments, keys)));
+            for (int i = 0; i < readers; i++) {
+                workers.add(worker(done, failure, () -> readUntil(done, firstLaps, segments, keys)));
             }
             workers.add(worker(done, failure, () -> {
                 boolean lastPass;
@@ -198,12 +201,14 @@ class SegmentOffloadInterruptTest {
                 } while (!lastPass);
             }));
             Thread writer = worker(done, failure, () -> {
-                for (int round = 1; round <= rounds; round++) {
+                // Keeps writing until every reader has gone through all the keys.
+                for (int round = 1; round <= minRounds || (firstLaps.getCount() > 0 && !done.get()); round++) {
                     Thread.interrupted();
                     for (int k = 0; k < keys; k++) {
                         String key = "k" + k;
                         assertEquals(key + ":" + (round - 1), segments.put(key, key + ":" + round));
                     }
+                    lastRound.set(round);
                 }
                 done.set(true);
             });
@@ -218,6 +223,10 @@ class SegmentOffloadInterruptTest {
                 assertFalse(worker.isAlive());
             }
             assertNull(failure.get(), () -> "falha: " + failure.get());
+            assertEquals(0, firstLaps.getCount(), "todo leitor deve completar uma volta durante as gravações");
+            for (int k = 0; k < keys; k++) {
+                expected.put("k" + k, "k" + k + ":" + lastRound.get());
+            }
             assertTrue(compactions.get() > 0, "nenhuma compactação trocou o arquivo");
             assertEquals(expected, contents(segments));
         }
@@ -236,8 +245,10 @@ class SegmentOffloadInterruptTest {
         }
     }
 
-    private static void readUntil(AtomicBoolean done, SegmentOffloadStrategy<String, String> segments, int keys) {
+    private static void readUntil(AtomicBoolean done, CountDownLatch firstLaps,
+            SegmentOffloadStrategy<String, String> segments, int keys) {
         int[] lastSeen = new int[keys];
+        boolean lapped = false;
         while (!done.get()) {
             Thread.interrupted();
             for (int k = 0; k < keys; k++) {
@@ -248,6 +259,10 @@ class SegmentOffloadInterruptTest {
                 int version = Integer.parseInt(value.substring(prefix.length()));
                 assertTrue(version >= lastSeen[k], "k" + k + " voltou de " + lastSeen[k] + " para " + version);
                 lastSeen[k] = version;
+            }
+            if (!lapped) {
+                lapped = true;
+                firstLaps.countDown();
             }
         }
     }
