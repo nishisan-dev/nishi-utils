@@ -958,12 +958,17 @@ public final class NGridNode implements Closeable {
             return;
         }
         IOException first = null;
-        try {
-            for (DistributedQueue<Serializable> q : queues.values()) {
-                q.close();
+        for (Map.Entry<String, DistributedQueue<Serializable>> entry : queues.entrySet()) {
+            try {
+                entry.getValue().close();
+            } catch (IOException | RuntimeException e) {
+                // Every queue is closed no matter which one failed: the rest of this method depends on it.
+                LOGGER.log(Level.WARNING, "Failed to close queue " + entry.getKey(), e);
+                if (first == null) {
+                    first = e instanceof IOException io ? io : new IOException("Failed to close queue "
+                            + entry.getKey(), e);
+                }
             }
-        } catch (IOException e) {
-            first = e;
         }
         for (DistributedMap<Serializable, Serializable> m : maps.values()) {
             try {

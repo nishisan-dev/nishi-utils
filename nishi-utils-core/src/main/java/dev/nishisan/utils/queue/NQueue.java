@@ -192,6 +192,8 @@ public class NQueue<T> implements Closeable {
     private long outOfOrderCount = 0;
     private final boolean orderDetectionEnabled;
     private volatile boolean closed, shutdownRequested;
+    /** Held for the whole of {@link #close()}, which releases {@code lock} while the compaction finishes. */
+    private final ReentrantLock closeLock = new ReentrantLock();
     private PreIndexedItem<T> handoffItem;
 
     // ── Collaborators ────────────────────────────────────────────────────────
@@ -270,10 +272,6 @@ public class NQueue<T> implements Closeable {
 
         @Override
         public void beforeSwap() throws IOException {
-            if (closed) {
-                // A compaction that outlived close() must not replace a file another instance may have open.
-                throw new ClosedChannelException();
-            }
             settlePendingStateLocked();
         }
 
@@ -469,6 +467,7 @@ public class NQueue<T> implements Closeable {
      * @param object  element to append; must be non-null and serializable
      * @return logical offset of the appended record, or {@link #OFFSET_HANDOFF}
      *         when handed off directly to a waiting consumer
+     * @throws ClosedChannelException if the queue is closed
      * @throws IOException if the enqueue cannot be acknowledged due to storage
      *                     errors; the element was not enqueued and may be offered again
      */
@@ -527,7 +526,7 @@ public class NQueue<T> implements Closeable {
 
     /**
      * Routes an offer through the MemoryStager. When the stager returns a fallback
-     * sentinel ({@code Long.MIN_VALUE}), we complete the direct offer inside this
+     * sentinel ({@link MemoryStager#DIRECT_OFFER}), we complete the direct offer inside this
      * method while still holding the stager's pre-check invariants.
      * <p>
      * The element is serialized here, before it is confirmed: failing in the drain would be too late to tell
@@ -546,12 +545,18 @@ public class NQueue<T> implements Closeable {
             globalSequence.compareAndSet(seq, seq - 1);
             throw e;
         }
-        if (result == Long.MIN_VALUE) {
-            // Stager signalled: drain complete, fall through to direct offer.
+        if (result == MemoryStager.DIRECT_OFFER) {
+            // Stager signalled: go straight to disk, after whatever is staged.
             // Reuse the pre-indexed item so the already-allocated sequence is
             // preserved, avoiding index gaps.
             lock.lock();
             try {
+                try {
+                    stager.drainSync();
+                } catch (IOException | RuntimeException e) {
+                    globalSequence.compareAndSet(seq, seq - 1);
+                    throw e;
+                }
                 return offerIndexedLocked(pItem);
             } finally {
                 lock.unlock();
@@ -967,42 +972,68 @@ public class NQueue<T> implements Closeable {
 
     /**
      * Shuts down the queue gracefully, flushing staged records and closing all
-     * resources.
+     * resources. Elements offered meanwhile go straight to disk, or are refused once the files are closed;
+     * a confirmed element is never left behind. It waits for a running compaction even if
+     * the thread is interrupted; the interrupt status is kept. Closing a closed queue does nothing.
      *
-     * @throws IOException if the underlying files cannot be closed cleanly
+     * @throws IOException if the underlying files cannot be closed cleanly, or if elements confirmed in memory
+     *                     could not be written and are lost; the queue is closed in any case
      */
     public void close() throws IOException {
+        closeLock.lock();
+        try {
+            if (!closed)
+                closeOnce();
+        } finally {
+            closeLock.unlock();
+        }
+    }
+
+    private void closeOnce() throws IOException {
         maintenanceExecutor.shutdownNow();
         statsUtils.shutdown();
-        if (enableMemoryBuffer && stager != null) {
-            lock.lock();
-            try {
-                stager.drainSync();
-            } catch (IOException ignored) {
-            } finally {
-                lock.unlock();
-            }
-        }
         lock.lock();
         try {
             shutdownRequested = true;
+            if (enableMemoryBuffer) {
+                stager.beginClose();
+                drainBeforeCloseLocked();
+            }
             settleBeforeCloseLocked();
             compactionEngine.scheduleShutdownCompaction(consumerOffset);
         } finally {
             lock.unlock();
         }
         compactionEngine.shutdown(10);
-        if (enableMemoryBuffer && stager != null) {
+        if (enableMemoryBuffer) {
             stager.shutdown();
         }
         lock.lock();
         try {
+            Exception drainFailure = enableMemoryBuffer ? drainBeforeCloseLocked() : null;
             settleBeforeCloseLocked();
-            dataFile.close();
-            metaFile.close();
             closed = true;
+            try {
+                dataFile.close();
+            } finally {
+                metaFile.close();
+            }
+            if (drainFailure != null) {
+                throw new IOException(stager.size() + " elements confirmed in memory could not be written to "
+                        + dataPath.getParent() + " and are lost", drainFailure);
+            }
         } finally {
             lock.unlock();
+        }
+    }
+
+    /** Returns the failure that left elements in memory, or {@code null} if none was left. */
+    private Exception drainBeforeCloseLocked() {
+        try {
+            stager.drainSync();
+            return null;
+        } catch (IOException | RuntimeException e) {
+            return e;
         }
     }
 

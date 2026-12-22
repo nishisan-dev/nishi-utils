@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 /** Falhas e quedas simuladas nos passos de disco da {@link NQueue}. */
-final class NQueueFaults {
+public final class NQueueFaults {
 
     private NQueueFaults() {
     }
@@ -42,6 +42,21 @@ final class NQueueFaults {
                 throw new IOException("falha simulada em " + target + (completed ? " (já no disco)" : ""));
             }
         };
+    }
+
+    /** Faz toda gravação de dados falhar, para os testes de outros pacotes; as leituras continuam. */
+    public static void failDataWrites(NQueue<?> queue) {
+        queue.testSetIoHook(fail(QueueIoProbe.Step.DATA_WRITE, false, Integer.MAX_VALUE));
+    }
+
+    /** Desfaz {@link #failDataWrites}. */
+    public static void clear(NQueue<?> queue) {
+        queue.testSetIoHook(null);
+    }
+
+    /** Põe a fila no modo de buffer em memória por 30 s. */
+    public static void stageInMemory(NQueue<?> queue) {
+        queue.testActivateMemoryMode(System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
     }
 
     /** Copia o diretório da fila na primeira passagem pelo passo: é o que uma queda ali deixaria. */

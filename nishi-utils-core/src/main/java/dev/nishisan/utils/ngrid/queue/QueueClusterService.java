@@ -618,7 +618,12 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         // flushes any pending data, and shuts down background workers.
         // This eliminates the race condition where the stager could drain
         // items to disk AFTER the offset reset.
-        queue.close();
+        try {
+            queue.close();
+        } catch (IOException e) {
+            // Everything in the queue is about to be discarded, including what could not be written.
+            LOGGER.log(Level.WARNING, "Queue " + queueName + " did not close cleanly before the snapshot install", e);
+        }
         // Truncate all data files and reopen with a fresh empty state.
         queue.truncateAndReopen();
         // Reset local consumer offsets so they align with the new snapshot indices.

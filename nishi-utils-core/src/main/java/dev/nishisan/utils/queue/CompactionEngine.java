@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.OptionalLong;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -99,6 +100,11 @@ class CompactionEngine {
     private long lastCompactionTimeNanos = System.nanoTime();
 
     private final ExecutorService compactionExecutor;
+    /** Set, under the queue lock, once close() gave up waiting: from then on the file must not be swapped. */
+    private volatile boolean cancelled;
+
+    /** The copy checks for cancellation between blocks of this size. */
+    private static final long COPY_BLOCK_BYTES = 8L * 1024 * 1024;
 
     CompactionEngine(NQueue.Options options, Path dataPath, Path tempDataPath, ReentrantLock queueLock,
             QueueIoProbe ioProbe,
@@ -244,6 +250,7 @@ class CompactionEngine {
 
             queueLock.lock();
             try {
+                checkNotCancelled();
                 swapHandler.beforeSwap();
                 NQueue.QueueState current = snapshotProvider.get();
                 long currentProducer = current.producerOffset;
@@ -322,6 +329,7 @@ class CompactionEngine {
         long cutoffTime = System.currentTimeMillis() - retentionMillis;
 
         while (offset < limitOffset) {
+            checkNotCancelled();
             try {
                 NQueueRecordMetaData.HeaderPrefix pref = NQueueRecordMetaData.readPrefix(dataChannel, offset);
                 NQueueRecordMetaData meta = NQueueRecordMetaData.fromBuffer(dataChannel, offset, pref.headerLen);
@@ -339,14 +347,20 @@ class CompactionEngine {
     private void copyRegion(FileChannel src, long start, long end, FileChannel dst) throws IOException {
         long pos = start, count = end - start;
         while (count > 0) {
+            checkNotCancelled();
             ioProbe.before(QueueIoProbe.Step.COMPACTION_COPY);
-            long t = src.transferTo(pos, count, dst);
+            long t = src.transferTo(pos, Math.min(count, COPY_BLOCK_BYTES), dst);
             if (t <= 0)
                 throw new EOFException("Copy stopped at " + pos + ", " + count + " bytes before the end");
             ioProbe.after(QueueIoProbe.Step.COMPACTION_COPY);
             pos += t;
             count -= t;
         }
+    }
+
+    private void checkNotCancelled() {
+        if (cancelled)
+            throw new CancellationException("The queue was closed before its compaction finished");
     }
 
     private static void closeQuietly(AutoCloseable c) {
@@ -381,12 +395,35 @@ class CompactionEngine {
         return false;
     }
 
+    /**
+     * Waits for a running compaction, which is cancelled if it takes longer than {@code awaitSeconds}. Only
+     * returns when it is over: a compaction left behind would replace {@code data.log} under whoever opens
+     * the queue next. Interruption does not shorten the wait; the interrupt status is kept.
+     */
     void shutdown(int awaitSeconds) {
         compactionExecutor.shutdown();
-        try {
-            compactionExecutor.awaitTermination(awaitSeconds, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(awaitSeconds);
+        boolean interrupted = false, terminated = false;
+        while (!terminated) {
+            try {
+                long wait = cancelled ? Long.MAX_VALUE : deadline - System.nanoTime();
+                terminated = compactionExecutor.awaitTermination(wait, TimeUnit.NANOSECONDS);
+                if (!terminated)
+                    cancel();
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted)
             Thread.currentThread().interrupt();
+    }
+
+    private void cancel() {
+        queueLock.lock();
+        try {
+            cancelled = true;
+        } finally {
+            queueLock.unlock();
         }
     }
 }

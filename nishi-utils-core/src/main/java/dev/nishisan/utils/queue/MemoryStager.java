@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -51,6 +52,8 @@ import java.util.logging.Logger;
 class MemoryStager<T> {
 
     private static final Logger LOGGER = Logger.getLogger(MemoryStager.class.getName());
+    /** Answer of {@link #offerToMemory} when the element was not staged and must be written by the caller. */
+    static final long DIRECT_OFFER = Long.MIN_VALUE;
     private static final int MEMORY_DRAIN_BATCH_SIZE = 256;
     private static final long DRAIN_RETRY_MIN_MILLIS = 5;
     private static final long DRAIN_RETRY_MAX_MILLIS = 500;
@@ -91,6 +94,8 @@ class MemoryStager<T> {
     private volatile CountDownLatch drainCompletionLatch;
     /** Set while the last drain failed; new elements are refused until one succeeds. */
     private volatile boolean drainFailed;
+    /** Set when the queue starts closing. Producers check it after staging, so that nothing misses the last drain. */
+    private volatile boolean closing;
 
     private final ExecutorService drainExecutor;
     private final ScheduledExecutorService revalidationExecutor;
@@ -147,6 +152,8 @@ class MemoryStager<T> {
      */
     long offerToMemory(byte[] key, NQueueHeaders headers, NQueue.PreIndexedItem<T> item, boolean revalidateIfFull)
             throws IOException {
+        if (closing)
+            return DIRECT_OFFER;
         try {
             if (revalidateIfFull && memoryBuffer.remainingCapacity() == 0) {
                 revalidateMemoryMode();
@@ -154,29 +161,43 @@ class MemoryStager<T> {
                     try {
                         if (!compactionStateSupplier.isCompactionRunning()) {
                             drainSync();
-                            // Signal caller to do direct offer
-                            return Long.MIN_VALUE;
+                            return DIRECT_OFFER;
                         }
                     } finally {
                         queueLock.unlock();
                     }
                 }
             }
+            NQueue.MemoryBufferEntry<T> e = new NQueue.MemoryBufferEntry<>(item.item(), item.index(), key, headers,
+                    item.payload());
             synchronized (this) {
-                NQueue.MemoryBufferEntry<T> e = new NQueue.MemoryBufferEntry<>(item.item(), item.index(), key, headers,
-                        item.payload());
                 // The timed offer refuses an interrupted thread even when there is room.
                 while (!memoryBuffer.offer(e)
                         && !memoryBuffer.offer(e, FULL_BUFFER_CHECK_MILLIS, TimeUnit.MILLISECONDS)) {
+                    if (closing)
+                        return DIRECT_OFFER;
                     if (drainFailed)
                         throw new IOException("Memory buffer is full and its elements cannot be written to disk");
                 }
+            }
+            if (closing) {
+                // Either the closing thread drained it, or it is taken back and follows the direct path.
+                return withdraw(e) ? DIRECT_OFFER : -1L;
             }
             triggerDrainIfNeeded();
             return -1L;
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new IOException(ex);
+        }
+    }
+
+    private boolean withdraw(NQueue.MemoryBufferEntry<T> entry) {
+        queueLock.lock();
+        try {
+            return memoryBuffer.remove(entry) || drainingQueue.remove(entry);
+        } finally {
+            queueLock.unlock();
         }
     }
 
@@ -208,7 +229,13 @@ class MemoryStager<T> {
     void triggerDrainIfNeeded() {
         if (!isEmpty() && drainingInProgress.compareAndSet(false, true)) {
             drainCompletionLatch = new CountDownLatch(1);
-            drainExecutor.submit(this::drainAsync);
+            try {
+                drainExecutor.submit(this::drainAsync);
+            } catch (RejectedExecutionException e) {
+                // Shut down: what is left belongs to the last drain, made by the closing thread.
+                drainingInProgress.set(false);
+                drainCompletionLatch.countDown();
+            }
         }
     }
 
@@ -348,15 +375,20 @@ class MemoryStager<T> {
 
     private void scheduleRevalidation() {
         if (revalidationExecutor != null && revalidationScheduled.compareAndSet(false, true)) {
-            revalidationExecutor.schedule(() -> {
-                try {
-                    revalidateMemoryMode();
-                } finally {
-                    revalidationScheduled.set(false);
-                    if (memoryBufferModeUntil.get() > System.nanoTime())
-                        scheduleRevalidation();
-                }
-            }, options.revalidationIntervalNanos, TimeUnit.NANOSECONDS);
+            try {
+                revalidationExecutor.schedule(() -> {
+                    try {
+                        revalidateMemoryMode();
+                    } finally {
+                        revalidationScheduled.set(false);
+                        if (memoryBufferModeUntil.get() > System.nanoTime())
+                            scheduleRevalidation();
+                    }
+                }, options.revalidationIntervalNanos, TimeUnit.NANOSECONDS);
+            } catch (RejectedExecutionException e) {
+                // Shut down: a producer that arrives after close() is refused by the direct path.
+                revalidationScheduled.set(false);
+            }
         }
     }
 
@@ -485,6 +517,11 @@ class MemoryStager<T> {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    /** From now on nothing else is staged; the owner still has to drain what already was. */
+    void beginClose() {
+        closing = true;
     }
 
     /**

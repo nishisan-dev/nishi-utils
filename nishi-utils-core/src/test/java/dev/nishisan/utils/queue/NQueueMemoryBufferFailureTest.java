@@ -69,7 +69,7 @@ class NQueueMemoryBufferFailureTest {
     @Test
     void itemQueNaoSerializaERecusadoENaoTravaOsOutros() throws Exception {
         try (NQueue<Object> queue = NQueue.open(tempDir, NAME, options(100))) {
-            stageInMemory(queue);
+            NQueueFaults.stageInMemory(queue);
             queue.offer("a");
             assertThrows(IOException.class, () -> queue.offer(new Broken(null)));
             assertThrows(IllegalStateException.class,
@@ -92,7 +92,7 @@ class NQueueMemoryBufferFailureTest {
                     throw new IllegalStateException("falha não verificada");
                 }
             });
-            stageInMemory(queue);
+            NQueueFaults.stageInMemory(queue);
             queue.offer("a");
             awaitRecords(queue, 1);
             assertEquals(List.of("a"), NQueueFaults.drain(queue));
@@ -111,7 +111,7 @@ class NQueueMemoryBufferFailureTest {
                     throw new IOException("No space left on device");
                 }
             });
-            stageInMemory(queue);
+            NQueueFaults.stageInMemory(queue);
             // O primeiro é aceito; a partir da falha do dreno, nenhum outro pode ser.
             queue.offer("item-000");
             confirmed.add("item-000");
@@ -159,7 +159,7 @@ class NQueueMemoryBufferFailureTest {
                     throw new IOException("falha simulada");
                 }
             });
-            stageInMemory(queue);
+            NQueueFaults.stageInMemory(queue);
             int accepted = 0;
             for (int i = 0; i < 50; i++) {
                 try {
@@ -193,7 +193,7 @@ class NQueueMemoryBufferFailureTest {
                     throw new IOException("falha simulada");
                 }
             });
-            stageInMemory(queue);
+            NQueueFaults.stageInMemory(queue);
             CompletableFuture<Integer> producer = CompletableFuture.supplyAsync(() -> {
                 int accepted = 0;
                 try {
@@ -240,10 +240,6 @@ class NQueueMemoryBufferFailureTest {
                 .withCompactionWasteThreshold(1.0d)
                 .withMemoryBuffer(true).withMemoryBufferSize(bufferSize)
                 .withLockTryTimeout(Duration.ofMillis(10)).withRevalidationInterval(Duration.ofSeconds(30));
-    }
-
-    private static void stageInMemory(NQueue<?> queue) {
-        queue.testActivateMemoryMode(System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
     }
 
     private static void awaitRecords(NQueue<?> queue, long count) throws Exception {
