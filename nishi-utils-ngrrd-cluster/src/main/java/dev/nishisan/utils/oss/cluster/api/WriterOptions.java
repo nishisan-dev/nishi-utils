@@ -42,7 +42,10 @@ package dev.nishisan.utils.oss.cluster.api;
  * lote (por exemplo, um nó revertido para uma versão anterior), a série passa a ser tratada como não cercada: o
  * cliente registra {@code WARNING NGRRD_WRITER_UNFENCED} e conta a série em {@code unfencedSeries}
  * ({@link ClientMetricsSnapshot}). Por padrão a escrita continua; com {@code client.requireFencing: true}
- * ({@link NgrrdClusterConfig#requireFencing()}), a série fica terminal com {@code UNSUPPORTED_BY_NODE}.</p>
+ * ({@link NgrrdClusterConfig#requireFencing()}), a série fica terminal com {@code UNSUPPORTED_BY_NODE}.
+ * A detecção vem da resposta do dono, nos dois casos: um lote já enviado a um nó de versão anterior à 8.16 pode ter
+ * sido gravado sem a cerca, e as amostras dele contam como enviadas. Para que isso não aconteça, todos os storage
+ * nodes precisam estar na 8.16 antes de ligar a opção.</p>
  *
  * <p><b>Ressalva: {@code FENCED} vale enquanto o dono da série não regride nem diverge no catálogo.</b> O epoch é
  * guardado só no nó dono, por geração. O catálogo do cluster é replicado de forma assíncrona, e um líder novo pode

@@ -1660,6 +1660,12 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   requireFencing= suprimidos=` (`WARNING`, no máximo um por nó a cada 60 s) e o gauge `writerEpoch.unfencedSeries`.
   Com **`client.requireFencing: true`** (padrão `false`) a rota passa a terminal com `UNSUPPORTED_BY_NODE` em vez de
   seguir sem cerca. Um redirecionamento para um dono que confirmadamente não honra a cerca é recusado nos dois modos.
+- **Limite do `client.requireFencing`: ligue só com todos os storage nodes na 8.16.** O cliente descobre pela resposta
+  que o nó não aplica a cerca. O lote que revelou isso, ou um lote cuja resposta se perdeu, já pode ter sido gravado sem
+  cerca por um nó 8.15, mesmo que outro escritor já tenha a série com epoch maior. As amostras do lote respondido com
+  `OK` contam como enviadas. A opção interrompe as escritas seguintes daquela série, e cada série passa pela própria
+  detecção. O mesmo vale se um nó voltar para a 8.15 com a opção ligada. Com todos os nós na 8.16, continua valendo
+  o contrato do `FENCED` acima.
 - **Escrita sem epoch numa série cercada** segue `ngrrd.fencing.unfencedWrites` do nó (padrão `REJECT`: `FENCED`
   para cliente 8.16, `ERROR` para cliente 8.15; `ACCEPT` aceita).
 - **Custo do `OPEN` que sobe a época (desenho, não defeito).** O `OPEN` com época maior que a durável só recebe o OK

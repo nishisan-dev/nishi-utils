@@ -41,7 +41,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - `open` com `WriterOptions` e `createIfMissing=false` passa a lançar `IllegalArgumentException` (a cerca exige
   handle gravável).
 - `client.requireFencing`: com ele ligado, um dono que não confirma a cerca torna a rota terminal com o erro
-  `UNSUPPORTED_BY_NODE`.
+  `UNSUPPORTED_BY_NODE`. **Limite:** a detecção vem da resposta, então lotes já enviados a um nó 8.15 podem ter sido
+  gravados sem a cerca. Para ter a garantia, atualize todos os storage nodes para a 8.16 antes de ligar a opção.
 - `NGridNode.acceptLeaderLineage(...)` (resultado `ReplicationManager.LineageAcceptResult`): saída manual do hold de
   tópico, com pré-condições explícitas (líder esperado e posição local esperada) e registro de quem pediu.
 
