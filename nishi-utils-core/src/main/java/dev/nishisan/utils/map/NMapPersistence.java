@@ -103,6 +103,9 @@ public final class NMapPersistence<K, V> implements Closeable {
     @FunctionalInterface
     interface CheckpointFaultInjector {
         void beforeForce(Path path) throws IOException;
+
+        /** Runs in each attempt to sync a directory, once the interrupt status is clear. */
+        default void insideDirectoryForce(Path path, int attempt) throws IOException { }
     }
     private volatile CheckpointFaultInjector checkpointFaultInjector = path -> { };
 
@@ -806,6 +809,7 @@ public final class NMapPersistence<K, V> implements Closeable {
             for (int attempt = 1; ; attempt++) {
                 interrupted |= Thread.interrupted();
                 try (FileChannel directory = FileChannel.open(path, StandardOpenOption.READ)) {
+                    checkpointFaultInjector.insideDirectoryForce(path, attempt);
                     directory.force(true);
                     return;
                 } catch (ClosedByInterruptException e) {

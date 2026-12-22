@@ -185,16 +185,17 @@ class NMapCloseInterruptTest {
         persistence.appendAsync(NMapOperationType.PUT, "gated", new GatedValue());
         assertTrue(GatedValue.entered.await(10, TimeUnit.SECONDS));
         persistence.closeJoinTimeoutMillis(500);
-        Thread closer = Thread.currentThread();
-        later(100, closer::interrupt);
 
         Thread.currentThread().interrupt();
-        long start = System.nanoTime();
-        IOException failure = assertThrows(IOException.class, persistence::close);
-        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-        assertTrue(Thread.interrupted());
-        assertTrue(failure.getMessage().contains("did not terminate"), failure.getMessage());
-        assertTrue(elapsedMillis >= 490, "voltou antes do prazo: " + elapsedMillis + " ms");
+        // A wait restarted by each interrupt would last longer than the interrupts, 4 s.
+        try (Interrupter interrupter = new Interrupter(Thread.currentThread(), 40)) {
+            long start = System.nanoTime();
+            IOException failure = assertThrows(IOException.class, persistence::close);
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertTrue(failure.getMessage().contains("did not terminate"), failure.getMessage());
+            assertTrue(elapsedMillis >= 490 && elapsedMillis < 3_000, elapsedMillis + " ms");
+        }
         assertTrue(persistence.walOpen(), "a gravadora viva continua dona do WAL");
 
         GatedValue.release.countDown();
@@ -218,17 +219,19 @@ class NMapCloseInterruptTest {
             assertTrue(entered.await(10, TimeUnit.SECONDS));
             persistence.appendAsync(NMapOperationType.PUT, "gated", new GatedValue());
             assertTrue(GatedValue.entered.await(10, TimeUnit.SECONDS));
-            persistence.closeJoinTimeoutMillis(2_000);
-            later(1_500, GatedValue.release::countDown); // the writer uses most of the bound
+            persistence.closeJoinTimeoutMillis(4_000);
+            later(2_000, GatedValue.release::countDown); // the writer uses half of the bound
 
             Thread.currentThread().interrupt();
-            long start = System.nanoTime();
-            IOException timeout = assertThrows(IOException.class, persistence::close);
-            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-            assertTrue(Thread.interrupted());
-            assertTrue(timeout.getMessage().contains("checkpoint did not terminate"), timeout.getMessage());
-            // A second full bound for the checkpoint would take at least 3500 ms.
-            assertTrue(elapsedMillis >= 1_990 && elapsedMillis < 3_400, elapsedMillis + " ms");
+            try (Interrupter interrupter = new Interrupter(Thread.currentThread(), 80)) {
+                long start = System.nanoTime();
+                IOException timeout = assertThrows(IOException.class, persistence::close);
+                long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertTrue(Thread.currentThread().isInterrupted());
+                assertTrue(timeout.getMessage().contains("checkpoint did not terminate"), timeout.getMessage());
+                // A second full bound for the checkpoint would take at least 6000 ms.
+                assertTrue(elapsedMillis >= 3_990 && elapsedMillis < 5_900, elapsedMillis + " ms");
+            }
         } finally {
             release.countDown();
         }
@@ -236,6 +239,41 @@ class NMapCloseInterruptTest {
         assertNull(failure.get());
         persistence.closeJoinTimeoutMillis(10_000);
         persistence.close();
+    }
+
+    /** Interrupts a thread every 100 ms, up to a number of times, until closed by that thread. */
+    private static final class Interrupter implements AutoCloseable {
+        private final AtomicBoolean stopped = new AtomicBoolean();
+        private final Thread thread;
+
+        Interrupter(Thread target, int times) {
+            thread = new Thread(() -> {
+                for (int i = 0; i < times && !stopped.get(); i++) {
+                    target.interrupt();
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        /** Leaves the interrupt status of the caller clear. */
+        @Override
+        public void close() {
+            stopped.set(true);
+            while (thread.isAlive()) {
+                try {
+                    thread.join();
+                } catch (InterruptedException e) {
+                    // Expected: a last interrupt may still arrive.
+                }
+            }
+            Thread.interrupted();
+        }
     }
 
     private static void holdSnapshot(NMapPersistence<?, ?> persistence, CountDownLatch entered,

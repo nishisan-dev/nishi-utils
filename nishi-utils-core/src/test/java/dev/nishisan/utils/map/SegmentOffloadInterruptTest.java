@@ -17,6 +17,7 @@
 package dev.nishisan.utils.map;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -24,11 +25,18 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -150,5 +158,89 @@ class SegmentOffloadInterruptTest {
         try (SegmentOffloadStrategy<String, String> reopened = open(fsyncOnWrite)) {
             assertEquals(expected, contents(reopened));
         }
+    }
+
+    /** Every key must always read as one of its own values, never going back in time. */
+    @Test
+    void leitoresEscritorECompactacaoSimultaneosSobInterrupcao() throws Exception {
+        int keys = 40;
+        int rounds = 30;
+        AtomicBoolean done = new AtomicBoolean();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Map<String, String> expected = new HashMap<>();
+        try (SegmentOffloadStrategy<String, String> segments = open(false)) {
+            for (int k = 0; k < keys; k++) {
+                segments.put("k" + k, "k" + k + ":0");
+                expected.put("k" + k, "k" + k + ":" + rounds);
+            }
+            List<Thread> workers = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                workers.add(worker(done, failure, () -> readUntil(done, segments, keys)));
+            }
+            workers.add(worker(done, failure, () -> {
+                while (!done.get()) {
+                    for (int segment = 0; segment < SEGMENTS; segment++) {
+                        segments.compactNow(segment);
+                    }
+                    Thread.interrupted();
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
+                }
+            }));
+            Thread writer = worker(done, failure, () -> {
+                for (int round = 1; round <= rounds; round++) {
+                    Thread.interrupted();
+                    for (int k = 0; k < keys; k++) {
+                        String key = "k" + k;
+                        assertEquals(key + ":" + (round - 1), segments.put(key, key + ":" + round));
+                    }
+                }
+                done.set(true);
+            });
+            workers.add(writer);
+            workers.forEach(Thread::start);
+            while (!done.get()) {
+                workers.forEach(Thread::interrupt);
+                LockSupport.parkNanos(TimeUnit.MICROSECONDS.toNanos(200));
+            }
+            for (Thread worker : workers) {
+                worker.join(20_000);
+                assertFalse(worker.isAlive());
+            }
+            assertNull(failure.get(), () -> "falha: " + failure.get());
+            assertEquals(expected, contents(segments));
+        }
+        try (SegmentOffloadStrategy<String, String> reopened = open(false)) {
+            assertEquals(expected, contents(reopened));
+        }
+    }
+
+    private static void readUntil(AtomicBoolean done, SegmentOffloadStrategy<String, String> segments, int keys) {
+        int[] lastSeen = new int[keys];
+        while (!done.get()) {
+            Thread.interrupted();
+            for (int k = 0; k < keys; k++) {
+                String value = segments.get("k" + k);
+                assertNotNull(value, "k" + k);
+                String prefix = "k" + k + ":";
+                assertTrue(value.startsWith(prefix), "k" + k + " devolveu " + value);
+                int version = Integer.parseInt(value.substring(prefix.length()));
+                assertTrue(version >= lastSeen[k], "k" + k + " voltou de " + lastSeen[k] + " para " + version);
+                lastSeen[k] = version;
+            }
+        }
+    }
+
+    /** The first failure is kept and stops every worker. */
+    private static Thread worker(AtomicBoolean done, AtomicReference<Throwable> failure, Runnable body) {
+        Thread thread = new Thread(() -> {
+            try {
+                body.run();
+            } catch (Throwable t) {
+                failure.compareAndSet(null, t);
+                done.set(true);
+            }
+        });
+        thread.setDaemon(true);
+        return thread;
     }
 }

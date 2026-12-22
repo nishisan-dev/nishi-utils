@@ -306,6 +306,36 @@ class SegmentOffloadIoFailureTest {
     }
 
     @Test
+    void clearApagaOHintAntesDeTruncarOLog() throws Exception {
+        try (SegmentOffloadStrategy<String, String> segments = open(1, 1.0)) {
+            for (int i = 0; i < 5; i++) {
+                segments.put("k" + i, "v" + i);
+            }
+        }
+        assertTrue(Files.exists(file("seg-000.hint")));
+        long covered = Files.size(file("seg-000.log"));
+        try (SegmentOffloadStrategy<String, String> segments = open(1, 1.0)) {
+            AtomicBoolean hintAtTruncation = new AtomicBoolean();
+            segments.ioFaultInjector((step, path, offset) -> {
+                if (step == IoStep.TRUNCATE) {
+                    hintAtTruncation.set(Files.exists(file("seg-000.hint")));
+                }
+            });
+            segments.clear();
+            assertFalse(hintAtTruncation.get());
+
+            Map<String, String> expected = new HashMap<>();
+            for (int i = 0; i < 20; i++) {
+                segments.put("n" + i, "w" + i);
+                expected.put("n" + i, "w" + i);
+            }
+            // Long enough for the old hint to look valid for the new log.
+            assertTrue(Files.size(file("seg-000.log")) > covered);
+            assertEquals(expected, recoverWithoutClose(1));
+        }
+    }
+
+    @Test
     void repetirOClearDoMapaRefazASincronizacaoQueFalhou() throws Exception {
         NMapConfig config = NMapConfig.builder().mode(NMapPersistenceMode.ASYNC_WITH_FSYNC)
                 .offloadMode(OffloadMode.SEGMENT).hotCacheMaxEntries(0).numSegments(1).build();
