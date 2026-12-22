@@ -492,4 +492,70 @@ class SegmentOffloadStrategyTest {
             assertEquals(java.util.Optional.of("v299"), map.get("k299"));
         }
     }
+
+    @Test
+    void compactacaoComLeituraIncompletaMantemOLogENaoTrocaOValorDeUmaChave() throws Exception {
+        Path log = segmentDir("short-read").resolve("seg-000.log");
+        try (SegmentOffloadStrategy<String, String> s =
+                new SegmentOffloadStrategy<>(tempDir, "short-read", 1, false, 0, 1.0, false)) {
+            // Every record has the same length, so offsets are multiples of it.
+            s.put("k-a", "dead");
+            s.put("k-a", "va-1");
+            s.put("k-b", "vb-1");
+            s.put("k-c", "vc-1");
+            s.put("k-z", "vz-1");
+            long truncated = Files.size(log) - 10;
+            try (var file = new java.io.RandomAccessFile(log.toFile(), "rw")) {
+                file.setLength(truncated); // the last live record can no longer be read in full
+            }
+
+            s.compactNow(0);
+
+            assertEquals(truncated, Files.size(log), "leitura incompleta deve abortar a troca");
+            assertFalse(Files.exists(segmentDir("short-read").resolve("seg-000.log.compacting")));
+            // In a swapped log the second append would land on the old offset of "k-z".
+            s.put("k-x", "vx-1");
+            s.put("k-y", "vy-1");
+            assertNull(s.get("k-z"), "registro ilegível não pode devolver o valor de outra chave");
+            assertEquals("va-1", s.get("k-a"));
+            assertEquals("vb-1", s.get("k-b"));
+            assertEquals("vc-1", s.get("k-c"));
+            assertEquals("vx-1", s.get("k-x"));
+            assertEquals("vy-1", s.get("k-y"));
+        }
+    }
+
+    @Test
+    void compactacaoAtrasadaNaoTrocaOLogDepoisDoFechamento() throws Exception {
+        String name = "late-compaction";
+        SegmentOffloadStrategy<String, String> closed = open(name, 1);
+        closed.put("k", "v");
+        closed.remove("k"); // nothing live: the late compaction would install an empty log
+        closed.close();
+        try (SegmentOffloadStrategy<String, String> s = open(name, 1)) {
+            s.put("new", "value");
+            closed.compactNow(0);
+            closed.close();
+        }
+        try (SegmentOffloadStrategy<String, String> s = open(name, 1)) {
+            assertEquals("value", s.get("new"));
+            assertEquals(1, s.size());
+        }
+    }
+
+    @Test
+    void registroIlegivelContinuaRespondendoVazio() throws Exception {
+        try (SegmentOffloadStrategy<String, String> s = open("unreadable", 1, false, 0)) {
+            s.put("a", "1");
+            Path log = segmentDir("unreadable").resolve("seg-000.log");
+            byte[] bytes = Files.readAllBytes(log);
+            bytes[bytes.length - 1] ^= 1; // breaks the CRC
+            Files.write(log, bytes);
+            assertNull(s.get("a"));
+            assertTrue(s.containsKey("a"));
+            assertTrue(s.entrySet().stream().findAny().isEmpty());
+            assertNull(s.put("a", "2"));
+            assertEquals("2", s.get("a"));
+        }
+    }
 }

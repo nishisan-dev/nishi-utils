@@ -23,18 +23,18 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.RandomAccessFile;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.ArrayList;
@@ -65,7 +65,7 @@ import java.util.zip.CRC32;
  * segment by a stable SHA-1 hash of its serialized form, so the same key always
  * lands in the same segment across restarts. A global in-memory index maps each
  * key to the byte offset of its latest record; reads are a single positional
- * channel read. Updates append a new record (the previous one becomes garbage);
+ * read. Updates append a new record (the previous one becomes garbage);
  * removals append a tombstone.
  * <p>
  * Compared to {@link DiskOffloadStrategy} (one file per entry), this collapses
@@ -73,10 +73,17 @@ import java.util.zip.CRC32;
  * inode-exhaustion and slow-directory-operation problems at scale.
  *
  * <h2>Thread safety</h2>
- * Each segment owns a {@link ReentrantReadWriteLock}, its append channel and a
+ * Each segment owns a {@link ReentrantReadWriteLock}, its log file and a
  * bounded per-segment LRU hot cache. All mutations and reads for a key are
  * serialized on the owning segment's lock; unrelated segments proceed
  * concurrently. The key index is a {@link ConcurrentHashMap}.
+ *
+ * <h2>Failures and interruption</h2>
+ * Thread interruption does not affect I/O. A disk error while reading, writing or
+ * clearing is thrown as {@link UncheckedIOException}: a failed {@code put} or
+ * {@code remove} changes nothing, and a failed {@code clear} keeps every segment it
+ * could not truncate. A record that was read but cannot be decoded is still reported
+ * as an absent value.
  *
  * @param <K> the key type (must be {@link Serializable})
  * @param <V> the value type (must be {@link Serializable})
@@ -116,6 +123,20 @@ public final class SegmentOffloadStrategy<K, V>
     private final ConcurrentHashMap<K, EntryLocation> index = new ConcurrentHashMap<>();
     private final List<Segment> segments;
     private final ExecutorService compactionExecutor;
+
+    /** I/O steps a test can make fail. */
+    enum IoStep { READ, WRITE, SYNC, TRUNCATE, SWAP }
+
+    @FunctionalInterface
+    interface IoFaultInjector {
+        void before(IoStep step, Path path) throws IOException;
+    }
+
+    private volatile IoFaultInjector ioFaultInjector = (step, path) -> { };
+
+    void ioFaultInjector(IoFaultInjector injector) {
+        ioFaultInjector = Objects.requireNonNull(injector, "injector");
+    }
 
     /** Location of a record within a segment log. */
     private record EntryLocation(int segmentId, long offset, int recordLength) {
@@ -305,34 +326,38 @@ public final class SegmentOffloadStrategy<K, V>
             @Override
             public Iterator<Map.Entry<K, V>> iterator() {
                 Iterator<K> keys = index.keySet().iterator();
-                // Look-ahead iterator that skips keys whose value resolved to null
-                // (concurrently removed), so it never emits a (key, null) entry.
+                // Skips keys whose value resolved to null (concurrently removed or unreadable
+                // record), so it never emits a (key, null) entry. A key whose read failed stays
+                // pending: the error surfaces and a retry reads the same key instead of skipping it.
                 return new Iterator<>() {
-                    private Map.Entry<K, V> nextEntry = advance();
-
-                    private Map.Entry<K, V> advance() {
-                        while (keys.hasNext()) {
-                            K key = keys.next();
-                            V value = get(key);
-                            if (value != null) {
-                                return new AbstractMap.SimpleImmutableEntry<>(key, value);
-                            }
-                        }
-                        return null;
-                    }
+                    private K pendingKey;
+                    private Map.Entry<K, V> nextEntry;
 
                     @Override
                     public boolean hasNext() {
-                        return nextEntry != null;
+                        while (nextEntry == null) {
+                            if (pendingKey == null) {
+                                if (!keys.hasNext()) {
+                                    return false;
+                                }
+                                pendingKey = keys.next();
+                            }
+                            V value = get(pendingKey);
+                            if (value != null) {
+                                nextEntry = new AbstractMap.SimpleImmutableEntry<>(pendingKey, value);
+                            }
+                            pendingKey = null;
+                        }
+                        return true;
                     }
 
                     @Override
                     public Map.Entry<K, V> next() {
-                        if (nextEntry == null) {
+                        if (!hasNext()) {
                             throw new java.util.NoSuchElementException();
                         }
                         Map.Entry<K, V> current = nextEntry;
-                        nextEntry = advance();
+                        nextEntry = null;
                         return current;
                     }
                 };
@@ -358,12 +383,24 @@ public final class SegmentOffloadStrategy<K, V>
     @Override
     public void clear() {
         lockAll();
+        int truncated = 0;
         try {
-            index.clear();
             for (Segment seg : segments) {
-                seg.clearSegment();
+                seg.truncateLog();
+                truncated++;
+                seg.syncTruncatedLog();
             }
+        } catch (IOException e) {
+            LOGGER.log(Level.WARNING, "Failed to clear " + offloadDir, e);
+            throw new UncheckedIOException("Failed to clear segments", e);
         } finally {
+            if (truncated == segments.size()) {
+                index.clear();
+            } else {
+                // Segments are truncated in id order: only those lose their keys.
+                int firstKept = truncated;
+                index.values().removeIf(loc -> loc.segmentId() < firstKept);
+            }
             unlockAll();
         }
     }
@@ -429,7 +466,11 @@ public final class SegmentOffloadStrategy<K, V>
         try {
             Map<Integer, Map<K, EntryLocation>> bySegment = groupIndexBySegment();
             for (Segment seg : segments) {
+                if (seg.closed) {
+                    continue; // a second close must not rewrite the hint of a log someone else may own
+                }
                 try {
+                    seg.discardFailedTail();
                     seg.writeHint(bySegment.getOrDefault(seg.id, Map.of()));
                 } catch (IOException e) {
                     LOGGER.log(Level.WARNING, "Failed to write hint on close for " + seg.logPath, e);
@@ -468,7 +509,7 @@ public final class SegmentOffloadStrategy<K, V>
      * crosses the configured threshold. Caller holds the segment's write lock.
      */
     private void maybeCompact(Segment seg) {
-        if (seg.compacting || seg.appendOffset < MIN_COMPACT_BYTES) {
+        if (seg.compacting || seg.appendOffset < Math.max(MIN_COMPACT_BYTES, seg.compactionRetryOffset)) {
             return;
         }
         if (seg.deadBytes < compactionThreshold * seg.appendOffset) {
@@ -507,8 +548,14 @@ public final class SegmentOffloadStrategy<K, V>
      */
     @Override
     public void destroy() throws IOException {
-        clear();
+        try {
+            clear();
+        } catch (UncheckedIOException e) {
+            // The files are deleted below; a failed truncation must not keep them or their descriptors.
+            LOGGER.log(Level.WARNING, "Truncation failed while destroying " + offloadDir, e);
+        }
         close();
+        index.clear();
         DiskOffloadStrategy.deleteDirectoryRecursively(offloadDir);
     }
 
@@ -556,7 +603,7 @@ public final class SegmentOffloadStrategy<K, V>
     // ── Segment ─────────────────────────────────────────────────────────
 
     /**
-     * A single append-only segment log with its own channel, lock and hot cache.
+     * A single append-only segment log with its own file, lock and hot cache.
      * The enclosing {@link #index} is the source of truth for which record is
      * live; {@link #deadBytes} tracks superseded/tombstone bytes for compaction.
      */
@@ -566,10 +613,19 @@ public final class SegmentOffloadStrategy<K, V>
         private final Path hintPath;
         private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
         private final LinkedHashMap<K, V> hotCache;
-        private FileChannel channel;
+        /**
+         * Guarded by the write lock, which also protects its file position. Never call
+         * {@code getChannel()} on it: channel I/O on an interrupted thread closes the descriptor.
+         */
+        private RandomAccessFile log;
         private long appendOffset;
         private long deadBytes;
+        /** Bytes of a failed append may remain past {@link #appendOffset}. */
+        private boolean failedTail;
+        /** Append offset below which a failed compaction is not retried. */
+        private long compactionRetryOffset;
         private volatile boolean compacting;
+        private boolean closed;
 
         Segment(int id) {
             this.id = id;
@@ -582,18 +638,17 @@ public final class SegmentOffloadStrategy<K, V>
             // Remove leftovers from a compaction/hint write interrupted by a crash
             Files.deleteIfExists(offloadDir.resolve(logPath.getFileName().toString() + COMPACTING_SUFFIX));
             Files.deleteIfExists(offloadDir.resolve(hintPath.getFileName().toString() + TEMP_SUFFIX));
-            this.channel = FileChannel.open(logPath,
-                    StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+            this.log = new RandomAccessFile(logPath.toFile(), "rw");
             try {
                 replay();
             } catch (IOException | RuntimeException e) {
-                closeSegment(); // avoid leaking the channel if replay fails
+                closeSegment(); // avoid leaking the descriptor if replay fails
                 throw e;
             }
         }
 
         private void replay() throws IOException {
-            long size = channel.size();
+            long size = log.length();
             long[] hint = loadHint(size);
             long offset;
             if (hint != null) {
@@ -604,13 +659,13 @@ public final class SegmentOffloadStrategy<K, V>
                 deadBytes = 0;
             }
             while (true) {
-                SegmentRecord.Decoded decoded = SegmentRecord.readAt(channel, offset, size);
+                SegmentRecord.Decoded decoded = SegmentRecord.readAt(log, offset, size);
                 if (decoded == null) {
                     if (offset < size) {
                         LOGGER.log(Level.WARNING, "Discarding {0} corrupt/truncated tail byte(s) in {1}",
                                 new Object[]{size - offset, logPath});
+                        log.setLength(offset);
                     }
-                    channel.truncate(offset);
                     break;
                 }
                 K key;
@@ -657,10 +712,7 @@ public final class SegmentOffloadStrategy<K, V>
                 }
                 byte[] record = SegmentRecord.encode(SegmentRecord.TYPE_PUT, flags, keyBytes, valueBytes);
                 long offset = appendOffset;
-                writeFully(channel, ByteBuffer.wrap(record), offset);
-                if (fsyncOnWrite) {
-                    channel.force(false);
-                }
+                writeRecord(record);
                 appendOffset += record.length;
                 EntryLocation old = index.put(key, new EntryLocation(id, offset, record.length));
                 if (old != null) {
@@ -678,10 +730,7 @@ public final class SegmentOffloadStrategy<K, V>
             try {
                 byte[] keyBytes = serialize(key);
                 byte[] record = SegmentRecord.encode(SegmentRecord.TYPE_TOMBSTONE, 0, keyBytes, null);
-                writeFully(channel, ByteBuffer.wrap(record), appendOffset);
-                if (fsyncOnWrite) {
-                    channel.force(false);
-                }
+                writeRecord(record);
                 appendOffset += record.length;
                 index.remove(key);
                 deadBytes += current.recordLength() + record.length;
@@ -689,6 +738,43 @@ public final class SegmentOffloadStrategy<K, V>
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "Failed to append tombstone to " + logPath, e);
                 throw new UncheckedIOException("Failed to append tombstone", e);
+            }
+        }
+
+        /**
+         * Writes a record at the append offset, which only the caller advances, after success.
+         * Bytes left by a failed write or sync are cut off, now or before the next append:
+         * recovery would otherwise replay a record whose mutation was reported as failed.
+         */
+        private void writeRecord(byte[] record) throws IOException {
+            discardFailedTail();
+            try {
+                ioFaultInjector.before(IoStep.WRITE, logPath);
+                log.seek(appendOffset);
+                log.write(record);
+                if (fsyncOnWrite) {
+                    ioFaultInjector.before(IoStep.SYNC, logPath);
+                    log.getFD().sync();
+                }
+            } catch (IOException | RuntimeException | Error e) {
+                failedTail = true;
+                try {
+                    discardFailedTail();
+                } catch (IOException truncateFailure) {
+                    e.addSuppressed(truncateFailure); // retried by the next append or close
+                }
+                throw e;
+            }
+        }
+
+        /** Cuts off what a failed append left past the append offset. Caller holds the write lock. */
+        void discardFailedTail() throws IOException {
+            if (failedTail) {
+                ioFaultInjector.before(IoStep.TRUNCATE, logPath);
+                if (log.length() > appendOffset) {
+                    log.setLength(appendOffset);
+                }
+                failedTail = false;
             }
         }
 
@@ -705,14 +791,24 @@ public final class SegmentOffloadStrategy<K, V>
             return readValue(loc);
         }
 
-        /** Reads and deserializes the value at the given location. Caller holds the lock. */
+        /**
+         * Reads and deserializes the value at the given location. Caller holds the write lock.
+         * Returns {@code null} for a truncated or undecodable record; a disk error is thrown,
+         * since the key exists and an absent value would be wrong.
+         */
         V readValue(EntryLocation loc) {
+            byte[] record = new byte[loc.recordLength()];
             try {
-                ByteBuffer buf = ByteBuffer.allocate(loc.recordLength());
-                if (!readFully(channel, buf, loc.offset())) {
+                ioFaultInjector.before(IoStep.READ, logPath);
+                if (!SegmentRecord.readFully(log, record, loc.offset())) {
                     return null;
                 }
-                SegmentRecord.Decoded decoded = SegmentRecord.decode(buf.array());
+            } catch (IOException e) {
+                LOGGER.log(Level.WARNING, "Failed to read record from " + logPath, e);
+                throw new UncheckedIOException("Failed to read record", e);
+            }
+            try {
+                SegmentRecord.Decoded decoded = SegmentRecord.decode(record);
                 if (decoded == null || decoded.isTombstone()) {
                     return null;
                 }
@@ -724,7 +820,7 @@ public final class SegmentOffloadStrategy<K, V>
                 V value = (V) deserialize(valueBytes);
                 return value;
             } catch (IOException | ClassNotFoundException e) {
-                LOGGER.log(Level.WARNING, "Failed to read record from " + logPath, e);
+                LOGGER.log(Level.WARNING, "Failed to decode record from " + logPath, e);
                 return null;
             }
         }
@@ -745,32 +841,41 @@ public final class SegmentOffloadStrategy<K, V>
             }
         }
 
-        void clearSegment() {
+        /**
+         * Empties the log. On failure the segment keeps its records. Caller holds the write lock.
+         * The hint goes first: left behind, it could match a log that grew again after the clear.
+         */
+        void truncateLog() throws IOException {
+            Files.deleteIfExists(hintPath);
+            ioFaultInjector.before(IoStep.TRUNCATE, logPath);
+            log.setLength(0);
             hotCache.clear();
             deadBytes = 0;
             appendOffset = 0;
+            failedTail = false;
+            compactionRetryOffset = 0;
             compacting = false;
-            try {
-                channel.truncate(0);
-                if (fsyncOnWrite) {
-                    channel.force(true); // make the emptied log durable before dropping the hint
-                }
-            } catch (IOException e) {
-                LOGGER.log(Level.WARNING, "Failed to truncate segment " + logPath, e);
-            }
-            try {
-                Files.deleteIfExists(hintPath);
-            } catch (IOException e) {
-                LOGGER.log(Level.WARNING, "Failed to delete hint " + hintPath, e);
+        }
+
+        /** Makes the emptied log durable when every write is. Caller holds the write lock. */
+        void syncTruncatedLog() throws IOException {
+            if (fsyncOnWrite) {
+                ioFaultInjector.before(IoStep.SYNC, logPath);
+                log.getFD().sync();
             }
         }
 
         void closeSegment() {
+            closed = true;
             hotCache.clear();
+            if (log != null) {
+                closeQuietly(log);
+            }
+        }
+
+        private void closeQuietly(RandomAccessFile file) {
             try {
-                if (channel != null) {
-                    channel.close();
-                }
+                file.close();
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "Failed to close segment " + logPath, e);
             }
@@ -780,14 +885,18 @@ public final class SegmentOffloadStrategy<K, V>
          * Rewrites the segment keeping only the live records, reclaiming the
          * space taken by superseded entries and tombstones. Holds the segment's
          * write lock for the whole operation: other segments are unaffected, and
-         * the swap is atomic (temp file + {@code ATOMIC_MOVE}). On any I/O error
-         * the original segment is left intact.
+         * the swap is atomic (temp file + {@code ATOMIC_MOVE}). On any I/O error,
+         * or if a live record cannot be read in full, the original segment is left
+         * intact.
          */
         void compact() {
             lock.writeLock().lock();
             try {
                 doCompact();
             } catch (IOException e) {
+                // The dead ratio still asks for compaction: let the log grow a little first, or
+                // every append would copy the whole segment again only to fail.
+                compactionRetryOffset = appendOffset + Math.max(MIN_COMPACT_BYTES, appendOffset / 8);
                 LOGGER.log(Level.WARNING, "Compaction failed for " + logPath, e);
             } finally {
                 compacting = false;
@@ -796,55 +905,68 @@ public final class SegmentOffloadStrategy<K, V>
         }
 
         private void doCompact() throws IOException {
-            if (appendOffset == 0 || deadBytes == 0) {
+            // A task that outlives close() must not swap a log that may have been reopened.
+            if (closed || appendOffset == 0 || deadBytes == 0) {
                 return;
             }
             Path tempPath = offloadDir.resolve(logPath.getFileName().toString() + COMPACTING_SUFFIX);
             Map<K, EntryLocation> live = new HashMap<>();
+            long tempOffset = 0;
+            RandomAccessFile compacted = null;
+            boolean swapped = false;
             try {
-                long tempOffset = 0;
-                FileChannel temp = FileChannel.open(tempPath, StandardOpenOption.CREATE,
-                        StandardOpenOption.WRITE, StandardOpenOption.READ, StandardOpenOption.TRUNCATE_EXISTING);
-                try {
-                    for (Map.Entry<K, EntryLocation> e : index.entrySet()) {
-                        EntryLocation loc = e.getValue();
-                        if (loc.segmentId() != id) {
-                            continue;
-                        }
-                        ByteBuffer buf = ByteBuffer.allocate(loc.recordLength());
-                        if (!readFully(channel, buf, loc.offset())) {
-                            continue;
-                        }
-                        buf.flip();
-                        writeFully(temp, buf, tempOffset);
-                        live.put(e.getKey(), new EntryLocation(id, tempOffset, loc.recordLength()));
-                        tempOffset += loc.recordLength();
+                compacted = new RandomAccessFile(tempPath.toFile(), "rw");
+                compacted.setLength(0);
+                for (Map.Entry<K, EntryLocation> e : index.entrySet()) {
+                    EntryLocation loc = e.getValue();
+                    if (loc.segmentId() != id) {
+                        continue;
                     }
-                    // Compaction is infrequent: make the compacted data durable before the swap.
-                    temp.force(true);
-                } finally {
-                    temp.close();
+                    byte[] record = new byte[loc.recordLength()];
+                    // Leaving the record out would keep its key in the index with the old offset,
+                    // which points at some other record, or at nothing, in the new log.
+                    if (!SegmentRecord.readFully(log, record, loc.offset())) {
+                        throw new IOException("Incomplete read of a live record at offset " + loc.offset()
+                                + "; keeping the current log");
+                    }
+                    compacted.write(record);
+                    live.put(e.getKey(), new EntryLocation(id, tempOffset, loc.recordLength()));
+                    tempOffset += loc.recordLength();
                 }
+                // Compaction is infrequent: make the compacted data durable before the swap.
+                compacted.getFD().sync();
                 // Invalidate the stale hint BEFORE swapping the log, so a crash in the
                 // swap window leaves no hint and recovery safely replays the new log.
                 Files.deleteIfExists(hintPath);
-                atomicMove(tempPath, logPath);
-                // Reopen the new log BEFORE closing the old channel: if the open
-                // fails, the old channel still serves the (logically identical)
-                // pre-compaction data via its now-renamed inode, keeping the
-                // in-memory index consistent. A restart replays the new log.
-                FileChannel previous = channel;
-                channel = FileChannel.open(logPath, StandardOpenOption.READ, StandardOpenOption.WRITE);
-                appendOffset = tempOffset;
-                deadBytes = 0;
-                for (Map.Entry<K, EntryLocation> e : live.entrySet()) {
-                    index.put(e.getKey(), e.getValue());
+                ioFaultInjector.before(IoStep.SWAP, logPath);
+                // Strictly atomic: a copying fallback would leave the descriptor on the deleted file.
+                Files.move(tempPath, logPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                swapped = true;
+            } finally {
+                if (!swapped) {
+                    if (compacted != null) {
+                        closeQuietly(compacted);
+                    }
+                    Files.deleteIfExists(tempPath); // never leave an orphan .compacting file
                 }
-                previous.close();
+            }
+            // The descriptor that wrote the new log follows it through the rename, so adopting it
+            // does no I/O: nothing can fail between the swap and the index update.
+            RandomAccessFile previous = log;
+            log = compacted;
+            appendOffset = tempOffset;
+            deadBytes = 0;
+            failedTail = false;
+            compactionRetryOffset = 0;
+            for (Map.Entry<K, EntryLocation> e : live.entrySet()) {
+                index.put(e.getKey(), e.getValue()); // replaces in place, no table growth
+            }
+            closeQuietly(previous);
+            try {
                 writeHint(live);
-            } catch (IOException | RuntimeException e) {
-                Files.deleteIfExists(tempPath); // never leave an orphan .compacting file
-                throw e;
+            } catch (IOException e) {
+                LOGGER.log(Level.WARNING, "Failed to write hint after compacting " + logPath
+                        + "; the next open replays the log", e);
             }
         }
 
@@ -856,9 +978,7 @@ public final class SegmentOffloadStrategy<K, V>
         void writeHint(Map<K, EntryLocation> live) throws IOException {
             // The hint is renamed durably; force the log first so coveredOffset
             // never references bytes that have not reached disk.
-            if (channel != null && channel.isOpen()) {
-                channel.force(false);
-            }
+            log.getFD().sync();
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(baos);
             out.writeInt(HINT_MAGIC);
@@ -879,15 +999,11 @@ public final class SegmentOffloadStrategy<K, V>
             ByteBuffer full = ByteBuffer.allocate(payload.length + 4);
             full.put(payload);
             full.putInt((int) crc.getValue());
-            full.flip();
             Path tempHint = offloadDir.resolve(hintPath.getFileName().toString() + TEMP_SUFFIX);
-            try (FileChannel hc = FileChannel.open(tempHint, StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-                while (full.hasRemaining()) {
-                    hc.write(full);
-                }
+            try (FileOutputStream hint = new FileOutputStream(tempHint.toFile())) {
+                hint.write(full.array());
                 if (fsyncOnWrite) {
-                    hc.force(true);
+                    hint.getFD().sync();
                 }
             }
             atomicMove(tempHint, hintPath);
@@ -962,25 +1078,5 @@ public final class SegmentOffloadStrategy<K, V>
                 return capacity != 0 && size() > capacity;
             }
         };
-    }
-
-    private static void writeFully(FileChannel ch, ByteBuffer buf, long pos) throws IOException {
-        long p = pos;
-        while (buf.hasRemaining()) {
-            int n = ch.write(buf, p);
-            p += n;
-        }
-    }
-
-    private static boolean readFully(FileChannel ch, ByteBuffer buf, long pos) throws IOException {
-        long p = pos;
-        while (buf.hasRemaining()) {
-            int n = ch.read(buf, p);
-            if (n < 0) {
-                return false;
-            }
-            p += n;
-        }
-        return true;
     }
 }

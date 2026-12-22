@@ -18,8 +18,8 @@
 package dev.nishisan.utils.map;
 
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.util.zip.CRC32;
 
 /**
@@ -118,21 +118,21 @@ final class SegmentRecord {
      * version, lengths, or CRC) — the caller should treat this as end-of-log and
      * truncate the tail.
      *
-     * @param ch       the segment channel
+     * @param log      the segment log; its file position is changed
      * @param pos      the byte offset of the record
-     * @param fileSize the current channel size
+     * @param fileSize the current log size
      * @return the decoded record, or {@code null} if invalid/truncated
      * @throws IOException on an I/O failure
      */
-    static Decoded readAt(FileChannel ch, long pos, long fileSize) throws IOException {
+    static Decoded readAt(RandomAccessFile log, long pos, long fileSize) throws IOException {
         if (pos + HEADER_LEN > fileSize) {
             return null;
         }
-        ByteBuffer header = ByteBuffer.allocate(HEADER_LEN);
-        if (!readFully(ch, header, pos)) {
+        byte[] headerBytes = new byte[HEADER_LEN];
+        if (!readFully(log, headerBytes, pos)) {
             return null;
         }
-        header.flip();
+        ByteBuffer header = ByteBuffer.wrap(headerBytes);
         int magic = header.getInt();
         byte version = header.get();
         byte flags = header.get();
@@ -152,11 +152,11 @@ final class SegmentRecord {
         if (pos + recordLength > fileSize) {
             return null;
         }
-        ByteBuffer record = ByteBuffer.allocate((int) recordLength);
-        if (!readFully(ch, record, pos)) {
+        byte[] record = new byte[(int) recordLength];
+        if (!readFully(log, record, pos)) {
             return null;
         }
-        return decodeValidated(record.array(), flags, type, keyLen, valLen, (int) recordLength);
+        return decodeValidated(record, flags, type, keyLen, valLen, (int) recordLength);
     }
 
     /**
@@ -206,14 +206,21 @@ final class SegmentRecord {
         return new Decoded(type, flags & 0xFF, key, value, recordLength);
     }
 
-    private static boolean readFully(FileChannel ch, ByteBuffer buf, long pos) throws IOException {
-        long p = pos;
-        while (buf.hasRemaining()) {
-            int n = ch.read(buf, p);
-            if (n < 0) {
+    /**
+     * Fills {@code target} from {@code pos}. Uses the file position, so callers must hold
+     * exclusive access to {@code log}. Unlike channel reads, it does not react to interruption.
+     *
+     * @return {@code false} if the log ends before {@code target} is full
+     */
+    static boolean readFully(RandomAccessFile log, byte[] target, long pos) throws IOException {
+        log.seek(pos);
+        int total = 0;
+        while (total < target.length) {
+            int read = log.read(target, total, target.length - total);
+            if (read < 0) {
                 return false;
             }
-            p += n;
+            total += read;
         }
         return true;
     }
