@@ -23,14 +23,18 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
@@ -167,6 +171,7 @@ class SegmentOffloadInterruptTest {
         int rounds = 30;
         AtomicBoolean done = new AtomicBoolean();
         AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicInteger compactions = new AtomicInteger();
         Map<String, String> expected = new HashMap<>();
         try (SegmentOffloadStrategy<String, String> segments = open(false)) {
             for (int k = 0; k < keys; k++) {
@@ -178,13 +183,19 @@ class SegmentOffloadInterruptTest {
                 workers.add(worker(done, failure, () -> readUntil(done, segments, keys)));
             }
             workers.add(worker(done, failure, () -> {
-                while (!done.get()) {
+                boolean lastPass;
+                do {
+                    lastPass = done.get(); // one full pass after the last write: there is garbage by then
                     for (int segment = 0; segment < SEGMENTS; segment++) {
+                        Object before = logFileKey(segment);
                         segments.compactNow(segment);
+                        if (!before.equals(logFileKey(segment))) {
+                            compactions.incrementAndGet();
+                        }
                     }
                     Thread.interrupted();
                     LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
-                }
+                } while (!lastPass);
             }));
             Thread writer = worker(done, failure, () -> {
                 for (int round = 1; round <= rounds; round++) {
@@ -207,10 +218,21 @@ class SegmentOffloadInterruptTest {
                 assertFalse(worker.isAlive());
             }
             assertNull(failure.get(), () -> "falha: " + failure.get());
+            assertTrue(compactions.get() > 0, "nenhuma compactação trocou o arquivo");
             assertEquals(expected, contents(segments));
         }
         try (SegmentOffloadStrategy<String, String> reopened = open(false)) {
             assertEquals(expected, contents(reopened));
+        }
+    }
+
+    /** Identity of the current log file (the inode, on Linux): a compaction replaces it. */
+    private Object logFileKey(int segment) {
+        Path log = directory.resolve("map/segment-offload").resolve("seg-00" + segment + ".log");
+        try {
+            return Files.readAttributes(log, BasicFileAttributes.class).fileKey();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
