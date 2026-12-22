@@ -156,7 +156,18 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                 requestTimeout);
     }
 
-    /** Ambiente de produção do líder: catálogo local, malha, espelho em {@code ngrrd.nodes} e relógio do sistema. */
+    /**
+     * Ambiente de produção do líder: catálogo local, malha, espelho em {@code ngrrd.nodes} e relógio do sistema.
+     *
+     * <p><b>Espelho e troca de líder.</b> A gravação assíncrona só faz o {@code put} da marca se este nó ainda for o
+     * líder, conferido sob o lock do status do nó. Resta uma janela: a liderança pode mudar entre a conferência e o
+     * {@code put}, e o {@code put} retenta seguindo o líder novo. Um líder deposto ainda pode, então, gravar a
+     * configuração antiga depois de um {@code writer-epoch-reset} feito no líder novo, e a marca de votante volta.
+     * O espelho não decide voto, logo nenhuma época errada é concedida; o efeito é o {@code writer-epoch-init}
+     * recusado pela marca e o {@code forget-node --assume-uninitialized} também, até outro
+     * {@code writer-epoch-reset} com esses nós no {@code --expect}. No sentido contrário, a marca que o líder deposto
+     * apagar volta na alocação seguinte. Fechar a janela exige uma marca com termo ou época.</p>
+     */
     static WriterEpochLeader.Environment environment(String self, CatalogView catalog, Supplier<Set<String>> mesh,
             PlacementRequestHandler.LeaderView leaderView, BooleanSupplier nodesCaughtUp, Clock clock,
             Duration requestTimeout) {
@@ -168,10 +179,14 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             private final WriterEpochMirrorWriter mirrorWriter = new WriterEpochMirrorWriter(this::writeMirror,
                     command -> mirrorThreads.newThread(command).start(), MIRROR_MIN_INTERVAL);
 
-            /** Grava as marcas de {@code voters}, nó a nó; depois do fechamento, não começa a do nó seguinte. */
+            /**
+             * Grava as marcas de {@code voters}, nó a nó; depois do fechamento ou da perda da liderança, não começa
+             * a do nó seguinte.
+             */
             private void writeMirror(Map<String, Long> voters) {
                 for (StorageNodeStatus status : catalog.nodesLocal()) {
-                    mark(status.nodeId(), voters.containsKey(status.nodeId()), mirrorWriter::closed);
+                    mark(status.nodeId(), voters.containsKey(status.nodeId()),
+                            () -> mirrorWriter.closed() || !leaderView.isLeader());
                 }
             }
 

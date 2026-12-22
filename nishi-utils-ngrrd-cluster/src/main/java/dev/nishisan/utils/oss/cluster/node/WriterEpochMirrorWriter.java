@@ -50,7 +50,9 @@ import java.util.logging.Logger;
  *
  * <p><b>Reset.</b> A limpeza do {@code writer-epoch-reset} ({@link #clear}) é síncrona, espera a gravação em curso e
  * descarta o pedido pendente. A geração cobre o pedido criado antes do reset e posto em {@code pending} depois dele:
- * ele não recoloca a marca nem toma o lugar de um pedido posterior ao reset.</p>
+ * ele não recoloca a marca nem toma o lugar de um pedido posterior ao reset. A garantia vale no mesmo processo: a
+ * geração não conhece um reset feito em outro nó. Quem grava ({@code apply}) confere a liderança para reduzir essa
+ * janela, sem fechá-la (ver {@link WriterEpochRequestHandler#environment}).</p>
  *
  * <p><b>Fechamento.</b> {@link #close} só sinaliza: não espera nem interrompe a gravação em curso, e nenhuma outra
  * começa depois dele.</p>
@@ -82,7 +84,8 @@ final class WriterEpochMirrorWriter implements AutoCloseable {
 
     /**
      * @param apply       grava as marcas da configuração dada (pode bloquear; roda fora do lock do alocador). Se fizer
-     *                    várias gravações, deve parar entre elas quando {@link #closed()}
+     *                    várias gravações, deve parar entre elas quando {@link #closed()}, e conferir a liderança
+     *                    antes de cada uma
      * @param executor    onde as gravações rodam; nunca na própria thread que pede
      * @param minInterval intervalo mínimo entre duas gravações
      */

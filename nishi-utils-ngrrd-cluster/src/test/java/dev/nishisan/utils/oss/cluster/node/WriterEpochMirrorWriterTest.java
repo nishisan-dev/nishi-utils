@@ -576,7 +576,7 @@ class WriterEpochMirrorWriterTest {
     @Test
     void fechamentoDoHandlerNaoEsperaOPutPresoENenhumPutNovoComeca() throws Exception {
         StuckCatalog catalog = new StuckCatalog("A", "B", "C");
-        WriterEpochLeader.Environment environment = productionEnvironment(catalog);
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, new SwitchableLeader());
         WriterEpochRequestHandler handler = handler(environment);
         environment.mirror(C);
         assertTrue(catalog.started.await(30, TimeUnit.SECONDS), "o primeiro put do espelho está preso");
@@ -594,7 +594,7 @@ class WriterEpochMirrorWriterTest {
     @Test
     void fechamentoComAGravacaoEsperandoOLockDoNoNaoFazOPut() throws Exception {
         StuckCatalog catalog = new StuckCatalog("A", "B", "C");
-        WriterEpochLeader.Environment environment = productionEnvironment(catalog);
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, new SwitchableLeader());
         WriterEpochRequestHandler handler = handler(environment);
         try (var guard = CoordinationLocks.acquire(catalog)) {
             environment.mirror(C);
@@ -606,34 +606,69 @@ class WriterEpochMirrorWriterTest {
         assertEquals(List.of(), catalog.puts);
     }
 
+    /** Perdida a liderança com o primeiro {@code put} preso, a gravação não passa ao nó seguinte do catálogo. */
+    @Test
+    void gravacaoEmCursoParaNoNoSeguinteQuandoALiderancaSePerde() throws Exception {
+        StuckCatalog catalog = new StuckCatalog("A", "B", "C");
+        SwitchableLeader view = new SwitchableLeader();
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, view);
+        environment.mirror(C);
+        assertTrue(catalog.started.await(30, TimeUnit.SECONDS), "o primeiro put do espelho está preso");
+        view.leader = false;
+        catalog.release.countDown();
+        // Barreira: o reset só obtém o lock quando a gravação em curso termina.
+        environment.clearMirror(Set.of());
+        assertEquals(1, catalog.puts.size(), "nenhum put novo do líder deposto: " + catalog.puts);
+    }
+
+    /** A liderança é conferida de novo sob o lock do nó, logo antes do {@code put}. */
+    @Test
+    void liderancaPerdidaNaEsperaDoLockDoNoNaoFazOPut() throws Exception {
+        StuckCatalog catalog = new StuckCatalog("A", "B", "C");
+        SwitchableLeader view = new SwitchableLeader();
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, view);
+        try (var guard = CoordinationLocks.acquire(catalog)) {
+            environment.mirror(C);
+            assertTrue(catalog.lockRequested.await(30, TimeUnit.SECONDS), "a gravação chegou ao lock do nó");
+            view.leader = false;
+        }
+        catalog.release.countDown();
+        environment.clearMirror(Set.of());
+        assertEquals(List.of(), catalog.puts);
+    }
+
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
 
-    private static final PlacementRequestHandler.LeaderView LEADER_VIEW = new PlacementRequestHandler.LeaderView() {
+    /** Visão de liderança com os três nós alcançáveis; este nó é o líder até {@link #leader} mudar. */
+    private static final class SwitchableLeader implements PlacementRequestHandler.LeaderView {
+        private volatile boolean leader = true;
+
         @Override
         public boolean isLeader() {
-            return true;
+            return leader;
         }
 
         @Override
         public Optional<String> leaderId() {
-            return Optional.of("A");
+            return Optional.of(leader ? "A" : "B");
         }
 
         @Override
         public Set<String> reachableNodeIds() {
             return Set.of("A", "B", "C");
         }
-    };
+    }
 
-    private static WriterEpochLeader.Environment productionEnvironment(CatalogView catalog) {
-        return WriterEpochRequestHandler.environment("A", catalog, LEADER_VIEW::reachableNodeIds, LEADER_VIEW,
-                () -> true, Clock.systemUTC(), REQUEST_TIMEOUT);
+    private static WriterEpochLeader.Environment productionEnvironment(CatalogView catalog,
+            PlacementRequestHandler.LeaderView view) {
+        return WriterEpochRequestHandler.environment("A", catalog, view::reachableNodeIds, view, () -> true,
+                Clock.systemUTC(), REQUEST_TIMEOUT);
     }
 
     private static WriterEpochRequestHandler handler(WriterEpochLeader.Environment environment) {
         return new WriterEpochRequestHandler(new MigrationCommitDurabilityTest.FakeTransport(), NodeId.of("A"),
                 WriterEpochState.inMemory("A", WriterEpochRegister.blank(1L, 0L, false), () -> 1L, Set.of()),
-                new MigrationCommitDurabilityTest.NoRpc(), LEADER_VIEW, environment, REQUEST_TIMEOUT);
+                new MigrationCommitDurabilityTest.NoRpc(), new SwitchableLeader(), environment, REQUEST_TIMEOUT);
     }
 
     /** Catálogo de nós sem marca de votante cujo primeiro {@code put} de status fica preso até {@link #release}. */
