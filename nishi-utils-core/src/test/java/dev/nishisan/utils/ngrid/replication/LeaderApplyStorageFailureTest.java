@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -89,6 +90,31 @@ class LeaderApplyStorageFailureTest {
             node.write(TOPIC, "after").get(10, TimeUnit.SECONDS);
             assertEquals(List.of("n", "n+1", "after"), handler.applied);
             assertEquals(3L, node.frontier(TOPIC), "a escrita recusada não gasta sequência");
+        }
+    }
+
+    @Test
+    void pistaParadaApareceNoLogUmaVezEAvisaNaVolta() throws Exception {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, Duration.ofSeconds(60), TOPIC);
+                TopicHoldTestSupport.LogCapture log = TopicHoldTestSupport.LogCapture.attach()) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            node.write(TOPIC, "before").get(10, TimeUnit.SECONDS);
+            handler.breakOn("n", new IOException("disco fora"));
+            CompletableFuture<ReplicationResult> write = node.write(TOPIC, "n");
+
+            // As esperas somam mais de 3 s até a décima tentativa: a inspeção, de 1 em 1 s, passa mais de uma vez.
+            TopicHoldTestSupport.awaitCondition(() -> handler.attempts("n") >= 10, 30_000, "a operação é repetida");
+
+            String stalled = "NGRID_APPLY_LANE_STALLED topic=" + TOPIC + " seq=2 role=leader reason=io-error";
+            assertEquals(1, log.count(Level.SEVERE, stalled), "o aviso tem limite de frequência");
+            assertTrue(log.contains(Level.SEVERE, "cause=java.io.IOException: disco fora"));
+            assertEquals(0, log.countAny("NGRID_APPLY_LANE_RESUMED"));
+
+            handler.heal("n");
+            write.get(10, TimeUnit.SECONDS);
+            TopicHoldTestSupport.awaitCondition(
+                    () -> log.contains(Level.INFO, "NGRID_APPLY_LANE_RESUMED topic=" + TOPIC), 10_000,
+                    "a volta também deve aparecer");
         }
     }
 

@@ -84,6 +84,8 @@ public class ReplicationManager
      * manager other than {@link #sequenceBufferLock}, and that one only after the apply returned.
      */
     private final Map<String, TopicApplyLane> applyLanes = new ConcurrentHashMap<>();
+    /** What was already logged about each apply lane. Only the timeout scheduler thread uses it. */
+    private final Map<String, ApplyLaneReport> applyLaneReports = new HashMap<>();
     // Issue #178: there is NO scalar applied odometer any more. The applied state of this node is the
     // per-topic frontier vector (appliedFrontiers()); getLastAppliedSequence() is derived from it as
     // the SUM of the frontiers, which is the same number for a leader and for a caught-up follower.
@@ -160,6 +162,12 @@ public class ReplicationManager
     private static final long LOCK_ACQUIRE_TIMEOUT_MS = 15_000L;
     /** 8.16.0: how long {@link #stop()} waits for the operations already in the op-log to be applied locally. */
     private static final long APPLY_LANE_DRAIN_TIMEOUT_MS = 5_000L;
+    /** 8.16.0: how often the apply lanes are inspected for {@code NGRID_APPLY_LANE_STALLED}. */
+    private static final long APPLY_LANE_REPORT_PERIOD_MS = 1_000L;
+    /** 8.16.0: minimum spacing of two {@code NGRID_APPLY_LANE_STALLED} lines of a topic. */
+    private static final long APPLY_LANE_LOG_INTERVAL_MS = 60_000L;
+    /** 8.16.0: a single apply running for longer than this is reported as a stalled lane, even with no error. */
+    private static final long APPLY_LANE_SLOW_APPLY_MS = 10_000L;
 
     // Leader-side replication log indexed by sequence (per topic) for resend
     // support. Values carry a leader-local index timestamp (TimedPayload) so the log can be
@@ -662,6 +670,8 @@ public class ReplicationManager
         long retryMs = Math.max(100L, retryInterval.toMillis());
         timeoutScheduler.scheduleAtFixedRate(this::retryPending, retryMs, retryMs, TimeUnit.MILLISECONDS);
         timeoutScheduler.scheduleAtFixedRate(this::checkStuckSyncs, 1000, 1000, TimeUnit.MILLISECONDS);
+        timeoutScheduler.scheduleAtFixedRate(this::reportApplyLanes, APPLY_LANE_REPORT_PERIOD_MS,
+                APPLY_LANE_REPORT_PERIOD_MS, TimeUnit.MILLISECONDS);
         // Coalesced off-lock persistence of the sequence state (dirty-flag flush)
         timeoutScheduler.scheduleAtFixedRate(this::flushSequenceStateIfDirty, 1000, 1000, TimeUnit.MILLISECONDS);
         // Periodic memory eviction for the operation audit log
@@ -1481,8 +1491,12 @@ public class ReplicationManager
                 case ACCEPTED -> admitted = true;
                 case CLOSED -> throw new IllegalStateException(
                         "ReplicationManager is shutting down; write rejected");
-                case STALLED -> throw new LeaderSyncingException("Leader cannot apply topic " + operation.topic
-                        + " because of a storage failure and is retrying, write rejected", lane.stallCause());
+                case STALLED -> {
+                    TopicApplyLane.Stall stall = lane.status().lastStall();
+                    throw new LeaderSyncingException("Leader cannot apply sequence " + stall.sequence()
+                            + " of topic " + operation.topic
+                            + " because of a storage failure and is retrying, write rejected", stall.cause());
+                }
                 case FULL -> throw new LeaderSyncingException("Leader has too many writes of topic "
                         + operation.topic + " waiting to be applied, write rejected");
             }
@@ -1512,6 +1526,70 @@ public class ReplicationManager
             failOperation(operation, new RejectedExecutionException("ReplicationManager stopped before the local"
                     + " apply of sequence " + operation.sequence + " of topic " + operation.topic));
         }
+    }
+
+    /** What was already logged about one apply lane. */
+    private static final class ApplyLaneReport {
+        private boolean announced;
+        private long announcedAtNanos;
+        /** Start of the latest stall already seen, so one shorter than the inspection period is not missed. */
+        private TopicApplyLane.Stall seenStall;
+    }
+
+    /** Makes a stopped apply lane visible, with a limited frequency per topic, and says when it moves again. */
+    private void reportApplyLanes() {
+        if (!running) {
+            return;
+        }
+        for (Map.Entry<String, TopicApplyLane> lane : applyLanes.entrySet()) {
+            try {
+                reportApplyLane(lane.getKey(), lane.getValue().status());
+            } catch (Throwable t) {
+                LOGGER.log(Level.SEVERE, "Unexpected error reporting the apply lane of topic " + lane.getKey(), t);
+            }
+        }
+    }
+
+    private void reportApplyLane(String topic, TopicApplyLane.Status status) {
+        ApplyLaneReport report = applyLaneReports.computeIfAbsent(topic, ignored -> new ApplyLaneReport());
+        TopicApplyLane.Stall stall = status.lastStall();
+        boolean newStall = stall != null
+                && (report.seenStall == null || report.seenStall.sinceNanos() != stall.sinceNanos());
+        report.seenStall = stall;
+        long runningMs = TimeUnit.NANOSECONDS.toMillis(status.runningNanos());
+        String reason;
+        if (status.stall() != null || newStall) {
+            reason = "io-error";
+        } else if (runningMs >= APPLY_LANE_SLOW_APPLY_MS) {
+            reason = "slow-apply";
+        } else if (status.queued() >= TopicApplyLane.maxQueued) {
+            reason = "queue-full";
+        } else {
+            if (report.announced) {
+                report.announced = false;
+                LOGGER.info("NGRID_APPLY_LANE_RESUMED topic=" + topic + " queued=" + status.queued() + " refused="
+                        + status.refused());
+            }
+            return;
+        }
+        long now = System.nanoTime();
+        if (report.announcedAtNanos != 0L && now - report.announcedAtNanos
+                < TimeUnit.MILLISECONDS.toNanos(APPLY_LANE_LOG_INTERVAL_MS)) {
+            return;
+        }
+        report.announced = true;
+        report.announcedAtNanos = now;
+        boolean ioError = reason.equals("io-error");
+        LOGGER.log(Level.SEVERE, "NGRID_APPLY_LANE_STALLED topic=" + topic
+                + " seq=" + (ioError ? stall.sequence() : status.runningSequence())
+                + " role=" + (coordinator.isLeader() ? "leader" : "demoted")
+                + " reason=" + reason
+                + " sinceMs=" + (ioError ? TimeUnit.NANOSECONDS.toMillis(now - stall.sinceNanos()) : runningMs)
+                + " attempts=" + (ioError ? stall.attempts() : 1)
+                + " queued=" + status.queued() + " refused=" + status.refused()
+                + " cause=" + (ioError ? stall.cause() : "none")
+                + ": the local state of the topic does not advance until this operation is applied",
+                ioError ? stall.cause() : null);
     }
 
     /** The leader-local apply of one operation, run by the lane of its topic (8.16.0). */

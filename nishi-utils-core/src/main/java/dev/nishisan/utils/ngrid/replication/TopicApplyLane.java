@@ -57,6 +57,30 @@ final class TopicApplyLane {
     /** Operations waiting behind the running one before the lane refuses more. Not final only for the tests. */
     static volatile int maxQueued = 10_000;
 
+    /**
+     * A storage failure being retried.
+     *
+     * @param sequence    position of the failing operation in the topic stream
+     * @param cause       error of the latest attempt
+     * @param attempts    failed attempts so far
+     * @param sinceNanos  {@link System#nanoTime()} of the first failed attempt
+     */
+    record Stall(long sequence, Throwable cause, int attempts, long sinceNanos) {
+    }
+
+    /**
+     * State of the lane at one instant.
+     *
+     * @param runningSequence sequence of the operation being applied, or {@code -1}
+     * @param runningNanos    how long ago the lane took that operation, or {@code 0}
+     * @param queued          operations waiting behind it
+     * @param refused         writes refused so far because of a stall or of a full queue
+     * @param stall           storage failure being retried, or {@code null}
+     * @param lastStall       latest stall, over or not, or {@code null}
+     */
+    record Status(long runningSequence, long runningNanos, int queued, long refused, Stall stall, Stall lastStall) {
+    }
+
     /** Answer of {@link #admit()}. */
     enum Admission {
         ACCEPTED,
@@ -105,7 +129,11 @@ final class TopicApplyLane {
     /** Whether some operation was dropped without being applied. */
     private boolean incomplete;
     /** Storage failure of the running operation, or {@code null} while the lane is not stalled. */
-    private Throwable stallCause;
+    private Stall stall;
+    private Stall lastStall;
+    /** When the lane took {@link #running}. */
+    private long runningSinceNanos;
+    private long refused;
 
     TopicApplyLane(String topic) {
         this.topic = Objects.requireNonNull(topic, "topic");
@@ -121,10 +149,12 @@ final class TopicApplyLane {
             if (closed) {
                 return Admission.CLOSED;
             }
-            if (stallCause != null) {
+            if (stall != null) {
+                refused++;
                 return Admission.STALLED;
             }
             if (queued.size() >= maxQueued) {
+                refused++;
                 return Admission.FULL;
             }
             if (thread == null) {
@@ -159,11 +189,12 @@ final class TopicApplyLane {
         }
     }
 
-    /** The storage failure the lane is retrying, or {@code null}. */
-    Throwable stallCause() {
+    Status status() {
         lock.lock();
         try {
-            return stallCause;
+            return new Status(running == null ? -1L : running.sequence(),
+                    running == null ? 0L : System.nanoTime() - runningSinceNanos, queued.size(), refused, stall,
+                    lastStall);
         } finally {
             lock.unlock();
         }
@@ -263,16 +294,16 @@ final class TopicApplyLane {
         while (true) {
             Throwable error = tryApply(operation);
             if (error == null) {
-                setStallCause(null);
+                endStall();
                 complete(operation);
                 return;
             }
             if (!isStorageFailure(error)) {
-                setStallCause(null);
+                endStall();
                 operation.failed(error);
                 return;
             }
-            if (!awaitRetry(error, delayMs)) {
+            if (!awaitRetry(operation, error, delayMs)) {
                 giveUp(operation);
                 return;
             }
@@ -304,12 +335,14 @@ final class TopicApplyLane {
      *
      * @return {@code false} when there is no next attempt, because the lane is closing
      */
-    private boolean awaitRetry(Throwable error, long delayMs) {
+    private boolean awaitRetry(Operation operation, Throwable error, long delayMs) {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs);
         lock.lock();
         try {
-            stallCause = error;
-            changed.signalAll();
+            stall = stall == null
+                    ? new Stall(operation.sequence(), error, 1, System.nanoTime())
+                    : new Stall(stall.sequence(), error, stall.attempts() + 1, stall.sinceNanos());
+            lastStall = stall;
             while (!closed) {
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0L) {
@@ -332,10 +365,10 @@ final class TopicApplyLane {
         }
     }
 
-    private void setStallCause(Throwable cause) {
+    private void endStall() {
         lock.lock();
         try {
-            stallCause = cause;
+            stall = null;
         } finally {
             lock.unlock();
         }
@@ -386,6 +419,7 @@ final class TopicApplyLane {
             // A handler may leave the interrupt flag set; it must not leak into the next operation.
             Thread.interrupted();
             running = queued.pollFirst();
+            runningSinceNanos = System.nanoTime();
             return running;
         } finally {
             lock.unlock();
