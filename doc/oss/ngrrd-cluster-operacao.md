@@ -382,10 +382,27 @@ catálogo é um mecanismo separado.
 3. O nó passa a `DRAINING`, deixa de receber novos placements e suas séries entram na fila
    de saída. A drenagem tem prioridade no planejamento e não depende de superar `minDelta`
    ou `tolerance`; os limites de concorrência e movimentos por ciclo continuam valendo.
-4. Repita a consulta conforme o progresso. Aguarde `DRAINED`, confirme `SERIES=0` após os
-   relatórios convergirem e verifique as migrações. Para uma janela sem outras movimentações,
-   espere também `MIGRACOES EM CURSO: 0`. O log `NGRRD_NODE_DRAINED nodeId=storage-4` marca
-   a promoção feita pelo líder. `drain OK` sozinho não autoriza concluir que o nó está vazio.
+4. Repita a consulta conforme o progresso. `drain OK` e `DRAINED` sozinhos **não** autorizam parar o
+   nó: a promoção não espera por um registro `MIGRATING` que o líder não conduz. Espere uns 20 s
+   depois da promoção (dois relatórios de status, com o intervalo padrão de 10 s) e confira:
+
+   ```bash
+   ngrrd_admin status
+   ```
+
+   - na linha do `storage-4`, `STATE` é `DRAINED` e `SERIES` é `0`. `SERIES` conta as cópias no
+     volume do nó, inclusive a de uma série em `MIGRATING`. Maior que zero significa que ainda há
+     cópia nele: não o desligue. Pode ser uma cópia que o reconciliador local ainda vai apagar;
+     nesse caso o número cai nos ciclos seguintes (10 min por padrão);
+   - `MIGRACOES EM CURSO` é `0`. Esse número só conta o que o líder atual está conduzindo **agora**, de
+     todos os nós. Ele não mostra um registro parado, e por isso não basta sozinho;
+   - no log do líder, depois de `NGRRD_NODE_DRAINED nodeId=storage-4`, **não** há
+     `NGRRD_NODE_DRAINED_MIGRATING nodeId=storage-4`. Se houver, siga
+     [Migração parada em `MIGRATING`](#migração-parada-em-migrating). Se o líder trocou depois da
+     promoção, o aviso está no log do líder anterior.
+
+   A CLI não lista os registros `MIGRATING` do catálogo. O `forget-node` confere o registro e recusa,
+   mas só roda com o nó já parado.
 5. Só então pare o processo (`Ctrl+C` no laboratório ou parada do serviço no deploy).
 
 Se o automático estiver desligado e o nó continuar `DRAINING` após terminar um ciclo,
@@ -404,7 +421,7 @@ maioria de votantes da eleição do NGrid: com 3 storages e um substituído sob 
 a exigir 3 de 4 votos, e uma segunda queda qualquer o deixa sem líder. Desde a 8.8.0:
 
 ```bash
-ngrrd_admin drain storage-4        # esvazia (aguarde DRAINED, SERIES=0)
+ngrrd_admin drain storage-4        # esvazia (confira o passo 4 acima antes de parar o nó)
 # pare o processo de storage-4
 ngrrd_admin forget-node storage-4  # esquece em todos os storages e remove do catálogo
 ngrrd_admin status                 # storage-4 não aparece mais
