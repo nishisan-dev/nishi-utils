@@ -200,6 +200,18 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   seguidor com prazo, sem reenvio.
 - `NQueue` pode ser fechada sem a compactação final.
 
+### Fila distribuída: entrega best effort (`nishi-utils-core`, NGrid)
+- **`poll()` chamado num seguidor pulava até 3 itens por chamada.** O seguidor repetia o pedido ao líder depois de
+  prazo estourado ou de resposta perdida, e cada repetição de um `poll` já executado avançava mais um item. Agora ele
+  só repete quando a resposta prova que o `poll` não executou. Nos outros erros a exceção chega na primeira
+  tentativa: **quem chama passa a ver erros que antes a repetição escondia.** Vale para `openConsumer().poll()` e
+  para `poll()`, também contra um líder 8.15. `offer` e `peek` continuam repetindo.
+- **A garantia de entrega passa a estar escrita: best effort.** Um item pode chegar repetido (`offer` com resposta
+  perdida) e pode ser pulado, no máximo 1 por chamada de `poll`. Os casos estão em "Garantia de entrega" no
+  [guia de utilização](ngrid/guia-utilizacao.md).
+- **`poll()` de fila `DELETE_ON_CONSUME` num seguidor é sempre recusado** (correção de documentação, sem mudança de
+  comportamento). A documentação dizia que ele era encaminhado ao líder.
+
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
   leader" ao `CLIENT_REQUEST` de mapa em vez de descartá-lo em silêncio. O chamador repete o pedido, como já fazia,
@@ -225,6 +237,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   referência do ngrrd-cluster, arquitetura do NGrid e `CLAUDE.md` com os marcadores novos.
 
 ### Limitações conhecidas
+- Fila distribuída, cursor de consumidor: ele guarda o número do registro na fila do líder, e um nó instalado por
+  snapshot recomeça a numeração da própria fila. Se esse nó vira líder, um consumidor com o cursor maior que o fim da
+  fila recebe vazio até ela alcançar aquele número, e os itens que chegarem até lá são pulados.
+- Fila distribuída `DELETE_ON_CONSUME`: vários `poll()` simultâneos no líder podem receber o mesmo item e perder outro.
 - Replicação assíncrona do NGrid: escrita confirmada pode se perder numa queda abrupta do líder; é a raiz das
   ressalvas do `FENCED` e da regressão do catálogo forte. Séries sem marca de custódia seguem expostas a ela.
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.

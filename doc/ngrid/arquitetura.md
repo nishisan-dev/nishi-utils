@@ -380,7 +380,7 @@ pode assumir atrasado.
 
 **Operações:**
 - **`offer(item)`**: O líder grava na sua `NQueue` local e confirma; os followers recebem o item de forma assíncrona, puxando o stream.
-- **`poll()`**: Coordenado pelo líder. O líder determina qual é o próximo item (via `peek` local), e replica um comando de `POLL` para garantir que todos os nós desenfileirem o mesmo item.
+- **`poll()`**: Coordenado pelo líder. O líder determina qual é o próximo item (via `peek` local), e replica um comando de `POLL`: cada nó remove o primeiro registro da própria fila. Isso vale para filas `DELETE_ON_CONSUME`, em que a chamada só funciona no líder. Em filas `TIME_BASED`, nada é removido: o líder avança e replica o cursor do consumidor. A entrega é best effort (ver "Garantia de entrega" no guia de utilização).
 - **`peek()`**: O líder consulta sua fila local e retorna o item sem removê-lo.
 
 ### Mapa Distribuído (`DistributedMap`)

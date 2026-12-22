@@ -95,7 +95,10 @@ F1->>F1: offer(value) na NQueue local
 No NGrid moderno, o padrao e **TIME_BASED**; **DELETE_ON_CONSUME** fica restrito ao legado.
 
 - **TIME_BASED**: poll por offset (log mode) associado ao `NodeId` do consumidor.
-- **DELETE_ON_CONSUME (legado)**: poll destrutivo replicado para todos os nos.
+- **DELETE_ON_CONSUME (legado)**: poll destrutivo replicado para todos os nos. So funciona no lider: chamado num follower, e sempre recusado com `IllegalStateException`.
+
+A entrega e **best effort**; os casos em que um item pode se repetir ou ser pulado estao em "Garantia de entrega" no
+[guia de utilizacao](guia-utilizacao.md).
 
 ### `openConsumer(groupId, consumerId)`
 
@@ -132,15 +135,15 @@ Any->>L: CLIENT_REQUEST("queue.poll:orders")
 L->>QS: poll(consumerId)
 alt retention=TIME_BASED
   QS->>NQL: readRecordAtIndex(offset)
+  QS->>RM: replicate(offsets, offset + 1)
   QS-->>Client: Optional(value)
-else retention=DELETE_ON_CONSUME
+else retention=DELETE_ON_CONSUME (so no lider)
   QS->>NQL: peek()
   QS->>RM: replicate("queue:orders", POLL(value))
-  RM-->>F1: REPLICATION_REQUEST(POLL)
-  F1->>NQF: poll()
-  F1-->>RM: REPLICATION_ACK
-  RM->>NQL: poll()
+  RM->>NQL: remove o primeiro registro
   RM-->>Client: Optional(value)
+  F1->>RM: RELAY_STREAM_FETCH (assincrono, depois)
+  F1->>NQF: remove o primeiro registro
 end
 ```
 

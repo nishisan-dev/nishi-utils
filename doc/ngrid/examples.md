@@ -957,7 +957,7 @@ O NGrid possui uma configuração de segurança (no `ClusterCoordinatorConfig`) 
 - **Producer**: `queue.offer(job)`
 - **Worker**: `queue.poll()` → processa → (opcional) grava resultado em `DistributedMap` (ex.: `job:{id} -> status`)
 
-> Observação: este exemplo é “at least once” no nível da aplicação se você não tiver ACK. Se você precisar exatamente-uma-vez, geralmente você combina `DistributedMap` (idempotência) + controle de reprocessamento.
+> Observação: a entrega é best effort, sem ACK. Um job pode chegar repetido e, em alguns casos de falha, pode ser pulado (ver "Garantia de entrega" no guia de utilização). Para não processar duas vezes, combine com `DistributedMap` (idempotência); para não perder job, mantenha um controle próprio do que foi processado.
 
 ### 2) Cache distribuído simples (KV)
 

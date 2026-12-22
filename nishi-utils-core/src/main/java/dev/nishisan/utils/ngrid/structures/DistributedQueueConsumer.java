@@ -26,6 +26,9 @@ import java.util.Optional;
 /**
  * Cursor-oriented consumer view over a distributed queue.
  *
+ * <p>Delivery is best effort: an element may be delivered more than once, and {@link #poll()} may skip one. Use
+ * one consumer at a time for each {@code groupId}/{@code consumerId}.
+ *
  * @param <T> the element type
  */
 public final class DistributedQueueConsumer<T> {
@@ -45,6 +48,23 @@ public final class DistributedQueueConsumer<T> {
         return cursor.consumerId();
     }
 
+    /**
+     * Returns the next element and advances the cursor. The cursor advances before the application handles the
+     * element: if the process ends in between, it is not delivered again.
+     *
+     * <p>If the cursor cannot be written, the call fails, and the leader keeps the element for the next poll of
+     * this consumer. An element is skipped, at most one per call, in two cases:
+     * <ul>
+     *   <li>the call was made on a follower and the answer of the leader was lost (timeout or lost
+     *       connection): the leader had already advanced the cursor;</li>
+     *   <li>the call failed and another node became the leader before the next poll.</li>
+     * </ul>
+     * A skipped element stays in the queue until its retention expires.
+     *
+     * @return the next element, or empty if there is none, or if the next record cannot be deserialized, in
+     *         which case it is skipped
+     * @throws IllegalStateException if the call was refused or its outcome is unknown
+     */
     public Optional<T> poll() {
         return queue.poll(cursor);
     }
@@ -53,6 +73,12 @@ public final class DistributedQueueConsumer<T> {
         return queue.pollWhenAvailable(cursor, timeout);
     }
 
+    /**
+     * Returns the next element without advancing the cursor. It is not a reservation: a change of leader between
+     * this call and {@link #poll()} may make the poll deliver, or skip, a different element.
+     *
+     * @return the next element, or empty if there is none
+     */
     public Optional<T> peek() {
         return queue.peek(cursor);
     }

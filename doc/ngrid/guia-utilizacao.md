@@ -323,8 +323,8 @@ public class NGridClusterExample {
       Optional<String> peekFollower = q1.peek(); // roteia para líder
       System.out.println("peekFollower=" + peekFollower.orElse("<vazio>"));
 
-      // Consumo tradicional (Queue Mode - destrutivo)
-      Optional<String> polledFollower = q2.poll(); // roteia para líder
+      // Consumo legado, com o cursor do nó local
+      Optional<String> polledFollower = q2.poll(); // roteia para líder (fila TIME_BASED; ver "Garantia de entrega")
       System.out.println("polledFollower=" + polledFollower.orElse("<vazio>"));
       
       // Consumo persistente (Log Mode - por consumidor)
@@ -486,7 +486,7 @@ Node->>C: close()
 
 ### Observações importantes
 
-- Se você chamar em um **follower**, a operação será encaminhada ao **líder** via `CLIENT_REQUEST/CLIENT_RESPONSE`.
+- Se você chamar em um **follower**, a operação será encaminhada ao **líder** via `CLIENT_REQUEST/CLIENT_RESPONSE`. A exceção é o `poll()` de uma fila `DELETE_ON_CONSUME`: chamado num follower, ele é **sempre recusado** com `IllegalStateException`, sem remover nada. Chame-o no líder.
 - No backend, o NGrid usa `QueueClusterService` + `ReplicationManager` e persiste em `NQueue` local (um diretório por nó).
 - **Consumo Persistente**: Ao chamar `poll()`, o sistema identifica automaticamente o `NodeId` do nó que fez a requisição. Se a fila estiver configurada em modo `RetentionPolicy.TIME_BASED`, o cluster gerenciará um offset persistente para este consumidor. Isso garante que, se o nó cair e voltar, continuará lendo a partir da última mensagem não consumida por ele.
 - **Subscribe/Notify (reduz storm)**: filas fazem subscribe automático no líder. Use `pollWhenAvailable(...)` para esperar notificação antes de buscar dados.
@@ -545,6 +545,31 @@ Optional<String> legacy = events.poll();
 ```
 
 > Importante: consumer lógico (`openConsumer`) persiste offsets por `groupId:consumerId`. O path legado persiste por `NodeId`. Use IDs estáveis para continuidade após restart. Se o retention expirar, o offset pode ser avançado para o item mais antigo disponível.
+
+### Garantia de entrega: best effort
+
+A fila distribuída entrega em regime de **best effort**. Sem confirmação do consumidor, um item pode chegar repetido e, nos casos abaixo, pode não chegar. Quem consome precisa tolerar itens repetidos.
+
+| Chamada | O que pode acontecer |
+|---|---|
+| `offer()` num follower | Se a resposta do líder se perde, a chamada é repetida (até três vezes), e o item pode entrar **duplicado**. |
+| `offer()` que lança | O item pode ter entrado ou não. Repetir pode duplicar. |
+| `poll()` em fila `DELETE_ON_CONSUME` | Só funciona no líder. Se lança por prazo estourado, o líder guarda o item e o entrega no `poll()` seguinte. Se o líder muda ou o processo cai antes disso, o item pode ter sido removido sem chegar à aplicação: **no máximo 1 por chamada**. |
+| `openConsumer(...).poll()`, ou `poll()` em fila `TIME_BASED`, num follower | Se a resposta do líder se perde (prazo ou conexão), o cursor já avançou e o item é **pulado: no máximo 1 por chamada**. Ele continua na fila até a retenção vencer. |
+| `openConsumer(...).poll()` que lança no líder | O líder guarda o item e o entrega no `poll()` seguinte do mesmo consumidor. Esse registro vive na memória do líder: se o líder muda antes, vale o cursor que ficou gravado, e o item pode ser pulado. |
+
+O `poll` só é repetido sozinho quando a resposta do líder prova que ele não executou (nó que não é o líder ou que ainda está sincronizando). Nos outros erros, a exceção chega na primeira tentativa, e quem decide é a aplicação: um novo `poll()` traz o item seguinte, ou o item guardado, se o líder ainda for o mesmo.
+
+Limites que valem para todas as chamadas:
+
+- **O cursor avança antes do processamento.** Se o processo cai depois do `poll()` e antes de tratar o item, ele não volta para aquele consumidor.
+- **`peek()` não reserva o item.** Se o líder muda entre o `peek()` e o `poll()`, o `poll()` pode avançar por cima de um item diferente do que foi lido.
+- **Replicação assíncrona.** Uma escrita confirmada, inclusive a do cursor, pode se perder na queda do líder.
+- **Retenção.** Um consumidor atrasado além da retenção é avançado para o item mais antigo disponível.
+- **Cursor e snapshot.** O cursor guarda o número do registro na fila do líder, e cada nó numera os registros da própria fila. Um nó reinstalado por snapshot recomeça a numeração. Se ele vira líder, um consumidor com o cursor maior que o fim da fila dele recebe vazio até a fila alcançar aquele número, e o que chegar até lá é pulado.
+- **Vários consumidores.** Use um consumidor por vez para cada par `groupId`/`consumerId`. Numa fila `DELETE_ON_CONSUME`, vários `poll()` simultâneos no líder podem receber o mesmo item e perder outro.
+
+Quando o líder muda, só relê itens o consumidor cujo cursor nenhum nó lembra. Quem continua no mesmo nó envia o cursor que tem ali, e o novo líder parte dele.
 
 ### Resiliencia em filas (catch-up e reenvio)
 

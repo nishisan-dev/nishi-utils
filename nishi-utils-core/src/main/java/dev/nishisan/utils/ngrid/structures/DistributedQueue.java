@@ -143,7 +143,8 @@ public final class DistributedQueue<T>
     }
 
     /**
-     * Offers an element to the distributed queue without key or headers.
+     * Offers an element to the distributed queue without key or headers. Delivery is best effort, as described
+     * in {@link #offer(byte[], NQueueHeaders, Object)}.
      *
      * @param value the element to offer
      */
@@ -152,7 +153,8 @@ public final class DistributedQueue<T>
     }
 
     /**
-     * Offers an element with a routing key.
+     * Offers an element with a routing key. Delivery is best effort, as described in
+     * {@link #offer(byte[], NQueueHeaders, Object)}.
      *
      * @param key   optional routing/partitioning key
      * @param value the element to offer
@@ -163,6 +165,13 @@ public final class DistributedQueue<T>
 
     /**
      * Offers an element with a routing key and custom headers.
+     *
+     * <p>Delivery is best effort. On a follower, the call is sent to the leader and repeated, up to three times,
+     * when the answer is lost: the element may end up in the queue more than once, so consumers have to
+     * tolerate repeated elements. After an exception, the element may or may not be in the queue.
+     *
+     * <p>The write is confirmed by the leader and replicated asynchronously: a confirmed element may be lost
+     * if the leader goes down before a follower receives it.
      *
      * @param key     optional routing/partitioning key
      * @param headers record headers
@@ -186,7 +195,20 @@ public final class DistributedQueue<T>
      * <p>For replicated consumption with a stable cursor across nodes, prefer
      * {@link #openConsumer(String, String)}.
      *
+     * <p>In a {@code TIME_BASED} queue, this is the consumer of the local node, with the same guarantee as
+     * {@link DistributedQueueConsumer#poll()}. In a {@code DELETE_ON_CONSUME} queue the element is removed, and:
+     * <ul>
+     *   <li>the call only works on the leader; on a follower it is always refused with an
+     *       {@link IllegalStateException}, and nothing is removed;</li>
+     *   <li>delivery is best effort. If the call fails because the time ran out, the leader keeps the element
+     *       and hands it to the next poll. If another node becomes the leader before that, or the process
+     *       ends, that element may have been removed without reaching the application: at most one per
+     *       call;</li>
+     *   <li>several consumers polling at the same time may receive the same element, and lose another one.</li>
+     * </ul>
+     *
      * @return the next element, or empty if the queue is empty
+     * @throws IllegalStateException if the call was refused or its outcome is unknown
      */
     @SuppressWarnings("unchecked")
     public Optional<T> poll() {
