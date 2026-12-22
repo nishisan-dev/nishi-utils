@@ -59,14 +59,15 @@ public interface NgrrdClusterClient extends Closeable {
      * Variante de {@link #open(String, Map)} com {@link Ngrrd.OpenOptions} explícitas.
      *
      * <p><b>{@code createIfMissing=false} abre um handle SOMENTE LEITURA.</b> O cliente nunca posiciona
-     * a série ({@code ngrrd.place}): o dono vem do catálogo e o storage recusa abrir série inexistente.
+     * a série ({@code ngrrd.place}): o dono vem do cache de rotas ou do líder, e o storage recusa abrir série
+     * inexistente.
      * Série ausente faz o {@code open} (ou uma leitura posterior, se ela deixar de existir) lançar
      * {@link SeriesNotFoundException}; nesse caso o handle se fecha e sai do cache do cliente.
      * {@link SeriesNotFoundException#reason()} distingue {@code NOT_PLACED} (o líder não tem placement:
      * a série não existe no cluster) de {@code MISSING_ON_OWNER} (há placement, mas o dono confirmou
      * que o arquivo não existe — inconsistência do cluster, não ausência no catálogo). Se o dono
-     * responder {@code WRONG_OWNER} sem indicar o dono novo, o handle confirma direto com o líder (a réplica
-     * local pode estar atrasada) e, sem placement no líder, termina em {@code NOT_PLACED} na hora.
+     * responder {@code WRONG_OWNER} sem indicar o dono novo, o handle confirma direto com o líder e, sem
+     * placement no líder, termina em {@code NOT_PLACED} na hora.
      * {@code write}, {@code flush} e {@code checkpoint} lançam {@link IllegalStateException}. O
      * {@code close()} desse handle é local: não drena buffers nem envia {@code CLOSE} ao storage, que fecha
      * a série por ociosidade.</p>
@@ -172,14 +173,14 @@ public interface NgrrdClusterClient extends Closeable {
 
     /**
      * Indica se a série existe no cluster: existência é presença de placement no catálogo
-     * ({@code ngrrd.catalog}) — {@code MIGRATING} conta como existente. Um hit local — na réplica do
-     * catálogo replicado OU num override recente (ex.: de um {@code WRONG_OWNER}) — responde sem RPC;
-     * só um miss nos dois é confirmado em lote no líder antes de responder {@code false}.
+     * ({@code ngrrd.catalog}) — {@code MIGRATING} conta como existente. A resposta vem sempre do líder,
+     * uma consulta por chamada (8.17): o cliente não tem réplica do catálogo, e o cache de rotas dele não
+     * serve para responder existência. Para muitas chaves, use {@link #exists(Collection)}.
      *
      * <p><b>Contrato de consistência:</b></p>
      * <ul>
-     *   <li>Depois de um {@code open}/{@code PLACE} feito por outro cliente: se a réplica local ainda
-     *       não o viu, o miss é confirmado no líder, que já tem o placement — devolve {@code true}.</li>
+     *   <li>Depois de um {@code open}/{@code PLACE} feito por outro cliente: devolve {@code true}, porque o
+     *       líder já tem o placement; depois de uma exclusão confirmada, {@code false}.</li>
      *   <li>Durante migração ({@code MIGRATING}): devolve {@code true}; {@code open} sem criar (somente
      *       leitura) segue o fluxo normal de espera/redirect.</li>
      *   <li>{@code false} significa "o líder atual não tem placement para a chave no momento da
@@ -191,7 +192,7 @@ public interface NgrrdClusterClient extends Closeable {
      *       {@link SeriesNotFoundException.Reason#MISSING_ON_OWNER}.</li>
      * </ul>
      *
-     * <p>Confirmar um miss exige que o líder anuncie a capacidade {@code catalog.lookup}: a réplica
+     * <p>A consulta exige que o líder anuncie a capacidade {@code catalog.lookup}: a réplica
      * local do status ({@code ngrrd.nodes}) resolve sem RPC quando já traz a capacidade; em qualquer
      * outro caso — status local ausente ou sem a capacidade (a réplica pode estar atrasada logo após
      * uma atualização do nó) — uma leitura forte confirma no líder, relida com backoff curto dentro do
@@ -228,7 +229,7 @@ public interface NgrrdClusterClient extends Closeable {
     /**
      * Variante em lote de {@link #exists(String)}: devolve um mapa com TODAS as chaves pedidas — nunca
      * uma resposta parcial; qualquer falha ao consultar propaga {@link NgrrdClusterException} em vez de
-     * um mapa incompleto. Consultas de misses ao líder são paginadas em
+     * um mapa incompleto. As consultas ao líder são paginadas em
      * {@link NgrrdClusterConfig#catalogLookupBatchSize()} chaves por chamada, sequenciais.
      *
      * @see #exists(String)
@@ -237,8 +238,8 @@ public interface NgrrdClusterClient extends Closeable {
 
     /**
      * Informações de placement da série, se ela existir — mesma semântica de existência, o mesmo
-     * contrato de consistência e a mesma exigência de {@code catalog.lookup} no líder (só para um miss)
-     * de {@link #exists(String)}; um hit no cache local não faz RPC.
+     * contrato de consistência e a mesma exigência de {@code catalog.lookup} no líder de
+     * {@link #exists(String)}; também consulta sempre o líder.
      *
      * @throws NgrrdClusterException nas mesmas condições de {@link #exists(String)}, inclusive
      *         {@link ErrorCode#UNSUPPORTED_BY_NODE}

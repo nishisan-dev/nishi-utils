@@ -80,6 +80,10 @@ import java.util.logging.Logger;
  * dono confirmado pelo líder ou chega depois de 4 saltos) é
  * desempatada no líder, dentro do mesmo prazo da operação (#177).</p>
  *
+ * <p>Na reabertura e na abertura somente leitura, o dono pode vir do cache de rotas do cliente, que não tem réplica do
+ * catálogo (8.17) e pode estar velho de horas. Se esse dono não responde, ou diz que a geração foi apagada a um handle
+ * ainda sem geração, o líder é consultado antes de a abertura insistir ou falhar.</p>
+ *
  * <p>Antes de todo {@code OPEN} de handle somente leitura, o dono precisa anunciar
  * {@code open.createIfMissing} ({@link NodeCapabilities}); e um {@code OK} precisa trazer a confirmação
  * {@code SeriesStatusResponse.createIfMissingHonored}. Sem uma ou outra, a operação falha com
@@ -350,13 +354,28 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         boolean drained = false;
         // Nós que responderam DEFINITION_UNKNOWN ou ERROR ao hash nesta chamada: daí em diante, só YAML para eles.
         Set<String> yamlOnlyNodes = new HashSet<>();
+        // Placement que o líder deu no lugar do que estava no cache, a usar na próxima volta.
+        SeriesPlacement relocated = null;
         for (;;) {
             boolean writable = state.get().writable();
-            SeriesPlacement placement = resolvePlacement(writable, retry.remaining());
+            // O que vem do cache pode ter horas: se o dono não responder, é preciso perguntar ao líder.
+            boolean fromCache = relocated == null && (!writable || generation != null)
+                    && resolver.placementCached(seriesKey).isPresent();
+            SeriesPlacement placement = relocated != null ? relocated : resolvePlacement(writable, retry.remaining());
+            relocated = null;
+            CachedOwnerCheck cachedOwner = fromCache ? new CachedOwnerCheck(placement, retry) : null;
             if (generation != null && !generation.equals(placement.generationId()))
                 throw terminal(SeriesStatus.SERIES_DELETED, "series generation changed: " + seriesKey);
             String candidateOwner = placement.ownerNodeId();
             if (!writable) {
+                if (cachedOwner != null && !cachedOwner.advertises(StorageCapabilities.OPEN_CREATE_IF_MISSING)) {
+                    // Um nó que saiu do cluster não tem mais status: sem isto, a conferência abaixo o esperaria até o
+                    // fim do prazo.
+                    relocated = cachedOwner.relocatedAtLeader();
+                    if (relocated != null) {
+                        continue;
+                    }
+                }
                 // Dono de versão anterior ignoraria createIfMissing=false e criaria a série.
                 capabilities.require(candidateOwner, StorageCapabilities.OPEN_CREATE_IF_MISSING, retry.remaining());
             }
@@ -381,8 +400,20 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                             StorageCapabilities.OPEN_DEFINITION_REF);
             OpenRequest request = openRequest(refAdvertisedAt >= 0 ? null : yaml, placement, writable, epoch);
             retry.remaining(candidateOwner);
-            SeriesStatusResponse response = callWithTransportRetry(NodeId.of(candidateOwner), Commands.OPEN, request,
-                    SeriesStatusResponse.class, retry.deadline);
+            SeriesStatusResponse response;
+            try {
+                response = callWithTransportRetry(NodeId.of(candidateOwner), Commands.OPEN, request,
+                        SeriesStatusResponse.class, retry.deadline, cachedOwner);
+            } catch (NgrrdClusterException e) {
+                if (cachedOwner != null) {
+                    cachedOwner.discardIfUnreachable(e);
+                }
+                throw e;
+            }
+            if (response == null && cachedOwner != null && cachedOwner.relocated != null) {
+                relocated = cachedOwner.relocated;
+                continue;
+            }
             if (request.yaml() == null && (response.status() == SeriesStatus.DEFINITION_UNKNOWN
                     || response.status() == SeriesStatus.ERROR)) {
                 yamlOnlyNodes.add(candidateOwner);
@@ -473,6 +504,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
             }
             if (response.status() == SeriesStatus.FENCED) {
                 throw fenced(response, epoch, mode);
+            }
+            if (response.status() == SeriesStatus.SERIES_DELETED && generation == null && cachedOwner != null) {
+                // Handle novo sobre uma entrada velha do cache: a geração apagada é a dela, e outro cliente pode ter
+                // recriado a série. A próxima volta usa o que o líder disser, e uma recusa nela é definitiva.
+                relocated = resolver.resolveExistingAtLeader(seriesKey, retry.remaining());
+                continue;
             }
             switch (response.status()) {
                 case WRONG_OWNER, MIGRATING, NOT_LEADER -> {
@@ -1222,12 +1259,90 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     }
 
     /**
+     * Confere no líder o dono que veio do cache de rotas, quando ele não responde a um {@code OPEN}. Sem réplica do
+     * catálogo, a entrada só é corrigida por quem a desmente, e um nó que saiu do cluster não desmente nada: a abertura
+     * insistiria nele até o fim do prazo, e a seguinte também.
+     *
+     * <p>Pertence a uma volta do laço de {@link #open(OperationRetry, long, OpenMode)}. O líder é consultado uma vez;
+     * só uma falha da própria consulta permite outra, na falha de transporte seguinte.</p>
+     */
+    private final class CachedOwnerCheck {
+        private final SeriesPlacement cached;
+        private final OperationRetry retry;
+        private boolean confirmed;
+        /** Placement do líder, quando não é o do cache. */
+        private SeriesPlacement relocated;
+
+        private CachedOwnerCheck(SeriesPlacement cached, OperationRetry retry) {
+            this.cached = cached;
+            this.retry = retry;
+        }
+
+        /** Se o dono anuncia {@code capability}, esperando no máximo {@code requestTimeout} por um status dele. */
+        private boolean advertises(String capability) {
+            return capabilities.probe(cached.ownerNodeId(), capability, shortWait())
+                    == NodeCapabilities.Support.ADVERTISED;
+        }
+
+        /**
+         * Placement do líder se ele diverge do cache no dono ou na geração; {@code null} se o confirma, ou se a
+         * consulta falhou. Ausente no líder, lança como {@link #resolvePlacement}.
+         */
+        private SeriesPlacement relocatedAtLeader() {
+            if (confirmed) {
+                return null;
+            }
+            SeriesPlacement atLeader;
+            try {
+                atLeader = resolver.resolveExistingAtLeader(seriesKey, shortWait());
+            } catch (SeriesNotFoundException absent) {
+                confirmed = true;
+                if (generation != null && state.get().writable()) {
+                    throw terminal(SeriesStatus.SERIES_DELETED, "series removed: " + seriesKey);
+                }
+                throw absent;
+            } catch (NgrrdClusterException e) {
+                LOGGER.log(Level.FINE, e, () -> "Falha ao confirmar no líder o dono de " + seriesKey + " (cache: "
+                        + cached.ownerNodeId() + "); seguindo com ele");
+                return null;
+            }
+            confirmed = true;
+            if (!atLeader.ownerNodeId().equals(cached.ownerNodeId())
+                    || !Objects.equals(atLeader.generationId(), cached.generationId())) {
+                relocated = atLeader;
+            }
+            return relocated;
+        }
+
+        /** A abertura falhou sem alcançar o dono nem confirmá-lo no líder: a próxima não parte da mesma entrada. */
+        private void discardIfUnreachable(NgrrdClusterException failure) {
+            if (!confirmed && TransportRetry.isTransportFailure(failure)
+                    && !(failure instanceof OperationDeadline.ReopenDeferredException)) {
+                resolver.invalidate(seriesKey);
+            }
+        }
+
+        private Duration shortWait() {
+            long remainingMs = Math.max(1L, retry.deadline.remainingMs(null));
+            return Duration.ofMillis(Math.min(remainingMs, requestTimeout.toMillis()));
+        }
+    }
+
+    private <R> R callWithTransportRetry(NodeId target, String command, Object body, Class<R> responseType,
+            OperationDeadline deadline) {
+        return callWithTransportRetry(target, command, body, responseType, deadline, null);
+    }
+
+    /**
      * Retries transport failures without letting an RPC or backoff exceed the caller's deadline. Com o prazo estendido
      * por manutenção, só ele limita a retentativa (sem o corte por {@code retryPolicy.exhausted}), e o estouro é o
      * {@code TIMEOUT} de manutenção.
+     *
+     * @param cachedOwner conferência do alvo que veio do cache, ou {@code null}. Se o líder informa outro placement, o
+     *                    método devolve {@code null} e {@link CachedOwnerCheck#relocated} o traz
      */
     private <R> R callWithTransportRetry(NodeId target, String command, Object body, Class<R> responseType,
-            OperationDeadline deadline) {
+            OperationDeadline deadline, CachedOwnerCheck cachedOwner) {
         long startedAt = clock.millis();
         int attempt = 0;
         for (;;) {
@@ -1254,7 +1369,10 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 if (!deadline.extended() && retryPolicy.exhausted(startedAt, now)) {
                     throw e;
                 }
-                long backoffCeilingMs = deadlineMs - now;
+                if (cachedOwner != null && cachedOwner.relocatedAtLeader() != null) {
+                    return null;
+                }
+                long backoffCeilingMs = Math.max(1L, deadlineMs - clock.millis());
                 Duration backoff = retryPolicy.backoffFor(attempt);
                 Duration clampedBackoff = backoff.toMillis() > backoffCeilingMs
                         ? Duration.ofMillis(backoffCeilingMs) : backoff;
@@ -1265,12 +1383,11 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
 
     /**
      * Redireciona depois de um {@code WRONG_OWNER} de {@code target}. Com o dono informado e uma cadeia de
-     * saltos plausível, segue com ele. Com uma dica contraditória (#177 — o destino com a réplica do catálogo
+     * saltos plausível, segue com ele. Com uma dica contraditória (#177 — o destino com a réplica do catálogo dele
      * atrasada aponta a origem, que aponta o destino), confirma o dono no líder
-     * ({@link #confirmOwnerAtLeader}). Sem dono, um handle gravável já vinculado procura sua geração
-     * existente ({@link PlacementLookup#resolveExisting}); um handle somente leitura confirma direto com o líder
-     * ({@link PlacementLookup#resolveExistingAtLeader}) — a réplica local pode estar atrasada e devolveria o
-     * mesmo dono até o prazo se esgotar. Ausente no líder, a leitura termina em
+     * ({@link #confirmOwnerAtLeader}). Sem dono, a entrada do cache é descartada: um handle gravável já vinculado
+     * procura sua geração existente ({@link PlacementLookup#resolveExisting}), e um handle somente leitura confirma
+     * direto com o líder ({@link PlacementLookup#resolveExistingAtLeader}). Ausente no líder, a leitura termina em
      * {@link SeriesNotFoundException} com {@code NOT_PLACED} e o handle se fecha.
      */
     private void noteWrongOwner(String target, String newOwnerNodeId, OperationRetry retry) {

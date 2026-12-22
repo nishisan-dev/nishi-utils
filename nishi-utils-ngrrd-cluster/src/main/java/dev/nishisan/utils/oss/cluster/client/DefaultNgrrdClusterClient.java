@@ -47,6 +47,7 @@ import dev.nishisan.utils.oss.cluster.api.SeriesVerification;
 import dev.nishisan.utils.oss.cluster.api.WriteMark;
 import dev.nishisan.utils.oss.cluster.api.WriterOptions;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.client.DefinitionInterner.InternedDefinition;
 import dev.nishisan.utils.oss.cluster.metrics.LatencySnapshot;
@@ -82,6 +83,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.UUID;
 import java.util.Collections;
 import java.util.Map;
@@ -103,6 +105,9 @@ import java.util.stream.Stream;
  * monta os colaboradores ({@link PlacementResolver}, {@link WriteDispatcher})
  * e devolve {@link RemoteSeriesHandle} por série, com deduplicação por
  * {@code seriesKey}.
+ *
+ * <p>O nó do cliente só registra {@code ngrrd.nodes} ({@link ClientCatalogView}); não há réplica do catálogo de séries
+ * nem das geometrias (8.17, §5.1).</p>
  */
 public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
 
@@ -201,7 +206,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 .priority(0)
                 .roles(CLIENT_ROLE, NodeInfo.ROLE_LEADER_INELIGIBLE)
                 .dataDir(dataDir);
-        CatalogService.declareMaps(builder);
+        // 8.17 (§5.1): só ngrrd.nodes. O placement das séries vem do cache de rotas e do líder.
+        CatalogService.declareClientMaps(builder);
         if (cfg.seed() != null && !cfg.seed().isBlank()) {
             builder.seed(cfg.seed());
         }
@@ -219,7 +225,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             awaitLeaderOrThrow(node, cfg.leaderWaitTimeout());
             awaitStorageConnectionsOrThrow(node, cfg.leaderWaitTimeout());
 
-            CatalogService catalog = CatalogService.from(node);
+            ClientCatalogView catalog = new ClientCatalogView(node);
             TransportClusterRpc transportRpc = new TransportClusterRpc(node.transport(), node.coordinator(),
                     cfg.requestTimeout());
             MetricsTrackingClusterRpc rpc = new MetricsTrackingClusterRpc(transportRpc);
@@ -228,10 +234,12 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             NodeCapabilities capabilities = NodeCapabilities.from(catalog);
             CatalogLookupClient catalogLookupClient = new CatalogLookupClient(rpc, leaderRetry, Clock.systemUTC(),
                     cfg.catalogLookupBatchSize(), capabilities);
-            PlacementResolver resolver = new PlacementResolver(catalog, rpc, leaderRetry, Clock.systemUTC(),
+            // Um cache só: o resolver e o dispatcher têm de ver as mesmas lápides, dicas e recusas.
+            BoundedRouteCache routeCache = new BoundedRouteCache(cfg.routesMaxEntries(), Clock.systemUTC());
+            PlacementResolver resolver = new PlacementResolver(routeCache, rpc, leaderRetry, Clock.systemUTC(),
                     catalogLookupClient);
-            SeriesExistence existence = new SeriesExistence(resolver, catalogLookupClient);
-            SeriesVerifier verifier = new SeriesVerifier(resolver, catalogLookupClient, rpc, capabilities,
+            SeriesExistence existence = new SeriesExistence(catalogLookupClient);
+            SeriesVerifier verifier = new SeriesVerifier(catalogLookupClient, rpc, capabilities,
                     cfg.requestTimeout(), cfg.retryTimeout(), cfg.catalogLookupBatchSize());
 
             SeriesHandleCache handles = new SeriesHandleCache();
@@ -256,7 +264,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                     cfg.writeFailureReporting(), cfg.reopenParallelism(),
                     cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
                             ? WriteDispatcher.SpillSettings.of(cfg) : null);
-            // 8.16 (T9): manutenção lida da réplica local do catálogo, com cache de 1 s por nó.
+            dispatcher.routeCache(routeCache);
+            // 8.16 (T9): manutenção lida da réplica local de ngrrd.nodes, com cache de 1 s por nó.
             ClientMaintenance maintenance = new ClientMaintenance(
                     new CatalogNodeMaintenanceView(catalog::nodeStatusLocal, Clock.systemUTC()),
                     cfg.maintenanceTimeout(), cfg.reopenParallelism());
@@ -398,13 +407,49 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         if (cached != null && cached.isOpen()) {
             var current = resolver.resolveExistingAtLeader(List.of(seriesKey), config.retryTimeout()).get(seriesKey);
             if (current == null || !current.generationId().equals(cached.generationId())) {
-                handles.fail(seriesKey, cached.generationId(), new NgrrdClusterException(
-                        ErrorCode.SERIES_DELETED, "series generation removed: " + seriesKey));
+                failRemovedGenerations(resolver, handles, seriesKey, List.of(cached.generationId()),
+                        "series generation removed: ");
             }
         }
         long writerEpoch = writer == null ? 0L : writer.writerEpoch();
         return handles.open(seriesKey, effective.createIfMissing(), writerEpoch,
                 () -> openNewHandle(seriesKey, definition, tags, effective, writerEpoch));
+    }
+
+    /**
+     * Gerações que o líder já não tem: grava a lápide no cache de rotas e só depois torna terminal o handle que ainda
+     * estiver numa delas. Falhar o handle retira a rota de escrita, e a rota retirada entra no cache: sem a lápide já
+     * gravada, a geração apagada ficaria nele como se estivesse viva. O cache guarda uma lápide por série, a da última
+     * geração da lista. Sem geração conhecida, só descarta a entrada.
+     */
+    static void failRemovedGenerations(PlacementLookup resolver, SeriesHandleCache handles, String seriesKey,
+            Collection<String> generations, String message) {
+        if (generations.isEmpty()) {
+            resolver.noteDeleted(seriesKey, null);
+            return;
+        }
+        for (String generation : generations) {
+            resolver.noteDeleted(seriesKey, generation);
+        }
+        for (String generation : generations) {
+            handles.fail(seriesKey, generation,
+                    new NgrrdClusterException(ErrorCode.SERIES_DELETED, message + seriesKey));
+        }
+    }
+
+    /**
+     * Gerações de {@code seriesKey} que este cliente conhece antes de perguntar ao líder: a do cache de rotas e a do
+     * handle aberto, que podem diferir. Se a série não existe no líder, ou acabou de ser apagada nele, nenhuma delas
+     * vale mais. Lidas depois da resposta, elas poderiam já ser de uma série recriada nesse meio-tempo.
+     */
+    static Set<String> knownGenerations(PlacementLookup resolver, SeriesHandleCache handles, String seriesKey) {
+        Set<String> generations = new LinkedHashSet<>();
+        resolver.placementCached(seriesKey).map(SeriesPlacement::generationId).ifPresent(generations::add);
+        RemoteSeriesHandle handle = handles.get(seriesKey);
+        if (handle != null && handle.generationId() != null) {
+            generations.add(handle.generationId());
+        }
+        return generations;
     }
 
     /**
@@ -455,19 +500,17 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             var inputPage = pending.subList(offset, Math.min(pending.size(), offset + config.catalogLookupBatchSize()));
             List<DeleteRequest> page = new ArrayList<>();
             try {
-                Map<String, String> cachedGenerations = new LinkedHashMap<>();
-                for (var request : inputPage) resolver.placementCached(request.seriesKey())
-                        .ifPresent(p -> cachedGenerations.put(request.seriesKey(), p.generationId()));
+                Map<String, Set<String>> knownGenerations = new LinkedHashMap<>();
+                for (var request : inputPage) knownGenerations.put(request.seriesKey(),
+                        knownGenerations(resolver, handles, request.seriesKey()));
                 var placements = resolver.resolveExistingAtLeader(inputPage.stream().map(r -> r.seriesKey()).toList(),
                         LeaderCalls.remainingUntil(Clock.systemUTC(), deadline, "series.delete lookup"));
                 for (var request : inputPage) {
                     var placement = placements.get(request.seriesKey());
                     if (placement == null) {
                         results.put(request.seriesKey(), DeleteResult.of(DeleteStatus.NOT_FOUND, null));
-                        String knownGeneration = cachedGenerations.get(request.seriesKey());
-                        resolver.noteDeleted(request.seriesKey(), knownGeneration);
-                        if (knownGeneration != null) handles.fail(request.seriesKey(), knownGeneration,
-                                new NgrrdClusterException(ErrorCode.SERIES_DELETED, "series absent: " + request.seriesKey()));
+                        failRemovedGenerations(resolver, handles, request.seriesKey(),
+                                knownGenerations.get(request.seriesKey()), "series absent: ");
                     } else page.add(new DeleteRequest(request.seriesKey(),
                             request.precondition(), request.operationId(), placement.generationId()));
                 }
@@ -479,9 +522,11 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                     results.put(request.seriesKey(), result);
                     if (result.status() == DeleteStatus.DELETED || result.status() == DeleteStatus.NOT_FOUND)
                     {
-                        resolver.noteDeleted(request.seriesKey(), request.generationId());
-                        handles.fail(request.seriesKey(), request.generationId(), new NgrrdClusterException(
-                                ErrorCode.SERIES_DELETED, "series deleted: " + request.seriesKey()));
+                        // A geração apagada agora vai por último: é a lápide dela que fica no cache.
+                        Set<String> removed = knownGenerations.get(request.seriesKey());
+                        removed.remove(request.generationId());
+                        removed.add(request.generationId());
+                        failRemovedGenerations(resolver, handles, request.seriesKey(), removed, "series deleted: ");
                     }
                 }
             } catch (NgrrdClusterException e) {
@@ -1030,6 +1075,11 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             Thread.currentThread().interrupt();
             throw new NgrrdClusterException(ErrorCode.CLOSED, "interrompido aguardando retentativa", e);
         }
+    }
+
+    /** Nó NGrid deste cliente — visível para testes. */
+    NGridNode node() {
+        return node;
     }
 
     @Override

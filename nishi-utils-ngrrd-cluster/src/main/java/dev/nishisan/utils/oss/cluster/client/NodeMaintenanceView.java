@@ -25,8 +25,8 @@ import java.util.Optional;
  * Como o cliente sabe se um storage node está em manutenção ({@code ngrrd-admin maintenance}, 8.16). O
  * {@link WriteDispatcher} e o {@link RemoteSeriesHandle} só conhecem esta interface: com o nó em manutenção, a escrita
  * fica retida sem WARN e os prazos de {@code checkpoint}/{@code flush}/{@code open} são estendidos até
- * {@code maintenanceTimeout}. A implementação da 8.16 ({@link CatalogNodeMaintenanceView}) lê a réplica local do
- * catálogo; uma versão sem essa réplica no cliente troca só a implementação.
+ * {@code maintenanceTimeout}. A implementação do cliente ({@link CatalogNodeMaintenanceView}) lê a réplica local de
+ * {@code ngrrd.nodes}, o único mapa do catálogo que ele guarda.
  *
  * <p>Chamada nos caminhos de envio e de espera do cliente: a implementação deve responder rápido e não lançar.</p>
  */

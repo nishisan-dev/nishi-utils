@@ -2700,8 +2700,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /**
      * Espera cada rota alcançar a fronteira dentro de {@code deadline}. O prazo é consultado fora do
-     * {@code route.lock} (pode ler a manutenção do dono na réplica do catálogo), e a espera pelo ACK volta a conferir
-     * a fronteira sob o lock antes de dormir, para não perder um sinal.
+     * {@code route.lock} (pode ler a manutenção do dono na réplica local de {@code ngrrd.nodes}), e a espera pelo ACK
+     * volta a conferir a fronteira sob o lock antes de dormir, para não perder um sinal.
      */
     private void awaitBarriers(Map<SeriesRoute, Long> barriers, boolean perSeries, BarrierDeadline deadline) {
         for (Map.Entry<SeriesRoute, Long> entry : barriers.entrySet()) {

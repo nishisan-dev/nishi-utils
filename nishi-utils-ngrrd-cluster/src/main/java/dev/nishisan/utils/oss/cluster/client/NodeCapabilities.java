@@ -19,7 +19,6 @@ package dev.nishisan.utils.oss.cluster.client;
 
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
-import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 
@@ -36,7 +35,7 @@ import java.util.function.LongFunction;
  * Confere se um storage node anuncia uma capacidade de protocolo ({@link StorageCapabilities}) antes de
  * o cliente lhe enviar uma operação que depende dela.
  *
- * <p>Lê primeiro o status do nó na réplica local do catálogo {@code ngrrd.nodes}; se ele anunciar a
+ * <p>Lê primeiro o status do nó na réplica local de {@code ngrrd.nodes}; se ele anunciar a
  * capacidade, segue sem nenhum RPC. Em qualquer outro caso (status local ausente, ou presente sem a
  * capacidade — a réplica pode estar atrasada logo depois de uma atualização do nó) confirma com uma
  * leitura forte no líder, custo que só existe no caminho de falha:</p>
@@ -98,8 +97,8 @@ public final class NodeCapabilities {
         this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
     }
 
-    /** Capacidades lidas do catálogo {@code ngrrd.nodes} de {@code catalog}. */
-    public static NodeCapabilities from(CatalogService catalog) {
+    /** Capacidades lidas de {@code ngrrd.nodes} pela visão do cliente. */
+    static NodeCapabilities from(ClientCatalogView catalog) {
         Objects.requireNonNull(catalog, "catalog");
         return new NodeCapabilities(catalog::nodeStatusLocal, catalog::nodeStatusStrong);
     }

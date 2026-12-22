@@ -23,7 +23,6 @@ import dev.nishisan.utils.oss.cluster.api.SeriesInfo;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -34,22 +33,21 @@ import java.util.Optional;
 
 /**
  * Lógica de {@code exists}/{@code find} de {@link DefaultNgrrdClusterClient}, isolada num
- * colaborador testável sem {@code NGridNode} real: hit no cache local
- * ({@link PlacementLookup#placementCached} — cobre tanto a réplica do catálogo replicado quanto um
- * override recente, ver seu Javadoc) responde sem RPC; misses são confirmados em lote no líder via
+ * colaborador testável sem {@code NGridNode} real: sempre o líder, em lote, via
  * {@link CatalogLookupClient} — que nunca cria placement e nunca devolve resposta parcial (qualquer
  * falha ao consultar propaga {@link NgrrdClusterException}).
  *
- * <p>{@code MIGRATING} conta como existente nos dois caminhos: tanto o cache local quanto o líder
- * devolvem a entrada do catálogo independente do estado, e presença já basta.</p>
+ * <p>Não lê nem grava o cache de rotas (8.17, §5.2): uma entrada dele pode ter horas e não responde
+ * existência, e uma consulta a muitas chaves despejaria as rotas de quem escreve.</p>
+ *
+ * <p>{@code MIGRATING} conta como existente: o líder devolve a entrada do catálogo independente do estado, e
+ * presença já basta.</p>
  */
 final class SeriesExistence {
 
-    private final PlacementLookup placementLookup;
     private final CatalogLookupClient catalogLookupClient;
 
-    SeriesExistence(PlacementLookup placementLookup, CatalogLookupClient catalogLookupClient) {
-        this.placementLookup = Objects.requireNonNull(placementLookup, "placementLookup");
+    SeriesExistence(CatalogLookupClient catalogLookupClient) {
         this.catalogLookupClient = Objects.requireNonNull(catalogLookupClient, "catalogLookupClient");
     }
 
@@ -64,20 +62,13 @@ final class SeriesExistence {
         Objects.requireNonNull(seriesKeys, "seriesKeys");
         Objects.requireNonNull(maxWait, "maxWait");
         List<String> distinctKeys = List.copyOf(new LinkedHashSet<>(seriesKeys));
-        Map<String, Boolean> result = new LinkedHashMap<>();
-        List<String> misses = new ArrayList<>();
-        for (String key : distinctKeys) {
-            if (placementLookup.placementCached(key).isPresent()) {
-                result.put(key, true);
-            } else {
-                misses.add(key);
-            }
+        if (distinctKeys.isEmpty()) {
+            return Map.of();
         }
-        if (!misses.isEmpty()) {
-            Map<String, SeriesPlacement> found = catalogLookupClient.lookup(misses, maxWait);
-            for (String key : misses) {
-                result.put(key, found.containsKey(key));
-            }
+        Map<String, SeriesPlacement> found = catalogLookupClient.lookup(distinctKeys, maxWait);
+        Map<String, Boolean> result = new LinkedHashMap<>();
+        for (String key : distinctKeys) {
+            result.put(key, found.containsKey(key));
         }
         return Map.copyOf(result);
     }
@@ -86,12 +77,7 @@ final class SeriesExistence {
     Optional<SeriesInfo> find(String seriesKey, Duration maxWait) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         Objects.requireNonNull(maxWait, "maxWait");
-        Optional<SeriesPlacement> cached = placementLookup.placementCached(seriesKey);
-        if (cached.isPresent()) {
-            return Optional.of(SeriesInfo.of(seriesKey, cached.get()));
-        }
-        Map<String, SeriesPlacement> found = catalogLookupClient.lookup(List.of(seriesKey), maxWait);
-        SeriesPlacement placement = found.get(seriesKey);
+        SeriesPlacement placement = catalogLookupClient.lookup(List.of(seriesKey), maxWait).get(seriesKey);
         return placement == null ? Optional.empty() : Optional.of(SeriesInfo.of(seriesKey, placement));
     }
 }

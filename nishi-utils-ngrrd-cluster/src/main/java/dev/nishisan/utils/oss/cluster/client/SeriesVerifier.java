@@ -38,7 +38,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -48,7 +47,9 @@ import java.util.Set;
  * <p>Ao contrário de {@link SeriesExistence} (que só confirma presença no catálogo), confirma no
  * próprio DONO se o objeto físico de cada série existe, agrupando as chaves por {@code ownerNodeId} —
  * a origem, mesmo durante {@code MIGRATING} — e consultando cada dono em páginas sequenciais de
- * {@code batchSize} chaves ({@link Commands#SERIES_EXISTS_BATCH}).</p>
+ * {@code batchSize} chaves ({@link Commands#SERIES_EXISTS_BATCH}). O dono vem sempre do líder, nunca do
+ * cache de rotas: uma entrada velha apontaria a origem de uma migração antiga, que ainda pode guardar a
+ * cópia retida e responder que a série está presente.</p>
  *
  * <p>Duas falhas têm tratamento bem diferente: uma falha ao consultar o LÍDER (catálogo, via
  * {@link CatalogLookupClient}) sempre propaga {@link NgrrdClusterException} — nada é presumido; já uma
@@ -61,7 +62,6 @@ import java.util.Set;
  */
 final class SeriesVerifier {
 
-    private final PlacementLookup resolver;
     private final CatalogLookupClient lookup;
     private final ClusterRpc rpc;
     private final NodeCapabilities capabilities;
@@ -69,9 +69,8 @@ final class SeriesVerifier {
     private final Duration retryTimeout;
     private final int batchSize;
 
-    SeriesVerifier(PlacementLookup resolver, CatalogLookupClient lookup, ClusterRpc rpc,
-            NodeCapabilities capabilities, Duration requestTimeout, Duration retryTimeout, int batchSize) {
-        this.resolver = Objects.requireNonNull(resolver, "resolver");
+    SeriesVerifier(CatalogLookupClient lookup, ClusterRpc rpc, NodeCapabilities capabilities,
+            Duration requestTimeout, Duration retryTimeout, int batchSize) {
         this.lookup = Objects.requireNonNull(lookup, "lookup");
         this.rpc = Objects.requireNonNull(rpc, "rpc");
         this.capabilities = Objects.requireNonNull(capabilities, "capabilities");
@@ -92,27 +91,15 @@ final class SeriesVerifier {
             return Map.of();
         }
 
-        // Passo 1: placement de cada chave — cache local primeiro, líder só para os misses; falha ao
-        // consultar o líder propaga (nada é presumido).
+        // Passo 1: placement de cada chave, sempre do líder; falha ao consultá-lo propaga (nada é presumido).
         Map<String, String> ownerByKey = new LinkedHashMap<>();
-        List<String> misses = new ArrayList<>();
+        Map<String, SeriesPlacement> found = lookup.lookup(distinctKeys, retryTimeout);
         for (String key : distinctKeys) {
-            Optional<SeriesPlacement> cached = resolver.placementCached(key);
-            if (cached.isPresent()) {
-                ownerByKey.put(key, cached.get().ownerNodeId());
+            SeriesPlacement placement = found.get(key);
+            if (placement == null) {
+                result.put(key, SeriesVerification.NOT_PLACED);
             } else {
-                misses.add(key);
-            }
-        }
-        if (!misses.isEmpty()) {
-            Map<String, SeriesPlacement> found = lookup.lookup(misses, retryTimeout);
-            for (String key : misses) {
-                SeriesPlacement placement = found.get(key);
-                if (placement == null) {
-                    result.put(key, SeriesVerification.NOT_PLACED);
-                } else {
-                    ownerByKey.put(key, placement.ownerNodeId());
-                }
+                ownerByKey.put(key, placement.ownerNodeId());
             }
         }
 
@@ -134,7 +121,7 @@ final class SeriesVerifier {
             }
         }
 
-        // Passo 3: ausentes no dono são reconfirmados no líder (consulta fresca, sem cache) — dono
+        // Passo 3: ausentes no dono são reconfirmados no líder (consulta nova) — dono
         // igual ao usado no passo 2 vira MISSING_ON_OWNER; dono diferente é reperguntado UMA VEZ, com a
         // mesma paginação.
         if (!absentees.isEmpty()) {

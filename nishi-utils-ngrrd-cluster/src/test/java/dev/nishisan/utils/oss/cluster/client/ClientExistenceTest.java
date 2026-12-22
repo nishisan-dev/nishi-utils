@@ -36,7 +36,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -46,16 +45,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Cobre {@link SeriesExistence} (lógica de {@code exists}/{@code find} do cliente) com
- * {@link PlacementLookup} fake e {@link CatalogLookupClient} real sobre {@link RecordingClusterRpc}
- * — sem {@code NGridNode} real.
+ * {@link CatalogLookupClient} real sobre {@link RecordingClusterRpc} — sem {@code NGridNode} real. A resposta vem
+ * sempre do líder (8.17): {@link #leader} é o catálogo dele.
  */
 class ClientExistenceTest {
 
     private static final Duration MAX_WAIT = Duration.ofSeconds(2);
     private static final NodeId LEADER = NodeId.of("storage-leader");
 
+    private final Map<String, SeriesPlacement> leader = new HashMap<>();
     private RecordingClusterRpc rpc;
-    private FakePlacementLookup placementLookup;
     private SeriesExistence existence;
 
     private void newExistence(int batchSize) {
@@ -65,11 +64,15 @@ class ClientExistenceTest {
     private void newExistence(int batchSize, NodeCapabilities capabilities) {
         rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         rpc.leader(LEADER);
-        placementLookup = new FakePlacementLookup();
+        rpc.respondDefault((cmd, body) -> {
+            assertEquals(Commands.CATALOG_LOOKUP, cmd);
+            Map<String, SeriesPlacement> found = new HashMap<>(leader);
+            found.keySet().retainAll(((CatalogLookupRequest) body).seriesKeys());
+            return CatalogLookupResponse.ok(found);
+        });
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(50));
-        CatalogLookupClient catalogLookupClient = new CatalogLookupClient(rpc, retry, Clock.systemUTC(), batchSize,
-                capabilities);
-        existence = new SeriesExistence(placementLookup, catalogLookupClient);
+        existence = new SeriesExistence(
+                new CatalogLookupClient(rpc, retry, Clock.systemUTC(), batchSize, capabilities));
     }
 
     @Test
@@ -98,8 +101,7 @@ class ClientExistenceTest {
             strongReads.incrementAndGet();
             return Optional.of(CapabilityFixtures.status(nodeId, StorageCapabilities.ALL));
         }));
-        rpc.respondDefault((cmd, body) -> CatalogLookupResponse.ok(
-                Map.of("m1", SeriesPlacement.active("storage-a", 1L))));
+        leader.put("m1", SeriesPlacement.active("storage-a", 1L));
 
         assertTrue(existence.exists("m1", MAX_WAIT));
         assertEquals(1, strongReads.get());
@@ -107,52 +109,41 @@ class ClientExistenceTest {
     }
 
     @Test
-    void existsSoComHitsLocaisNaoConfereCapacidade() {
-        newExistence(2_000, CapabilityFixtures.unused());
-        placementLookup.cache("s1", SeriesPlacement.active("storage-a", 1L));
+    void cadaChamadaPerguntaAoLiderEVeASeriePostaEApagadaPorOutroCliente() {
+        newExistence(2_000);
+        assertFalse(existence.exists("s1", MAX_WAIT));
+        assertTrue(existence.find("s1", MAX_WAIT).isEmpty());
 
+        leader.put("s1", SeriesPlacement.active("storage-a", 1L));
         assertTrue(existence.exists("s1", MAX_WAIT));
-        assertTrue(existence.find("s1", MAX_WAIT).isPresent());
+        assertEquals("storage-a", existence.find("s1", MAX_WAIT).orElseThrow().ownerNodeId());
+
+        leader.remove("s1");
+        assertFalse(existence.exists("s1", MAX_WAIT), "nada guardado de antes responde existência");
+        assertTrue(existence.find("s1", MAX_WAIT).isEmpty());
+        assertEquals(6, rpc.calls().size());
     }
 
     @Test
-    void existsComHitLocalNaoFazRpc() {
+    void existsConsultaLiderEmLote() {
         newExistence(2_000);
-        placementLookup.cache("s1", SeriesPlacement.active("storage-a", 1L));
-
-        boolean result = existence.exists("s1", MAX_WAIT);
-
-        assertTrue(result);
-        assertTrue(rpc.calls().isEmpty(), "hit local não deveria disparar RPC nenhum");
-    }
-
-    @Test
-    void existsComMissesConsultaLiderEmLote() {
-        newExistence(2_000);
-        rpc.respondDefault((cmd, body) -> {
-            CatalogLookupRequest request = (CatalogLookupRequest) body;
-            Map<String, SeriesPlacement> found = new HashMap<>();
-            for (String key : request.seriesKeys()) {
-                found.put(key, SeriesPlacement.active("storage-a", 1L));
-            }
-            return CatalogLookupResponse.ok(found);
-        });
+        for (String key : List.of("m1", "m2", "m3")) {
+            leader.put(key, SeriesPlacement.active("storage-a", 1L));
+        }
 
         Map<String, Boolean> result = existence.exists(List.of("m1", "m2", "m3"), MAX_WAIT);
 
         assertEquals(Map.of("m1", true, "m2", true, "m3", true), result);
-        assertEquals(1, rpc.calls().size(), "3 misses cabem numa única página de CATALOG_LOOKUP");
-        assertEquals(Commands.CATALOG_LOOKUP, rpc.calls().get(0).command());
+        assertEquals(1, rpc.calls().size(), "3 chaves cabem numa única página de CATALOG_LOOKUP");
+        assertEquals(LEADER, rpc.calls().get(0).target());
     }
 
     @Test
-    void existsAusenteNoLiderDevolveFalse() {
-        newExistence(2_000);
-        rpc.respondDefault((cmd, body) -> CatalogLookupResponse.ok(Map.of()));
+    void existsSemChavesNaoFazRpc() {
+        newExistence(2_000, CapabilityFixtures.unused());
 
-        boolean result = existence.exists("inexistente", MAX_WAIT);
-
-        assertFalse(result);
+        assertEquals(Map.of(), existence.exists(List.of(), MAX_WAIT));
+        assertTrue(rpc.calls().isEmpty());
     }
 
     @Test
@@ -166,32 +157,22 @@ class ClientExistenceTest {
     }
 
     @Test
-    void existsDevolveTodasAsChavesPedidas() {
-        newExistence(2_000);
-        placementLookup.cache("hit", SeriesPlacement.active("storage-a", 1L));
-        rpc.respondDefault((cmd, body) -> {
-            CatalogLookupRequest request = (CatalogLookupRequest) body;
-            Map<String, SeriesPlacement> found = new HashMap<>();
-            if (request.seriesKeys().contains("miss-presente")) {
-                found.put("miss-presente", SeriesPlacement.active("storage-a", 1L));
-            }
-            return CatalogLookupResponse.ok(found);
-        });
+    void existsDevolveTodasAsChavesPedidasMesmoRepetidas() {
+        newExistence(2);
+        leader.put("presente-1", SeriesPlacement.active("storage-a", 1L));
+        leader.put("presente-2", SeriesPlacement.active("storage-b", 1L));
 
-        Map<String, Boolean> result = existence.exists(List.of("hit", "miss-presente", "miss-ausente"), MAX_WAIT);
+        Map<String, Boolean> result = existence.exists(
+                List.of("presente-1", "ausente", "presente-2", "presente-1"), MAX_WAIT);
 
-        assertEquals(Set.of("hit", "miss-presente", "miss-ausente"), result.keySet());
-        assertEquals(Boolean.TRUE, result.get("hit"));
-        assertEquals(Boolean.TRUE, result.get("miss-presente"));
-        assertEquals(Boolean.FALSE, result.get("miss-ausente"));
+        assertEquals(Map.of("presente-1", true, "ausente", false, "presente-2", true), result);
+        assertEquals(2, rpc.calls().size(), "3 chaves distintas em páginas de 2");
     }
 
     @Test
     void existsMigrandoEhTrue() {
         newExistence(2_000);
-        SeriesPlacement migrating = SeriesPlacement.migrating(SeriesPlacement.active("storage-a", 1L),
-                "storage-b", "mig-1", 2L);
-        placementLookup.cache("s1", migrating);
+        leader.put("s1", SeriesPlacement.migrating(SeriesPlacement.active("storage-a", 1L), "storage-b", "mig-1", 2L));
 
         assertTrue(existence.exists("s1", MAX_WAIT));
     }
@@ -199,65 +180,13 @@ class ClientExistenceTest {
     @Test
     void findDevolveDonoEstadoEAlvo() {
         newExistence(2_000);
-        SeriesPlacement migrating = SeriesPlacement.migrating(SeriesPlacement.active("storage-a", 1L),
-                "storage-b", "mig-1", 2L);
-        placementLookup.cache("s1", migrating);
+        leader.put("s1", SeriesPlacement.migrating(SeriesPlacement.active("storage-a", 1L), "storage-b", "mig-1", 2L));
 
-        Optional<SeriesInfo> result = existence.find("s1", MAX_WAIT);
+        SeriesInfo info = existence.find("s1", MAX_WAIT).orElseThrow();
 
-        assertTrue(result.isPresent());
-        SeriesInfo info = result.get();
         assertEquals("s1", info.seriesKey());
         assertEquals("storage-a", info.ownerNodeId());
         assertEquals(PlacementState.MIGRATING, info.state());
         assertEquals("storage-b", info.targetNodeId());
-        assertTrue(rpc.calls().isEmpty(), "hit local não deveria disparar RPC nenhum");
-    }
-
-    @Test
-    void findAusenteDevolveVazio() {
-        newExistence(2_000);
-        rpc.respondDefault((cmd, body) -> CatalogLookupResponse.ok(Map.of()));
-
-        assertTrue(existence.find("inexistente", MAX_WAIT).isEmpty());
-    }
-
-    /** {@link PlacementLookup} fake: só {@code placementCached} tem comportamento programável. */
-    private static final class FakePlacementLookup implements PlacementLookup {
-        private final Map<String, SeriesPlacement> cached = new ConcurrentHashMap<>();
-
-        void cache(String seriesKey, SeriesPlacement placement) {
-            cached.put(seriesKey, placement);
-        }
-
-        @Override
-        public SeriesPlacement resolve(String seriesKey, String definitionHashHex) {
-            throw new UnsupportedOperationException("não usado por SeriesExistence");
-        }
-
-        @Override
-        public SeriesPlacement resolveExisting(String seriesKey, Duration maxWait) {
-            throw new UnsupportedOperationException("não usado por SeriesExistence");
-        }
-
-        @Override
-        public SeriesPlacement resolveExistingAtLeader(String seriesKey, Duration maxWait) {
-            throw new UnsupportedOperationException("não usado por SeriesExistence");
-        }
-
-        @Override
-        public Optional<SeriesPlacement> placementCached(String seriesKey) {
-            return Optional.ofNullable(cached.get(seriesKey));
-        }
-
-        @Override
-        public void invalidate(String seriesKey) {
-            cached.remove(seriesKey);
-        }
-
-        @Override
-        public void noteOwner(String seriesKey, String ownerNodeId) {
-            cached.put(seriesKey, SeriesPlacement.active(ownerNodeId, 0L));
-        }
     }
 }

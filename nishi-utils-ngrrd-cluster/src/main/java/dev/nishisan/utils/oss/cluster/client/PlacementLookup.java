@@ -32,10 +32,9 @@ import java.util.Optional;
 
 /**
  * Resolução e correção de placement consumida por {@link RemoteSeriesHandle} e
- * {@link WriteDispatcher} — isola a dependência de {@link PlacementResolver}
- * (que por sua vez depende de {@code CatalogService}, classe concreta sobre um
- * {@code NGridNode} real) para permitir fakes nos testes unitários desses dois
- * colaboradores.
+ * {@link WriteDispatcher} — isola a dependência de {@link PlacementResolver} para
+ * permitir fakes nos testes unitários desses dois colaboradores. O cliente não
+ * tem réplica do catálogo (8.17): o que se conhece sem RPC vem do cache de rotas.
  */
 public interface PlacementLookup {
 
@@ -78,8 +77,8 @@ public interface PlacementLookup {
 
     /**
      * Placement existente de {@code seriesKey}, resolvendo com o líder ({@code ngrrd.catalog.lookup})
-     * quando o cache local não confirma um placement {@code ACTIVE} — nunca cria posicionamento novo
-     * (nunca dispara {@code ngrrd.place}). Um miss verdadeiro (a série não existe) é diferente de uma
+     * quando o cache de rotas não a conhece — nunca cria posicionamento novo (nunca dispara
+     * {@code ngrrd.place}). O dono que vem do cache pode estar velho de horas. Um miss verdadeiro (a série não existe) é diferente de uma
      * falha ao consultar: só o primeiro caso vira {@code SeriesNotFoundException}.
      *
      * @throws dev.nishisan.utils.oss.api.SeriesNotFoundException se o líder confirmar que não há
@@ -92,10 +91,10 @@ public interface PlacementLookup {
 
     /**
      * Como {@link #resolveExisting}, mas SEMPRE confirma com o líder ({@code ngrrd.catalog.lookup}),
-     * ignorando a réplica local e o override em cache — usado quando um dono respondeu
-     * {@code WRONG_OWNER} sem informar o dono novo a um handle somente leitura: a réplica local pode
-     * estar atrasada (ainda {@code ACTIVE} num nó que já não tem a série) e voltaria ao mesmo dono até o
-     * prazo de retentativa se esgotar. Nunca cria posicionamento.
+     * ignorando o cache de rotas — usado quando um dono respondeu {@code WRONG_OWNER} sem informar o dono
+     * novo a um handle somente leitura, ou quando o dono que veio do cache não responde: a entrada pode
+     * apontar um nó que já não tem a série, e a operação voltaria a ele até o prazo de retentativa se
+     * esgotar. Nunca cria posicionamento.
      *
      * @throws dev.nishisan.utils.oss.api.SeriesNotFoundException com
      *         {@code NOT_PLACED} se o líder confirmar que não há placement para {@code seriesKey}
@@ -138,21 +137,21 @@ public interface PlacementLookup {
     }
 
     /**
-     * Placement mais recente conhecido localmente (override em cache ou catálogo replicado), sem
-     * nenhum RPC ao líder — {@link Optional#empty()} se nada estiver disponível localmente.
+     * Placement no cache de rotas, sem nenhum RPC ao líder — {@link Optional#empty()} se a série não está
+     * nele. Traz só dono, geração, carimbo e definição; não serve para responder existência.
      */
     Optional<SeriesPlacement> placementCached(String seriesKey);
 
-    /** Descarta o override local conhecido para {@code seriesKey}, se houver. */
+    /** Descarta a entrada de {@code seriesKey} no cache de rotas, se houver. */
     void invalidate(String seriesKey);
 
     /**
-     * Atualiza o override local para {@code ACTIVE(ownerNodeId)} sem consultar
+     * Aponta a entrada do cache de rotas para {@code ownerNodeId} sem consultar
      * o líder — usado quando uma resposta {@code WRONG_OWNER} já traz o dono
      * correto.
      */
     void noteOwner(String seriesKey, String ownerNodeId);
-    /** Invalidate a removed generation even while a local positive replica is stale. */
+    /** Esconde a geração apagada: ela não volta a ser usada enquanto o líder não mostrar outra. */
     default void noteDeleted(String seriesKey, String generation) { invalidate(seriesKey); }
 
 }

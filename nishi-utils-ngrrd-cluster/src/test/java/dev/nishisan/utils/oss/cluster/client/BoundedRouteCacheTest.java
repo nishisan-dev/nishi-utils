@@ -187,11 +187,11 @@ class BoundedRouteCacheTest {
         leaderSays(cache, KEY, placement("n1", "g1", 50L));
 
         clock.advance(1_999);
-        assertTrue(cache.noteOwner(KEY, "n2", null));
+        assertTrue(cache.noteOwner(KEY, "n2"));
         assertEquals("n1", cache.get(KEY).ownerNodeId(), "menos de 2 s: vale o líder");
 
         clock.advance(1);
-        assertTrue(cache.noteOwner(KEY, "n2", null));
+        assertTrue(cache.noteOwner(KEY, "n2"));
         RouteEntry hint = cache.get(KEY);
         assertEquals("n2", hint.ownerNodeId(), "com 2 s, a dica volta a valer");
         assertFalse(hint.authoritative());
@@ -206,14 +206,14 @@ class BoundedRouteCacheTest {
         RouteEntry confirmed = leaderSays(cache, KEY, placement("n1", "g1", 50L));
         clock.advance(60_000);
 
-        cache.noteOwner(KEY, "n1", null);
+        cache.noteOwner(KEY, "n1");
 
         assertSame(confirmed, cache.get(KEY));
     }
 
     @Test
     void dicaSemNadaConhecidoNaoViraEntrada() {
-        assertFalse(cache.noteOwner(KEY, "n2", null), "sem geração não há rota para escrever");
+        assertFalse(cache.noteOwner(KEY, "n2"), "sem geração não há rota para escrever");
         assertNull(cache.get(KEY));
     }
 
@@ -221,8 +221,8 @@ class BoundedRouteCacheTest {
     void dicaSobreDicaSegueAMaisRecente() {
         leaderSays(cache, KEY, placement("n1", "g1", 50L));
         clock.advance(5_000);
-        cache.noteOwner(KEY, "n2", null);
-        cache.noteOwner(KEY, "n3", null);
+        cache.noteOwner(KEY, "n2");
+        cache.noteOwner(KEY, "n3");
 
         assertEquals("n3", cache.get(KEY).ownerNodeId(), "só a resposta do líder tem retenção");
     }
@@ -233,7 +233,7 @@ class BoundedRouteCacheTest {
         clock.advance(5_000);
         long asked = cache.now();
         clock.advance(10);
-        cache.noteOwner(KEY, "n9", null);
+        cache.noteOwner(KEY, "n9");
         clock.advance(10);
 
         cache.leaderAnswered(KEY, placement("n2", "g1", 40L), asked);
@@ -247,19 +247,9 @@ class BoundedRouteCacheTest {
         leaderSays(cache, KEY, placement("n1", "g1", 50L));
         clock.advance(-60_000);
 
-        cache.noteOwner(KEY, "n2", null);
+        cache.noteOwner(KEY, "n2");
 
         assertEquals("n2", cache.get(KEY).ownerNodeId());
-    }
-
-    @Test
-    void dicaUsaAReplicaComoBaseQuandoOCacheNaoConheceASerie() {
-        cache.noteOwner(KEY, "n2", placement("n1", "g1", 70L));
-
-        RouteEntry hint = cache.get(KEY);
-        assertEquals("n2", hint.ownerNodeId());
-        assertEquals("g1", hint.generationId());
-        assertEquals(70L, hint.updatedAtEpochMs());
     }
 
     // ------------------------------------------------------------ respostas do líder que se cruzam
@@ -337,15 +327,11 @@ class BoundedRouteCacheTest {
 
         leaderSays(cache, KEY, placement("n1", "g1", 99L));
         assertDeleted("g1");
-        cache.noteOwner(KEY, "n2", null);
-        assertDeleted("g1");
-        cache.noteOwner(KEY, "n2", placement("n1", "g1", 99L));
+        cache.noteOwner(KEY, "n2");
         assertDeleted("g1");
         cache.routeRetired(KEY, "n1", "g1", null, 0L);
         assertDeleted("g1");
         cache.invalidate(KEY);
-        assertDeleted("g1");
-        cache.putHintIfAbsent(KEY, placement("n1", "g1", 99L));
         assertDeleted("g1");
     }
 
@@ -448,7 +434,7 @@ class BoundedRouteCacheTest {
     @Test
     void cercaSobreviveATrocaDeDonoNaGeracaoEQuarentenaNao() {
         cache.routeRetired(KEY, "n1", "g1", ErrorCode.FENCED, 7L);
-        cache.noteOwner(KEY, "n2", null);
+        cache.noteOwner(KEY, "n2");
         assertEquals(7L, cache.get(KEY).refusalEpoch());
         leaderSays(cache, KEY, placement("n3", "g1", 60L));
         assertEquals(ErrorCode.FENCED, cache.get(KEY).refusalCode());
@@ -633,7 +619,7 @@ class BoundedRouteCacheTest {
                         String key = "s-" + random.nextInt(2_000);
                         shared.lookup(key);
                         switch (random.nextInt(5)) {
-                            case 0 -> shared.noteOwner(key, "n" + random.nextInt(3), null);
+                            case 0 -> shared.noteOwner(key, "n" + random.nextInt(3));
                             case 1 -> shared.noteDeleted(key, "g");
                             case 2 -> shared.routeRetired(key, "n1", "g", ErrorCode.FENCED, random.nextInt(9));
                             case 3 -> shared.invalidate(key);

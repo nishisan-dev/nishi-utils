@@ -334,42 +334,33 @@ final class BoundedRouteCache implements RouteCache {
     // ---------------------------------------------------------------- dicas, lápides e invalidação
 
     /**
-     * Registra a dica de dono de um {@code WRONG_OWNER} (#177). A dica leva o maior {@code updatedAtEpochMs} conhecido
-     * da série, nunca o relógio do cliente, para não passar por mais fresca do que é. É ignorada quando só confirma o
-     * que o líder disse, quando contradiz uma resposta do líder com menos de {@link #AUTHORITATIVE_HINT_HOLD}, ou
-     * diante de uma lápide.
+     * Registra a dica de dono de um {@code WRONG_OWNER} (#177). A dica leva o {@code updatedAtEpochMs} da entrada que
+     * ela contradiz, nunca o relógio do cliente, para não passar por mais fresca do que é. É ignorada quando só
+     * confirma o que o líder disse, quando contradiz uma resposta do líder com menos de
+     * {@link #AUTHORITATIVE_HINT_HOLD}, ou diante de uma lápide.
      *
-     * @param replica placement da réplica local, ou {@code null} se o cliente não a tem
      * @return {@code false} se nada se sabe da série: sem geração, a dica não vira entrada
      */
-    boolean noteOwner(String seriesKey, String ownerNodeId, SeriesPlacement replica) {
+    boolean noteOwner(String seriesKey, String ownerNodeId) {
         Stripe stripe = stripe(seriesKey);
         stripe.lock.lock();
         try {
             long now = clock.millis();
             RouteEntry current = stripe.entries.get(seriesKey);
-            if (current != null && current.state() == RouteEntry.State.DELETED) {
-                return true;
-            }
-            if (current == null && replica == null) {
+            if (current == null) {
                 return false;
             }
-            if (current != null && current.authoritative()
+            if (current.state() == RouteEntry.State.DELETED) {
+                return true;
+            }
+            if (current.authoritative()
                     && (ownerNodeId.equals(current.ownerNodeId()) || held(current, now))) {
                 return true;
             }
-            RouteEntry hint;
-            if (current == null) {
-                hint = entry(ownerNodeId, replica.generationId(), replica.updatedAtEpochMs(), false, now,
-                        replica.definitionName(), replica.geometryId());
-            } else {
-                long stamp = replica == null ? current.updatedAtEpochMs()
-                        : Math.max(current.updatedAtEpochMs(), replica.updatedAtEpochMs());
-                hint = entry(ownerNodeId, current.generationId(), stamp, false, now, current.definitionName(),
-                        current.geometryId());
-                if (current.refusalCode() == ErrorCode.FENCED) {
-                    hint = withRefusal(hint, ErrorCode.FENCED, current.refusalEpoch());
-                }
+            RouteEntry hint = entry(ownerNodeId, current.generationId(), current.updatedAtEpochMs(), false, now,
+                    current.definitionName(), current.geometryId());
+            if (current.refusalCode() == ErrorCode.FENCED) {
+                hint = withRefusal(hint, ErrorCode.FENCED, current.refusalEpoch());
             }
             put(stripe, seriesKey, hint);
             return true;
@@ -415,33 +406,6 @@ final class BoundedRouteCache implements RouteCache {
             RouteEntry current = stripe.entries.get(seriesKey);
             if (current != null && current.state() == RouteEntry.State.ACTIVE) {
                 stripe.remove(seriesKey);
-            }
-        } finally {
-            stripe.lock.unlock();
-        }
-    }
-
-    /** Remove a entrada só se ela ainda é {@code expected} (a mesma instância). */
-    void remove(String seriesKey, RouteEntry expected) {
-        Stripe stripe = stripe(seriesKey);
-        stripe.lock.lock();
-        try {
-            if (stripe.entries.get(seriesKey) == expected) {
-                stripe.remove(seriesKey);
-            }
-        } finally {
-            stripe.lock.unlock();
-        }
-    }
-
-    /** Grava uma dica para uma série de que o cache nada sabe; não faz nada se já há entrada ou lápide. */
-    void putHintIfAbsent(String seriesKey, SeriesPlacement hint) {
-        Stripe stripe = stripe(seriesKey);
-        stripe.lock.lock();
-        try {
-            if (stripe.entries.get(seriesKey) == null) {
-                put(stripe, seriesKey, entry(hint.ownerNodeId(), hint.generationId(), hint.updatedAtEpochMs(), false,
-                        clock.millis(), hint.definitionName(), hint.geometryId()));
             }
         } finally {
             stripe.lock.unlock();

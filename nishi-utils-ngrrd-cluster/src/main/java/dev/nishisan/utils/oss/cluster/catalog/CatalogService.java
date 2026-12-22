@@ -119,6 +119,17 @@ public final class CatalogService implements CatalogView {
                 .map(GEOMETRIES_MAP, NMapPersistenceMode.ASYNC_WITH_FSYNC);
     }
 
+    /**
+     * Registra só {@value #NODES_MAP} no builder do nó de um cliente (8.17), com a mesma persistência de
+     * {@link #declareMaps}: o cliente não guarda réplica do catálogo de séries nem das geometrias.
+     *
+     * <p>Um nó montado assim nunca pode passar por {@link #from(NGridNode)}: {@code NGridNode.getMap} cria o mapa que
+     * não existe, e a réplica voltaria em silêncio.</p>
+     */
+    public static void declareClientMaps(NGridNodeBuilder builder) {
+        builder.map(NODES_MAP, NMapPersistenceMode.ASYNC_WITH_FSYNC);
+    }
+
     /** Constrói o serviço a partir dos mapas já registrados e iniciados em {@code node}. */
     public static CatalogService from(NGridNode node) {
         DistributedMap<String, SeriesPlacement> catalogMap =

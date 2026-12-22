@@ -844,7 +844,7 @@ class RouteResolverTest {
     void dicaDuranteAConsultaPerdeParaOLider() {
         cache.routeRetired(KEY, "n8", "g1", null, 0L);
         leader.put(KEY, placement("n1", "g1", DEF));
-        duringLookup = () -> cache.noteOwner(KEY, "n9", null);
+        duringLookup = () -> cache.noteOwner(KEY, "n9");
 
         assertEquals("n1", resolver.resolve(KEY, CREATE, LONG).ownerNodeId());
         assertEquals("n1", cache.get(KEY).ownerNodeId());

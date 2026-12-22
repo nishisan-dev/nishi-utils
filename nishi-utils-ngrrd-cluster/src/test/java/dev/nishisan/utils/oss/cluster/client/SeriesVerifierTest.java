@@ -22,6 +22,7 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.api.SeriesVerification;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.protocol.CatalogLookupRequest;
 import dev.nishisan.utils.oss.cluster.protocol.CatalogLookupResponse;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
@@ -32,20 +33,18 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Cobre {@link SeriesVerifier} (lógica de {@code verify} do cliente) com {@link PlacementLookup} fake e
- * {@link CatalogLookupClient} real sobre {@link RecordingClusterRpc} — mesma técnica de
- * {@link ClientExistenceTest}, sem {@code NGridNode} real.
+ * Cobre {@link SeriesVerifier} (lógica de {@code verify} do cliente) com {@link CatalogLookupClient} real sobre
+ * {@link RecordingClusterRpc} — mesma técnica de {@link ClientExistenceTest}, sem {@code NGridNode} real. A primeira
+ * chamada é sempre a consulta do dono no líder ({@link #leaderPlaces}).
  */
 class SeriesVerifierTest {
 
@@ -55,7 +54,6 @@ class SeriesVerifierTest {
     private static final NodeId NODE_B = NodeId.of("storage-b");
 
     private RecordingClusterRpc rpc;
-    private FakePlacementLookup placementLookup;
     private SeriesVerifier verifier;
 
     private void newVerifier(int batchSize) {
@@ -65,22 +63,37 @@ class SeriesVerifierTest {
     private void newVerifier(int batchSize, NodeCapabilities capabilities) {
         rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
         rpc.leader(LEADER);
-        placementLookup = new FakePlacementLookup();
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(50));
         CatalogLookupClient catalogLookupClient = new CatalogLookupClient(rpc, retry, Clock.systemUTC(), 2_000,
                 capabilities);
-        verifier = new SeriesVerifier(placementLookup, catalogLookupClient, rpc, capabilities, MAX_WAIT, MAX_WAIT,
-                batchSize);
+        verifier = new SeriesVerifier(catalogLookupClient, rpc, capabilities, MAX_WAIT, MAX_WAIT, batchSize);
+    }
+
+    /** Programa a próxima chamada: o líder responde os donos de {@code ownerByKey}, só das chaves pedidas. */
+    private void leaderPlaces(Map<String, NodeId> ownerByKey) {
+        rpc.respondNext((cmd, body) -> {
+            assertEquals(Commands.CATALOG_LOOKUP, cmd);
+            Map<String, SeriesPlacement> found = new HashMap<>();
+            for (String key : ((CatalogLookupRequest) body).seriesKeys()) {
+                if (ownerByKey.containsKey(key)) {
+                    found.put(key, SeriesPlacement.active(ownerByKey.get(key).value(), 1L));
+                }
+            }
+            return CatalogLookupResponse.ok(found);
+        });
+    }
+
+    private List<String> commands() {
+        return rpc.calls().stream().map(RecordingClusterRpc.Recorded::command).toList();
     }
 
     @Test
     void agrupaPorDonoEPagina() {
         newVerifier(2);
-        for (int i = 0; i < 5; i++) {
-            placementLookup.cache("nodeA-" + i, SeriesPlacement.active(NODE_A.value(), 1L));
-        }
-        placementLookup.cache("nodeB-0", SeriesPlacement.active(NODE_B.value(), 1L));
+        leaderPlaces(Map.of("nodeA-0", NODE_A, "nodeA-1", NODE_A, "nodeA-2", NODE_A, "nodeA-3", NODE_A,
+                "nodeA-4", NODE_A, "nodeB-0", NODE_B));
         rpc.respondDefault((cmd, body) -> {
+            assertEquals(Commands.SERIES_EXISTS_BATCH, cmd);
             SeriesExistsBatchRequest request = (SeriesExistsBatchRequest) body;
             return SeriesExistsBatchResponse.ok(Set.copyOf(request.seriesKeys()));
         });
@@ -102,66 +115,73 @@ class SeriesVerifierTest {
         assertEquals(List.of(2, 2, 1), pageSizesForNodeA, "5 chaves em páginas de 2 -> tamanhos 2,2,1");
         long callsToNodeB = rpc.calls().stream().filter(call -> call.target().equals(NODE_B)).count();
         assertEquals(1, callsToNodeB);
-        for (var call : rpc.calls()) {
-            assertEquals(Commands.SERIES_EXISTS_BATCH, call.command());
-        }
+        assertEquals(5, rpc.calls().size(), "uma consulta ao líder e quatro páginas aos donos");
+    }
+
+    @Test
+    void donoVemDoLiderACadaVerificacao() {
+        newVerifier(2_000);
+        leaderPlaces(Map.of("s1", NODE_A));
+        rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of("s1")));
+        assertEquals(SeriesVerification.PRESENT, verifier.verify(List.of("s1")).get("s1"));
+
+        // Migrou: a origem ainda pode guardar a cópia retida e responderia PRESENT.
+        leaderPlaces(Map.of("s1", NODE_B));
+        rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of("s1")));
+        assertEquals(SeriesVerification.PRESENT, verifier.verify(List.of("s1")).get("s1"));
+
+        assertEquals(List.of(LEADER, NODE_A, LEADER, NODE_B),
+                rpc.calls().stream().map(RecordingClusterRpc.Recorded::target).toList());
     }
 
     @Test
     void semPlacementEhNotPlaced() {
         newVerifier(2_000);
-        rpc.respondDefault((cmd, body) -> CatalogLookupResponse.ok(Map.of()));
+        leaderPlaces(Map.of());
 
         Map<String, SeriesVerification> result = verifier.verify(List.of("inexistente"));
 
         assertEquals(SeriesVerification.NOT_PLACED, result.get("inexistente"));
-        assertEquals(1, rpc.calls().size());
-        assertEquals(Commands.CATALOG_LOOKUP, rpc.calls().get(0).command());
+        assertEquals(List.of(Commands.CATALOG_LOOKUP), commands());
     }
 
     @Test
     void ausenteNoDonoEhMissingOnOwner() {
         newVerifier(2_000);
-        placementLookup.cache("s1", SeriesPlacement.active(NODE_A.value(), 1L));
+        leaderPlaces(Map.of("s1", NODE_A));
         rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of()));
-        rpc.respondNext((cmd, body) -> CatalogLookupResponse.ok(
-                Map.of("s1", SeriesPlacement.active(NODE_A.value(), 1L))));
+        leaderPlaces(Map.of("s1", NODE_A));
 
         Map<String, SeriesVerification> result = verifier.verify(List.of("s1"));
 
         assertEquals(SeriesVerification.MISSING_ON_OWNER, result.get("s1"));
-        assertEquals(2, rpc.calls().size());
-        assertEquals(Commands.SERIES_EXISTS_BATCH, rpc.calls().get(0).command());
-        assertEquals(NODE_A, rpc.calls().get(0).target());
-        assertEquals(Commands.CATALOG_LOOKUP, rpc.calls().get(1).command());
+        assertEquals(List.of(Commands.CATALOG_LOOKUP, Commands.SERIES_EXISTS_BATCH, Commands.CATALOG_LOOKUP),
+                commands());
+        assertEquals(NODE_A, rpc.calls().get(1).target());
     }
 
     @Test
     void donoMudouDuranteVerificacaoReperguntaAoNovoDono() {
         newVerifier(2_000);
-        placementLookup.cache("s1", SeriesPlacement.active(NODE_A.value(), 1L));
+        leaderPlaces(Map.of("s1", NODE_A));
         rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of()));
-        rpc.respondNext((cmd, body) -> CatalogLookupResponse.ok(
-                Map.of("s1", SeriesPlacement.active(NODE_B.value(), 2L))));
+        leaderPlaces(Map.of("s1", NODE_B));
         rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of("s1")));
 
         Map<String, SeriesVerification> result = verifier.verify(List.of("s1"));
 
         assertEquals(SeriesVerification.PRESENT, result.get("s1"));
-        assertEquals(3, rpc.calls().size());
-        assertEquals(NODE_A, rpc.calls().get(0).target());
-        assertEquals(Commands.CATALOG_LOOKUP, rpc.calls().get(1).command());
-        assertEquals(NODE_B, rpc.calls().get(2).target());
-        assertEquals(Commands.SERIES_EXISTS_BATCH, rpc.calls().get(2).command());
+        assertEquals(List.of(LEADER, NODE_A, LEADER, NODE_B),
+                rpc.calls().stream().map(RecordingClusterRpc.Recorded::target).toList());
+        assertEquals(Commands.SERIES_EXISTS_BATCH, rpc.calls().get(3).command());
     }
 
     @Test
     void donoMudouEContinuaAusenteEhMissingOnOwner() {
         newVerifier(2_000);
-        placementLookup.cache("s1", SeriesPlacement.active(NODE_A.value(), 1L));
+        leaderPlaces(Map.of("s1", NODE_A));
         rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of()));
-        rpc.respondNext((cmd, body) -> CatalogLookupResponse.ok(
-                Map.of("s1", SeriesPlacement.active(NODE_B.value(), 2L))));
+        leaderPlaces(Map.of("s1", NODE_B));
         rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of()));
 
         Map<String, SeriesVerification> result = verifier.verify(List.of("s1"));
@@ -172,12 +192,13 @@ class SeriesVerifierTest {
     @Test
     void falhaNumNoMarcaSoSuasChavesComoUnverified() {
         newVerifier(2_000);
-        placementLookup.cache("keyA", SeriesPlacement.active(NODE_A.value(), 1L));
-        placementLookup.cache("keyB", SeriesPlacement.active(NODE_B.value(), 1L));
-        rpc.respondNext((cmd, body) -> {
-            throw new NgrrdClusterException(ErrorCode.TIMEOUT, "timeout simulado no dono");
+        leaderPlaces(Map.of("keyA", NODE_A, "keyB", NODE_B));
+        rpc.respondByTarget((target, cmd, body) -> {
+            if (target.equals(NODE_A)) {
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "timeout simulado no dono");
+            }
+            return SeriesExistsBatchResponse.ok(Set.of("keyB"));
         });
-        rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of("keyB")));
 
         Map<String, SeriesVerification> result = verifier.verify(List.of("keyA", "keyB"));
 
@@ -188,9 +209,7 @@ class SeriesVerifierTest {
     @Test
     void falhaNumaPaginaDoMeioMarcaSoAquelaPaginaComoUnverified() {
         newVerifier(2);
-        for (int i = 0; i < 5; i++) {
-            placementLookup.cache("p-" + i, SeriesPlacement.active(NODE_A.value(), 1L));
-        }
+        leaderPlaces(Map.of("p-0", NODE_A, "p-1", NODE_A, "p-2", NODE_A, "p-3", NODE_A, "p-4", NODE_A));
         // Falha NÃO-timeout (status ERROR) na página do meio — prova o isolamento por página, sem
         // cortar a página seguinte (diferente de um TIMEOUT, ver timeoutNumaPaginaCortaAsPaginasRestantesDoMesmoNo).
         rpc.respondNext((cmd, body) ->
@@ -207,23 +226,19 @@ class SeriesVerifierTest {
         assertEquals(SeriesVerification.UNVERIFIED, result.get("p-2"));
         assertEquals(SeriesVerification.UNVERIFIED, result.get("p-3"));
         assertEquals(SeriesVerification.PRESENT, result.get("p-4"), "a 3a página segue normalmente após a falha isolada da 2a");
-        assertEquals(3, rpc.calls().size(), "as 3 páginas foram todas chamadas — falha ERROR não corta o nó");
+        assertEquals(4, rpc.calls().size(), "o líder e as 3 páginas — falha ERROR não corta o nó");
     }
 
     @Test
     void timeoutNumaPaginaCortaAsPaginasRestantesDoMesmoNo() {
         newVerifier(2);
-        for (int i = 0; i < 5; i++) {
-            placementLookup.cache("p-" + i, SeriesPlacement.active(NODE_A.value(), 1L));
-        }
-        placementLookup.cache("nodeB-0", SeriesPlacement.active(NODE_B.value(), 1L));
+        leaderPlaces(Map.of("p-0", NODE_A, "p-1", NODE_A, "p-2", NODE_A, "p-3", NODE_A, "p-4", NODE_A,
+                "nodeB-0", NODE_B));
         rpc.respondNext((cmd, body) ->
                 SeriesExistsBatchResponse.ok(Set.copyOf(((SeriesExistsBatchRequest) body).seriesKeys())));
         rpc.respondNext((cmd, body) -> {
             throw new NgrrdClusterException(ErrorCode.TIMEOUT, "timeout simulado no dono");
         });
-        // Sem 3a resposta programada: se a implementação chamar a 3a página do mesmo nó, o
-        // RecordingClusterRpc lança IllegalStateException ("nenhuma resposta programada") e o teste falha.
         rpc.respondDefault((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of("nodeB-0")));
 
         Map<String, SeriesVerification> result =
@@ -243,42 +258,42 @@ class SeriesVerifierTest {
     @Test
     void respostaComStatusDeErroNaoViraAusencia() {
         newVerifier(2_000);
-        placementLookup.cache("erro", SeriesPlacement.active(NODE_A.value(), 1L));
-        placementLookup.cache("statusNulo", SeriesPlacement.active(NODE_B.value(), 1L));
-        rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.error("falha simulada"));
-        rpc.respondNext((cmd, body) -> new SeriesExistsBatchResponse(null, Set.of(), null));
+        leaderPlaces(Map.of("erro", NODE_A, "statusNulo", NODE_B));
+        rpc.respondByTarget((target, cmd, body) -> target.equals(NODE_A)
+                ? SeriesExistsBatchResponse.error("falha simulada")
+                : new SeriesExistsBatchResponse(null, Set.of(), null));
 
         Map<String, SeriesVerification> result = verifier.verify(List.of("erro", "statusNulo"));
 
         assertEquals(SeriesVerification.UNVERIFIED, result.get("erro"));
         assertEquals(SeriesVerification.UNVERIFIED, result.get("statusNulo"));
-        assertEquals(2, rpc.calls().size(), "nenhuma reconfirmação no líder para chaves UNVERIFIED");
-        for (var call : rpc.calls()) {
-            assertEquals(Commands.SERIES_EXISTS_BATCH, call.command());
-        }
+        assertEquals(List.of(Commands.CATALOG_LOOKUP, Commands.SERIES_EXISTS_BATCH, Commands.SERIES_EXISTS_BATCH),
+                commands(), "nenhuma reconfirmação no líder para chaves UNVERIFIED");
     }
 
     @Test
     void respostaOkSemPresentNaoViraTodasAusentes() {
         newVerifier(2_000);
-        placementLookup.cache("s1", SeriesPlacement.active(NODE_A.value(), 1L));
+        leaderPlaces(Map.of("s1", NODE_A));
         rpc.respondNext((cmd, body) -> new SeriesExistsBatchResponse(SeriesStatus.OK, null, null));
 
         Map<String, SeriesVerification> result = verifier.verify(List.of("s1"));
 
         assertEquals(SeriesVerification.UNVERIFIED, result.get("s1"));
-        assertEquals(1, rpc.calls().size(), "um OK sem present é tratado como falha da página, não como ausência");
+        assertEquals(2, rpc.calls().size(), "um OK sem present é tratado como falha da página, não como ausência");
     }
 
     @Test
-    void semCapacidadeNoDonoMarcaChavesComoUnverifiedSemRpc() {
-        newVerifier(2_000, CapabilityFixtures.advertisingByNode(Map.of(NODE_A.value(), Set.of())));
-        placementLookup.cache("s1", SeriesPlacement.active(NODE_A.value(), 1L));
+    void semCapacidadeNoDonoMarcaChavesComoUnverifiedSemRpcAoDono() {
+        newVerifier(2_000, CapabilityFixtures.advertisingByNode(Map.of(NODE_A.value(), Set.of(),
+                LEADER.value(), StorageCapabilities.ALL)));
+        leaderPlaces(Map.of("s1", NODE_A));
 
         Map<String, SeriesVerification> result = verifier.verify(List.of("s1"));
 
         assertEquals(SeriesVerification.UNVERIFIED, result.get("s1"));
-        assertTrue(rpc.calls().isEmpty(), "sem a capacidade, nenhum RPC deveria ser enviado ao dono");
+        assertEquals(List.of(Commands.CATALOG_LOOKUP), commands(),
+                "sem a capacidade, nenhum RPC deveria ser enviado ao dono");
     }
 
     @Test
@@ -295,7 +310,7 @@ class SeriesVerifierTest {
     @Test
     void falhaNoLookupDeReconfirmacaoDosAusentesLancaExcecao() {
         newVerifier(2_000);
-        placementLookup.cache("s1", SeriesPlacement.active(NODE_A.value(), 1L));
+        leaderPlaces(Map.of("s1", NODE_A));
         rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of())); // ausente no dono
         rpc.respondNext((cmd, body) -> CatalogLookupResponse.error("falha simulada na reconfirmação"));
 
@@ -303,71 +318,22 @@ class SeriesVerifierTest {
                 () -> verifier.verify(List.of("s1")));
 
         assertEquals(ErrorCode.REMOTE_ERROR, ex.code());
+        assertEquals(3, rpc.calls().size(), "a falha é a da reconfirmação");
     }
 
     @Test
     void devolveTodasAsChaves() {
         newVerifier(2_000);
-        placementLookup.cache("presente", SeriesPlacement.active(NODE_A.value(), 1L));
-        placementLookup.cache("ausente", SeriesPlacement.active(NODE_A.value(), 1L));
-        rpc.respondDefault((cmd, body) -> {
-            if (Commands.CATALOG_LOOKUP.equals(cmd)) {
-                CatalogLookupRequest request = (CatalogLookupRequest) body;
-                Map<String, SeriesPlacement> found = request.seriesKeys().contains("ausente")
-                        ? Map.of("ausente", SeriesPlacement.active(NODE_A.value(), 1L))
-                        : Map.of();
-                return CatalogLookupResponse.ok(found);
-            }
-            SeriesExistsBatchRequest request = (SeriesExistsBatchRequest) body;
-            Set<String> present = request.seriesKeys().contains("presente") ? Set.of("presente") : Set.of();
-            return SeriesExistsBatchResponse.ok(present);
-        });
+        Map<String, NodeId> placed = Map.of("presente", NODE_A, "ausente", NODE_A);
+        leaderPlaces(placed);
+        rpc.respondNext((cmd, body) -> SeriesExistsBatchResponse.ok(Set.of("presente")));
+        leaderPlaces(placed);
 
         Map<String, SeriesVerification> result = verifier.verify(
                 List.of("presente", "ausente", "sem-placement"));
 
-        assertEquals(Set.of("presente", "ausente", "sem-placement"), result.keySet());
-        assertEquals(SeriesVerification.PRESENT, result.get("presente"));
-        assertEquals(SeriesVerification.MISSING_ON_OWNER, result.get("ausente"));
-        assertEquals(SeriesVerification.NOT_PLACED, result.get("sem-placement"));
-    }
-
-    /** {@link PlacementLookup} fake: só {@code placementCached} tem comportamento programável. */
-    private static final class FakePlacementLookup implements PlacementLookup {
-        private final Map<String, SeriesPlacement> cached = new ConcurrentHashMap<>();
-
-        void cache(String seriesKey, SeriesPlacement placement) {
-            cached.put(seriesKey, placement);
-        }
-
-        @Override
-        public SeriesPlacement resolve(String seriesKey, String definitionHashHex) {
-            throw new UnsupportedOperationException("não usado por SeriesVerifier");
-        }
-
-        @Override
-        public SeriesPlacement resolveExisting(String seriesKey, Duration maxWait) {
-            throw new UnsupportedOperationException("não usado por SeriesVerifier");
-        }
-
-        @Override
-        public SeriesPlacement resolveExistingAtLeader(String seriesKey, Duration maxWait) {
-            throw new UnsupportedOperationException("não usado por SeriesVerifier");
-        }
-
-        @Override
-        public Optional<SeriesPlacement> placementCached(String seriesKey) {
-            return Optional.ofNullable(cached.get(seriesKey));
-        }
-
-        @Override
-        public void invalidate(String seriesKey) {
-            cached.remove(seriesKey);
-        }
-
-        @Override
-        public void noteOwner(String seriesKey, String ownerNodeId) {
-            cached.put(seriesKey, SeriesPlacement.active(ownerNodeId, 0L));
-        }
+        assertEquals(Map.of("presente", SeriesVerification.PRESENT,
+                "ausente", SeriesVerification.MISSING_ON_OWNER,
+                "sem-placement", SeriesVerification.NOT_PLACED), result);
     }
 }

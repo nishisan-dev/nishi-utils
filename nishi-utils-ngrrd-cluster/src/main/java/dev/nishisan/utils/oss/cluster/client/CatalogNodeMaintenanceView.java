@@ -31,9 +31,10 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * {@link NodeMaintenanceView} da 8.16: lê o status do nó na réplica local do catálogo
- * ({@code CatalogService.nodeStatusLocal}) e guarda o resultado por {@link #CACHE_TTL} por nó. A réplica pode estar
- * atrasada em relação ao líder (R-M1): isso só atrasa a supressão do WARN e a extensão do prazo.
+ * {@link NodeMaintenanceView} do cliente: lê o status do nó na réplica local de {@code ngrrd.nodes}
+ * ({@link ClientCatalogView#nodeStatusLocal}) e guarda o resultado por {@link #CACHE_TTL} por nó. A réplica pode estar
+ * atrasada em relação ao líder (R-M1), ou ainda vazia logo depois da conexão: isso só atrasa a supressão do WARN e a
+ * extensão do prazo.
  */
 final class CatalogNodeMaintenanceView implements NodeMaintenanceView {
 
@@ -77,7 +78,7 @@ final class CatalogNodeMaintenanceView implements NodeMaintenanceView {
         try {
             return localStatus.apply(nodeId).flatMap(StorageNodeStatus::maintenance);
         } catch (RuntimeException e) {
-            LOGGER.log(Level.FINE, e, () -> "Falha ao ler o status de " + nodeId + " na réplica local do catálogo;"
+            LOGGER.log(Level.FINE, e, () -> "Falha ao ler o status de " + nodeId + " na réplica local de ngrrd.nodes;"
                     + " tratando como fora de manutenção");
             return Optional.empty();
         }
