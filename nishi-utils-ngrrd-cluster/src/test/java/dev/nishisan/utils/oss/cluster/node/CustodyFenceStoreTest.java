@@ -128,4 +128,41 @@ class CustodyFenceStoreTest {
             assertTrue(store.isFenced("k", 1L));
         }
     }
+
+    @Test
+    void depoisDoCloseAColetaNaoReescreveOArquivoDeOutraInstancia() throws Exception {
+        CustodyFenceStore old = fresh(base);
+        assertEquals(CustodyFenceStore.FenceResult.FENCED, old.fence("k", "g", 1L, 1L));
+        old.close();
+        try (var current = CustodyFenceStore.open(base)) {
+            assertEquals(CustodyFenceStore.FenceResult.FENCED, current.fence("k", "g", 2L, Long.MAX_VALUE));
+        }
+        assertEquals(0, old.collect(Long.MAX_VALUE, Duration.ofMillis(1), LIFE, key -> "g"));
+        assertEquals(CustodyFenceStore.FenceResult.FAILED, old.fence("k", "g", 3L, 1L));
+        try (var reopened = CustodyFenceStore.open(base)) {
+            assertTrue(reopened.isFenced("k", 1L));
+            assertTrue(reopened.isFenced("k", 2L), "o cercamento da instância nova não se perde");
+            assertFalse(reopened.isFenced("k", 3L));
+        }
+    }
+
+    @Test
+    void gravacaoTardiaNoJournalFechadoFalhaSemReescreverOsCercamentos() throws Exception {
+        var entry = new SeriesLifecycleJournal.Entry("g", 1L, SeriesLifecycleJournal.Phase.ACTIVE, null);
+        // Sem nenhuma gravação neste processo, o cabeçalho ainda não tem o carimbo: a primeira o regrava.
+        var old = new SeriesLifecycleJournal(base);
+        old.close();
+        try (var current = new SeriesLifecycleJournal(base)) {
+            current.put("k", entry);
+            assertEquals(CustodyFenceStore.FenceResult.FENCED, current.fences().fence("k", "g", 7L, 1L));
+        }
+        assertThrows(java.io.UncheckedIOException.class, () -> old.put("late", entry));
+        assertThrows(IllegalStateException.class, () -> old.cede("k", entry, "g", 9L, "b", 1L, 0L, 1L, 1L),
+                "a primeira falha fecha o journal antigo para as seguintes");
+        try (var reopened = new SeriesLifecycleJournal(base)) {
+            assertTrue(reopened.fences().isFenced("k", 7L), "o cercamento da instância nova não se perde");
+            assertNull(reopened.get("late"));
+            assertFalse(reopened.get("k").marked());
+        }
+    }
 }

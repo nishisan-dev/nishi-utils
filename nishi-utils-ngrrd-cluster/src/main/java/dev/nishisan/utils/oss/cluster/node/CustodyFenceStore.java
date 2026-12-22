@@ -23,6 +23,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -108,6 +109,8 @@ public final class CustodyFenceStore implements AutoCloseable {
     private FileChannel channel;
     private volatile Header header;
     private volatile boolean failed;
+    /** Depois do close() nada é gravado: outra instância pode já ter aberto o arquivo. Só sob o lock. */
+    private boolean closed;
     private volatile long appends;
     private volatile long rewrites;
 
@@ -225,7 +228,7 @@ public final class CustodyFenceStore implements AutoCloseable {
         lock.lock();
         try {
             if (isFenced(key, tag)) return FenceResult.ALREADY_FENCED;
-            if (failed || header == null || channel == null) return FenceResult.FAILED;
+            if (failed || closed || header == null || channel == null) return FenceResult.FAILED;
             long sameGeneration = index.getOrDefault(key, List.of()).stream()
                     .filter(fence -> Objects.equals(fence.generationId(), generationId)).count();
             if (sameGeneration >= MAX_LIVE_PER_KEY_GENERATION) return FenceResult.FULL;
@@ -289,7 +292,7 @@ public final class CustodyFenceStore implements AutoCloseable {
     public int collect(long now, Duration retention, Duration tLife, Function<String, String> currentGeneration) {
         lock.lock();
         try {
-            if (failed || header == null) return 0;
+            if (failed || closed || header == null) return 0;
             int removed = 0;
             for (var entry : index.entrySet()) {
                 String generation = currentGeneration.apply(entry.getKey());
@@ -324,6 +327,7 @@ public final class CustodyFenceStore implements AutoCloseable {
 
     /** Sob o lock. Reescreve cabeçalho e cercamentos vivos; publica o cabeçalho só depois do {@code force} do diretório. */
     private void rewrite(Header next) throws IOException {
+        if (closed) throw new ClosedChannelException();
         Path tmp = path.resolveSibling(FILE_NAME + ".tmp");
         try (FileChannel output = FileChannel.open(tmp, StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
@@ -369,6 +373,7 @@ public final class CustodyFenceStore implements AutoCloseable {
     public void close() throws IOException {
         lock.lock();
         try {
+            closed = true;
             if (channel != null) channel.close();
         } finally {
             lock.unlock();
