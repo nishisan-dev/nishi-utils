@@ -697,7 +697,16 @@ public final class DistributedMap<K, V>
      * 3. O líder replica o comando DESTROY para todos os nós — cada nó, ao
      *    aplicar, limpa os dados em memória e apaga os arquivos de persistência.
      * 4. Após a confirmação, remove o listener de transporte via {@link #close()}.
+     * <p>
+     * Se a thread que chama for interrompida enquanto este nó, como líder, espera a confirmação, o
+     * método lança {@code IllegalStateException("Replication operation interrupted")} e mantém a flag de
+     * interrupção ligada. O resultado é <b>desconhecido</b>, não uma recusa: o DESTROY pode já estar
+     * gravado, e nesse caso os dados e os arquivos de persistência ainda são apagados em cada nó. O passo
+     * 4 não acontece: esta instância continua aberta, e {@link #isClosed()} devolve {@code false}.
+     * Chamar o método de novo replica outro DESTROY, que apaga também o que tiver sido gravado no
+     * intervalo.
      *
+     * @throws IllegalStateException se a destruição falhar ou se o resultado dela for desconhecido
      * @throws IOException se ocorrer erro de I/O ao remover o listener de transporte
      */
     public void destroy() throws IOException {
