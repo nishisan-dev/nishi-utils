@@ -36,11 +36,13 @@ final class QueueIoProbe {
         DATA_SYNC,
         /** Writing {@code queue.meta}; already durable on return when fsync is on. */
         META_WRITE,
+        /** Syncing {@code queue.meta} on demand. */
+        META_SYNC,
         /** Copying a block of live records to {@code data.log.compacting}. */
         COMPACTION_COPY,
         /** Syncing {@code data.log.compacting}. */
         COMPACTION_SYNC,
-        /** Renaming {@code data.log.compacting} over {@code data.log}. */
+        /** Renaming {@code data.log.compacting} over {@code data.log}; completes once the queue adopted the file. */
         DATA_SWAP,
         /** Syncing the queue directory. */
         DIRECTORY_SYNC

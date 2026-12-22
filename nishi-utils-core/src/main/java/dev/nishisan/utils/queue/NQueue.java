@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
+import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -179,6 +180,12 @@ public class NQueue<T> implements Closeable {
     private boolean metaDirty;
     /** Set while {@code data.log} may hold bytes of a failed append past {@code producerOffset}; guarded by {@code lock}. */
     private boolean tailDirty;
+    /**
+     * Set from a file swap until the queue directory is synced. Metadata of the new file must not become
+     * durable before the swap does: after a power loss, the old and longer {@code data.log} would be
+     * opened with offsets that do not belong to it. Guarded by {@code lock}; see {@link #writeMetaLocked}.
+     */
+    private boolean directoryDirty;
     /** Bumped whenever byte offsets are invalidated (compaction, truncation); guarded by {@code lock}. */
     private long layoutGeneration;
     private long lastDeliveredIndex = -1;
@@ -242,7 +249,7 @@ public class NQueue<T> implements Closeable {
                 this.ioProbe,
                 this::currentState,
                 this::oldestRecordTimestampLocked,
-                this::applyCompactionResult,
+                new CompactionSwapHandler(),
                 compactionRunning -> {
                     if (this.stager != null) {
                         this.stager.onCompactionFinished(compactionRunning);
@@ -258,33 +265,57 @@ public class NQueue<T> implements Closeable {
                 options.maintenanceIntervalNanos, TimeUnit.NANOSECONDS);
     }
 
-    /**
-     * Called inside the queue lock when compaction finalizes successfully.
-     * Adopts the new file handles and updates cursor state.
-     */
-    private void applyCompactionResult(CompactionEngine.CompactionResult result) throws IOException {
-        try {
-            this.dataFile.close();
-        } catch (IOException ignored) {
+    /** Queue side of the compaction file swap; called under the queue lock. */
+    private final class CompactionSwapHandler implements CompactionEngine.SwapHandler {
+
+        @Override
+        public void beforeSwap() throws IOException {
+            if (closed) {
+                // A compaction that outlived close() must not replace a file another instance may have open.
+                throw new ClosedChannelException();
+            }
+            settlePendingStateLocked();
         }
-        this.dataFile = result.newFile();
-        this.layoutGeneration++;
-        this.consumerOffset = result.newConsumerOffset();
-        this.producerOffset = result.newProducerOffset();
-        // Recompute recordCount from the surviving live segment. TIME_BASED compaction
-        // may physically discard head records (those older than the retention window),
-        // which the cursor-delta arithmetic alone cannot account for — leaving recordCount
-        // overcounted (stale). Recounting [consumerOffset, producerOffset) keeps size(),
-        // getRecordCount() and the persisted meta honest. Cheap: only the post-compaction
-        // live records are scanned (headers only). Benign for DELETE_ON_CONSUME (it only
-        // reclaims the already-consumed prefix, so the count is unchanged).
-        this.metaDirty = true;
-        this.tailDirty = false;
-        this.recordCount = countRecordsInRange(this.dataFile, this.consumerOffset, this.producerOffset);
-        this.approximateSize.set(this.recordCount);
-        settlePendingStateLocked();
-        if (stager != null) {
-            stager.triggerDrainIfNeeded();
+
+        /**
+         * TIME_BASED compaction may physically discard head records (those older than the retention
+         * window), which the cursor-delta arithmetic alone cannot account for. Recounting keeps size(),
+         * getRecordCount() and the persisted meta honest. Cheap: only the surviving live records are
+         * scanned (headers only). Benign for DELETE_ON_CONSUME (it only reclaims the already-consumed
+         * prefix, so the count is unchanged).
+         */
+        @Override
+        public long countRecords(QueueFile file, long start, long end) throws IOException {
+            return countRecordsInRange(file, start, end);
+        }
+
+        @Override
+        public void adopt(CompactionEngine.CompactionResult result) {
+            QueueFile previousFile = dataFile;
+            dataFile = result.newFile();
+            layoutGeneration++;
+            consumerOffset = result.newConsumerOffset();
+            producerOffset = result.newProducerOffset();
+            recordCount = result.newRecordCount();
+            approximateSize.set(recordCount);
+            metaDirty = true;
+            directoryDirty = true;
+            tailDirty = false;
+            try {
+                previousFile.close();
+            } catch (IOException ignored) {
+                // Its contents were already superseded.
+            }
+            try {
+                ioProbe.after(QueueIoProbe.Step.DATA_SWAP);
+                settlePendingStateLocked();
+            } catch (IOException e) {
+                LOGGER.log(Level.WARNING, "Compaction of " + dataPath.getParent() + " replaced the log but could not"
+                        + " record its new offsets; the next operation retries before going on", e);
+            }
+            if (stager != null) {
+                stager.triggerDrainIfNeeded();
+            }
         }
     }
 
@@ -882,17 +913,23 @@ public class NQueue<T> implements Closeable {
             if (dataFile.isOpen()) {
                 settlePendingStateLocked();
                 syncDataLocked();
+                if (directoryDirty)
+                    syncDirectoryLocked();
+            }
+            // Still under the queue lock: a compaction in between would have its new offsets made durable
+            // here before the file swap they belong to.
+            metaWriteLock.lock();
+            try {
+                if (metaFile.isOpen()) {
+                    ioProbe.before(QueueIoProbe.Step.META_SYNC);
+                    metaFile.sync();
+                    ioProbe.after(QueueIoProbe.Step.META_SYNC);
+                }
+            } finally {
+                metaWriteLock.unlock();
             }
         } finally {
             lock.unlock();
-        }
-        metaWriteLock.lock();
-        try {
-            if (metaFile.isOpen()) {
-                metaFile.sync();
-            }
-        } finally {
-            metaWriteLock.unlock();
         }
     }
 
@@ -1013,6 +1050,7 @@ public class NQueue<T> implements Closeable {
         this.shutdownRequested = false;
         this.metaDirty = true;
         this.tailDirty = false;
+        this.directoryDirty = false;
 
         // Reinitialize MemoryStager (fresh buffer, no stale entries)
         if (enableMemoryBuffer) {
@@ -1027,7 +1065,7 @@ public class NQueue<T> implements Closeable {
                 options, dataPath, tempDataPath, lock, ioProbe,
                 this::currentState,
                 this::oldestRecordTimestampLocked,
-                this::applyCompactionResult,
+                new CompactionSwapHandler(),
                 compactionRunning -> {
                     if (this.stager != null) {
                         this.stager.onCompactionFinished(compactionRunning);
@@ -1337,9 +1375,10 @@ public class NQueue<T> implements Closeable {
     /**
      * Brings the disk back in line with the state in memory after a failure. Runs before every operation
      * that writes: a metadata write that failed may have reached the disk, and appending over the records it
-     * points to, or crashing later, would make the queue reopen in a state it never had.
+     * points to, or crashing later, would make the queue reopen in a state it never had. A directory sync
+     * that failed after a file swap is redone here too, before the metadata.
      *
-     * @throws IOException if the metadata still cannot be written; nothing changed in memory
+     * @throws IOException if the directory or the metadata still cannot be written; nothing changed in memory
      */
     private void settlePendingStateLocked() throws IOException {
         if (metaDirty)
@@ -1355,11 +1394,17 @@ public class NQueue<T> implements Closeable {
         }
     }
 
+    /**
+     * The only place that writes {@code queue.meta} while the queue is open. With fsync on, a pending
+     * directory sync comes first, and the metadata is not written if it fails.
+     */
     private void writeMetaLocked(long newConsumerOffset, long newProducerOffset, long newRecordCount,
             long newLastIndex) throws IOException {
         metaWriteLock.lock();
         try {
             metaDirty = true;
+            if (directoryDirty && options.withFsync)
+                syncDirectoryLocked();
             ioProbe.before(QueueIoProbe.Step.META_WRITE);
             NQueueQueueMeta.update(metaFile, newConsumerOffset, newProducerOffset, newRecordCount, newLastIndex);
             ioProbe.after(QueueIoProbe.Step.META_WRITE);
@@ -1367,6 +1412,13 @@ public class NQueue<T> implements Closeable {
         } finally {
             metaWriteLock.unlock();
         }
+    }
+
+    private void syncDirectoryLocked() throws IOException {
+        ioProbe.before(QueueIoProbe.Step.DIRECTORY_SYNC);
+        QueueFile.syncDirectory(dataPath.getParent());
+        ioProbe.after(QueueIoProbe.Step.DIRECTORY_SYNC);
+        directoryDirty = false;
     }
 
     // ── Recovery ─────────────────────────────────────────────────────────────
@@ -1378,18 +1430,26 @@ public class NQueue<T> implements Closeable {
             NQueueQueueMeta.write(metaPath, s.consumerOffset, s.producerOffset, s.recordCount, s.lastIndex);
             return s;
         }
+        long previousLastIndex = -1;
         if (Files.exists(metaPath)) {
             try {
                 NQueueQueueMeta meta = NQueueQueueMeta.read(metaPath);
                 QueueState s = new QueueState(meta.getConsumerOffset(), meta.getProducerOffset(), meta.getRecordCount(),
                         meta.getLastIndex());
-                if (s.consumerOffset >= 0 && s.producerOffset >= s.consumerOffset
-                        && dataFile.length() >= s.producerOffset)
+                boolean plausible = s.consumerOffset >= 0 && s.producerOffset >= s.consumerOffset;
+                if (plausible && dataFile.length() >= s.producerOffset)
                     return s;
+                if (plausible && s.recordCount >= 0 && s.lastIndex >= s.recordCount - 1)
+                    previousLastIndex = s.lastIndex;
             } catch (IOException ignored) {
             }
         }
         QueueState s = rebuildStateFromLog(dataFile, ioProbe);
+        if (s.recordCount == 0 && previousLastIndex > s.lastIndex) {
+            // An empty log does not say where the numbering stopped: a compaction of an empty queue that
+            // crashed before writing its metadata would make the indexes start over.
+            s = new QueueState(s.consumerOffset, s.producerOffset, 0, previousLastIndex);
+        }
         NQueueQueueMeta.write(metaPath, s.consumerOffset, s.producerOffset, s.recordCount, s.lastIndex);
         return s;
     }

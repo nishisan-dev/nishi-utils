@@ -22,7 +22,6 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 
 import java.nio.channels.FileChannel;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -44,8 +43,9 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 class CompactionEngine {
 
-    /** Result of a successful compaction: the new file, ready to be adopted. */
-    record CompactionResult(QueueFile newFile, long newConsumerOffset, long newProducerOffset) {
+    /** Result of a successful compaction: the open handle of the new {@code data.log} and the state it holds. */
+    record CompactionResult(QueueFile newFile, long newConsumerOffset, long newProducerOffset,
+            long newRecordCount) {
     }
 
     /** Called when compaction finishes to let the stager reconcile its mode. */
@@ -65,9 +65,23 @@ class CompactionEngine {
         OptionalLong get() throws IOException;
     }
 
-    @FunctionalInterface
-    interface CompactionApplyCallback {
-        void apply(CompactionResult result) throws IOException;
+    /** Queue side of the file swap; every method is called under the queue lock. */
+    interface SwapHandler {
+        /**
+         * Rewrites whatever a failed operation left pending on disk.
+         *
+         * @throws IOException if it could not; the compaction is abandoned
+         */
+        void beforeSwap() throws IOException;
+
+        /** Counts the records in {@code [start, end)} of a file that is not in place yet. */
+        long countRecords(QueueFile file, long start, long end) throws IOException;
+
+        /**
+         * Adopts the file that has just replaced {@code data.log}. Must not fail: from the swap on, the
+         * previous handle writes to a file that no longer has a name.
+         */
+        void adopt(CompactionResult result);
     }
 
     private final NQueue.Options options;
@@ -77,7 +91,7 @@ class CompactionEngine {
     private final QueueIoProbe ioProbe;
     private final StateSnapshotProvider snapshotProvider;
     private final OldestRecordTimestampSupplier oldestRecordTimestamp;
-    private final CompactionApplyCallback applyCallback;
+    private final SwapHandler swapHandler;
     private final CompactionFinishedCallback finishedCallback;
 
     /** Package-private so NQueue can expose it for testing. */
@@ -90,7 +104,7 @@ class CompactionEngine {
             QueueIoProbe ioProbe,
             StateSnapshotProvider snapshotProvider,
             OldestRecordTimestampSupplier oldestRecordTimestamp,
-            CompactionApplyCallback applyCallback,
+            SwapHandler swapHandler,
             CompactionFinishedCallback finishedCallback) {
         this.options = options;
         this.dataPath = dataPath;
@@ -99,7 +113,7 @@ class CompactionEngine {
         this.ioProbe = ioProbe;
         this.snapshotProvider = snapshotProvider;
         this.oldestRecordTimestamp = oldestRecordTimestamp;
-        this.applyCallback = applyCallback;
+        this.swapHandler = swapHandler;
         this.finishedCallback = finishedCallback;
         this.compactionExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "nqueue-compaction-worker");
@@ -161,9 +175,11 @@ class CompactionEngine {
      * <li><b>Background copy</b> – copies the unconsumed region without holding the
      * queue lock (only a brief lock to read the snapshot offsets).</li>
      * <li><b>Finalize under lock</b> – appends any tail data written during the
-     * background copy, closes the temp channel, atomically swaps the files,
-     * opens the new handle, and wires it into the queue. All of this happens
-     * under a single lock hold so no data is lost.</li>
+     * background copy, closes the temp channel, opens the handle the queue will use
+     * on the still temporary file, atomically swaps the files and hands that same
+     * handle to the queue: it stays valid across the rename, so nothing that can
+     * fail happens between the swap and its adoption. All of this happens under a
+     * single lock hold so no data is lost.</li>
      * </ol>
      * <p>
      * The temporary file channel ({@code tmpCh}) is managed <em>manually</em>
@@ -177,6 +193,7 @@ class CompactionEngine {
     private void runCompactionTask(NQueue.QueueState snap) {
         RandomAccessFile tmpRaf = null;
         FileChannel tmpCh = null;
+        QueueFile newFile = null;
         try {
             Files.deleteIfExists(tempDataPath);
 
@@ -227,6 +244,7 @@ class CompactionEngine {
 
             queueLock.lock();
             try {
+                swapHandler.beforeSwap();
                 NQueue.QueueState current = snapshotProvider.get();
                 long currentProducer = current.producerOffset;
                 long currentConsumer = current.consumerOffset;
@@ -251,27 +269,28 @@ class CompactionEngine {
                 if (newCO > newPO)
                     newCO = newPO;
 
-                if (options.withFsync)
+                if (options.withFsync) {
+                    ioProbe.before(QueueIoProbe.Step.COMPACTION_SYNC);
                     tmpCh.force(true);
+                    ioProbe.after(QueueIoProbe.Step.COMPACTION_SYNC);
+                }
 
-                // Close the temporary channel BEFORE the move – required on some
-                // filesystems and prevents any further accidental writes.
                 tmpCh.close();
                 tmpRaf.close();
                 tmpCh = null;
                 tmpRaf = null;
 
-                try {
-                    Files.move(tempDataPath, dataPath, StandardCopyOption.ATOMIC_MOVE,
-                            StandardCopyOption.REPLACE_EXISTING);
-                } catch (AtomicMoveNotSupportedException e) {
-                    Files.move(tempDataPath, dataPath, StandardCopyOption.REPLACE_EXISTING);
-                }
+                newFile = QueueFile.open(tempDataPath, QueueFile.READ_WRITE);
+                CompactionResult result = new CompactionResult(newFile, newCO, newPO,
+                        swapHandler.countRecords(newFile, newCO, newPO));
 
-                QueueFile newFile = QueueFile.open(dataPath, QueueFile.READ_WRITE);
-
+                ioProbe.before(QueueIoProbe.Step.DATA_SWAP);
+                // Atomic or not at all: a move that replaces in two steps could leave no data.log.
+                Files.move(tempDataPath, dataPath, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
                 state = NQueue.CompactionState.IDLE;
-                applyCallback.apply(new CompactionResult(newFile, newCO, newPO));
+                newFile = null;
+                swapHandler.adopt(result);
             } finally {
                 queueLock.unlock();
             }
@@ -280,6 +299,7 @@ class CompactionEngine {
             // Close temp resources if they're still open.
             closeQuietly(tmpCh);
             closeQuietly(tmpRaf);
+            closeQuietly(newFile);
 
             queueLock.lock();
             try {
@@ -315,12 +335,15 @@ class CompactionEngine {
         return offset;
     }
 
+    /** @throws EOFException if the region could not be copied whole; swapping then would drop records */
     private void copyRegion(FileChannel src, long start, long end, FileChannel dst) throws IOException {
         long pos = start, count = end - start;
         while (count > 0) {
+            ioProbe.before(QueueIoProbe.Step.COMPACTION_COPY);
             long t = src.transferTo(pos, count, dst);
             if (t <= 0)
-                break;
+                throw new EOFException("Copy stopped at " + pos + ", " + count + " bytes before the end");
+            ioProbe.after(QueueIoProbe.Step.COMPACTION_COPY);
             pos += t;
             count -= t;
         }
