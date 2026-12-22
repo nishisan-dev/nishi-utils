@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.node;
 
 import dev.nishisan.utils.oss.Ngrrd;
 import dev.nishisan.utils.oss.NgrrdHandle;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.writer.WriterAbandonedException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -90,12 +91,23 @@ class NgrrdStorageNodeDefinitionCloseTest {
         }
     }
 
+    /**
+     * Abre a série e deixa o vínculo dela pendente na janela do committer. O placement entra no catálogo antes, como
+     * em produção: sem ele, o primeiro ciclo do {@link LocalReconciler} (cerca de 200 ms depois da subida) põe a série
+     * em quarentena, e o journal descarta o vínculo pendente dela no último commit. O ciclo forçado no fim fixa essa
+     * ordem, que antes só aparecia com o host carregado.
+     */
     private static void openBound(NgrrdStorageNode node) throws IOException {
         String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
-        node.registry().lifecycle().journal().put(KEY, new SeriesLifecycleJournal.Entry("g", 1L,
+        SeriesPlacement placement = SeriesPlacement.active(node.nodeId(), System.currentTimeMillis());
+        node.catalog().putPlacement(KEY, placement);
+        SeriesLifecycleJournal journal = node.registry().lifecycle().journal();
+        journal.put(KEY, new SeriesLifecycleJournal.Entry(placement.generationId(), 1L,
                 SeriesLifecycleJournal.Phase.ACTIVE, null));
         node.registry().open(KEY, yaml, Ngrrd.OpenOptions.defaults());
         assertTrue(node.registry().bindDefinition(KEY, null).isEmpty(), "vínculo novo: assíncrono");
+        node.localReconciler().reconcileOnce();
+        assertEquals(SeriesLifecycleJournal.Phase.ACTIVE, journal.get(KEY).phase(), "a série tem dono no catálogo");
     }
 
     private static void assertStoreClosed(NgrrdStorageNode node) {

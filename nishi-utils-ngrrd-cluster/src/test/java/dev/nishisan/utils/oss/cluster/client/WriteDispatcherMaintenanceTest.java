@@ -217,12 +217,20 @@ class WriteDispatcherMaintenanceTest {
         newDispatcher();
         nodeDown = true;
         enqueue(5);
-        ClientMaintenance maintenance = new ClientMaintenance(view, Duration.ofSeconds(30));
-        OperationDeadline deadline = maintenance.extendable(Clock.systemUTC(), Duration.ofMillis(300));
+        // A manutenção começa logo depois da primeira conferência da espera, que ainda não a vê, e não num instante do
+        // relógio: num host carregado, um "operador" com horário marcado pode chegar depois do retryTimeout.
+        ClientMaintenance maintenance = new ClientMaintenance(nodeId -> {
+            Optional<MaintenanceInfo> seen = view.maintenance(nodeId);
+            inMaintenance.add(A);
+            return seen;
+        }, Duration.ofSeconds(30));
+        // Relógio parado: a espera ancora os 300 ms inteiros na primeira conferência e daí conta pelo monotônico.
+        OperationDeadline deadline = maintenance.extendable(Clock.fixed(Instant.now(), ZoneOffset.UTC),
+                Duration.ofMillis(300));
         Thread operator = Thread.ofVirtual().start(() -> {
             try {
-                Thread.sleep(100L);
-                inMaintenance.add(A);
+                Await.untilTrue("a espera viu a manutenção", Duration.ofSeconds(10),
+                        () -> maintenance.extendedOperations() == 1L);
                 // Sai da manutenção bem depois do retryTimeout (300 ms) e só então o nó volta.
                 Thread.sleep(500L);
                 inMaintenance.remove(A);

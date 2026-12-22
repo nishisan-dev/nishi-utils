@@ -9,22 +9,25 @@ class MigrationBandwidthTest {
     @Test void concurrentTransfersShareOneBudget() throws Exception {
         var limiter = new MigrationBandwidth(8 * 1024);
         var start = new CountDownLatch(1);
-        var times = new CopyOnWriteArrayList<Long>();
+        // O início é medido antes de liberar as threads, e não na volta do primeiro acquire: o instante dessa volta é
+        // lido fora do lock do limitador e, com a thread preemptada ali, encurtava o intervalo medido. Desde o início
+        // até a última concessão passam sempre os dois custos anteriores (2 × 125 ms), qualquer que seja a carga.
+        long startedAt;
         try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
             var jobs = new java.util.ArrayList<Future<?>>();
             for (int i = 0; i < 3; i++) {
                 jobs.add(pool.submit(() -> {
                     start.await();
                     assertTrue(limiter.acquire(1024, () -> true));
-                    times.add(System.nanoTime());
                     return null;
                 }));
             }
+            startedAt = System.nanoTime();
             start.countDown();
             for (var job : jobs) { job.get(3, TimeUnit.SECONDS); }
         }
-        times.sort(Long::compare);
-        assertTrue(times.getLast() - times.getFirst() >= TimeUnit.MILLISECONDS.toNanos(200),
+        long elapsedNanos = System.nanoTime() - startedAt;
+        assertTrue(elapsedNanos >= TimeUnit.MILLISECONDS.toNanos(250),
                 "three transfers must not each receive the full per-node bandwidth");
     }
 
