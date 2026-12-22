@@ -215,7 +215,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **`Replication operation interrupted` quer dizer resultado desconhecido, não recusa:** a escrita pode ter sido
   gravada e replicada, e repeti-la grava de novo (numa fila, o item duplica). A ambiguidade não é nova: já acontecia
   quando a interrupção chegava durante a espera da confirmação. Com a correção acima, vale também para a thread que já
-  chega interrompida, cuja escrita antes era recusada. Documentado no Javadoc de `put`/`offer` e no guia do NGrid.
+  chega interrompida, cuja escrita antes era recusada. `remove` e `clear` do mapa têm o mesmo comportamento.
+  Documentado no Javadoc de `put`, `remove`, `clear` e `offer` e no guia do NGrid.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é

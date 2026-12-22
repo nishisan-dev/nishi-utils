@@ -227,6 +227,8 @@ public final class DistributedMap<K, V>
      *
      * @param key the key to remove
      * @return the previous value, or {@code null}
+     * @throws IllegalStateException if the removal fails or its outcome is unknown, see
+     *                               {@link #removeOptional}
      */
     @Override
     @SuppressWarnings("unchecked")
@@ -236,9 +238,16 @@ public final class DistributedMap<K, V>
 
     /**
      * Removes the entry for a key from the distributed map.
+     * <p>
+     * If the calling thread is interrupted while this node, as leader, waits for the removal to be
+     * confirmed, this method throws {@code IllegalStateException("Replication operation interrupted")}
+     * and keeps the interrupt flag set. That means the outcome is <b>unknown</b>, not that the removal
+     * was refused: it may already be recorded, and the entry may still disappear. Removing the key again
+     * is a second removal and may drop a value written in between.
      *
      * @param key the key to remove
      * @return the previous value, or empty
+     * @throws IllegalStateException if the removal fails or its outcome is unknown
      */
     @SuppressWarnings("unchecked")
     public Optional<V> removeOptional(K key) {
@@ -406,6 +415,14 @@ public final class DistributedMap<K, V>
      * applies it locally and replicates to followers, which empty their local
      * replica while keeping persistence alive. Followers route the request to
      * the leader (same path as {@link #put}/{@link #remove}).
+     * <p>
+     * If the calling thread is interrupted while this node, as leader, waits for the clear to be
+     * confirmed, this method throws {@code IllegalStateException("Replication operation interrupted")}
+     * and keeps the interrupt flag set. That means the outcome is <b>unknown</b>, not that the clear was
+     * refused: it may already be recorded, and the map may still be emptied. Clearing again is a second
+     * clear and may drop entries written in between.
+     *
+     * @throws IllegalStateException if the clear fails or its outcome is unknown
      */
     @Override
     public void clear() {
