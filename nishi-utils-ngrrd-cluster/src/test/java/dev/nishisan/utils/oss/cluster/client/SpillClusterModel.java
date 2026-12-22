@@ -457,6 +457,9 @@ final class SpillClusterModel implements NodeSpill.Sink {
             assertEquals(0L, spill.reserveViolations(), "conta do teto violada: " + report);
             assertTrue(maxOnDisk <= ceiling, "maior uso real do disco: " + maxOnDisk + " " + report);
             assertAccounted();
+            if (report.goalReached() && pending() == 0L) {
+                assertFalse(spill.isSweeping(), "varredura aberta com o spill vazio: " + report);
+            }
             return report;
         } finally {
             spill.stop(5_000L);

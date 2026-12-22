@@ -4623,7 +4623,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 return List.of();
             }
             // Só as séries cujo destino tem espaço e está drenando: com o destino cheio ou parado (em backoff de
-            // transporte), uma varredura não as entregaria, e elas esperam o destino liberar. A leitura de owner sem o lock da rota é só uma dica; a entrega confere tudo sob os locks.
+            // transporte), uma varredura não as entregaria, e elas esperam o destino liberar. A leitura de owner sem o
+            // lock da rota é só uma dica; a entrega confere tudo sob os locks.
             // Um lock por destino, não por rota (A5).
             List<Long> ids = new ArrayList<>(buf.pausedRoutes.size());
             Map<String, Boolean> draining = new HashMap<>();

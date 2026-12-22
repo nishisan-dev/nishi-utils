@@ -496,6 +496,10 @@ final class NodeSpill {
             progressed = drainMemory(refill);
         } else {
             progressed = drainLanes();
+            if (failed) {
+                // O que sobrou das faixas em memória vem antes da principal: a próxima passada segue essa ordem.
+                return true;
+            }
             if (main.isSweeping()) {
                 progressed |= sweep(main, mainState, refill);
             } else if (refill) {
@@ -654,6 +658,10 @@ final class NodeSpill {
                 return true;
             }
             if (lane.isEmpty()) {
+                if (lane.isSweeping()) {
+                    // A varredura entregou o último bloco: termina aqui, porque a faixa sai do mapa.
+                    finishSweep(lane, state);
+                }
                 lanes.remove(lane);
                 laneByNode.values().remove(lane);
                 progressed = true;
