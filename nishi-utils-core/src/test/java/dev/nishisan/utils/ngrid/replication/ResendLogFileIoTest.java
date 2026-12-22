@@ -500,6 +500,25 @@ class ResendLogFileIoTest {
         }
     }
 
+    @Test
+    @DisplayName("Handler de log que lança não muda o resultado da gravação")
+    void handlerDeLogQueLancaNaoMudaOResultadoDaGravacao() throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (LogCapture capture = LogCapture.attach(); ResendLog log = open(tempDir, 1_000, false)) {
+            appendExpecting(log, expected, 1L, 40);
+            FailingFile file = new FailingFile(onlySegment(tempDir));
+            replaceFile(activeSegment(log), file);
+            capture.failing = true;
+
+            refuse(log, file, 2L, false);
+            appendExpecting(log, expected, 2L, 40);
+
+            assertEquals(2, capture.records.size(), capture.messages().toString());
+            assertContent(log, expected);
+            assertFileHoldsExactly(onlySegment(tempDir), expected);
+        }
+    }
+
     /** O corte pendente funciona e a gravação seguinte falha de novo: a linha não pode culpar o corte. */
     @Test
     @DisplayName("O marcador diz o estado do corte na hora em que sai")
@@ -799,6 +818,7 @@ class ResendLogFileIoTest {
 
         private final Logger logger = Logger.getLogger(ResendLog.class.getName());
         private final List<LogRecord> records = new CopyOnWriteArrayList<>();
+        private boolean failing;
 
         static LogCapture attach() {
             LogCapture capture = new LogCapture();
@@ -813,6 +833,9 @@ class ResendLogFileIoTest {
         @Override
         public void publish(LogRecord record) {
             records.add(record);
+            if (failing) {
+                throw new IllegalStateException("falha simulada no handler de log");
+            }
         }
 
         @Override
