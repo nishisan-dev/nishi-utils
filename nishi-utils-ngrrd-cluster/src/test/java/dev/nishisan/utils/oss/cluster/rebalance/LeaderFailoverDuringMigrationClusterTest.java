@@ -66,9 +66,13 @@ class LeaderFailoverDuringMigrationClusterTest {
     private static final Duration AWAIT_TIMEOUT = Duration.ofSeconds(150);
 
     private NgrrdClusterTestHarness harness;
+    private BlockOnceHook hook;
 
     @AfterEach
     void tearDown() {
+        if (hook != null) {
+            hook.released.countDown();
+        }
         if (harness != null) {
             harness.close();
         }
@@ -77,7 +81,7 @@ class LeaderFailoverDuringMigrationClusterTest {
     @Test
     void quedaDoLiderAposCommittedNoDestinoNovoLiderCompletaAMigracao(@TempDir Path base) throws Exception {
         String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
-        BlockOnceHook hook = new BlockOnceHook(BlockOnceHook.Point.BEFORE_COMPLETE);
+        hook = new BlockOnceHook(BlockOnceHook.Point.BEFORE_COMPLETE);
 
         harness = NgrrdClusterTestHarness.start(base, 3, builder -> { }, index -> hook);
         harness.awaitLeader();
@@ -106,7 +110,7 @@ class LeaderFailoverDuringMigrationClusterTest {
 
         // Deixa a migração se pendurada no líder atual (bloqueada) e derruba exatamente esse nó.
         String deadLeaderId = leaderNode.nodeId();
-        leaderNode.close();
+        closeWhileHeldAtHook(leaderNode, migrationFuture);
 
         awaitTrue("novo líder eleito entre os 2 nós sobreviventes", () ->
                 survivingNodes(deadLeaderId).stream().anyMatch(NgrrdStorageNode::isLeader));
@@ -123,15 +127,12 @@ class LeaderFailoverDuringMigrationClusterTest {
         assertEquals(originalSha, sha256Hex(imageAtDst), "SHA-256 deveria sobreviver ao failover");
 
         client.close();
-        // A migração original nunca resolve (o líder que a executava morreu com o hook bloqueado) —
-        // não é uma falha do teste, é exatamente o cenário: cancela para não vazar a espera.
-        migrationFuture.cancel(true);
     }
 
     @Test
     void quedaDoLiderAntesDoStartChegarAoDestinoNovoLiderAbortaEDevolveParaOSrc(@TempDir Path base) throws Exception {
         String yaml = Files.readString(Path.of("src/test/resources/iface-traffic-blob.yaml"), StandardCharsets.UTF_8);
-        BlockOnceHook hook = new BlockOnceHook(BlockOnceHook.Point.BEFORE_START);
+        hook = new BlockOnceHook(BlockOnceHook.Point.BEFORE_START);
 
         harness = NgrrdClusterTestHarness.start(base, 3, builder -> { }, index -> hook);
         harness.awaitLeader();
@@ -163,7 +164,7 @@ class LeaderFailoverDuringMigrationClusterTest {
         });
 
         String deadLeaderId = leaderNode.nodeId();
-        leaderNode.close();
+        closeWhileHeldAtHook(leaderNode, migrationFuture);
 
         awaitTrue("novo líder eleito entre os 2 nós sobreviventes", () ->
                 survivingNodes(deadLeaderId).stream().anyMatch(NgrrdStorageNode::isLeader));
@@ -179,7 +180,25 @@ class LeaderFailoverDuringMigrationClusterTest {
         assertEquals(originalSha, sha256Hex(imageAfter), "nada deveria ter sido transferido; SHA idêntico ao original");
 
         client.close();
-        migrationFuture.cancel(true);
+    }
+
+    /**
+     * Derruba o líder com a condução presa no hook. O fechamento não interrompe essa thread, só a sinaliza: o hook é solto
+     * depois do sinal e antes de o fechamento desistir de esperar, e a condução tem que sair sem tocar no catálogo.
+     */
+    private void closeWhileHeldAtHook(NgrrdStorageNode leaderNode,
+            CompletableFuture<MigrationCoordinator.MigrationResult> migration) throws Exception {
+        CompletableFuture<Void> closed = CompletableFuture.runAsync(leaderNode::close, task -> {
+            Thread thread = new Thread(task, "test-leader-close");
+            thread.setDaemon(true);
+            thread.start();
+        });
+        awaitTrue("fechamento sinalizado ao coordenador", () -> leaderNode.migrationCoordinator().isClosed());
+        hook.released.countDown();
+        closed.get(AWAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertEquals(MigrationCoordinator.MigrationOutcome.FAILED,
+                migration.get(AWAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).outcome(),
+                "o líder em fechamento não deveria concluir a migração");
     }
 
     /** Abre, escreve e faz checkpoint de uma série cujo dono NÃO é o líder atual (retenta com outra série se cair no líder). */
@@ -339,7 +358,7 @@ class LeaderFailoverDuringMigrationClusterTest {
 
     /**
      * Bloqueia a PRIMEIRA chamada ao ponto de interceptação escolhido (em qualquer nó — os 3 nós
-     * compartilham a mesma instância) até ser interrompido pelo fechamento do nó; chamadas seguintes
+     * compartilham a mesma instância) até o teste soltar {@link #released}; chamadas seguintes
      * (do novo líder, ao resolver via {@code resumeInFlight}) passam direto.
      */
     private static final class BlockOnceHook implements MigrationCoordinator.MigrationHooks {
@@ -348,6 +367,7 @@ class LeaderFailoverDuringMigrationClusterTest {
         private final Point point;
         private final AtomicBoolean triggered = new AtomicBoolean(false);
         final CountDownLatch blocked = new CountDownLatch(1);
+        final CountDownLatch released = new CountDownLatch(1);
 
         BlockOnceHook(Point point) {
             this.point = point;
@@ -356,21 +376,21 @@ class LeaderFailoverDuringMigrationClusterTest {
         @Override
         public void beforeStart(String seriesKey, String migrationId) {
             if (point == Point.BEFORE_START && triggered.compareAndSet(false, true)) {
-                blockForever();
+                blockUntilReleased();
             }
         }
 
         @Override
         public void beforeComplete(String migrationId) {
             if (point == Point.BEFORE_COMPLETE && triggered.compareAndSet(false, true)) {
-                blockForever();
+                blockUntilReleased();
             }
         }
 
-        private void blockForever() {
+        private void blockUntilReleased() {
             blocked.countDown();
             try {
-                new CountDownLatch(1).await();
+                released.await();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
