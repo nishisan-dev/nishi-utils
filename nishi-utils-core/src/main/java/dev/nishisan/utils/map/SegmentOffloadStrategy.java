@@ -89,8 +89,14 @@ import java.util.zip.CRC32;
  * <p>
  * {@code put} and {@code remove} do not depend on the value they replace: if it cannot be
  * read, they log a warning, complete, and return {@code null}. That is the way out of a
- * permanently unreadable record. While it is live, iteration and copies fail, and its
- * segment cannot be compacted, so the log of every key routed there keeps growing.
+ * permanently unreadable record. While it is live, iteration and copies that read it from
+ * disk fail, and its segment cannot be compacted, so the log of every key routed there keeps
+ * growing. The hot cache may hide such a record from {@code get}.
+ * <p>
+ * Close the map after replacing or removing the key. The bad sector stays in the log until a
+ * compaction, and an open skips it only if a hint covers it, which {@code close()} ensures
+ * unless it logs that the hint could not be written. After a crash with no such hint, the
+ * replay hits the sector and the whole map cannot be opened.
  *
  * <h2>Known limitation: unreadable record in the middle of a log</h2>
  * Opening replays the log from the point covered by the hint file, or from the start
