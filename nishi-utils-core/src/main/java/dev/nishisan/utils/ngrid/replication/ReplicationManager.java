@@ -299,8 +299,9 @@ public class ReplicationManager
     private final Map<String, NodeId> syncChainSource = new ConcurrentHashMap<>();
     private final Map<String, Integer> syncChainNextChunk = new ConcurrentHashMap<>();
     /**
-     * Snapshot chain lifecycle. Lock order (8.16.0): never requested under the coordinator's
-     * {@code leaderComputationLock}; the leadership listener ({@link #onLeaderChanged}) defers the work that needs it.
+     * Snapshot chain lifecycle. Lock order (8.16.0): never waited for under the coordinator's
+     * {@code leaderComputationLock}, only tried there with {@code tryLock}; when that fails, the leadership listener
+     * ({@link #onLeaderChanged}) defers the work that needs it.
      * The bootstrap promotion reaches the coordinator only after releasing it; the handback cutover
      * ({@code completeHandbackAsCandidate}) still does it under this lock.
      */

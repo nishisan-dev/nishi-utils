@@ -205,7 +205,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   invalidada na hora e abandonada sem esperar pelo lock do snapshot (ali mesmo se ele estiver livre; senão depois,
   pelo executor da replicação, e só se ainda for a mesma, para não derrubar uma cadeia nova do mesmo tópico); e o
   fim do bootstrap só chama o coordinator depois de soltar o lock do snapshot. Testes determinísticos travam a
-  intercalação (promoção, troca de visão de líder e `close()` dentro da janela).
+  intercalação (promoção, troca de visão de líder e `close()` dentro da janela), no fim do bootstrap e no corte do
+  handback por afinidade.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
@@ -232,8 +233,15 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - O perfil `PRODUCTION` exige `strictConsistency=true`, que hoje não altera a confirmação da escrita.
 - Os listeners de troca de líder do NGrid ainda são avisados sob o lock do coordinator. A correção do travamento na
   promoção pós-bootstrap quebra o ciclo com a replicação, mas o corte do handback por afinidade ainda chama o
-  coordinator com o lock do snapshot preso, e um listener lento ou que faça E/S segura o coordinator enquanto roda.
+  coordinator com o lock do snapshot preso: ali o ciclo só é evitado porque a troca de líder não espera por esse
+  lock (coberto por teste determinístico). E um listener lento ou que faça E/S segura o coordinator enquanto roda.
   Avisar os listeners fora do lock fica para a 8.17.
+- Ciclo latente de locks entre o coordinator e a autorização de descarte do operador do NGrid, que a correção do
+  travamento não toca: o primeiro chunk de um snapshot de rótulo 0 autorizado segura o lock da autorização e, se a
+  autorização sumiu nesse meio-tempo, recusa o snapshot; a partir da terceira recusa seguida do mesmo líder, num
+  bootstrap de motivo confiável, o desarme chama o coordinator (`reevaluateLeadership`) ainda com esse lock. Na
+  direção oposta, a troca de líder revoga as autorizações sob o lock do coordinator e pede o mesmo lock. Identificado
+  por leitura do código; o alcance em produção não foi verificado. O tratamento fica para a 8.17.
 - Um `OPEN` que troca a definição abre a série e admite escritas com a definição nova antes do `fsync` do vínculo.
   Se esse `fsync` falhar (falha de I/O do journal de lifecycle, que entra em fail-closed e devolve `ERROR` ao
   cliente), a série segue servida com a definição nova e o journal fica com a anterior até o restart, que volta à
