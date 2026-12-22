@@ -124,13 +124,15 @@ class NQueueCompactionSwapTest {
                     }
                 }
             })));
-            compact(queue);
+            consumeHalf(queue);
+            awaitIdle(queue);
             queue.testSetIoHook(null);
-            assertTrue(shortened.get());
-            assertFalse(steps.contains("DATA_SWAP"), "trocou por uma cópia incompleta: " + steps);
+            // Antes de qualquer leitura: a fila seguiu com o arquivo antigo, que ainda está cortado.
             try (RandomAccessFile file = new RandomAccessFile(log.toFile(), "rw")) {
                 file.write(whole);
             }
+            assertTrue(shortened.get());
+            assertFalse(steps.contains("DATA_SWAP"), "trocou por uma cópia incompleta: " + steps);
             assertEquals(REMAINING, NQueueFaults.drain(queue));
         }
     }
@@ -324,20 +326,28 @@ class NQueueCompactionSwapTest {
     }
 
     private static void compact(NQueue<String> queue) throws Exception {
-        for (int i = 0; i < 5; i++) {
-            assertEquals(ALL.get(i), queue.poll().orElseThrow());
-        }
+        consumeHalf(queue);
         awaitCompaction(queue);
     }
 
+    private static void consumeHalf(NQueue<String> queue) throws IOException {
+        for (int i = 0; i < 5; i++) {
+            assertEquals(ALL.get(i), queue.poll().orElseThrow());
+        }
+    }
+
     private static void awaitCompaction(NQueue<String> queue) throws Exception {
+        awaitIdle(queue);
+        // O estado volta a IDLE com o lock na mão; esta leitura espera a troca terminar.
+        queue.peek();
+    }
+
+    private static void awaitIdle(NQueue<String> queue) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
         while (queue.testGetCompactionState() != NQueue.CompactionState.IDLE && System.nanoTime() < deadline) {
             Thread.sleep(2);
         }
         assertEquals(NQueue.CompactionState.IDLE, queue.testGetCompactionState());
-        // O estado volta a IDLE com o lock na mão; esta leitura espera a troca terminar.
-        queue.peek();
     }
 
     private Path emptyLogWithMeta(long consumerOffset, long producerOffset, long recordCount, long lastIndex)
