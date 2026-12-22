@@ -78,7 +78,7 @@ class WriteDispatcherSpillSizingTest {
             long reserveViolations = dispatcher.spillReserveViolations();
             dispatcher.close(Duration.ofSeconds(2));
             assertEquals(0L, violations, "invariante de ordem do spill violado");
-            assertEquals(0L, reserveViolations, "invariante da reserva da rotação violado");
+            assertEquals(0L, reserveViolations, "uso do spill acima do teto");
         }
     }
 
@@ -138,14 +138,14 @@ class WriteDispatcherSpillSizingTest {
 
         NodeBufferMetrics metrics = metrics();
         assertEquals(20_000.0, metrics.bufferOfferedRate(), 1e-9);
-        // Sem medição, os valores iniciais (120 B por amostra e o registro inteiro do NQueue, 70 B, por amostra):
-        // 20 mil/s × 900 s × 2 × 190 B × 1,25 = 8,55 GB, cortado em 25% de 8 GiB.
+        // Sem medição, os valores iniciais (120 B por amostra e o cabeçalho inteiro do registro, 8 B, por amostra):
+        // 20 mil/s × 900 s × 2 × 128 B × 1,25 = 5,76 GB, cortado em 25% de 8 GiB.
         assertEquals(2 * GIB, metrics.spillEffectiveMaxBytes());
-        // Cada amostra ocupa o físico e o vivo pela regra de admissão: 2 × 190 B.
-        assertEquals(2.0 * GIB / (20_000.0 * 2 * 190.0), metrics.spillProjectedCoverageSeconds(), 1e-6);
+        // Cada amostra ocupa o físico e o vivo pela regra de admissão: 2 × 128 B.
+        assertEquals(2.0 * GIB / (20_000.0 * 2 * 128.0), metrics.spillProjectedCoverageSeconds(), 1e-6);
         assertEquals(1L, log.count("NGRRD_CLIENT_SPILL_UNDERSIZED"));
         assertEquals(1L, log.count("motivo=disco"));
-        assertEquals(1L, log.count("coberturaSeg=283 maintenanceTimeoutSeg=900"));
+        assertEquals(1L, log.count("coberturaSeg=419 maintenanceTimeoutSeg=900"));
 
         clock.advance(60_000L);
         dispatcher.refreshSpillSizing();
@@ -157,7 +157,7 @@ class WriteDispatcherSpillSizingTest {
     }
 
     /**
-     * O {@code auto} pede o dobro do vivo (regra de admissão): num disco de 16 GiB, os 8,55 GB pedidos passam dos 25%
+     * O {@code auto} pede o dobro do vivo (regra de admissão): num disco de 16 GiB, os 5,76 GB pedidos passam dos 25%
      * do disco (4 GiB), e o teto é cortado com o WARN de motivo {@code disco}, em vez de passar do disco. A conta
      * antiga (2,7 GB) cabia sem corte nem WARN, mas guardava só ~60% do prazo.
      */
@@ -170,13 +170,13 @@ class WriteDispatcherSpillSizingTest {
         dispatcher.refreshSpillSizing();
 
         assertEquals(4 * GIB, metrics().spillEffectiveMaxBytes());
-        assertEquals(1L, log.count("coberturaSeg=565 maintenanceTimeoutSeg=900 motivo=disco"));
+        assertEquals(1L, log.count("coberturaSeg=839 maintenanceTimeoutSeg=900 motivo=disco"));
     }
 
     /**
      * Teto total fixo abaixo do {@code auto} do nó: a admissão pela soma dos spills enche o spill nos 4 GiB, antes do
      * prazo. A cobertura conta o total e o WARN sai com motivo {@code total}, em vez de prometer o prazo em silêncio.
-     * Os 4 GiB cobriam o {@code auto} da primeira conta (2,7 GB), não o de agora (8,55 GB com os valores iniciais).
+     * Os 4 GiB cobriam o {@code auto} da primeira conta (2,7 GB), não o de agora (5,76 GB com os valores iniciais).
      */
     @Test
     void tetoTotalFixoAbaixoDoAutoDoNoReduzACoberturaEAvisaComMotivoTotal() {
@@ -187,9 +187,9 @@ class WriteDispatcherSpillSizingTest {
         dispatcher.refreshSpillSizing();
 
         NodeBufferMetrics metrics = metrics();
-        assertEquals(8_550_000_000L, metrics.spillEffectiveMaxBytes(), "o teto do nó segue o auto");
-        assertEquals(4.0 * GIB / (20_000.0 * 2 * 190.0), metrics.spillProjectedCoverageSeconds(), 1e-6);
-        assertEquals(1L, log.count("coberturaSeg=565 maintenanceTimeoutSeg=900 motivo=total"));
+        assertEquals(5_760_000_000L, metrics.spillEffectiveMaxBytes(), "o teto do nó segue o auto");
+        assertEquals(4.0 * GIB / (20_000.0 * 2 * 128.0), metrics.spillProjectedCoverageSeconds(), 1e-6);
+        assertEquals(1L, log.count("coberturaSeg=839 maintenanceTimeoutSeg=900 motivo=total"));
     }
 
     @Test
@@ -263,23 +263,23 @@ class WriteDispatcherSpillSizingTest {
         clock.advance(60_000L);
         dispatcher.refreshSpillSizing();
 
-        // 20 mil/s × 1.800 s × 2 × 190 B × 1,25 = 17,1 GB: o dobro do que os 15 min do padrão pediriam.
-        assertEquals(17_100_000_000L, metrics().spillEffectiveMaxBytes());
+        // 20 mil/s × 1.800 s × 2 × 128 B × 1,25 = 11,52 GB: o dobro do que os 15 min do padrão pediriam.
+        assertEquals(11_520_000_000L, metrics().spillEffectiveMaxBytes());
         assertEquals(0L, log.count("NGRRD_CLIENT_SPILL_UNDERSIZED"));
     }
 
     @Test
     void warnDeCoberturaUsaOMaintenanceTimeoutConfigurado() {
         disk.usable = 1_000 * GIB;
-        // 10 GiB a 20 mil/s × 2 × 190 B cobrem ~1.413 s: bastariam para os 15 min do padrão, não para 30 min.
-        newDispatcher(WriteDispatcher.SpillSettings.of(spillConfig(10 * GIB, Duration.ofMinutes(30)), disk),
+        // 8 GiB a 20 mil/s × 2 × 128 B cobrem ~1.678 s: bastariam para os 15 min do padrão, não para 30 min.
+        newDispatcher(WriteDispatcher.SpillSettings.of(spillConfig(8 * GIB, Duration.ofMinutes(30)), disk),
                 1_000_000);
         offer(20_000);
         clock.advance(60_000L);
         dispatcher.refreshSpillSizing();
 
-        assertEquals(10 * GIB, metrics().spillEffectiveMaxBytes());
-        assertEquals(1L, log.count("coberturaSeg=1413 maintenanceTimeoutSeg=1800 motivo=teto"));
+        assertEquals(8 * GIB, metrics().spillEffectiveMaxBytes());
+        assertEquals(1L, log.count("coberturaSeg=1678 maintenanceTimeoutSeg=1800 motivo=teto"));
     }
 
     /** Disco simulado: espaço utilizável configurável; o tamanho do diretório é o real. */
@@ -287,8 +287,8 @@ class WriteDispatcherSpillSizingTest {
         volatile long usable;
 
         @Override
-        public SpillSizing.Usage directoryUsage(Path dir) throws IOException {
-            return SpillSizing.REAL_DISK.directoryUsage(dir);
+        public long directoryBytes(Path dir) throws IOException {
+            return SpillSizing.REAL_DISK.directoryBytes(dir);
         }
 
         @Override

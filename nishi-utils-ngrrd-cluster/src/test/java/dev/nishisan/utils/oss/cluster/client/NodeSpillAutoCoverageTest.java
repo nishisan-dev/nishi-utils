@@ -39,11 +39,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Cobertura real do teto {@code auto} do spill (D24): com o nó parado, o spill tem de guardar
  * {@code taxaOfertada × maintenanceTimeout} amostras antes de ficar cheio. O teto segue o que o dispatcher faz: é
  * recalculado por {@link SpillSizing#autoNodeBytes} com as médias móveis medidas nos blocos gravados (bytes de dado e
- * registro do NQueue por amostra), sem o piso de 1 GiB nem o corte pelo disco, para caber num teste. O spill enche
- * pela regra de admissão real ({@code físico + vivo + 2b ≤ teto}), com a compactação ligada, e a cobertura é
+ * cabeçalho do registro por amostra), sem o piso de 1 GiB nem o corte pelo disco, para caber num teste. O spill enche
+ * pela regra de admissão real ({@code físico + vivo + 2b ≤ teto}), e a cobertura é
  * {@code amostras guardadas em disco / (taxa × prazo)}, que tem de ser ao menos 1.
  *
- * <p>Os cenários vão de blocos de uma amostra, em que o registro do NQueue domina o bloco, a blocos de 500 amostras
+ * <p>Os cenários vão de blocos de uma amostra, em que o cabeçalho do registro mais pesa, a blocos de 500 amostras
  * (o {@code batchMaxSamples} padrão), em que ele quase some.</p>
  */
 class NodeSpillAutoCoverageTest {
@@ -84,7 +84,7 @@ class NodeSpillAutoCoverageTest {
         Condition spaceAvailable = lock.newCondition();
         AutoCeilingSink sink = new AutoCeilingSink(offeredRate);
         NodeSpill spill = new NodeSpill("storage-a", tempDir.resolve("spill-a"), lock, spaceAvailable, batch, 10L,
-                Clock.systemUTC(), SpillSizing.REAL_DISK, sink, true);
+                Clock.systemUTC(), SpillSizing.REAL_DISK, sink);
         spill.start();
         long seq = 0L;
         try {

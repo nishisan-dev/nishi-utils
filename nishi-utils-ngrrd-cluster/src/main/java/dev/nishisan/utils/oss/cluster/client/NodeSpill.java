@@ -18,7 +18,6 @@
 package dev.nishisan.utils.oss.cluster.client;
 
 import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
-import dev.nishisan.utils.queue.NQueue;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -29,7 +28,6 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Clock;
-import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -50,10 +48,10 @@ import java.util.logging.Logger;
 
 /**
  * Spill em disco de um nó de destino (política {@code SPILL}, spec 8.16.0, §5.3.2): um FIFO de blocos, na ordem
- * bloco em mão → segmento em disco → blocos selados em memória → bloco em formação.
+ * bloco em mão → blocos em disco → blocos selados em memória → bloco em formação.
  *
- * <p><strong>Thread própria</strong> (M6, D21). O NQueue faz I/O sob {@code synchronized}, então só a thread de
- * plataforma {@code ngrrd-spill-<nó>} abre, grava, lê e fecha os segmentos ({@link Segment} confere isso a cada
+ * <p><strong>Thread própria</strong> (M6, D21). Só a thread de plataforma {@code ngrrd-spill-<nó>} faz I/O: ela cria,
+ * grava, lê e apaga os pedaços do {@link SpillChunkStore} ({@link #assertSpillThread} confere isso a cada
  * chamada). As threads de {@code write()} só põem a amostra no bloco em formação, sob o lock do buffer do nó
  * ({@link #addLocked}); o bloco é selado quando enche ou quando passa {@code batchMaxDelay} da primeira amostra, e
  * vai para uma fila limitada de {@value #SEALED_CAPACITY} blocos selados.</p>
@@ -64,15 +62,13 @@ import java.util.logging.Logger;
  *
  * <p><strong>Rotação</strong> (D20). Com o nó parado (memória acima de 50%, que é onde um nó em backoff ou em
  * manutenção para depois do reabastecimento) e amostras em disco de séries que já têm outro dono
- * ({@link Sink#redirectedRoutes}), a thread lê o segmento antigo até o fim, entrega as amostras das séries
- * redirecionadas e regrava as demais, na mesma ordem, num segmento novo; os blocos selados durante a rotação vão
- * para a cauda do segmento antigo e também passam por ela. Uma série que teve uma amostra regravada continua sendo
- * regravada até o fim da rotação, para nenhuma amostra dela passar à frente de outra; uma série redirecionada cujo
- * destino está cheio ou parado também é regravada, em vez de prender a rotação, e sai do {@code keptSeries} no fim
- * dela. A rotação só começa se couber a reserva ({@code físico + vivo + 2·L_antigo ≤ teto}), que fica valendo até o
- * fim dela e garante o término (ver {@link #rotateStep}); sem espaço, ela não começa e o reabastecimento normal
- * segue. Fora da rotação, com o nó parado, uma amostra selada de série redirecionada sem nada à frente dela no
- * spill vai direto para o dono novo, em vez de ir para o disco.</p>
+ * ({@link Sink#redirectedRoutes}), a thread lê o spill até o fim, entrega as amostras das séries redirecionadas e
+ * regrava as demais, na mesma ordem, na frente ({@link SpillLane#appendRewritten}); os blocos selados durante a rotação
+ * vão para a cauda e também passam por ela. Uma série que teve uma amostra regravada continua sendo regravada até o
+ * fim da rotação, para nenhuma amostra dela passar à frente de outra; uma série redirecionada cujo destino está cheio
+ * ou parado também é regravada, em vez de prender a rotação, e sai do {@code keptSeries} no fim dela. Cada pedaço lido
+ * é apagado, então a rotação cabe com o spill em qualquer nível. Fora da rotação, com o nó parado, uma amostra selada
+ * de série redirecionada sem nada à frente dela no spill vai direto para o dono novo, em vez de ir para o disco.</p>
  *
  * <p><strong>Teto</strong> (D29). Um bloco de {@code b} bytes só é gravado se
  * {@code físico + vivo + 2b ≤ teto} (do nó e da soma dos spills); senão, fica na memória e o spill é marcado
@@ -81,8 +77,8 @@ import java.util.logging.Logger;
  * com {@code SEVERE}; o que estava em disco é dado como perdido ({@link Sink#lost}) e o que está em memória segue
  * para o reabastecimento.</p>
  *
- * <p><strong>Efêmero</strong> (D13). O diretório do nó é apagado antes de abrir e de novo ao parar; os segmentos
- * usam {@code withFsync(false)} e {@code withShutdownCompaction(false)} (D33).</p>
+ * <p><strong>Efêmero</strong> (D13). O diretório do nó é apagado antes de abrir, com o que um processo que caiu
+ * tenha deixado, e de novo ao parar; nada é sincronizado com {@code fsync}.</p>
  */
 final class NodeSpill {
 
@@ -95,28 +91,6 @@ final class NodeSpill {
     private static final long ERROR_PAUSE_MS = 100L;
     /** Intervalo mínimo entre dois SEVERE de falha do mesmo spill. */
     private static final long FAILURE_LOG_INTERVAL_MS = 60_000L;
-    /**
-     * Bytes por registro que o NQueue grava além do bloco (prefixo, cabeçalho e serialização Java do
-     * {@code byte[]}), com folga; somados ao bloco na conta do teto, para o uso físico não passar dele.
-     */
-    static final long RECORD_OVERHEAD_BYTES = 128L;
-    /** Folga do custo de cópia de um bloco na rotação sobre o tamanho dele (ver {@link #copyCost}). */
-    static final double COPY_FACTOR = 1.1;
-    /**
-     * Bytes dos arquivos fixos de um segmento NQueue recém-aberto (o {@code queue.meta}, de 38 B no formato atual,
-     * e o {@code data.log} vazio), com folga. A rotação soma este custo à reserva ao conferir se começa, porque abre
-     * o segmento novo depois dessa conferência (ver {@link #startRotation}).
-     */
-    static final long NEW_SEGMENT_BYTES = 128L;
-    /**
-     * Bytes exatos do registro do NQueue de cada bloco além dos bytes do bloco, no formato atual: prefixo de 9 B (MAGIC
-     * 4, versão 1, tamanho do cabeçalho 4), cabeçalho de 34 B (índice 8, timestamp 8, tamanho da chave 4 sem chave,
-     * contagem de headers 2, tamanho do payload 4, tamanho do nome da classe 2 e {@code "byte[]"} 6) e 27 B da
-     * serialização Java do {@code byte[]}. A compactação copia o trecho vivo com esses registros, então a regra do
-     * teto (D29) conta o vivo com eles ({@link #recordedLiveBytes}); um teste trava o valor contra o formato real.
-     */
-    static final long NQUEUE_RECORD_BYTES = 70L;
-
     /** Desfecho de uma amostra entregue a {@link Sink#drain}. */
     enum Outcome {
         /** Entrou na memória de um nó. */
@@ -168,7 +142,6 @@ final class NodeSpill {
     private final int batchMaxSamples;
     private final long batchMaxDelayMs;
     private final Clock clock;
-    private final SpillSizing.Disk disk;
     private final Sink sink;
     private final Thread thread;
 
@@ -186,34 +159,22 @@ final class NodeSpill {
     private volatile boolean failed;
     private volatile boolean full;
     private volatile long physicalBytes;
-    /**
-     * Parte de {@link #physicalBytes} em cópias de compactação do NQueue, vistas na mesma medição. Confinado à thread
-     * do spill.
-     */
-    private long compactingBytes;
     private volatile long liveBytes;
-    /** Blocos vivos em disco, nos dois segmentos (espelho publicado de {@code currentBlocks + rotationTargetBlocks}). */
+    /** Blocos vivos em disco, com os regravados por uma rotação em curso. */
     private volatile long liveBlocks;
     private final AtomicLong liveSamples = new AtomicLong();
     private final AtomicLong fullEpisodes = new AtomicLong();
     private final AtomicLong rotations = new AtomicLong();
     private final AtomicLong blocksWritten = new AtomicLong();
     private final AtomicLong threadViolations = new AtomicLong();
-    /** Reserva da rotação em curso, em bytes ({@code 2 × custo de cópia do que falta regravar}); 0 fora dela. */
-    private volatile long rotationReserve;
-    private final AtomicLong reserveViolations = new AtomicLong();
-    private final AtomicLong reserveChecks = new AtomicLong();
-    /** Episódios em que a rotação era desejada e não começou por falta de reserva. */
-    private final AtomicLong rotationDeferred = new AtomicLong();
+    private final AtomicLong ceilingViolations = new AtomicLong();
     private volatile long lastRotationMillis = -1L;
     /** Espelho publicado de {@link #rotating} (métricas e testes). */
     private volatile boolean rotatingPublished;
 
     // ---- confinado à thread do spill
-    private Segment current;
-    private int currentBlocks;
-    private Segment rotationTarget;
-    private int rotationTargetBlocks;
+    private final SpillChunkStore store;
+    private final SpillLane lane;
     private boolean rotating;
     private final Set<Long> keptSeries = new HashSet<>();
     private final List<Sample> keptForming = new ArrayList<>();
@@ -221,35 +182,20 @@ final class NodeSpill {
     private int inHandCursor;
     /** Base de timestamp do bloco em mão (a do bloco de origem, mantida ao regravar o subconjunto dele). */
     private long inHandTsBase;
-    /** Custo de cópia reservado para o bloco em mão durante a rotação; 0 fora dela ou com o bloco já regravado. */
-    private long inHandReserve;
-    /** Bytes vivos no segmento novo da rotação (o resto de {@link #liveBytes} está no segmento antigo). */
-    private long targetLiveBytes;
-    /** Teto fixado no início da rotação (um recálculo do teto no meio não a invalida). */
-    private long rotationCeiling;
     private long rotationStartNanos;
-    private long lastReserveLogMs = Long.MIN_VALUE;
-    /** A rotação está adiada por falta de reserva (o episódio já foi contado). */
-    private boolean rotationDeferring;
+    private long lastCeilingLogMs = Long.MIN_VALUE;
+    /** Maior teto em vigor desde que o spill esteve vazio: um recálculo para baixo não torna excesso o que já entrou. */
+    private long admittedCeiling;
     /** Amostras de cada rota à frente dos blocos selados: em disco, em mão ou regravadas na rotação. */
     private final Map<Long, Integer> ahead = new HashMap<>();
-    /** Sequências de cada rota gravadas em disco (nos dois segmentos) e ainda não lidas de volta. */
+    /** Sequências de cada rota gravadas em disco e ainda não lidas de volta. */
     private final Map<Long, SequenceRanges> onDisk = new HashMap<>();
     private long lastFailureLogMs = Long.MIN_VALUE;
     private long suppressedFailureLogs;
-    private int segmentSeq;
     private long lastBlockBytes;
-    /** {@code false} só nos testes do invariante da reserva: os segmentos não compactam. */
-    private final boolean compaction;
 
     NodeSpill(String nodeId, Path dir, ReentrantLock lock, Condition spaceAvailable, int batchMaxSamples,
             long batchMaxDelayMs, Clock clock, SpillSizing.Disk disk, Sink sink) {
-        this(nodeId, dir, lock, spaceAvailable, batchMaxSamples, batchMaxDelayMs, clock, disk, sink, true);
-    }
-
-    NodeSpill(String nodeId, Path dir, ReentrantLock lock, Condition spaceAvailable, int batchMaxSamples,
-            long batchMaxDelayMs, Clock clock, SpillSizing.Disk disk, Sink sink, boolean compaction) {
-        this.compaction = compaction;
         this.nodeId = Objects.requireNonNull(nodeId, "nodeId");
         this.dir = Objects.requireNonNull(dir, "dir");
         this.lock = Objects.requireNonNull(lock, "lock");
@@ -258,8 +204,9 @@ final class NodeSpill {
         this.batchMaxSamples = batchMaxSamples;
         this.batchMaxDelayMs = batchMaxDelayMs;
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.disk = Objects.requireNonNull(disk, "disk");
         this.sink = Objects.requireNonNull(sink, "sink");
+        this.store = new SpillChunkStore(dir, Objects.requireNonNull(disk, "disk"));
+        this.lane = new SpillLane(store, () -> SpillChunkStore.chunkBytes(sink.ceilingBytes()));
         this.thread = Thread.ofPlatform().daemon(true).name("ngrrd-spill-" + nodeId).unstarted(this::run);
     }
 
@@ -335,20 +282,20 @@ final class NodeSpill {
         return liveBytes;
     }
 
-    /** Blocos vivos em disco, nos dois segmentos (gravados menos consumidos). */
+    /** Blocos vivos em disco (gravados menos consumidos). */
     long liveBlocks() {
         return liveBlocks;
     }
 
     /**
-     * Vivo da regra do teto (D29): os bytes vivos mais o registro do NQueue de cada bloco vivo
-     * ({@link #NQUEUE_RECORD_BYTES}), que é o tamanho da cópia da compactação.
+     * Vivo da regra do teto (D29): os bytes vivos mais o cabeçalho do registro de cada bloco vivo
+     * ({@link SpillChunkStore#RECORD_BYTES}), que é o que eles ocupam no disco.
      */
     long recordedLiveBytes() {
-        return liveBytes + NQUEUE_RECORD_BYTES * liveBlocks;
+        return liveBytes + SpillChunkStore.RECORD_BYTES * liveBlocks;
     }
 
-    /** Tamanho físico do diretório do spill na última medição. */
+    /** Tamanho físico dos pedaços do spill. */
     long physicalBytes() {
         return physicalBytes;
     }
@@ -373,27 +320,19 @@ final class NodeSpill {
         return blocksWritten.get();
     }
 
-    /** Reserva da rotação em curso, em bytes; 0 fora dela. Entra na conta do teto total. */
-    long rotationReserve() {
-        return rotationReserve;
-    }
-
-    /** Violações do invariante da reserva da rotação (sempre 0). */
+    /** Vezes em que o uso físico passou do teto (sempre 0). */
     long reserveViolations() {
-        return reserveViolations.get();
+        return ceilingViolations.get();
     }
 
-    /**
-     * Episódios em que a rotação era desejada e não começou por falta de reserva: conta uma vez por episódio, que
-     * termina quando a rotação começa ou deixa de ser desejada.
-     */
+    /** Sempre 0: a rotação cabe com o spill em qualquer nível, então nunca é adiada. */
     long rotationDeferred() {
-        return rotationDeferred.get();
+        return 0L;
     }
 
-    /** Conferências do invariante da reserva feitas até agora. */
-    long reserveChecks() {
-        return reserveChecks.get();
+    /** Pedaços do spill abertos ao mesmo tempo, no máximo até agora. */
+    int maxOpenFiles() {
+        return store.maxOpenFiles();
     }
 
     /** Há uma rotação em curso. */
@@ -406,7 +345,7 @@ final class NodeSpill {
         return lastRotationMillis;
     }
 
-    /** Chamadas ao NQueue fora da thread do spill (sempre 0; asserção de M6). */
+    /** Acessos ao disco do spill fora da thread dele (sempre 0; asserção de M6). */
     long threadViolations() {
         return threadViolations.get();
     }
@@ -415,7 +354,7 @@ final class NodeSpill {
         return thread;
     }
 
-    /** Para a thread, que fecha os segmentos e apaga o diretório; espera até {@code timeoutMs}. */
+    /** Para a thread, que fecha os pedaços e apaga o diretório; espera até {@code timeoutMs}. */
     void stop(long timeoutMs) {
         lock.lock();
         try {
@@ -436,9 +375,9 @@ final class NodeSpill {
 
     private void run() {
         try {
-            deleteRecursively(dir);
-            current = openSegment();
-            measurePhysical();
+            assertSpillThread();
+            store.reset();
+            publishUsage();
         } catch (IOException e) {
             failSafely("abrir o spill", e);
         }
@@ -468,7 +407,7 @@ final class NodeSpill {
                 }
             }
         } finally {
-            closeSegments();
+            store.close();
             try {
                 deleteRecursively(dir);
             } catch (IOException e) {
@@ -482,24 +421,19 @@ final class NodeSpill {
         boolean refill = sink.refillable();
         boolean progressed = false;
         if (rotating) {
-            // Até dois blocos lidos do segmento antigo por passo, contra no máximo um bloco admitido gravado nele
-            // (writeSealed): o segmento antigo perde ao menos um bloco por passo, e a rotação termina mesmo com
-            // admissões contínuas.
+            // Até dois blocos lidos por passo, contra no máximo um bloco admitido gravado na cauda (writeSealed): os
+            // não lidos perdem ao menos um bloco por passo, e a rotação termina mesmo com admissões contínuas.
             progressed |= rotateStep();
             if (rotating) {
                 progressed |= rotateStep();
             }
         } else if (refill) {
-            // Reabastecer encerra o episódio de rotação adiada (ver rotationDeferred).
-            rotationDeferring = false;
             progressed |= refillStep();
         } else if (failed) {
-            rotationDeferring = false;
             progressed |= redirectFromMemory();
         } else if (rotationWanted()) {
-            progressed |= startRotation();
-        } else {
-            rotationDeferring = false;
+            startRotation();
+            progressed = true;
         }
         progressed |= sealAged(refill);
         progressed |= writeSealed(refill);
@@ -527,10 +461,8 @@ final class NodeSpill {
         if (failed) {
             return;
         }
-        boolean nowFull = rotating ? !rotationAdmits(lastBlockBytes)
-                : !SpillSizing.admits(physicalBytes, recordedLiveBytes(), lastBlockBytes, sink.ceilingBytes())
-                        || !sink.totalAllows(lastBlockBytes);
-        setFull(nowFull);
+        setFull(!SpillSizing.admits(physicalBytes, recordedLiveBytes(), lastBlockBytes, sink.ceilingBytes())
+                || !sink.totalAllows(lastBlockBytes));
     }
 
     private void setFull(boolean nowFull) {
@@ -540,10 +472,10 @@ final class NodeSpill {
         full = nowFull;
         if (nowFull) {
             fullEpisodes.incrementAndGet();
-            // O vivo da regra do teto (com os registros do NQueue) e a reserva da rotação; vivoDados é só o dado.
+            // O vivo da regra do teto (com os cabeçalhos dos registros); vivoDados é só o dado.
             LOGGER.warning("NGRRD_CLIENT_SPILL_FULL nó=" + nodeId + " fisico=" + physicalBytes + " vivo="
-                    + recordedLiveBytes() + " vivoDados=" + liveBytes + " reserva=" + currentReserve() + " teto="
-                    + sink.ceilingBytes() + " — admissões do nó passam a bloquear (BLOCK)");
+                    + recordedLiveBytes() + " vivoDados=" + liveBytes + " teto=" + sink.ceilingBytes()
+                    + " — admissões do nó passam a bloquear (BLOCK)");
         } else {
             lock.lock();
             try {
@@ -556,7 +488,7 @@ final class NodeSpill {
 
     /** Sela o bloco em formação por idade, ou de imediato quando ele é a cabeça de um reabastecimento. */
     private boolean sealAged(boolean refill) {
-        boolean headForRefill = refill && !rotating && inHand == null && currentBlocks == 0;
+        boolean headForRefill = refill && !rotating && inHand == null && lane.blocks() == 0;
         lock.lock();
         try {
             if (forming.isEmpty() || sealed.size() >= SEALED_CAPACITY) {
@@ -583,7 +515,7 @@ final class NodeSpill {
 
     /** Põe em mão a cabeça do FIFO: o próximo bloco do disco ou, com o disco vazio, o primeiro selado. */
     private boolean takeHead() {
-        if (current != null && currentBlocks > 0) {
+        if (lane.blocks() > 0) {
             // pollBlock põe o bloco em mão; numa falha de leitura, o que estava em memória volta para a mão.
             pollBlock();
             return inHand != null;
@@ -616,7 +548,7 @@ final class NodeSpill {
 
     /**
      * Entrega as amostras em mão a partir do cursor. Na rotação ({@code rotation}), uma série deste nó (ou que já
-     * teve amostra regravada nesta rotação) é regravada no segmento novo. Devolve {@code true} se andou.
+     * teve amostra regravada nesta rotação) é regravada na frente. Devolve {@code true} se andou.
      */
     private boolean processInHand(boolean rotation) {
         boolean moved = false;
@@ -648,15 +580,13 @@ final class NodeSpill {
         }
         inHand = null;
         inHandCursor = 0;
-        inHandReserve = 0L;
-        updateReserve();
         return true;
     }
 
     // ---- rotação
 
     private boolean rotationWanted() {
-        if (failed || current == null || (currentBlocks == 0 && inHand == null)) {
+        if (failed || (lane.blocks() == 0 && inHand == null)) {
             return false;
         }
         for (Long key : sink.redirectedRoutes()) {
@@ -667,93 +597,22 @@ final class NodeSpill {
         return false;
     }
 
-    /**
-     * Custo de cópia, na rotação, de {@code bytes} vivos em {@code blocks} blocos. O subconjunto regravado de um bloco
-     * mantém a base de timestamp e a ordem do dicionário do bloco de origem e ocupa no máximo {@code 13/12} dele
-     * (ver {@link SpillBlockCodec#encode(List, long, List)}); o fator {@value #COPY_FACTOR} cobre isso, e o registro do
-     * NQueue soma {@link #RECORD_OVERHEAD_BYTES} por bloco.
-     */
-    private static long copyCost(long bytes, long blocks) {
-        return (long) Math.ceil(bytes * COPY_FACTOR) + RECORD_OVERHEAD_BYTES * blocks;
-    }
-
-    /**
-     * Reserva da rotação: {@code 2 × (custo de cópia do segmento antigo + do bloco em mão)}. É o {@code 2·L_antigo}
-     * do invariante {@code físico + vivo + 2·L_antigo ≤ teto}, em bytes de cópia.
-     */
-    private long currentReserve() {
-        if (!rotating) {
-            return 0L;
-        }
-        return 2L * (copyCost(liveBytes - targetLiveBytes, currentBlocks) + inHandReserve);
-    }
-
-    private void updateReserve() {
-        rotationReserve = currentReserve();
-        rotatingPublished = rotating;
-    }
-
-    /**
-     * Inicia a rotação só se a reserva couber (D29 aplicado à rotação): {@code físico + vivo + 2·L_antigo ≤ teto},
-     * no nó e na soma dos spills, com o vivo contado com os registros do NQueue ({@link #recordedLiveBytes}) e o
-     * custo dos arquivos fixos do segmento novo ({@link #NEW_SEGMENT_BYTES}) somado à reserva, já que ele é aberto
-     * depois da conferência e a primeira medição da rotação o inclui no físico. Sem espaço, a rotação não começa, as
-     * séries redirecionadas seguem pausadas e o reabastecimento normal continua (§5.3.2: "Sem espaço, a rotação
-     * espera").
-     */
-    private boolean startRotation() {
-        long handReserve = 0L;
-        if (inHand != null) {
-            // O bloco em mão já saiu do vivo; a reserva dele é a do resto, na ordem do dicionário de origem.
-            byte[] rest = SpillBlockCodec.encode(inHand.subList(inHandCursor, inHand.size()), inHandTsBase, inHand);
-            handReserve = copyCost(rest.length, 1);
-        }
-        long reserve = 2L * (copyCost(liveBytes, currentBlocks) + handReserve);
-        // O segmento novo só é aberto depois desta conferência: os arquivos fixos dele já entram na conta aqui.
-        long required = reserve + NEW_SEGMENT_BYTES;
-        long ceiling = sink.ceilingBytes();
-        if (physicalBytes + recordedLiveBytes() + required > ceiling || !sink.totalAllows((required + 1) / 2)) {
-            if (!rotationDeferring) {
-                rotationDeferring = true;
-                rotationDeferred.incrementAndGet();
-            }
-            return false;
-        }
-        rotationDeferring = false;
-        try {
-            rotationTarget = openSegment();
-        } catch (IOException e) {
-            fail("abrir o segmento de rotação", e);
-            return false;
-        }
-        rotationTargetBlocks = 0;
-        targetLiveBytes = 0L;
-        rotationCeiling = ceiling;
+    private void startRotation() {
         rotationStartNanos = System.nanoTime();
         rotating = true;
-        inHandReserve = handReserve;
+        rotatingPublished = true;
         keptSeries.clear();
         keptForming.clear();
-        measurePhysical();
-        updateReserve();
-        checkReserve();
-        return true;
     }
 
     /**
-     * Um passo da rotação (D20, com a reserva que garante o término). Invariante, conferido a cada passo
-     * ({@link #checkReserve}): {@code físico + vivo + 2·L_antigo ≤ teto}, onde {@code L_antigo} é o custo de cópia do
-     * que falta regravar. Saldo por bloco de {@code b} bytes: ler libera {@code 3b} (o vivo {@code b} e a reserva
-     * {@code 2b}, que passa ao bloco em mão até ele terminar), e regravar o subconjunto mantido consome no máximo
-     * {@code 2b} (físico e vivo no segmento novo); o saldo é {@code −b} ou melhor, então a regravação sempre cabe e
-     * a rotação nunca espera por espaço. Uma admissão durante a rotação vai para a cauda do segmento antigo e paga
-     * {@code +4b} (a gravação e a cópia futura; ver {@link #rotationAdmits}), então o segmento antigo encolhe a cada
-     * passo; além disso, cada passo lê até dois blocos do antigo e grava nele no máximo um admitido (ver
-     * {@link #step}), então o antigo perde ao menos um bloco por passo e a rotação termina mesmo com admissões
-     * contínuas. Uma série redirecionada com o destino cheio ou parado é regravada, não espera.
+     * Um passo da rotação (D20): lê um bloco, entrega o que anda e regrava o resto na frente. Cada passada lê até dois
+     * blocos e grava na cauda no máximo um admitido (ver {@link #step}), então os não lidos perdem ao menos um bloco
+     * por passada e a rotação termina mesmo com admissões contínuas. Uma série redirecionada com o destino cheio ou
+     * parado é regravada, não espera.
      */
     private boolean rotateStep() {
-        if (inHand == null && currentBlocks > 0) {
+        if (inHand == null && lane.unreadBlocks() > 0) {
             pollBlock();
             if (inHand == null) {
                 return !rotating;
@@ -762,36 +621,19 @@ final class NodeSpill {
         if (inHand != null) {
             return processInHand(true);
         }
-        // Segmento antigo esgotado: fecha a rotação.
-        if (!flushKeptBlock()) {
-            return false;
-        }
-        Segment old = current;
-        current = rotationTarget;
-        currentBlocks = rotationTargetBlocks;
-        rotationTarget = null;
-        rotationTargetBlocks = 0;
-        publishLiveBlocks();
-        targetLiveBytes = 0L;
+        // Tudo lido: fecha a rotação.
+        lane.restoreRewritten();
         rotating = false;
+        rotatingPublished = false;
         keptSeries.clear();
-        old.close();
-        try {
-            deleteRecursively(old.dir);
-        } catch (IOException e) {
-            LOGGER.log(Level.WARNING, "Falha ao apagar o segmento antigo do spill " + old.dir, e);
-        }
-        measurePhysical();
-        updateReserve();
         lastRotationMillis = (System.nanoTime() - rotationStartNanos) / 1_000_000L;
         rotations.incrementAndGet();
         return true;
     }
 
     /**
-     * Regrava no segmento novo o que foi mantido do bloco em mão, com a base de timestamp do bloco de origem (um
-     * bloco regravado por bloco lido). A reserva garante que caiba; se não couber, é um defeito da conta: grava mesmo
-     * assim (a rotação não pode parar), conta em {@link #reserveViolations()} e registra em {@code SEVERE}.
+     * Regrava o que foi mantido do bloco em mão, com a base de timestamp do bloco de origem (um bloco regravado por
+     * bloco lido).
      */
     private boolean flushKeptBlock() {
         if (keptForming.isEmpty()) {
@@ -800,94 +642,60 @@ final class NodeSpill {
         if (!rotating || failed) {
             return false;
         }
-        byte[] bytes = SpillBlockCodec.encode(keptForming, inHandTsBase, inHand != null ? inHand : keptForming);
-        if (!SpillSizing.admits(stablePhysicalBytes(), recordedLiveBytes(), bytes.length + RECORD_OVERHEAD_BYTES,
-                rotationCeiling)) {
-            reserveViolation("regravação de " + bytes.length + " B não coube");
-        }
+        byte[] bytes = SpillBlockCodec.encode(keptForming, inHandTsBase, inHand);
         try {
-            rotationTarget.offer(bytes);
+            assertSpillThread();
+            lane.appendRewritten(bytes);
         } catch (IOException e) {
-            fail("gravar o segmento de rotação", e);
+            fail("regravar um bloco do spill", e);
             return false;
         }
-        rotationTargetBlocks++;
-        publishLiveBlocks();
-        markOnDisk(keptForming);
-        liveBytes += bytes.length;
-        targetLiveBytes += bytes.length;
-        blocksWritten.incrementAndGet();
-        sink.blockWritten(bytes.length, keptForming.size());
+        recordWritten(bytes, keptForming);
         keptForming.clear();
-        inHandReserve = 0L;
-        updateReserve();
-        measurePhysical();
-        checkReserve();
         return true;
     }
 
-    /**
-     * Admissão de um bloco de {@code blockBytes} (com o registro) na cauda do segmento antigo durante a rotação: paga a
-     * gravação e a cópia futura, {@code +4b}, para o invariante da reserva continuar valendo. O vivo é o da regra do
-     * teto, com os registros do NQueue ({@link #recordedLiveBytes}), como no início da rotação e fora dela: assim o
-     * invariante vale com os registros a cada passo, e não só no fim da rotação.
-     */
-    private boolean rotationAdmits(long blockBytes) {
-        long copy = (long) Math.ceil(blockBytes * COPY_FACTOR) + RECORD_OVERHEAD_BYTES;
-        // O teto da admissão segue o recálculo, se ele cair; a reserva continua medida contra o teto do início.
-        long ceiling = Math.min(rotationCeiling, sink.ceilingBytes());
-        return physicalBytes + recordedLiveBytes() + currentReserve() + 2L * blockBytes + 2L * copy <= ceiling
-                && sink.totalAllows(blockBytes + copy);
+    /** Contas de um bloco gravado, admitido ou regravado. */
+    private void recordWritten(byte[] bytes, List<Sample> samples) {
+        markOnDisk(samples);
+        liveBytes += bytes.length;
+        blocksWritten.incrementAndGet();
+        sink.blockWritten(bytes.length, samples.size());
+        publishUsage();
+        checkCeiling();
     }
 
     /**
-     * Confere o invariante da reserva ({@code físico + vivo + 2·L_antigo ≤ teto}) durante a rotação, com o vivo da
-     * regra do teto ({@link #recordedLiveBytes}) e o físico sem as cópias de compactação
-     * ({@link #stablePhysicalBytes}): a cópia do segmento antigo em curso é transitória e coberta pelo próprio
-     * {@code 2·L_antigo}.
+     * Confere o uso físico com o teto a cada gravação. A admissão deixa o vivo em até metade do teto; regravar só soma
+     * a ele a parte já lida dos pedaços, então o teto nunca é alcançado: passar dele é um defeito da conta.
      */
-    private void checkReserve() {
-        if (!rotating) {
-            return;
-        }
-        reserveChecks.incrementAndGet();
-        long stable = stablePhysicalBytes();
-        long recordedLive = recordedLiveBytes();
-        if (stable + recordedLive + currentReserve() > rotationCeiling) {
-            reserveViolation("físico=" + stable + " compactando=" + compactingBytes + " vivo=" + recordedLive
-                    + " vivoDados=" + liveBytes + " reserva=" + currentReserve() + " teto=" + rotationCeiling);
+    private void checkCeiling() {
+        long ceiling = sink.ceilingBytes();
+        admittedCeiling = lane.blocks() > 1 ? Math.max(admittedCeiling, ceiling) : ceiling;
+        if (physicalBytes > admittedCeiling) {
+            ceilingViolation("físico=" + physicalBytes + " vivo=" + recordedLiveBytes() + " vivoDados=" + liveBytes
+                    + " teto=" + admittedCeiling);
         }
     }
 
-    /**
-     * Físico da última medição sem as cópias de compactação que ela mesma viu. A compactação do NQueue roda em outra
-     * thread e troca {@code data.log} pela cópia sob o lock da fila, então a cópia pode sumir entre a medição e uma
-     * conferência: a conta da reserva usa só o que a medição separou, nunca o estado do diretório lido depois. Com a
-     * troca no meio da varredura, o resultado é o físico de antes ou o de depois da compactação, e os dois respeitam o
-     * invariante.
-     */
-    private long stablePhysicalBytes() {
-        return physicalBytes - compactingBytes;
-    }
-
-    private void reserveViolation(String detail) {
-        reserveViolations.incrementAndGet();
+    private void ceilingViolation(String detail) {
+        ceilingViolations.incrementAndGet();
         long now = clock.millis();
-        if (lastReserveLogMs == Long.MIN_VALUE || now - lastReserveLogMs >= FAILURE_LOG_INTERVAL_MS) {
-            lastReserveLogMs = now;
-            LOGGER.severe("NGRRD_CLIENT_SPILL_RESERVE_VIOLATION nó=" + nodeId + " " + detail);
+        if (lastCeilingLogMs == Long.MIN_VALUE || now - lastCeilingLogMs >= FAILURE_LOG_INTERVAL_MS) {
+            lastCeilingLogMs = now;
+            LOGGER.severe("NGRRD_CLIENT_SPILL_CEILING_VIOLATION nó=" + nodeId + " " + detail);
         }
     }
 
     // ---- gravação dos blocos selados
 
     /**
-     * Grava os blocos selados no segmento atual (o antigo, durante a rotação). Com o nó parado, entrega antes as
-     * amostras de séries redirecionadas que não têm nada à frente no spill. Num reabastecimento, só grava quando a
+     * Grava os blocos selados na cauda. Com o nó parado, entrega antes as amostras de séries redirecionadas que não
+     * têm nada à frente no spill. Num reabastecimento, só grava quando a
      * fila de selados passa da metade ou a cabeça está esperando, porque o reabastecimento consome os selados direto.
      */
     private boolean writeSealed(boolean refill) {
-        if (failed || current == null) {
+        if (failed) {
             return false;
         }
         boolean progressed = false;
@@ -918,32 +726,23 @@ final class NodeSpill {
                 progressed = true;
             }
             byte[] bytes = SpillBlockCodec.encode(toWrite);
-            boolean admitted = rotating ? rotationAdmits(bytes.length + RECORD_OVERHEAD_BYTES) : fits(bytes.length);
-            if (!admitted) {
-                lastBlockBytes = bytes.length + RECORD_OVERHEAD_BYTES;
+            lastBlockBytes = bytes.length + SpillChunkStore.RECORD_BYTES;
+            if (!admits(lastBlockBytes)) {
                 setFull(true);
                 return progressed;
             }
             try {
-                current.offer(bytes);
+                assertSpillThread();
+                lane.append(bytes);
             } catch (IOException e) {
                 fail("gravar o spill", e);
                 return progressed;
             }
-            currentBlocks++;
-            publishLiveBlocks();
-            markOnDisk(toWrite);
-            liveBytes += bytes.length;
-            lastBlockBytes = bytes.length + RECORD_OVERHEAD_BYTES;
-            blocksWritten.incrementAndGet();
             for (Sample sample : toWrite) {
                 incAhead(sample.routeId(), 1);
             }
             removeSealedHead(toWrite);
-            sink.blockWritten(bytes.length, toWrite.size());
-            measurePhysical();
-            updateReserve();
-            checkReserve();
+            recordWritten(bytes, toWrite);
             progressed = true;
             if (rotating) {
                 // Um bloco admitido por passo durante a rotação (ver step); o resto espera na fila de selados.
@@ -1074,52 +873,41 @@ final class NodeSpill {
         }
     }
 
-    private void publishLiveBlocks() {
-        liveBlocks = (long) currentBlocks + rotationTargetBlocks;
+    private void publishUsage() {
+        liveBlocks = lane.blocks();
+        physicalBytes = store.physicalBytes();
     }
 
-    private boolean fits(long bytes) {
-        long incoming = bytes + RECORD_OVERHEAD_BYTES;
-        return SpillSizing.admits(physicalBytes, recordedLiveBytes(), incoming, sink.ceilingBytes())
-                && sink.totalAllows(incoming);
+    /** {@code true} se um registro de {@code recordBytes} cabe no teto do nó e no total (D29). */
+    private boolean admits(long recordBytes) {
+        return SpillSizing.admits(physicalBytes, recordedLiveBytes(), recordBytes, sink.ceilingBytes())
+                && sink.totalAllows(recordBytes);
     }
 
     // ---- leitura e falhas
 
-    /** Lê o próximo bloco do segmento atual; numa falha, dá o disco como perdido e devolve {@code null}. */
+    /** Lê o próximo bloco do disco; numa falha, dá o disco como perdido e devolve {@code null}. */
     private List<Sample> pollBlock() {
         byte[] bytes;
         SpillBlockCodec.Block block;
         try {
-            bytes = current.poll();
-            if (bytes == null) {
-                throw new IOException("segmento do spill sem o bloco esperado (" + currentBlocks + " pendentes)");
-            }
+            assertSpillThread();
+            bytes = lane.poll();
             block = SpillBlockCodec.decodeBlock(bytes);
         } catch (IOException | IllegalArgumentException e) {
             fail("ler o spill", e);
             return null;
         }
-        currentBlocks--;
-        publishLiveBlocks();
         unmarkOnDisk(block.samples());
         liveBytes -= bytes.length;
-        // Em mão antes de medir: o bloco já saiu do disco (onDisk), e um erro na medição não pode deixá-lo fora das
-        // duas contas; com ele em mão, fail() o trata como memória e ele segue para o reabastecimento.
         setInHand(block.samples(), block.tsBase());
-        if (rotating) {
-            // A reserva do bloco passa do segmento antigo para o bloco em mão até ele ser regravado.
-            inHandReserve = copyCost(bytes.length, 1);
-        }
-        updateReserve();
-        measurePhysical();
-        checkReserve();
+        publishUsage();
         return block.samples();
     }
 
     /**
      * Falha de I/O (ou defeito inesperado na thread): o spill deixa de gravar e de ler o disco. As amostras em
-     * disco (nos dois segmentos) são perdidas e reportadas pelas sequências exatas de cada rota; o que está em
+     * disco são perdidas e reportadas pelas sequências exatas de cada rota; o que está em
      * memória (em mão, regravando e selado) segue para o reabastecimento. O SEVERE tem taxa limitada.
      */
     private void fail(String operation, Exception cause) {
@@ -1144,15 +932,12 @@ final class NodeSpill {
             setInHand(rest, inHandTsBase);
         }
         inHandCursor = 0;
-        inHandReserve = 0L;
-        targetLiveBytes = 0L;
         rotating = false;
-        updateReserve();
-        currentBlocks = 0;
-        rotationTargetBlocks = 0;
-        publishLiveBlocks();
+        rotatingPublished = false;
+        lane.clear();
+        store.close();
         liveBytes = 0L;
-        closeSegments();
+        liveBlocks = 0L;
         if (!lost.isEmpty()) {
             sink.lost(lost);
         }
@@ -1220,31 +1005,6 @@ final class NodeSpill {
         }
     }
 
-    private void measurePhysical() {
-        try {
-            SpillSizing.Usage usage = disk.directoryUsage(dir);
-            physicalBytes = usage.bytes();
-            compactingBytes = usage.compactingBytes();
-        } catch (IOException | UncheckedIOException e) {
-            LOGGER.log(Level.FINE, "Falha ao medir o diretório do spill " + dir, e);
-        }
-    }
-
-    private Segment openSegment() throws IOException {
-        return new Segment(dir, "seg-" + (segmentSeq++));
-    }
-
-    private void closeSegments() {
-        if (current != null) {
-            current.close();
-            current = null;
-        }
-        if (rotationTarget != null) {
-            rotationTarget.close();
-            rotationTarget = null;
-        }
-    }
-
     private static void sleepQuietly(long millis) {
         try {
             Thread.sleep(millis);
@@ -1284,48 +1044,11 @@ final class NodeSpill {
         });
     }
 
-    /** Um segmento do spill: um NQueue de blocos codificados, acessado só pela thread do spill. */
-    private final class Segment {
-        private final Path dir;
-        private final NQueue<byte[]> queue;
-
-        Segment(Path base, String name) throws IOException {
-            assertSpillThread();
-            this.dir = base.resolve(name);
-            Files.createDirectories(base);
-            NQueue.Options options = NQueue.Options.defaults()
-                    .withFsync(false)
-                    .withShutdownCompaction(false);
-            if (!compaction) {
-                options.withCompactionWasteThreshold(1.0).withCompactionInterval(Duration.ZERO);
-            }
-            this.queue = NQueue.open(base, name, options);
-        }
-
-        void offer(byte[] block) throws IOException {
-            assertSpillThread();
-            queue.offer(block);
-        }
-
-        byte[] poll() throws IOException {
-            assertSpillThread();
-            return queue.poll().orElse(null);
-        }
-
-        void close() {
-            assertSpillThread();
-            try {
-                queue.close();
-            } catch (IOException e) {
-                LOGGER.log(Level.WARNING, "Falha ao fechar o segmento do spill " + dir, e);
-            }
-        }
-
-        private void assertSpillThread() {
-            if (Thread.currentThread() != thread) {
-                threadViolations.incrementAndGet();
-                throw new IllegalStateException("NQueue do spill acessado fora da thread " + thread.getName());
-            }
+    /** Defeito de concorrência: o disco do spill só pode ser tocado pela thread dele. */
+    private void assertSpillThread() {
+        if (Thread.currentThread() != thread) {
+            threadViolations.incrementAndGet();
+            throw new IllegalStateException("disco do spill acessado fora da thread " + thread.getName());
         }
     }
 

@@ -105,7 +105,7 @@ class WriteDispatcherSpillTotalCoverageTest {
             long reserveViolations = dispatcher.spillReserveViolations();
             dispatcher.close(Duration.ofSeconds(2));
             assertEquals(0L, violations, "invariante de ordem do spill violado");
-            assertEquals(0L, reserveViolations, "invariante da reserva da rotação violado");
+            assertEquals(0L, reserveViolations, "uso do spill acima do teto");
         }
         for (Thread writer : writers) {
             writer.join(5_000L);
@@ -180,9 +180,9 @@ class WriteDispatcherSpillTotalCoverageTest {
         return dispatcher.bufferMetrics().get(node);
     }
 
-    /** Uso pela regra do teto: físico + vivo com os registros do NQueue + reserva da rotação. */
+    /** Uso pela regra do teto: físico + vivo com os cabeçalhos dos registros. */
     private static long used(NodeSpill spill) {
-        return spill == null ? 0L : spill.physicalBytes() + spill.recordedLiveBytes() + spill.rotationReserve();
+        return spill == null ? 0L : spill.physicalBytes() + spill.recordedLiveBytes();
     }
 
     /** Semente da taxa: o buffer do nó precisa existir antes da primeira janela. */
@@ -468,13 +468,13 @@ class WriteDispatcherSpillTotalCoverageTest {
     }
 
     /**
-     * Taxa baixa nos dois nós (2 amostras/s), primeiro cálculo com os dois no ar, e depois A cai e enche o spill com
+     * Taxa baixa nos dois nós (3 amostras/s), primeiro cálculo com os dois no ar, e depois A cai e enche o spill com
      * 12 mil amostras, ocupando parte do total. Devolve a cobertura de B antes da queda.
      */
     private double dropAAndFillItsSpill() throws InterruptedException {
-        seedRates(2);
-        write(A, 10, 2);
-        write(B, 10, 2);
+        seedRates(3);
+        write(A, 10, 3);
+        write(B, 10, 3);
         clock.advance(1_000L);
         dispatcher.refreshOfferedRates();
         clock.advance(60_000L);
@@ -562,8 +562,8 @@ class WriteDispatcherSpillTotalCoverageTest {
     /** Disco simulado: espaço utilizável grande; o tamanho do diretório é o real. */
     private static final class FakeDisk implements SpillSizing.Disk {
         @Override
-        public SpillSizing.Usage directoryUsage(Path dir) throws IOException {
-            return SpillSizing.REAL_DISK.directoryUsage(dir);
+        public long directoryBytes(Path dir) throws IOException {
+            return SpillSizing.REAL_DISK.directoryBytes(dir);
         }
 
         @Override

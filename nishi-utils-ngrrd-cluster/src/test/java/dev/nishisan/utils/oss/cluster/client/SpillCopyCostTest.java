@@ -29,16 +29,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Custo de cópia da rotação (A2): o subconjunto regravado de um bloco, com a base de timestamp e a ordem do
- * dicionário do bloco de origem, cabe em {@code ceil(1,1·b) + registro}. O caso difícil é o que reordenaria o
+ * Tamanho de um bloco regravado: qualquer subconjunto de um bloco, com a base de timestamp e a ordem do dicionário do
+ * bloco de origem, ocupa no máximo 13/12 dele. Com o vivo em até metade do teto (D29), regravar cabe nele. O caso difícil é o que reordenaria o
  * dicionário: as primeiras amostras de X saem (entregues), e sem manter a ordem de origem X e a DS dela passariam
  * para depois de 128 entradas Y, com índices de 2 bytes.
  */
 class SpillCopyCostTest {
-
-    private static long copyCost(long bytes) {
-        return (long) Math.ceil(bytes * NodeSpill.COPY_FACTOR) + NodeSpill.RECORD_OVERHEAD_BYTES;
-    }
 
     /** Bloco com {@code k} séries X (1ª amostra entregue), {@code m} séries Y com DS próprias e o resto de X. */
     private static List<Sample> block(int samples, int k, int m) {
@@ -63,8 +59,7 @@ class SpillCopyCostTest {
     }
 
     @Test
-    void subconjuntoRegravadoNaOrdemDoDicionarioDeOrigemCabeNoCustoDeCopia() {
-        StringBuilder report = new StringBuilder();
+    void subconjuntoRegravadoNaOrdemDoDicionarioDeOrigemCabeEmTrezeDozeAvos() {
         for (int samples : new int[] {500, 1_000, 5_000}) {
             for (int k : new int[] {1, 4, 10, 30}) {
                 for (int m : new int[] {1, 128, 300}) {
@@ -73,18 +68,12 @@ class SpillCopyCostTest {
                     byte[] source = SpillBlockCodec.encode(original, tsBase);
                     List<Sample> kept = new ArrayList<>(original.subList(k, original.size()));
                     byte[] rewritten = SpillBlockCodec.encode(kept, tsBase, original);
-                    long consumed = rewritten.length + NodeSpill.RECORD_OVERHEAD_BYTES;
-                    if (consumed > copyCost(source.length)) {
-                        report.append("amostras=").append(samples).append(" k=").append(k).append(" m=").append(m)
-                                .append(" b=").append(source.length).append(" regravado=").append(rewritten.length)
-                                .append('\n');
-                    }
-                    assertTrue(rewritten.length * 12L <= source.length * 13L, "acima de 13/12 do bloco de origem");
+                    assertTrue(rewritten.length * 12L <= source.length * 13L, "acima de 13/12 do bloco de origem: amostras="
+                            + samples + " k=" + k + " m=" + m + " b=" + source.length + " regravado=" + rewritten.length);
                     assertEquals(kept.size(), SpillBlockCodec.decode(rewritten).size());
                 }
             }
         }
-        assertTrue(report.isEmpty(), "custo de cópia insuficiente:\n" + report);
     }
 
     @Test
@@ -102,7 +91,7 @@ class SpillCopyCostTest {
     /**
      * Propriedade: blocos com muitas entradas e DS, bases de sequência e de timestamp grandes, deltas negativos,
      * epochs e gerações variadas (inclusive nulas); qualquer subsequência regravada na ordem do dicionário de origem
-     * fica em no máximo 13/12 da origem, cabe no custo de cópia e volta igual.
+     * fica em no máximo 13/12 da origem e volta igual.
      */
     @Test
     void subconjuntoAleatorioCabeEmTrezeDozeAvos() {
@@ -139,13 +128,12 @@ class SpillCopyCostTest {
                 kept.add(original.get(random.nextInt(n)));
             }
             byte[] rewritten = SpillBlockCodec.encode(kept, tsBase, original);
-            if (rewritten.length * 12L > source.length * 13L
-                    || rewritten.length + NodeSpill.RECORD_OVERHEAD_BYTES > copyCost(source.length)) {
+            if (rewritten.length * 12L > source.length * 13L) {
                 report.append("round=").append(round).append(" n=").append(n).append(" kept=").append(kept.size())
                         .append(" b=").append(source.length).append(" regravado=").append(rewritten.length).append('\n');
             }
             assertEquals(kept, SpillBlockCodec.decode(rewritten), "round " + round);
         }
-        assertTrue(report.isEmpty(), "acima de 13/12 ou do custo de cópia:\n" + report);
+        assertTrue(report.isEmpty(), "acima de 13/12:\n" + report);
     }
 }

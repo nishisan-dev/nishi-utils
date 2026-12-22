@@ -31,13 +31,13 @@ import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
 import dev.nishisan.utils.oss.cluster.protocol.WriteBatchRequest;
 import dev.nishisan.utils.oss.cluster.protocol.WriteBatchResponse;
-import dev.nishisan.utils.queue.NQueue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -105,7 +105,7 @@ class WriteDispatcherSpillTest {
             long reserveViolations = dispatcher.spillReserveViolations();
             dispatcher.close(Duration.ofSeconds(2));
             assertEquals(0L, violations, "invariante de ordem do spill violado");
-            assertEquals(0L, reserveViolations, "invariante da reserva da rotação violado");
+            assertEquals(0L, reserveViolations, "uso do spill acima do teto");
         }
     }
 
@@ -146,7 +146,7 @@ class WriteDispatcherSpillTest {
     }
 
     private WriteDispatcher newDispatcher(long capacity, int batch) {
-        return newDispatcher(capacity, batch, 64 * MIB, new RecordingDisk(1), key -> true);
+        return newDispatcher(capacity, batch, 64 * MIB, new RecordingDisk(), key -> true);
     }
 
     private void open(String key, String generation, String owner) {
@@ -221,22 +221,23 @@ class WriteDispatcherSpillTest {
         assertEquals(0L, dispatcher.samplesFailed());
         assertTrue(after.spillBytesPerSample() > 0.0 && after.spillBytesPerSample() < 120.0,
                 "bytes/amostra medidos nos blocos: " + after.spillBytesPerSample());
-        // M6: o NQueue só é tocado pela thread de plataforma do spill.
+        // M6: o disco do spill só é tocado pela thread de plataforma do spill.
         NodeSpill spill = dispatcher.nodeSpill(A);
         assertEquals(0L, spill.threadViolations());
         assertFalse(spill.thread().isVirtual());
         assertEquals("ngrrd-spill-" + A, spill.thread().getName());
-        assertTrue(disk.directoryCallers.stream().allMatch(name -> name.startsWith("ngrrd-spill-")),
-                "medições do diretório fora da thread do spill: " + disk.directoryCallers);
+        assertTrue(disk.callers.stream().allMatch(name -> name.startsWith("ngrrd-spill-")),
+                "disco do spill acessado fora da thread dele: " + disk.callers);
     }
 
     @Test
     void diretorioResidualEApagadoAntesDeAbrirENaoEReexposto() throws IOException {
         Path residual = spillRoot().resolve(WriteDispatcher.spillDirName(A));
-        try (NQueue<byte[]> queue = NQueue.open(residual, "seg-0", NQueue.Options.defaults().withFsync(false))) {
-            queue.offer(SpillBlockCodec.encode(List.of(
-                    new Sample(new SeriesWrite("ghost", "in", 1L, 1.0, "g-ghost"), 0L, 1L, 1L))));
-        }
+        SpillChunkStore store = new SpillChunkStore(residual, SpillSizing.REAL_DISK);
+        store.reset();
+        store.append(store.create(MIB), SpillBlockCodec.encode(List.of(
+                new Sample(new SeriesWrite("ghost", "in", 1L, 1.0, "g-ghost"), 0L, 1L, 1L))));
+        store.close();
         Files.writeString(spillRoot().resolve("junk.txt"), "resto de outra execução");
 
         newDispatcher(10, 5);
@@ -257,8 +258,9 @@ class WriteDispatcherSpillTest {
     @Test
     void spillCheioPassaABloquearComWarnPorEpisodioEUsoFisicoNaoPassaDoTeto() throws Exception {
         long ceiling = 32 * 1024L;
-        // Filesystem simulado: cada medição conta o diretório em dobro, como se uma compactação copiasse tudo.
-        newDispatcher(10, 5, ceiling, new RecordingDisk(2), key -> true);
+        RecordingDisk probe = new RecordingDisk();
+        probe.measuring = true;
+        newDispatcher(10, 5, ceiling, probe, key -> true);
         CapturedLog log = CapturedLog.on(NodeSpill.class);
         try {
             cluster.down.add(A);
@@ -275,8 +277,6 @@ class WriteDispatcherSpillTest {
             Thread.sleep(300);
             assertEquals(stalled, written.get(), "com o spill cheio, a admissão bloqueia (BLOCK)");
             assertTrue(writer.isAlive());
-            assertTrue(disk.maxObserved.get() <= ceiling,
-                    "uso físico simulado " + disk.maxObserved.get() + " passou do teto " + ceiling);
             assertEquals(metrics(A).spillFullEpisodes(), log.count("NGRRD_CLIENT_SPILL_FULL"));
 
             cluster.down.remove(A);
@@ -284,6 +284,8 @@ class WriteDispatcherSpillTest {
             assertFalse(writer.isAlive());
             Await.untilTrue("entregues", AWAIT, () -> cluster.deliveredCount() == 2_000);
             assertInOrder(cluster.delivered("s1", "g1"), 0, 1_999);
+            assertTrue(probe.maxObserved.get() > ceiling / 4 && probe.maxObserved.get() <= ceiling,
+                    "maior uso real do disco: " + probe.maxObserved.get() + ", teto: " + ceiling);
         } finally {
             log.close();
         }
@@ -292,7 +294,7 @@ class WriteDispatcherSpillTest {
     @Test
     void falhaDeIoNoSpillLevaABlockComSevereSemPerderOQueEstaEmMemoria() throws Exception {
         newDispatcher(10, 5);
-        // Um arquivo no lugar da raiz do spill: a thread do spill não consegue abrir o segmento.
+        // Um arquivo no lugar da raiz do spill: a thread do spill não consegue criar o diretório.
         Files.writeString(spillRoot(), "não é diretório");
         CapturedLog log = CapturedLog.on(NodeSpill.class);
         try {
@@ -352,8 +354,8 @@ class WriteDispatcherSpillTest {
         Await.untilTrue("x entregue em B sem esperar A drenar", AWAIT, () -> cluster.delivered("x", "gx").size() == 30);
         assertInOrder(cluster.delivered("x", "gx"), 0, 29);
         assertTrue(cluster.delivered("y", "gy").isEmpty());
-        // x sai no meio da rotação (a pausa cai quando a última amostra dela é entregue); a rotação conta na troca
-        // de segmentos, depois de regravar o resto de y.
+        // x sai no meio da rotação (a pausa cai quando a última amostra dela é entregue); a rotação conta no
+        // fim dela, depois de regravar o resto de y.
         Await.untilTrue("rotação do spill parado", AWAIT, () -> metrics(A).spillRotations() >= 1);
         assertEquals(0L, metrics(A).spillPausedSeries());
 
@@ -446,7 +448,7 @@ class WriteDispatcherSpillTest {
     void liberacaoDoSpillDaGeracaoDestacadaNaoDesfazAPausaDeReaberturaDaGeracaoNova() throws Exception {
         CountDownLatch reopenEntered = new CountDownLatch(1);
         CountDownLatch reopenRelease = new CountDownLatch(1);
-        newDispatcher(10, 5, 64 * MIB, new RecordingDisk(1), key -> {
+        newDispatcher(10, 5, 64 * MIB, new RecordingDisk(), key -> {
             reopenEntered.countDown();
             try {
                 return reopenRelease.await(AWAIT.toMillis(), TimeUnit.MILLISECONDS);
@@ -854,7 +856,7 @@ class WriteDispatcherSpillTest {
      */
     @Test
     void closeComAThreadDoSpillPresaNaoReabasteceDepoisDoDescarte() throws Exception {
-        RecordingDisk probe = new RecordingDisk(1);
+        RecordingDisk probe = new RecordingDisk();
         newDispatcher(10, 5, 64 * MIB, probe, key -> true);
         cluster.down.add(A);
         open("s1", "g1", A);
@@ -886,7 +888,7 @@ class WriteDispatcherSpillTest {
     /** 3(b): um erro inesperado na thread do spill passa por fail(): disco perdido e contado, um SEVERE só. */
     @Test
     void erroInesperadoNaThreadDoSpillContaOPerdidoEBloqueia() throws Exception {
-        RecordingDisk probe = new RecordingDisk(1);
+        RecordingDisk probe = new RecordingDisk();
         probe.failAtCall = 3L;
         newDispatcher(10, 5, 64 * MIB, probe, key -> true);
         CapturedLog log = CapturedLog.on(NodeSpill.class);
@@ -927,7 +929,7 @@ class WriteDispatcherSpillTest {
      */
     @Test
     void perdaNaLeituraDoDiscoFalhaSoAsSequenciasPerdidasNasMarcas() throws Exception {
-        newDispatcher(10, 5, 64 * MIB, new RecordingDisk(1), key -> true,
+        newDispatcher(10, 5, 64 * MIB, new RecordingDisk(), key -> true,
                 NgrrdClusterConfig.WriteFailureReporting.MARKS);
         CapturedLog log = CapturedLog.on(WriteDispatcher.class);
         try {
@@ -962,12 +964,12 @@ class WriteDispatcherSpillTest {
         }
     }
 
-    /** Corrompe o início do log do segmento do spill: a próxima leitura falha. */
+    /** Corrompe o início do pedaço em disco do spill: a próxima leitura falha. */
     private void corruptSpillLog() throws IOException {
         try (Stream<Path> files = Files.walk(spillRoot())) {
-            List<Path> logs = files.filter(path -> path.getFileName().toString().equals("data.log")).toList();
-            assertEquals(1, logs.size(), "um segmento: " + logs);
-            try (FileChannel channel = FileChannel.open(logs.get(0), StandardOpenOption.WRITE)) {
+            List<Path> chunks = files.filter(Files::isRegularFile).toList();
+            assertEquals(1, chunks.size(), "um pedaço: " + chunks);
+            try (FileChannel channel = FileChannel.open(chunks.get(0), StandardOpenOption.WRITE)) {
                 channel.write(ByteBuffer.wrap(new byte[] {0, 0, 0, 0}), 0L);
             }
         }
@@ -992,7 +994,7 @@ class WriteDispatcherSpillTest {
 
     private void crossLostRange(boolean thirdBatchFails) throws Exception {
         // Sem tick (batchMaxDelay de 30 s): os lotes saem só cheios (6), e a composição de cada um é determinística.
-        newDispatcher(10, 6, 64 * MIB, new RecordingDisk(1), key -> true,
+        newDispatcher(10, 6, 64 * MIB, new RecordingDisk(), key -> true,
                 NgrrdClusterConfig.WriteFailureReporting.MARKS, Duration.ofSeconds(30));
         CountDownLatch first = cluster.hold(A, 1);
         CountDownLatch second = cluster.hold(A, 2);
@@ -1060,7 +1062,7 @@ class WriteDispatcherSpillTest {
      */
     @Test
     void depoisDaFalhaDeIoNovaSaturacaoBloqueiaSemSpill() throws Exception {
-        RecordingDisk probe = new RecordingDisk(1);
+        RecordingDisk probe = new RecordingDisk();
         probe.failAtCall = 3L;
         newDispatcher(10, 5, 64 * MIB, probe, key -> true);
         cluster.down.add(A);
@@ -1130,7 +1132,7 @@ class WriteDispatcherSpillTest {
      */
     private CountDownLatch prepareLostRangeWithPendingPrefix(NgrrdClusterConfig.WriteFailureReporting reporting,
             Runnable beforeSpill) throws Exception {
-        newDispatcher(10, 6, 64 * MIB, new RecordingDisk(1), key -> true, reporting, Duration.ofSeconds(30));
+        newDispatcher(10, 6, 64 * MIB, new RecordingDisk(), key -> true, reporting, Duration.ofSeconds(30));
         CountDownLatch first = cluster.hold(A, 1);
         CountDownLatch second = cluster.hold(A, 2);
         open("s1", "g1", A);
@@ -1205,12 +1207,12 @@ class WriteDispatcherSpillTest {
     }
 
     /**
-     * F4: um erro inesperado na medição do diretório logo depois de ler um bloco do disco não faz o bloco sumir: ele
-     * já está em mão e segue para o reabastecimento; o resto do disco é contado como perdido.
+     * F4: um erro inesperado ao ler um bloco do disco não faz o bloco sumir: ele e o resto do disco são contados como
+     * perdidos, e o que estava em memória segue para o reabastecimento.
      */
     @Test
-    void erroNaMedicaoDepoisDaLeituraNaoSomeComOBloco() throws Exception {
-        RecordingDisk probe = new RecordingDisk(1);
+    void erroInesperadoNaLeituraNaoSomeComOBloco() throws Exception {
+        RecordingDisk probe = new RecordingDisk();
         newDispatcher(10, 5, 64 * MIB, probe, key -> true);
         cluster.down.add(A);
         open("s1", "g1", A);
@@ -1236,7 +1238,7 @@ class WriteDispatcherSpillTest {
      */
     @Test
     void perdaReportadaDepoisDoDescarteDoCloseNaoContaDuasVezes() throws Exception {
-        RecordingDisk probe = new RecordingDisk(1);
+        RecordingDisk probe = new RecordingDisk();
         newDispatcher(10, 5, 64 * MIB, probe, key -> true);
         cluster.down.add(A);
         open("s1", "g1", A);
@@ -1246,7 +1248,7 @@ class WriteDispatcherSpillTest {
         awaitSpilledOnDisk(A, 50);
         NodeSpill spill = dispatcher.nodeSpill(A);
         CountDownLatch release = new CountDownLatch(1);
-        // A medição logo depois da próxima leitura para no gate e, ao seguir, falha: fail() reporta o disco perdido.
+        // A próxima leitura para no gate e, ao seguir, falha: fail() reporta o disco perdido.
         probe.gate = release;
         probe.failAtCall = probe.calls.get() + 1;
         dispatcher.spillStopTimeoutForTest(100L);
@@ -1267,13 +1269,12 @@ class WriteDispatcherSpillTest {
     }
 
     /**
-     * F1: com o spill cheio, a rotação não começa (não cabe a reserva), x fica pausada em B e y presa em MIGRATING
-     * segura a memória de A. Quando y volta a drenar, a memória de A esvazia, o spill reabastece até zero e o
+     * F1: com o spill cheio, x vai para B pela rotação e y, presa em MIGRATING, segura a memória de A. Quando y volta a drenar, a memória de A esvazia, o spill reabastece até zero e o
      * escritor, bloqueado pelo spill cheio, termina.
      */
     @Test
     void spillCheioNaoPrendeOReabastecimentoQuandoONoVolta() throws Exception {
-        newDispatcher(10, 2, 32 * 1024L, new RecordingDisk(1), key -> true);
+        newDispatcher(10, 2, 32 * 1024L, new RecordingDisk(), key -> true);
         cluster.down.add(A);
         open("x", "gx", A);
         open("y", "gy", A);
@@ -1296,7 +1297,7 @@ class WriteDispatcherSpillTest {
         cluster.owner.put("x", B);
         cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
         cluster.down.remove(A);
-        Await.untilTrue("x pausada em B", AWAIT, () -> metrics(A).spillPausedSeries() == 1L);
+        Await.untilTrue("x entregue em B com o spill de A cheio", AWAIT, () -> !cluster.delivered("x", "gx").isEmpty());
         sleepQuietly(1_000);
         cluster.forced.remove(A + "/y");
 
@@ -1312,21 +1313,7 @@ class WriteDispatcherSpillTest {
     /** F1: a rotação começa com espaço e termina com admissões contínuas de x e y durante ela. */
     @Test
     void rotacaoTerminaComAdmissoesContinuasDuranteEla() throws Exception {
-        rotateWithContinuousAdmissions(true);
-    }
-
-    /**
-     * F1: o invariante da reserva ({@code físico + vivo + 2·L_antigo ≤ teto}) é conferido a cada passo da rotação,
-     * com admissões contínuas e a compactação dos segmentos desligada.
-     */
-    @Test
-    void invarianteDaReservaValeACadaPassoSemCompactacao() throws Exception {
-        rotateWithContinuousAdmissions(false);
-    }
-
-    private void rotateWithContinuousAdmissions(boolean compaction) throws Exception {
-        newDispatcher(10, 2, 8L << 20, new RecordingDisk(1), key -> true);
-        dispatcher.spillCompactionForTest(compaction);
+        newDispatcher(10, 2, 8L << 20, new RecordingDisk(), key -> true);
         cluster.down.add(A);
         open("x", "gx", A);
         open("y", "gy", A);
@@ -1383,7 +1370,6 @@ class WriteDispatcherSpillTest {
         assertInOrder(cluster.delivered("x", "gx"), 0, xTotal - 1);
         assertInOrder(cluster.delivered("y", "gy"), 0, yTotal - 1);
         Await.untilTrue("spill de A vazio", AWAIT, () -> dispatcher.nodeSpill(A).liveSamples() == 0L);
-        assertTrue(dispatcher.nodeSpill(A).reserveChecks() > 0L, "invariante conferido durante a rotação");
         assertEquals(0L, dispatcher.spillReserveViolations());
     }
 
@@ -1439,7 +1425,7 @@ class WriteDispatcherSpillTest {
     @EnabledIfSystemProperty(named = "ngrrd.spill.benchmark", matches = "true")
     void medicaoDaDuracaoDaRotacaoComDiscoReal() throws Exception {
         long targetBytes = Long.getLong("ngrrd.spill.benchmark.mib", 128L) << 20;
-        newDispatcher(1_000, 500, 2L << 30, 4L << 30, new RecordingDisk(1), key -> true,
+        newDispatcher(1_000, 500, 2L << 30, 4L << 30, new RecordingDisk(), key -> true,
                 NgrrdClusterConfig.WriteFailureReporting.BARRIER, Duration.ofMillis(10));
         cluster.down.add(A);
         open("x", "gx", A);
@@ -1495,7 +1481,7 @@ class WriteDispatcherSpillTest {
     /** Prepara x0..x2 em A, C e D (parados, com y em MIGRATING segurando a memória) redirecionadas para B. */
     private List<String> pauseThreeSeriesOnB(long maxBytesPerNode) {
         String d = "storage-d";
-        newDispatcher(10, 1, maxBytesPerNode, new RecordingDisk(1), key -> true);
+        newDispatcher(10, 1, maxBytesPerNode, new RecordingDisk(), key -> true);
         List<String> nodes = List.of(A, C, d);
         for (String node : nodes) {
             cluster.down.add(node);
@@ -1556,7 +1542,7 @@ class WriteDispatcherSpillTest {
         assertTrue(dispatcher.spillPausesReleased() > releasedBefore, "os prefixos pausados foram soltos");
         assertEquals(0L, metrics(B).spillPausedPrefixes());
         for (String node : nodes) {
-            assertEquals(0L, metrics(node).spillRotationDeferred(), "a reserva cabia em " + node);
+            assertEquals(0L, metrics(node).spillRotationDeferred(), "rotação adiada em " + node);
         }
         for (int i = 0; i < 3; i++) {
             assertInOrder(cluster.delivered("x" + i, "g" + i), 0, 29);
@@ -1567,12 +1553,12 @@ class WriteDispatcherSpillTest {
     }
 
     /**
-     * A1, reserva que não cabe: os spills de A, C e D são pequenos demais para a reserva da rotação, que fica adiada
-     * ({@code spillRotationDeferred}). B, cheio só do backlog pausado e transbordando as séries dele (w), não fica
-     * preso: os prefixos são soltos, B drena, w chega, e o resto de x espera o reabastecimento dos nós parados.
+     * A1, spills pequenos: os de A, C e D ficam perto do teto. B, cheio só do backlog pausado e transbordando as séries
+     * dele (w), não fica preso: os prefixos são soltos, B drena, w chega, e x0..x2 chegam inteiras com A, C e D ainda
+     * parados, porque a rotação não depende de espaço livre no teto.
      */
     @Test
-    void reservaQueNaoCabeNaoPrendeODestinoCheioDeBacklogPausado() {
+    void spillPertoDoTetoNaoPrendeODestinoCheioDeBacklogPausado() {
         List<String> nodes = pauseThreeSeriesOnB(16 * 1024L);
         cluster.owner.put("w", B);
         open("w", "gw", B);
@@ -1584,45 +1570,28 @@ class WriteDispatcherSpillTest {
 
         Await.untilTrue("w entregue com os spills de x parados", AWAIT, () -> cluster.delivered("w", "gw").size() == 20);
         assertInOrder(cluster.delivered("w", "gw"), 0, 19);
-        try {
-            Await.untilTrue("rotação adiada por falta de reserva", AWAIT,
-                    () -> nodes.stream().allMatch(node -> metrics(node).spillRotationDeferred() >= 1L));
-        } catch (AssertionError e) {
-            StringBuilder state = new StringBuilder();
-            for (String node : nodes) {
-                NodeSpill spill = dispatcher.nodeSpill(node);
-                state.append(node).append(": adiada=").append(metrics(node).spillRotationDeferred())
-                        .append(" rot=").append(metrics(node).spillRotations()).append(" pausadas=")
-                        .append(metrics(node).spillPausedSeries()).append(" mem=").append(metrics(node).bufferSamples())
-                        .append(" fisico=").append(spill.physicalBytes()).append(" vivo=").append(spill.liveBytes())
-                        .append(" teto=").append(metrics(node).spillEffectiveMaxBytes()).append("; ");
-            }
-            fail(state + " B.mem=" + metrics(B).bufferSamples() + " x=" + cluster.delivered("x0", "g0").size());
+        Await.untilTrue("x0..x2 entregues com os nós do spill parados", AWAIT,
+                () -> cluster.delivered("x0", "g0").size() == 30 && cluster.delivered("x1", "g1").size() == 30
+                        && cluster.delivered("x2", "g2").size() == 30);
+        for (int i = 0; i < 3; i++) {
+            assertInOrder(cluster.delivered("x" + i, "g" + i), 0, 29);
+            assertTrue(cluster.delivered("y" + i, "h" + i).isEmpty(), "y" + i + " presa em MIGRATING");
         }
         assertEquals(0L, metrics(B).spillPausedPrefixes());
         for (int i = 0; i < 3; i++) {
-            List<Long> delivered = cluster.delivered("x" + i, "g" + i);
-            assertTrue(delivered.size() < 30, "o resto de x" + i + " espera o spill de origem");
-            assertInOrder(delivered, 0, delivered.size() - 1);
-        }
-
-        for (int i = 0; i < 3; i++) {
             cluster.forced.remove(nodes.get(i) + "/y" + i);
         }
-        Await.untilTrue("x entregue depois do reabastecimento", AWAIT, () -> cluster.delivered("x0", "g0").size() == 30
-                && cluster.delivered("x1", "g1").size() == 30 && cluster.delivered("x2", "g2").size() == 30);
-        for (int i = 0; i < 3; i++) {
-            assertInOrder(cluster.delivered("x" + i, "g" + i), 0, 29);
-        }
+        Await.untilTrue("y entregues", AWAIT, () -> cluster.delivered("y0", "h0").size() == 30
+                && cluster.delivered("y1", "h1").size() == 30 && cluster.delivered("y2", "h2").size() == 30);
     }
 
     /**
      * x tem prefixo na memória de A e o resto no spill de A; A fica parado (y em MIGRATING segura a memória acima da
-     * metade). Com {@code failSpill}, o spill de A falha (defeito na medição) com x31..x39 ainda nos blocos em
-     * memória. x é redirecionada para B, saudável. Devolve a thread que admite x40.
+     * metade). Com {@code failSpill}, o spill de A falha (defeito na gravação) com x31..x38 ainda nos blocos em
+     * memória. x é redirecionada para B, saudável. Devolve a thread que admite x39.
      */
     private Thread redirectAfterSpillFailure(boolean failSpill) throws Exception {
-        RecordingDisk probe = new RecordingDisk(1);
+        RecordingDisk probe = new RecordingDisk();
         newDispatcher(10, 1, 64 * MIB, probe, key -> true);
         cluster.down.add(A);
         open("x", "gx", A);
@@ -1637,20 +1606,20 @@ class WriteDispatcherSpillTest {
             write("x", ts);
         }
         awaitSpilledOnDisk(A, 36);
-        // Segura a próxima medição (a do próximo bloco gravado) e, com failSpill, faz ela lançar.
+        // Segura a próxima gravação e, com failSpill, faz ela lançar.
         CountDownLatch gate = new CountDownLatch(1);
         probe.gate = gate;
         if (failSpill) {
             probe.failAtCall = probe.calls.get() + 1;
         }
         Thread writer = Thread.ofPlatform().daemon(true).start(() -> {
-            for (long ts = 30; ts < 40; ts++) {
+            for (long ts = 30; ts < 39; ts++) {
                 write("x", ts);
             }
         });
-        assertTrue(probe.gateEntered.await(30, TimeUnit.SECONDS), "medição segurada");
+        assertTrue(probe.gateEntered.await(30, TimeUnit.SECONDS), "gravação segurada");
         writer.join(AWAIT.toMillis());
-        assertFalse(writer.isAlive(), "x31..x39 nos blocos em memória do spill");
+        assertFalse(writer.isAlive(), "x31..x38 nos blocos em memória do spill");
         gate.countDown();
         if (failSpill) {
             Await.untilTrue("spill de A em falha", AWAIT, () -> dispatcher.nodeSpill(A).isFailed());
@@ -1658,41 +1627,41 @@ class WriteDispatcherSpillTest {
         cluster.owner.put("x", B);
         cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
         cluster.down.remove(A);
-        return Thread.ofPlatform().daemon(true).start(() -> write("x", 40));
+        return Thread.ofPlatform().daemon(true).start(() -> write("x", 39));
     }
 
     /**
      * R1: com o spill de A em falha e A parado, x (redirecionada para B, saudável) segue para B com o que está em
-     * memória, como no BLOCK puro: os blocos de x em memória são entregues, a pausa em B cai e a admissão de x40
+     * memória, como no BLOCK puro: os blocos de x em memória são entregues, a pausa em B cai e a admissão de x39
      * conclui. O que estava no disco de A foi perdido e contado; o resto chega em ordem.
      */
     @Test
     void spillEmFalhaNaoPrendeSerieRedirecionadaParaDonoSaudavel() throws Exception {
         Thread admission = redirectAfterSpillFailure(true);
         admission.join(10_000);
-        assertFalse(admission.isAlive(), "admissão de x40 presa; x entregues=" + cluster.delivered("x", "gx"));
+        assertFalse(admission.isAlive(), "admissão de x39 presa; x entregues=" + cluster.delivered("x", "gx"));
         Await.untilTrue("x com desfecho", AWAIT,
-                () -> cluster.delivered("x", "gx").size() + dispatcher.samplesFailed() == 41);
+                () -> cluster.delivered("x", "gx").size() + dispatcher.samplesFailed() == 40);
         List<Long> delivered = cluster.delivered("x", "gx");
         for (int i = 1; i < delivered.size(); i++) {
             assertTrue(delivered.get(i) > delivered.get(i - 1), "fora de ordem ou duplicada: " + delivered);
         }
-        assertTrue(delivered.containsAll(List.of(0L, 1L, 2L, 3L, 31L, 39L, 40L)), "x entregues: " + delivered);
+        assertTrue(delivered.containsAll(List.of(0L, 1L, 2L, 3L, 31L, 38L, 39L)), "x entregues: " + delivered);
         assertTrue(dispatcher.samplesFailed() > 0, "o disco de A foi perdido e contado");
     }
 
-    /** Controle do R1: sem a falha, a rotação entrega x a B e a admissão de x40 conclui. */
+    /** Controle do R1: sem a falha, a rotação entrega x a B e a admissão de x39 conclui. */
     @Test
     void semFalhaARotacaoSoltaASerieRedirecionada() throws Exception {
         Thread admission = redirectAfterSpillFailure(false);
         admission.join(10_000);
-        assertFalse(admission.isAlive(), "admissão de x40 presa; x entregues=" + cluster.delivered("x", "gx"));
-        Await.untilTrue("x entregue", AWAIT, () -> cluster.delivered("x", "gx").size() == 41);
-        assertInOrder(cluster.delivered("x", "gx"), 0, 40);
+        assertFalse(admission.isAlive(), "admissão de x39 presa; x entregues=" + cluster.delivered("x", "gx"));
+        Await.untilTrue("x entregue", AWAIT, () -> cluster.delivered("x", "gx").size() == 40);
+        assertInOrder(cluster.delivered("x", "gx"), 0, 39);
     }
 
     /**
-     * R2: o estado do A1 com a reserva que não cabe e w transbordando em B, mas o spill só é solto depois que o close()
+     * R2: o estado do A1 com spills pequenos e w transbordando em B, mas o spill só é solto depois que o close()
      * começou (o tick já parou). A liberação K1 do laço de dreno do close() solta B, e w é entregue no orçamento.
      */
     @Test
@@ -1711,46 +1680,6 @@ class WriteDispatcherSpillTest {
         assertEquals(20, cluster.delivered("w", "gw").size(),
                 "w entregue no close; falhas=" + dispatcher.samplesFailed());
         assertInOrder(cluster.delivered("w", "gw"), 0, 19);
-    }
-
-    /**
-     * R3: um reabastecimento encerra o episódio de rotação adiada. Rotação de x adiada (reserva não cabe), duas
-     * amostras de y passam, A cai abaixo da metade e reabastece (x vai a B, y volta à memória de A), y volta a
-     * MIGRATING e a rotação é adiada de novo: dois episódios.
-     */
-    @Test
-    void reabastecimentoEncerraOEpisodioDeRotacaoAdiada() {
-        newDispatcher(10, 1, 16 * 1024L, new RecordingDisk(1), key -> true);
-        cluster.down.add(A);
-        open("x", "gx", A);
-        open("y", "gy", A);
-        for (long ts = 0; ts < 4; ts++) {
-            write("x", ts);
-        }
-        for (long ts = 0; ts < 6; ts++) {
-            write("y", ts);
-        }
-        for (long ts = 4; ts < 30; ts++) {
-            write("x", ts);
-            write("y", ts + 2);
-        }
-        awaitSpilledOnDisk(A, 62);
-        cluster.owner.put("x", B);
-        cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
-        cluster.down.remove(A);
-        Await.untilTrue("primeiro episódio", AWAIT, () -> metrics(A).spillRotationDeferred() == 1L);
-        sleepQuietlyUnchecked(300);
-        assertEquals(1L, metrics(A).spillRotationDeferred(), "um episódio conta uma vez");
-
-        // Duas amostras de y com OK: A cai a 4 de 10 e reabastece até voltar à metade. Cada nova tentativa de y em
-        // MIGRATING tira um lote da memória por um instante e pode render outro reabastecimento e outro episódio.
-        cluster.scripted.put(A + "/y", new ArrayDeque<>(List.of(SeriesStatus.OK, SeriesStatus.OK)));
-        Await.untilTrue("segundo episódio depois do reabastecimento", AWAIT,
-                () -> metrics(A).spillRotationDeferred() >= 2L);
-
-        cluster.forced.remove(A + "/y");
-        Await.untilTrue("x entregue", AWAIT, () -> cluster.delivered("x", "gx").size() == 30);
-        assertInOrder(cluster.delivered("x", "gx"), 0, 29);
     }
 
     private static void sleepQuietlyUnchecked(long millis) {
@@ -1860,25 +1789,58 @@ class WriteDispatcherSpillTest {
         }
     }
 
-    /** Sonda de disco real, com fator de uso simulado, máximo observado e as threads que mediram o diretório. */
+    /**
+     * Disco real com as threads que o acessaram e um gancho em cada leitura ou gravação de um bloco: pode parar num
+     * gate ou lançar um erro inesperado. Com {@code measuring}, guarda o maior uso do diretório depois das gravações.
+     */
     private static final class RecordingDisk implements SpillSizing.Disk {
-        final int factor;
         final AtomicLong maxObserved = new AtomicLong();
-        final Set<String> directoryCallers = ConcurrentHashMap.newKeySet();
-        /** Com valor, a medição número {@code failAtCall} lança um erro inesperado (defeito, não I/O). */
+        final Set<String> callers = ConcurrentHashMap.newKeySet();
+        volatile boolean measuring;
+        /** Com valor, o acesso número {@code failAtCall} lança um erro inesperado (defeito, não I/O). */
         volatile long failAtCall = -1L;
         final AtomicLong calls = new AtomicLong();
-        /** Com valor, a próxima medição para até o gate abrir. */
+        /** Com valor, o próximo acesso para até o gate abrir. */
         volatile CountDownLatch gate;
         final CountDownLatch gateEntered = new CountDownLatch(1);
 
-        RecordingDisk(int factor) {
-            this.factor = factor;
+        @Override
+        public long directoryBytes(Path dir) throws IOException {
+            callers.add(Thread.currentThread().getName());
+            return SpillSizing.REAL_DISK.directoryBytes(dir);
         }
 
         @Override
-        public SpillSizing.Usage directoryUsage(Path dir) throws IOException {
-            directoryCallers.add(Thread.currentThread().getName());
+        public long usableBytes(Path dir) {
+            return 100L << 30;
+        }
+
+        @Override
+        public RandomAccessFile openFile(Path file) throws IOException {
+            return new RandomAccessFile(file.toFile(), "rw") {
+                @Override
+                public void write(byte[] bytes) throws IOException {
+                    beforeBlock();
+                    super.write(bytes);
+                    if (measuring) {
+                        maxObserved.accumulateAndGet(SpillSizing.REAL_DISK.directoryBytes(file.getParent()),
+                                Math::max);
+                    }
+                }
+
+                @Override
+                public int read(byte[] bytes, int offset, int length) throws IOException {
+                    // Cada bloco é lido em duas partes; o gancho fica na do cabeçalho.
+                    if (length == SpillChunkStore.RECORD_BYTES) {
+                        beforeBlock();
+                    }
+                    return super.read(bytes, offset, length);
+                }
+            };
+        }
+
+        private void beforeBlock() {
+            callers.add(Thread.currentThread().getName());
             long call = calls.incrementAndGet();
             CountDownLatch blocking = gate;
             if (blocking != null) {
@@ -1891,17 +1853,8 @@ class WriteDispatcherSpillTest {
                 }
             }
             if (call == failAtCall) {
-                throw new IllegalStateException("defeito simulado na medição do spill");
+                throw new IllegalStateException("defeito simulado no disco do spill");
             }
-            SpillSizing.Usage real = SpillSizing.REAL_DISK.directoryUsage(dir);
-            long bytes = real.bytes() * factor;
-            maxObserved.accumulateAndGet(bytes, Math::max);
-            return new SpillSizing.Usage(bytes, real.compactingBytes() * factor);
-        }
-
-        @Override
-        public long usableBytes(Path dir) {
-            return 100L << 30;
         }
     }
 

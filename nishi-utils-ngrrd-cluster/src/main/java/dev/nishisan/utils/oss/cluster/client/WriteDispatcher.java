@@ -277,8 +277,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final long initialNodeSpillMax;
     /** {@code true} a partir do fim do dreno do {@code close()}: nenhum spill novo é criado. */
     private volatile boolean spillsStopped;
-    /** {@code false} só nos testes do invariante da reserva: os segmentos do spill não compactam. */
-    private volatile boolean spillCompaction = true;
     /** Espera pelo fim de cada thread de spill no {@code close()}; ajustável só nos testes. */
     private volatile long spillStopTimeoutMs = SPILL_STOP_TIMEOUT_MS;
     /** Só para testes: segura o reabastecimento e a rotação de todos os spills (as gravações continuam). */
@@ -1406,7 +1404,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (buf.spill == null && !spillsStopped) {
             Path dir = spillSettings.root().resolve(spillDirName(buf.nodeId));
             NodeSpill spill = new NodeSpill(buf.nodeId, dir, buf.lock, buf.notFull, batchMaxSamples,
-                    batchMaxDelayMillis, clock, spillSettings.disk(), new SpillSink(buf), spillCompaction);
+                    batchMaxDelayMillis, clock, spillSettings.disk(), new SpillSink(buf));
             buf.spill = spill;
             spill.start();
         }
@@ -1937,7 +1935,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         discardSpills(budgetMillis);
     }
 
-    /** Para as threads de spill; cada uma fecha os segmentos (sem compactação final) e apaga o próprio diretório. */
+    /** Para as threads de spill; cada uma fecha os pedaços em disco e apaga o próprio diretório. */
     private void stopSpills() {
         if (spillSettings == null) {
             return;
@@ -2281,12 +2279,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
-    /** Desliga a compactação dos segmentos de spill criados daqui em diante — visível para testes. */
-    void spillCompactionForTest(boolean enabled) {
-        spillCompaction = enabled;
-    }
-
-    /** Violações do invariante da reserva da rotação em todos os spills (sempre 0) — visível para testes. */
+    /** Vezes em que o uso físico de um spill passou do teto, em todos os spills (sempre 0) — visível para testes. */
     long spillReserveViolations() {
         long total = 0L;
         for (NodeBuffer buf : buffers.values()) {
@@ -2309,7 +2302,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * Bytes por amostra (dado mais registro do NQueue) que a cobertura do nó usa agora, os do último cálculo do teto
+     * Bytes por amostra (dado mais cabeçalho do registro) que a cobertura do nó usa agora, os do último cálculo do teto
      * fora do congelamento; {@code NaN} sem buffer do nó — visível para testes.
      */
     double spillCoverageBytesPerSample(String ownerNodeId) {
@@ -2374,8 +2367,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * A soma dos spills (físico mais vivo, mais a reserva das rotações em curso) comporta mais um bloco de
-     * {@code incomingBytes} (D29): a reserva de uma rotação não pode ser consumida pelo spill de outro nó.
+     * A soma dos spills (físico mais vivo, com os cabeçalhos dos registros) comporta mais um registro de
+     * {@code incomingBytes} (D29).
      */
     private boolean totalSpillAllows(long incomingBytes) {
         long physical = 0L;
@@ -2384,16 +2377,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             NodeSpill spill = buf.spill;
             if (spill != null) {
                 physical += spill.physicalBytes();
-                // O vivo com o registro do NQueue de cada bloco: é o tamanho da cópia da compactação.
-                live += spill.recordedLiveBytes() + spill.rotationReserve();
+                live += spill.recordedLiveBytes();
             }
         }
         return SpillSizing.admits(physical, live, incomingBytes, spillTotalMax);
     }
 
-    /** O que a regra de admissão já conta de um spill: físico, vivo com os registros e a reserva da rotação. */
+    /** O que a regra de admissão já conta de um spill: físico e vivo com os cabeçalhos dos registros. */
     private static long spillUsedBytes(NodeSpill spill) {
-        return spill == null ? 0L : spill.physicalBytes() + spill.recordedLiveBytes() + spill.rotationReserve();
+        return spill == null ? 0L : spill.physicalBytes() + spill.recordedLiveBytes();
     }
 
     /**
@@ -4766,7 +4758,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         /** Média móvel de bytes por amostra do codec do spill. */
         private volatile double bytesPerSample = SpillSizing.DEFAULT_BYTES_PER_SAMPLE;
         /**
-         * Média móvel dos bytes de registro do NQueue por amostra (o registro de cada bloco dividido pelas amostras
+         * Média móvel dos bytes de cabeçalho de registro por amostra (o de cada bloco dividido pelas amostras
          * dele); só entra no teto {@code auto} e na cobertura, fora da métrica de bytes por amostra.
          */
         private volatile double queueRecordBytesPerSample = SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE;
@@ -4774,7 +4766,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private volatile boolean spillCeilingDiskLimited;
         /** Bytes por amostra do último cálculo do teto fora do congelamento; a cobertura usa estes. */
         private volatile double sizingBytesPerSample = SpillSizing.DEFAULT_BYTES_PER_SAMPLE;
-        /** Registro do NQueue por amostra do último cálculo do teto fora do congelamento. */
+        /** Cabeçalho de registro por amostra do último cálculo do teto fora do congelamento. */
         private volatile double sizingQueueRecordBytesPerSample = SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE;
         private boolean bytesPerSampleSeeded;
         private volatile long lastSizingMs = Long.MIN_VALUE;
