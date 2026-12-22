@@ -97,14 +97,18 @@ import java.util.logging.Logger;
  * {@value #MAX_LANES}; do destino seguinte em diante, ele divide uma faixa existente ({@link #laneFor}).</p>
  *
  * <p><strong>Varredura</strong> (D20). A cabeça de uma faixa pode esperar por um nó <em>parado</em>
- * ({@link Sink#stalled}) com amostras de outros destinos atrás dela: na principal, séries deste nó à frente das que já
- * têm outro dono; nas outras, as de um destino à frente das de outro. A varredura lê a faixa em ordem, solta o que anda
- * e regrava o resto, sem parar a cabeça, que segue saindo pelo que já foi regravado; por isso não recomeça quando o nó
- * da cabeça volta a andar. Lê o que estava em disco quando começou, então sempre termina.</p>
+ * ({@link Sink#stalled}) ou <em>lento</em> com amostras de outros destinos atrás dela: na principal, séries deste nó à
+ * frente das que já têm outro dono; nas outras, as de um destino à frente das de outro. Lento é o nó que, no ritmo do
+ * último segundo, levaria mais de {@value #MAX_DRAIN_MS} ms para esvaziar o que a faixa tem em disco; sem ler nada
+ * nesse segundo, qualquer bloco em disco basta. A varredura lê a faixa em ordem, solta o que anda e regrava o resto,
+ * sem parar a cabeça, que segue saindo pelo que já foi regravado; por isso não recomeça quando o nó da cabeça volta a
+ * andar. Com rota ainda por soltar no que foi gravado enquanto ela lia, continua por esse trecho, se for até metade do
+ * anterior ({@link SpillLane#extendSweep}): sempre termina, e uma série que segue recebendo amostras acaba saindo da
+ * faixa.</p>
  *
  * <p>Só começa se há na faixa uma rota que ela possa soltar: de outro destino, não parado. Na principal, soltar é entregar ou mudar para a faixa do destino,
  * então o que a varredura leu não pede outra. Entre duas da mesma faixa há uma pausa de {@value #SWEEP_PAUSE_FACTOR}
- * vezes a duração da anterior.</p>
+ * vezes a duração da anterior: varrer toma no máximo um quinto do tempo, dure o que durar a lentidão.</p>
  *
  * <p><strong>Teto</strong> (D29). Um registro de {@code b} bytes só é admitido em disco se
  * {@code físico + vivo + 2b ≤ teto} (do nó e da soma dos spills); senão, fica na memória e o spill é marcado
@@ -137,6 +141,10 @@ final class NodeSpill {
     /** Pausa entre duas varreduras da mesma faixa, em durações da anterior. */
     private static final long SWEEP_PAUSE_FACTOR = 4L;
     private static final long MIN_SWEEP_PAUSE_MS = 1_000L;
+    /** Janela em que o ritmo da cabeça de uma faixa é medido. */
+    private static final long PACE_WINDOW_MS = 1_000L;
+    /** Tempo para esvaziar uma faixa, no ritmo atual da cabeça, acima do qual o nó dela é lento. */
+    private static final long MAX_DRAIN_MS = 10_000L;
     /** Espera seguida de uma varredura por espaço num destino que não está parado. */
     private static final long MAX_SWEEP_WAIT_MS = 1_000L;
     /** Intervalo entre duas consultas de {@link #sweepDue} da mesma faixa, que percorre as rotas dela. */
@@ -273,6 +281,11 @@ final class NodeSpill {
     private static final class LaneState {
         /** Destino em que a cabeça da faixa está presa, ou {@code null}; na principal, sempre este nó. */
         private String stuckOn;
+        /** Começo da janela de {@link #measurePace} e blocos que a cabeça leu nela. */
+        private long paceStartMs = Long.MIN_VALUE;
+        private long paceBlocks;
+        /** Resultado da última janela: a cabeça anda, mas devagar para o que há na faixa. */
+        private boolean slow;
         private long nextSweepMs = Long.MIN_VALUE;
         private long nextCheckMs = Long.MIN_VALUE;
         private long sweepStartMs;
@@ -645,6 +658,7 @@ final class NodeSpill {
             return true;
         }
         if (lane.hasHeadBlock()) {
+            state.paceBlocks++;
             return pollBlock(lane, false);
         }
         if (lane.isSweeping()) {
@@ -798,6 +812,7 @@ final class NodeSpill {
         if (failed) {
             return false;
         }
+        measurePace(lane, state);
         if (lane.isSweeping()) {
             return sweep(lane, state);
         }
@@ -809,7 +824,23 @@ final class NodeSpill {
     }
 
     /**
-     * A faixa pede varredura: a cabeça espera por um nó parado, há nela rota que a varredura possa soltar, e a
+     * Mede, por janela de {@value #PACE_WINDOW_MS} ms, se a cabeça anda devagar para o que há na faixa. Com o nó dela
+     * parado, a janela não corre: a parada já pede varredura, e na volta o ritmo é medido do zero.
+     */
+    private void measurePace(SpillLane lane, LaneState state) {
+        long now = clock.millis();
+        boolean idle = lane.blocks() == 0 || (state.stuckOn != null && sink.stalled(state.stuckOn));
+        if (!idle && state.paceStartMs != Long.MIN_VALUE && now - state.paceStartMs < PACE_WINDOW_MS) {
+            return;
+        }
+        state.slow = !idle && state.paceStartMs != Long.MIN_VALUE
+                && lane.blocks() * (now - state.paceStartMs) > state.paceBlocks * MAX_DRAIN_MS;
+        state.paceStartMs = now;
+        state.paceBlocks = 0L;
+    }
+
+    /**
+     * A faixa pede varredura: a cabeça espera por um nó parado ou lento, há nela rota que a varredura possa soltar, e a
      * pausa desde a anterior passou.
      */
     private boolean sweepDue(SpillLane lane, LaneState state) {
@@ -818,15 +849,16 @@ final class NodeSpill {
             return false;
         }
         state.nextCheckMs = now + SWEEP_CHECK_INTERVAL_MS;
-        return sink.stalled(state.stuckOn) && hasRouteToRelease(lane, state);
+        return (state.slow || sink.stalled(state.stuckOn)) && hasRouteToRelease(lane, state);
     }
 
     /**
-     * Há na faixa rota que uma varredura pode soltar: de um nó não parado que não é o da cabeça.
+     * Há na faixa rota que uma varredura pode soltar: sem amostra já regravada na que está em curso, e de um nó não
+     * parado que não é o da cabeça.
      */
     private boolean hasRouteToRelease(SpillLane lane, LaneState state) {
         for (Long route : lane == main ? sink.redirectedRoutes() : lane.routes()) {
-            if (lane.contains(route)) {
+            if (lane.contains(route) && !lane.isKept(route)) {
                 String destination = sink.destination(route);
                 if (destination != null && !destination.equals(state.stuckOn) && !sink.stalled(destination)) {
                     return true;
@@ -858,8 +890,7 @@ final class NodeSpill {
         boolean moved = false;
         for (int i = 0; i < SWEEP_BLOCKS_PER_STEP; i++) {
             if (lane.sweepHead() == null) {
-                if (!lane.hasBlocksToSweep()) {
-                    finishSweep(lane, state);
+                if (!lane.hasBlocksToSweep() && !extendSweep(lane, state)) {
                     return true;
                 }
                 if (!pollBlock(lane, true)) {
@@ -912,6 +943,23 @@ final class NodeSpill {
             return true;
         }
         state.passed.add(destination);
+        return false;
+    }
+
+    /**
+     * A varredura leu o trecho dela: segue pelo que foi gravado nesse meio-tempo, se houver o que soltar nele, ou
+     * termina. {@code false} se terminou, ou se a cauda não pôde ser gravada.
+     */
+    private boolean extendSweep(SpillLane lane, LaneState state) {
+        if (hasRouteToRelease(lane, state)) {
+            if (!flushTail(lane)) {
+                return false;
+            }
+            if (lane.extendSweep()) {
+                return true;
+            }
+        }
+        finishSweep(lane, state);
         return false;
     }
 

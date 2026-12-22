@@ -121,11 +121,11 @@ class NodeSpillRedirectProgressTest {
     }
 
     /**
-     * A vivo, mas lento, com a memória acima da metade: não está parado, então não há varredura, e x anda junto com y
-     * no ritmo de A, sem regravação.
+     * A vivo, mas lento, com pouco no spill: no ritmo dele a principal esvazia em poucos segundos, então não há
+     * varredura nem regravação, e x sai junto com y.
      */
     @Test
-    void comONoLentoARedirecionadaAndaNoRitmoDeleSemVarredura() throws Exception {
+    void comONoLentoEPoucoNoSpillNaoHaVarredura() throws Exception {
         SpillClusterModel model = new SpillClusterModel(50, 0.2, 1);
         model.nodeA.period = 50;
         Report report = run(model, () -> model.pending() == 0L);
@@ -133,6 +133,51 @@ class NodeSpillRedirectProgressTest {
                 () -> assertTrue(report.goalReached(), "x e y entregues: " + report),
                 () -> assertWorkBounded(report),
                 () -> assertSweeps(0L, report));
+    }
+
+    /**
+     * A lento, mas não parado (um lote por segundo), com muito no spill e mais entrando o tempo todo: x, de B,
+     * saudável, sai em segundos, e não no ritmo de A, que levaria minutos. Uma varredura basta, dure quanto durar a
+     * lentidão, porque com x fora da principal as amostras novas dela não entram mais lá.
+     */
+    @Test
+    void comONoLentoPorMuitoTempoARedirecionadaNaoAndaNoRitmoDeleEAVarreduraNaoSeRepete() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(400, 0.2, 1);
+        model.nodeA.period = 1_000;
+        model.admit(0.2, 10, 2_000);
+        Report report = run(model, () -> model.steps >= 30_000L && model.redirectedPending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "x entregue com A em um lote por segundo: " + report),
+                () -> assertTrue(model.nodeB.maxWait <= 2_000L, "espera de x: " + model.nodeB.maxWait + " " + report),
+                () -> assertTrue(report.ownLeft() > 0L, "y segue no ritmo de A: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertSweeps(1L, report));
+    }
+
+    /**
+     * A lento por muito tempo, com uma série dele passando para B a cada 20 passadas: cada uma pede varredura, e a
+     * pausa limita quantas há e quanto se regrava.
+     */
+    @Test
+    void comONoLentoRedirecionamentosSeguidosFicamLimitadosPelaPausa() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(400, 0.0, 200);
+        model.current.forEach(route -> route.owner = model.nodeA);
+        model.spreadLoad = true;
+        model.nodeA.period = 1_000;
+        model.onStep = () -> {
+            int index = (int) (model.steps / 20);
+            if (model.steps % 20 == 0 && index <= 200) {
+                model.current.get(index).owner = model.nodeB;
+            }
+        };
+        Report report = run(model, () -> model.steps >= 20_000L);
+        long rewritten = report.samplesWritten() - report.dataSamples();
+        assertAll(
+                () -> assertEquals(0L, model.redirectedPending(), "x entregue: " + report),
+                () -> assertTrue(report.sweeps() >= 2L && report.sweeps() <= 6L, "no máximo uma por pausa de 1 s: "
+                        + report),
+                () -> assertTrue(rewritten <= report.sweeps() * report.dataSamples(), "cada varredura regrava cada"
+                        + " amostra no máximo uma vez: " + report));
     }
 
     /**

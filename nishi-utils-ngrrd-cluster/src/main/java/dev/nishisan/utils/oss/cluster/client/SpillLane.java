@@ -45,7 +45,7 @@ import java.util.function.LongSupplier;
  * <p>Os blocos em disco ficam em pedaços do {@link SpillChunkStore}: grava no último, lê do primeiro e apaga cada
  * pedaço inteiro quando o último bloco dele é lido. Não há compactação: o desperdício é a parte já lida dos pedaços em
  * leitura, no máximo dois por faixa (o da cabeça e o da varredura). Para isso valer depois da varredura, ela começa
- * fechando o último pedaço ({@link #startSweep}) e lê até o fim dele.</p>
+ * cada trecho fechando o último pedaço ({@link #startSweep}, {@link #extendSweep}) e lê até o fim dele.</p>
  *
  * <p>Não é thread-safe: só a thread do spill usa esta classe.</p>
  */
@@ -69,6 +69,8 @@ final class SpillLane {
     private boolean sweeping;
     /** Blocos não lidos que ainda são desta varredura. */
     private int sweepBlocks;
+    /** Blocos não lidos no começo do trecho atual dela ({@link #extendSweep}). */
+    private int sweepSpan;
     /** Bloco da varredura, até o que ficou dele ser regravado, ou {@code null}. */
     private Hand swept;
     private final Set<Long> keptRoutes = new HashSet<>();
@@ -255,13 +257,31 @@ final class SpillLane {
     }
 
     /**
-     * Começa uma varredura do bloco da cabeça e dos blocos em disco agora; o que for gravado depois fica fora dela.
-     * A cabeça passa a ler o que a varredura deixa para trás.
+     * Começa uma varredura do bloco da cabeça e dos blocos em disco agora; o que for gravado depois só entra por
+     * {@link #extendSweep}. A cabeça passa a ler o que a varredura deixa para trás.
      */
     void startSweep() {
         sweeping = true;
         swept = front;
         front = null;
+        startSpan();
+    }
+
+    /**
+     * Lido o trecho atual, acrescenta à varredura o que foi gravado enquanto ela o lia, se for até metade dele;
+     * {@code false} se ela termina aqui. Como cada trecho tem no máximo metade do anterior, a varredura inteira lê
+     * menos do dobro do que havia no começo dela, seja qual for o ritmo das gravações.
+     */
+    boolean extendSweep() {
+        if (unreadBlocks == 0 || unreadBlocks > sweepSpan / 2) {
+            return false;
+        }
+        startSpan();
+        return true;
+    }
+
+    private void startSpan() {
+        sweepSpan = unreadBlocks;
         sweepBlocks = unreadBlocks;
         tailClosed = true;
     }

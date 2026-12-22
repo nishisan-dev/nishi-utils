@@ -219,6 +219,33 @@ class SpillChunkStoreTest {
         assertThrows(IOException.class, lane::pollHead);
     }
 
+    /** O que entra durante a varredura só a estende se couber em metade do trecho anterior: ela sempre termina. */
+    @Test
+    void varreduraSoSeEstendePorMetadeDoTrechoAnterior() throws Exception {
+        SpillLane lane = new SpillLane(store, () -> 200L);
+        for (int i = 0; i < 8; i++) {
+            lane.append(block(60, i));
+        }
+        lane.startSweep();
+        int read = 0;
+        int[] arriving = {4, 2, 2};
+        for (int more : arriving) {
+            while (lane.hasBlocksToSweep()) {
+                lane.pollSweep();
+                read++;
+            }
+            for (int i = 0; i < more; i++) {
+                lane.append(block(60, i));
+            }
+            if (!lane.extendSweep()) {
+                break;
+            }
+        }
+        assertEquals(8 + 4 + 2, read);
+        lane.finishSweep();
+        assertEquals(2, lane.blocks(), "o que passou da metade fica para depois");
+    }
+
     private Chunk twoBlocks() throws IOException {
         Chunk chunk = store.create(Long.MAX_VALUE);
         store.append(chunk, block(100, 1));
