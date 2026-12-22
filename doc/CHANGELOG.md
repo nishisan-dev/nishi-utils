@@ -205,8 +205,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   invalidada na hora e abandonada sem esperar pelo lock do snapshot (ali mesmo se ele estiver livre; senão depois,
   pelo executor da replicação, e só se ainda for a mesma, para não derrubar uma cadeia nova do mesmo tópico); e o
   fim do bootstrap só chama o coordinator depois de soltar o lock do snapshot. Testes determinísticos travam a
-  intercalação (promoção, troca de visão de líder e `close()` dentro da janela), no fim do bootstrap e no corte do
-  handback por afinidade.
+  intercalação dentro da janela: no fim do bootstrap, com promoção, troca de visão de líder e `close()`; no corte do
+  handback por afinidade, com promoção, troca de visão de líder e promoção seguida da parada do coordinator.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
