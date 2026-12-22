@@ -106,7 +106,8 @@ import java.util.logging.Logger;
  * anterior ({@link SpillLane#extendSweep}): sempre termina, e uma série que segue recebendo amostras acaba saindo da
  * faixa.</p>
  *
- * <p>Só começa se há na faixa uma rota que ela possa soltar: de outro destino, não parado. Na principal, soltar é entregar ou mudar para a faixa do destino, com espaço nele ou não,
+ * <p>Só começa se há na faixa uma rota que ela possa soltar: de outro destino, não parado, ou sem dono (geração
+ * trocada), que é descartada. Na principal, soltar é entregar ou mudar para a faixa do destino, com espaço nele ou não,
  * então o que a varredura leu não pede outra. Entre duas da mesma faixa há uma pausa de {@value #SWEEP_PAUSE_FACTOR}
  * vezes a duração da anterior: varrer toma no máximo um quinto do tempo, dure o que durar a lentidão.</p>
  *
@@ -173,7 +174,7 @@ final class NodeSpill {
         /** A memória do nó está abaixo de 50% da capacidade. */
         boolean refillable();
 
-        /** Rotas ({@code routeId}) com amostras neste spill que hoje têm outro dono. */
+        /** Rotas ({@code routeId}) com amostras neste spill que hoje têm outro dono ou que saíram do mapa. */
         Collection<Long> redirectedRoutes();
 
         /** Dono atual da rota, ou {@code null} se ela saiu do mapa. Só uma dica: quem decide é {@link #drain}. */
@@ -853,14 +854,14 @@ final class NodeSpill {
     }
 
     /**
-     * Há na faixa rota que uma varredura pode soltar: sem amostra já regravada na que está em curso, e de um nó não
-     * parado que não é o da cabeça.
+     * Há na faixa rota que uma varredura pode soltar: sem amostra já regravada na que está em curso, e que saiu do mapa
+     * ou é de um nó não parado que não é o da cabeça.
      */
     private boolean hasRouteToRelease(SpillLane lane, LaneState state) {
         for (Long route : lane == main ? sink.redirectedRoutes() : lane.routes()) {
             if (lane.contains(route) && !lane.isKept(route)) {
                 String destination = sink.destination(route);
-                if (destination != null && !destination.equals(state.stuckOn) && !sink.stalled(destination)) {
+                if (destination == null || (!destination.equals(state.stuckOn) && !sink.stalled(destination))) {
                     return true;
                 }
             }

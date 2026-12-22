@@ -192,6 +192,47 @@ class WriteDispatcherStalledNodeTest {
         }
     }
 
+    /**
+     * A parado, e x com geração nova: as amostras da antiga, atrás das de y no spill, não têm mais dono e só ocupam o
+     * teto. A varredura as descarta sem esperar A voltar.
+     */
+    @Test
+    void comONoParadoAGeracaoTrocadaSaiDoSpill() {
+        newDispatcher(CAPACITY);
+        cluster.down.add(A);
+        open("x", "old", A);
+        open("y", "g", A);
+        long rounds = 3L * BATCH;
+        for (long ts = 0; ts < rounds; ts++) {
+            write("x", ts);
+            write("y", ts);
+            if (ts == BATCH / 2 - 1) {
+                Await.untilTrue("lote de volta à memória de A", AWAIT, () -> dispatcher.isInTransportBackoff(A)
+                        && buffered(A) == BATCH);
+            }
+        }
+        NodeSpill spill = dispatcher.nodeSpill(A);
+        Await.untilTrue("spill de A em disco", AWAIT, () -> spill.samplesInMemory() == 0
+                && spill.liveSamples() == 4L * BATCH && spill.liveBytes() > 0L);
+
+        open("x", "new", A);
+        assertEquals(BATCH, buffered(A), "só y na memória de A");
+        dispatcher.refreshStalledNodes();
+        nextWindow();
+        assertTrue(dispatcher.nodeStalled(A));
+        clock.advance(SWEEP_CHECK_MS);
+
+        Await.untilTrue("geração antiga de x fora do spill", AWAIT, () -> spill.liveSamples() == 2L * BATCH);
+        assertEquals(2L * BATCH, dispatcher.spilledPending("y"), "y fica");
+        assertEquals(rounds, dispatcher.samplesFailed(), "a geração antiga, contada uma vez, na troca");
+
+        cluster.down.remove(A);
+        clock.resume();
+        dispatcher.close(AWAIT);
+        assertEquals(LongStream.range(0, rounds).boxed().toList(), cluster.delivered("y", "g"));
+        assertTrue(cluster.delivered("x", "old").isEmpty());
+    }
+
     // ------------------------------------------------------------------ apoio
 
     /** Nós simulados, com as chamadas seguradas por {@code nó} e número. */

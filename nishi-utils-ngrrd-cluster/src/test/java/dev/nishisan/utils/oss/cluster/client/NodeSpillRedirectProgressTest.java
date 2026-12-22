@@ -225,6 +225,40 @@ class NodeSpillRedirectProgressTest {
                 () -> assertSweeps(1L, report));
     }
 
+    /** A parado e uma série dele com geração nova: as amostras da antiga, atrás da cabeça presa, são descartadas. */
+    @Test
+    void comONoParadoAGeracaoTrocadaSaiDaPrincipal() throws Exception {
+        SpillClusterModel model = stoppedNode(200, 0.0, 2, 1);
+        model.current.forEach(route -> route.owner = model.nodeA);
+        model.spreadLoad = true;
+        assertDetachedDropped(model);
+    }
+
+    /** O mesmo numa faixa: B parado, e a geração trocada é a de uma das séries dele. */
+    @Test
+    void comODestinoParadoAGeracaoTrocadaSaiDaFaixa() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(200, 0.5, 2);
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.stopped = true;
+        assertDetachedDropped(model);
+    }
+
+    private void assertDetachedDropped(SpillClusterModel model) throws Exception {
+        long replaced = 1_000L;
+        SpillClusterModel.Route old = model.current.get(2);
+        model.stepBudget = 5_000L;
+        model.onStep = () -> {
+            if (model.steps == replaced) {
+                model.replaceGeneration(2);
+            }
+        };
+        Report report = run(model, () -> model.steps > replaced && old.pending == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "geração antiga fora do spill: " + report),
+                () -> assertTrue(old.dropped.cardinality() > 0, "descartada, não entregue: " + report),
+                () -> assertSweeps(1L, report));
+    }
+
     /** A e B parados: nada anda, e o spill não fica se regravando. */
     @Test
     void comONoEODonoNovoParadosNaoHaVarredura() throws Exception {

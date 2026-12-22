@@ -3140,12 +3140,16 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return buf != null && buf.stalled;
     }
 
-    /** A rota saiu do mapa (troca de geração): deixa de contar como redirecionada no spill. Sob {@code route.lock}. */
+    /**
+     * A rota saiu do mapa (troca de geração): deixa de contar como redirecionada no spill, e o que ela tem lá só espera
+     * o descarte. Sob {@code route.lock}.
+     */
     private void forgetSpillRedirect(SeriesRoute route) {
         if (route.spillNode != null) {
             NodeBuffer spillBuf = buffers.get(route.spillNode);
             if (spillBuf != null) {
                 spillBuf.pausedRoutes.remove(route);
+                spillBuf.detachedRoutes.add(route);
             }
         }
         forgetSpillPauseLocked(route);
@@ -4574,6 +4578,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             buf.spilledRoutes.remove(route.id, route);
             buf.pausedRoutes.remove(route);
+            buf.detachedRoutes.remove(route);
             route.spillNode = null;
             if (route.spillPauseBuf != null) {
                 forgetSpillPauseLocked(route);
@@ -4622,8 +4627,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             // Sem olhar o espaço do destino: a varredura da principal tira dela até a amostra que ele não absorve, que
             // passa para a faixa dele. Quem está parado, o NodeSpill confere.
-            List<Long> ids = new ArrayList<>(buf.pausedRoutes.size());
+            List<Long> ids = new ArrayList<>(buf.pausedRoutes.size() + buf.detachedRoutes.size());
             for (SeriesRoute route : buf.pausedRoutes) {
+                ids.add(route.id);
+            }
+            for (SeriesRoute route : buf.detachedRoutes) {
                 ids.add(route.id);
             }
             return ids;
@@ -4779,6 +4787,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private volatile long lastSpillLostLogMs = Long.MIN_VALUE;
         /** Rotas com amostras no spill deste nó e outro dono (pausadas no dono novo). Muda sob o {@code route.lock}. */
         private final Set<SeriesRoute> pausedRoutes = ConcurrentHashMap.newKeySet();
+        /** Rotas que saíram do mapa com amostras no spill deste nó, à espera do descarte. Sob o {@code route.lock}. */
+        private final Set<SeriesRoute> detachedRoutes = ConcurrentHashMap.newKeySet();
         /** Teto efetivo do spill; {@code 0} até o primeiro recálculo. */
         private volatile long spillEffectiveMax;
         private volatile double spillCoverageSeconds = Double.POSITIVE_INFINITY;
