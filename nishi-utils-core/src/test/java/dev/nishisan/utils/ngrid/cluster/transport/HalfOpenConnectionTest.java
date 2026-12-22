@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -50,19 +51,36 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class HalfOpenConnectionTest {
 
+    // Janela com folga: ela corre desde o accept e, com 300 ms, uma parada do peer do teste sob carga (antes do
+    // hello ou antes de observar a conexão) já a esgotava.
+    private static final Duration IDLE_WINDOW = Duration.ofSeconds(3);
+    // Limite inferior na proporção de 5/6 da janela: prova que o fechamento respeita a janela.
+    private static final long MIN_SILENCE_MS = IDLE_WINDOW.toMillis() * 5 / 6;
+    // Observação maior que duas janelas: um peer calado seria fechado dentro dela.
+    private static final long CHATTY_OBSERVATION_MS = IDLE_WINDOW.toMillis() * 5 / 2;
+
     @Test
     void silentPeerIsClosedAfterTheReadIdleWindow() throws Exception {
         int port = allocateFreeLocalPort();
         NodeInfo local = new NodeInfo(NodeId.of("a-node"), "127.0.0.1", port);
         NodeInfo remote = new NodeInfo(NodeId.of("z-node"), "127.0.0.1", 0);
         TcpTransport transport = new TcpTransport(TcpTransportConfig.builder(local)
-                .departedPeerForgetAfter(Duration.ofMillis(300))
+                .departedPeerForgetAfter(IDLE_WINDOW)
                 .routeProbeInterval(Duration.ofMillis(100))
                 .reconnectInterval(Duration.ofSeconds(10))
                 .build());
+        CountDownLatch connected = new CountDownLatch(1);
+        AtomicLong connectedAtNanos = new AtomicLong();
         CountDownLatch disconnected = new CountDownLatch(1);
         transport.addListener(new TransportListener() {
-            public void onPeerConnected(NodeInfo peer) { }
+            // Roda na thread leitora, antes da próxima leitura: o instante é anterior ao início da janela. O latch
+            // não perde a conexão, ao contrário de consultar isConnected, que pode já ter voltado a falso.
+            public void onPeerConnected(NodeInfo peer) {
+                if (peer.nodeId().equals(remote.nodeId())) {
+                    connectedAtNanos.set(System.nanoTime());
+                    connected.countDown();
+                }
+            }
             public void onPeerDisconnected(NodeId peer) {
                 if (peer.equals(remote.nodeId())) {
                     disconnected.countDown();
@@ -74,22 +92,21 @@ class HalfOpenConnectionTest {
             transport.start();
             try (Socket silent = new Socket()) {
                 silent.connect(new InetSocketAddress(local.host(), port), 5_000);
-                silent.setSoTimeout(5_000);
+                silent.setSoTimeout(10_000);
                 byte[] hello = new JacksonMessageCodec().encode(ClusterMessage.request(MessageType.HANDSHAKE, "hello",
                         remote.nodeId(), local.nodeId(), new HandshakePayload(remote, Set.of(), Map.of(), false, true, true)));
                 DataOutputStream out = new DataOutputStream(silent.getOutputStream());
                 out.writeInt(hello.length);
                 out.write(hello);
                 out.flush();
-                awaitTrue(() -> transport.isConnected(remote.nodeId()), "peer não conectou");
-                long connectedAt = System.currentTimeMillis();
+                assertTrue(connected.await(10, TimeUnit.SECONDS), "peer não conectou");
 
                 // The peer never sends anything again (half-open). It still ACKs at the TCP level, so
                 // only application-level silence can reveal it.
-                assertTrue(disconnected.await(5, TimeUnit.SECONDS),
+                assertTrue(disconnected.await(15, TimeUnit.SECONDS),
                         "a conexão half-open deveria ser fechada após a janela de silêncio");
-                long silentForMs = System.currentTimeMillis() - connectedAt;
-                assertTrue(silentForMs >= 250, "fechou cedo demais (" + silentForMs + " ms): a janela deve ser respeitada");
+                long silentForMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - connectedAtNanos.get());
+                assertTrue(silentForMs >= MIN_SILENCE_MS, "fechou cedo demais (" + silentForMs + " ms): a janela deve ser respeitada");
                 assertFalse(transport.isConnected(remote.nodeId()));
                 InputStream in = silent.getInputStream();
                 while (in.read() != -1) {
@@ -108,7 +125,7 @@ class HalfOpenConnectionTest {
         NodeInfo local = new NodeInfo(NodeId.of("a-node"), "127.0.0.1", port);
         NodeInfo remote = new NodeInfo(NodeId.of("z-node"), "127.0.0.1", 0);
         TcpTransport transport = new TcpTransport(TcpTransportConfig.builder(local)
-                .departedPeerForgetAfter(Duration.ofMillis(300))
+                .departedPeerForgetAfter(IDLE_WINDOW)
                 .routeProbeInterval(Duration.ofMillis(100))
                 .reconnectInterval(Duration.ofSeconds(10))
                 .build());
@@ -118,7 +135,7 @@ class HalfOpenConnectionTest {
                 chatty.send(ClusterMessage.request(MessageType.HANDSHAKE, "hello", remote.nodeId(), local.nodeId(),
                         new HandshakePayload(remote, Set.of(), Map.of(), false, true, true)));
                 awaitTrue(() -> transport.isConnected(remote.nodeId()), "peer não conectou");
-                long end = System.currentTimeMillis() + 1_500;
+                long end = System.currentTimeMillis() + CHATTY_OBSERVATION_MS;
                 while (System.currentTimeMillis() < end) {
                     chatty.send(ClusterMessage.request(MessageType.PEER_UPDATE, "peer-update", remote.nodeId(),
                             local.nodeId(), new PeerUpdatePayload(Set.of(remote), Map.of())));
