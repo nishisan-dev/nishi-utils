@@ -1817,12 +1817,20 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
     depois da última concluída. As marcas ainda abertas no `close()` falham com `CLOSED`. Uma marca concluída também
     pode trazer falhas (`samplesFailed` do resultado), e ela confirma a resposta do dono, sem `fsync`. No modo padrão
     (`barrier`) não há marcas: o equivalente é um `flushAll()` que volta sem exceção.
-  - **Antes de reiniciar um cliente com um nó parado**, espere o spill esvaziar ou esteja pronto para reenviar. A
-    métrica é `spillSamples`, por nó, em `bufferByNode`. Ela conta as amostras no spill daquele nó, em disco e nos
-    blocos dele ainda em memória, inclusive as de séries que já mudaram de dono. Não conta as do buffer
-    (`bufferSamples`) nem as que já saíram num lote sem resposta. Por isso, `spillSamples` em `0` em todos os nós ainda
-    não prova a entrega: quem confirma é a marca ou o `flushAll()`. Com o nó parado, o spill só esvazia quando ele volta
-    ou quando as séries mudam de dono.
+  - **Antes de reiniciar o cliente**, pare as escritas da aplicação e confirme a entrega, conforme o modo:
+
+    | `client.writeFailureReporting` | O que fazer antes de reiniciar |
+    |---|---|
+    | `barrier` (padrão) | Chame `flushAll()` e só reinicie se ele voltar **sem exceção** |
+    | `marks` | Chame `mark()` depois da última escrita e só reinicie com essa marca e as anteriores **concluídas**, com `samplesFailed` em `0` no resultado |
+
+    Se a confirmação não vier (`flushAll()` com `TIMEOUT` depois de `client.closeTimeout`, ou marca ainda aberta), espere e
+    repita a conferência, ou reinicie só se a aplicação puder reenviar o que não foi confirmado. Vale o mesmo para as
+    falhas que o `flushAll()` ou a marca trouxer: essas amostras podem não ter sido gravadas.
+  - **Com um nó parado**, a confirmação só vem quando ele volta ou quando as séries mudam de dono. Acompanhe
+    `spillSamples`, por nó, em `bufferByNode`: são as amostras no spill daquele nó, em disco e nos blocos dele ainda em
+    memória, inclusive as de séries que já mudaram de dono. A métrica não conta as do buffer (`bufferSamples`) nem as que
+    já saíram num lote sem resposta. Por isso, `0` em todos os nós não substitui a confirmação acima.
 
 ### Hold de tópico do NGrid (runbook)
 
