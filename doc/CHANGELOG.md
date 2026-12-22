@@ -46,6 +46,21 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - `NGridNode.acceptLeaderLineage(...)` (resultado `ReplicationManager.LineageAcceptResult`): saída manual do hold de
   tópico, com pré-condições explícitas (líder esperado e posição local esperada) e registro de quem pediu.
 
+#### NQueue, fila distribuída e NMap: o que muda para quem chama
+Nenhuma assinatura, formato de arquivo ou formato de fio muda. O comportamento muda nestes casos:
+
+| Chamada | Antes | Agora | O que tratar |
+|---|---|---|---|
+| `poll()` distribuído, avulso ou de grupo, interrompido durante a espera | lançava ou devolvia vazio, e o item sumia ou era pulado | devolve o item, com o sinal de interrupção refeito | confira o sinal depois de tratar o item, e não só no `catch` |
+| `poll` que falhou por E/S ou por prazo | o item sumia | o `poll` seguinte traz o **mesmo** item (na fila distribuída, enquanto o líder não muda) | pode repetir a chamada; não conte a falha como item consumido |
+| `offer` da `NQueue` com `withMemoryBuffer(true)` e o disco falhando | confirmava, e o item podia nunca ser gravado | lança `IOException`, e o item não entra | trate a exceção no produtor e repita |
+| `NQueue.close()` com itens que não puderam ser gravados | ignorava | fecha os arquivos e lança `IOException` com a quantidade | trate a exceção: esses itens não estão no disco |
+| `get` do `NMap` em modo `SEGMENT` com erro de disco | devolvia vazio | lança `UncheckedIOException` | não confunda com chave ausente |
+
+Além disso, `NQueue.poll()` que falha ao gravar o cursor lança `IOException`, como o Javadoc já dizia, e não mais uma
+`RuntimeException` com ela dentro. Numa fila fechada, `sync()` lança `ClosedChannelException` em vez de voltar sem
+gravar.
+
 #### Alertas, estados e sinais novos para o operador
 - Alertas do NGrid: `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL); `TOPIC_HELD_AGAINST_LEADER` (WARNING), que
   inclui o `BOOTSTRAP_PENDING` — tópico armado para bootstrap e parado, exposto depois de G = 15 s sem progresso de
@@ -199,6 +214,38 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `computeIfAbsent` no relay e no `ResendLogStore`, para não prender carriers de virtual threads. Fetch pendente do
   seguidor com prazo, sem reenvio.
 - `NQueue` pode ser fechada sem a compactação final.
+
+### NQueue: perda de item por interrupção de thread ou falha de disco (`nishi-utils-core`)
+- **O defeito.** Uma interrupção durante uma leitura ou gravação (`Thread.interrupt()`, `Future.cancel(true)`,
+  `ExecutorService.shutdownNow()`) fechava o arquivo da fila. Se ela caísse na gravação do cursor de um `poll`, o
+  item se perdia. Dali em diante, até reabrir a fila, cada `poll` podia pular mais um item, e os `offer` com buffer em
+  memória podiam ser confirmados sem ser gravados. Uma falha de disco no mesmo ponto tinha o mesmo efeito. O `peek` e
+  as outras leituras não perdiam item, mas também deixavam a fila sem funcionar.
+- **Versões afetadas:** todas até a 8.15.0. Reproduzido na 8.15.0; as demais, por leitura do código. Atinge a `NQueue`
+  avulsa, a fila distribuída e o relay dos seguidores do NGrid, que é uma `NQueue`.
+- **A correção.** A interrupção não afeta mais a E/S: a operação conclui, e o sinal é preservado. O estado em memória
+  só muda depois de gravado, então uma exceção quer dizer que nada aconteceu, e repetir é seguro. Exceção: se uma
+  gravação falha ao sincronizar e o processo cai antes da operação seguinte, o disco pode ter ficado com o estado novo.
+- **Buffer em memória:** o item é serializado antes de ser confirmado. Um lote que falha volta inteiro para o buffer e
+  é tentado de novo, na mesma ordem.
+- **Fechamento:** o `close()` espera a compactação mesmo se for interrompido. Se ela passa de 10 s, é cancelada antes
+  de trocar o arquivo. Antes, ela podia trocar o arquivo depois do fechamento, sob uma fila já reaberta.
+- **Compactação:** uma cópia incompleta aborta a compactação, em vez de entrar no lugar do arquivo. Uma falha depois da
+  troca não faz mais a fila gravar no arquivo antigo.
+- **Numeração dos registros:** o índice é dado na gravação. Antes, com o buffer em memória e vários produtores, podia
+  faltar um número ou a ordem se inverter, e quem lê por índice parava ali.
+- **Fila distribuída:** `openConsumer().poll()` não pula mais o item quando a gravação do cursor falha ou é
+  interrompida, nem trava com muitos produtores ao mesmo tempo. O `poll()` destrutivo não perde mais o item quando é
+  interrompido ou estoura o prazo.
+- **POLL replicado:** não bloqueia mais a fila quando a encontra vazia, e remove só o primeiro registro. Com
+  `expireAfterWrite`, um seguidor atrasado podia remover também um item que ninguém consumiu.
+- **Como recuperar uma fila atingida em versão anterior:** ver "Recuperacao depois de uma falha" em
+  [`nqueue-readme.md`](nqueue-readme.md).
+- **Queda de energia:** só `withFsync(true)` dá garantia, inclusive na troca do arquivo pela compactação. Sem fsync, a
+  queda da máquina pode perder itens confirmados. A queda só do processo não é afetada, em nenhum dos modos, exceto
+  pelos itens que ainda estão no buffer em memória.
+- **Limite conhecido:** se o erro de disco atinge só a fila do líder, e não o op-log, um `offer` recusado pode existir
+  nos seguidores.
 
 ### Fila distribuída: entrega best effort (`nishi-utils-core`, NGrid)
 - **`poll()` chamado num seguidor pulava até 3 itens por chamada.** O seguidor repetia o pedido ao líder depois de

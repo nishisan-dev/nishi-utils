@@ -99,7 +99,9 @@ Do:
 - fechar com `try-with-resources`;
 - garantir que o tipo de payload é `Serializable`;
 - versionar explicitamente as coordenadas da dependência;
-- criar teste de integração com restart real para fluxos críticos.
+- criar teste de integração com restart real para fluxos críticos;
+- tratar `IOException` de `offer`, `poll` e `close`: `offer` que lança não enfileirou, `poll` que lança não consumiu (o próximo traz o mesmo item), e `close` que lança diz quantos itens não foram gravados;
+- conferir o sinal de interrupção depois de tratar o item: `poll` em thread interrompida devolve o item normalmente.
 
 Don't:
 

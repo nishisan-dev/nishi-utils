@@ -151,9 +151,44 @@ Caracteristicas e limites:
 
 ## Semantica de entrega
 
-- **At-most-once:** ao retornar um item em `poll`, a fila avanca o cursor e persiste essa posicao. O item nao sera entregue novamente apos restart.
+- **At-most-once:** ao retornar um item em `poll`, a fila avanca o cursor e persiste essa posicao. O item nao sera entregue novamente apos restart. Excecao: se o processo cai no instante em que a compactacao troca o arquivo, itens ja consumidos podem voltar; nenhum se perde.
 - **Peek nao consome:** `peek()` e `peekRecord()` apenas inspecionam o proximo item.
 - **Confianca na serializacao:** objetos devem ser `Serializable` e compataveis entre execucoes.
+
+### Interrupcao de thread
+
+- Uma thread interrompida conclui a E/S normalmente, e o sinal continua ligado na volta: `poll` devolve o item, e
+  `offer` grava. Confira `Thread.currentThread().isInterrupted()` depois de tratar o resultado.
+- So a espera por item reage a interrupcao: `poll(timeout)` com a fila vazia volta logo, sem item.
+
+### Falha de disco
+
+- **Excecao quer dizer que nada aconteceu.** `offer` que lanca nao enfileirou, e pode ser repetido. `poll` que lanca nao
+  consumiu, e o proximo `poll` traz o mesmo item. A unica excecao e a queda do processo logo depois de uma falha de
+  sincronizacao: o disco pode ter ficado com o estado novo.
+- **Buffer de memoria:** enquanto os itens em memoria nao puderem ser gravados, novos `offer` lancam `IOException`. Os
+  ja aceitos continuam em memoria e sao tentados de novo.
+- **`close()`** lanca `IOException` se restarem itens que nao puderam ser gravados. Os arquivos sao fechados mesmo
+  assim, e esses itens nao estao no disco.
+
+### Queda de energia
+
+- Com `withFsync(true)` (padrao), o que foi confirmado sobrevive a queda da maquina, exceto os itens ainda no buffer de
+  memoria.
+- Sem fsync nao ha garantia: a queda da maquina pode perder itens confirmados. A queda so do processo nao e afetada.
+
+### Recuperacao depois de uma falha
+
+Ate a versao 8.15.0, uma interrupcao de thread podia fechar o arquivo da fila em uso. O sinal e a mesma fila lancar
+`ClosedChannelException` (as vezes dentro de uma `RuntimeException`) em toda chamada. Nessas versoes:
+
+1. Pare de usar a fila. Cada `poll` a mais pode pular um item, e com buffer de memoria os `offer` podem ser confirmados
+   sem ser gravados.
+2. Feche a fila e **nao a reabra ainda**. Reabrir com o `queue.meta` antigo pode descartar o que restou.
+3. Copie so o `data.log` para um diretorio novo, com o nome da fila, **sem o `queue.meta`**.
+4. Abra a copia. A fila e reconstruida pelo log, com tudo o que esta nele. Itens ja consumidos podem voltar.
+
+Os itens dos `poll` que falharam nao voltam se o `close()` ja compactou o arquivo.
 
 ## Short-circuit (handoff direto)
 
@@ -174,6 +209,7 @@ Quando `withMemoryBuffer(true)`:
 - Ajuda durante compaction ou alta contencao.
 - O tamanho e controlado por `withMemoryBufferSize(int)`.
 - Quando o buffer esta cheio, produtores podem bloquear ate haver espaco.
+- Quando os itens em memoria nao podem ser gravados, `offer` lanca `IOException` em vez de aceitar mais um.
 
 ## Compactacao
 
@@ -181,7 +217,8 @@ Quando `withMemoryBuffer(true)`:
 - Pode ser disparada por:
   - **waste threshold** (`withCompactionWasteThreshold`) ou
   - **intervalo de tempo** (`withCompactionInterval`).
-- Usa arquivo temporario `data.log.compacting` e faz troca atomica.
+- Usa arquivo temporario `data.log.compacting` e faz troca atomica. Se a copia falha, o arquivo atual e mantido.
+- O `close()` espera a compactacao em andamento por ate 10 s; depois disso, ela e cancelada e o arquivo atual e mantido.
 
 ```mermaid
 sequenceDiagram
