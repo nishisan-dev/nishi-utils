@@ -180,6 +180,19 @@ public class ReplicationManager
     // of the re-snapshot death spiral under high production). Null when persistence is disabled.
     private volatile ResendLogStore resendLogStore;
 
+    // ── Numbering after a crash (8.16.0) ─────────────────────────────────────────
+    // The saved sequence state may be behind the op-log after a crash: see seedTopicFromOpLog.
+    /** Topics whose produced counter and next expected sequence already start from their op-log. */
+    private final Set<String> opLogSeededTopics = ConcurrentHashMap.newKeySet();
+    /**
+     * Per-topic locks of the seeding. A leaf but for {@link #sequenceBufferLock} and the locks of the op-log: whoever
+     * holds one waits for nothing else, so it may be taken under any other lock.
+     */
+    private final Map<String, ReentrantLock> opLogSeedLocks = new ConcurrentHashMap<>();
+    /** What the sequence state file said on start, before anything moved: applied frontier and produced counter. */
+    private Map<String, Long> savedFrontierByTopic = Map.of();
+    private Map<String, Long> savedCounterByTopic = Map.of();
+
     // ── Join convergence (#129) ──────────────────────────────────────────────────
     // Wall-clock of construction, used by the boot-window guard that stops a transient lone
     // self-election from advertising empty state as a ready, caught-up leadership (3c).
@@ -399,6 +412,8 @@ public class ReplicationManager
     // ready the node advertises no frontier, is not leader-eligible and neither requests nor accepts a
     // handback. Manual assemblies (tests) never defer, so they stay ready.
     private volatile boolean handlersReady = true;
+    /** Log marker of a topic whose op-log was ahead of the saved frontier on start (8.16.0). */
+    static final String SEQUENCE_SEEDED_MARKER = "NGRID_SEQUENCE_SEEDED_FROM_OPLOG";
     /** Log marker of a HANDBACK_COMPLETE vector entry that does not match the frozen frontier (8.11.2). */
     static final String HANDBACK_VECTOR_MISMATCH_MARKER = "NGRID_HANDBACK_VECTOR_MISMATCH";
     // INTERIM-LEADER production freeze: gates replicate() so nothing is produced above the frozen
@@ -578,6 +593,12 @@ public class ReplicationManager
         this.config = Objects.requireNonNull(config, "config");
         this.sequenceStatePath = config.dataDirectory().resolve("sequence-state.dat");
         loadSequenceState();
+        Map<String, Long> savedFrontiers = new HashMap<>();
+        nextExpectedSequenceByTopic.forEach((topic, next) -> savedFrontiers.put(topic, next - 1L));
+        this.savedFrontierByTopic = Map.copyOf(savedFrontiers);
+        Map<String, Long> savedCounters = new HashMap<>();
+        sequenceByTopic.forEach((topic, counter) -> savedCounters.put(topic, counter.get()));
+        this.savedCounterByTopic = Map.copyOf(savedCounters);
         appliedFrontiers().byTopic().forEach((topic, frontier) -> {
             if (frontier > 0) restoredTopics.add(topic);
         });
@@ -648,11 +669,6 @@ public class ReplicationManager
             this.relayStore = new RelayStore(config.dataDirectory().resolve("relay"),
                     config.replicationLogRetentionTime(), config.relayDurability(),
                     config.relayGroupCommitInterval(), config.relayExpireAfterWrite());
-            // Start consumers for any handler registered before start() (normal flow registers after).
-            for (String topic : handlers.keySet()) {
-                ensureRelayApplyLoop(topic);
-                ensureRelayFetchLoop(topic);
-            }
             // Disk-backed op-log (the leader's binlog and stream source of truth). Initialized
             // regardless of role — a follower may be promoted to leader later and must already be
             // serving the stream from a durable window.
@@ -661,6 +677,13 @@ public class ReplicationManager
                     config.resendLogSegmentMaxBytes(), config.replicationLogRetentionTime(),
                     config.resendLogMaxEntries(), config.resendLogMaxSegments(),
                     config.relayDurability() == RelayDurability.ALWAYS);
+            // Start consumers for any handler registered before start() (normal flow registers after), each one only
+            // after its topic got its numbers from the op-log.
+            for (String topic : handlers.keySet()) {
+                seedTopicFromOpLog(topic);
+                ensureRelayApplyLoop(topic);
+                ensureRelayFetchLoop(topic);
+            }
         }
         transport.addListener(this);
         coordinator.addLeadershipListener(this);
@@ -866,6 +889,11 @@ public class ReplicationManager
 
     public void registerHandler(String topic, ReplicationHandler handler) {
         applyLane(topic); // before the handler is visible, so no reader of the lanes misses a topic that takes writes
+        if (isStreamMode()) {
+            // Also before the handler is visible: this node may lead already, and a write must not get a number the
+            // op-log has. Before start() there is no op-log yet; start() does it.
+            seedTopicFromOpLog(topic);
+        }
         handlers.put(topic, handler);
         if (isStreamMode()) {
             markPendingBootstrapIfNeeded(topic);
@@ -1115,6 +1143,84 @@ public class ReplicationManager
         } finally {
             sequenceBufferLock.unlock();
         }
+    }
+
+    /**
+     * Makes the topic number its next operation after everything its op-log holds (8.16.0). The leader writes an
+     * operation to the op-log before applying it, while the counters reach the disk up to about a second later. After a
+     * crash of the process the saved counter could be behind the op-log, and the new operations got numbers already
+     * given to others: a follower up to date never received them.
+     *
+     * <p>The produced counter and the next expected sequence go up to the newest sequence of the op-log, never down.
+     * Nothing is applied: the op-log does not say which of its last operations this node applied, and a queue would
+     * take them twice. The ones it had not applied were never confirmed to their writer; the
+     * {@value #SEQUENCE_SEEDED_MARKER} line says how many may be in that case.
+     *
+     * <p>Runs once per topic, before its handler is visible (or, for a handler registered before {@link #start()},
+     * before its relay loops), so the pull cursor of the topic is anchored on the new value.
+     *
+     * @return whether the topic has its numbers; {@code false} when the op-log is not there or does not open
+     */
+    private boolean seedTopicFromOpLog(String topic) {
+        if (opLogSeededTopics.contains(topic)) {
+            return true;
+        }
+        ReentrantLock seedLock = opLogSeedLocks.computeIfAbsent(topic, ignored -> new ReentrantLock());
+        seedLock.lock();
+        try {
+            if (opLogSeededTopics.contains(topic)) {
+                return true;
+            }
+            ResendLogStore store = resendLogStore;
+            if (store == null) {
+                return false; // not started yet, or closed
+            }
+            long newest;
+            try {
+                newest = store.logFor(topic).newestSequence();
+                raiseSequencesTo(topic, newest);
+            } catch (RuntimeException e) {
+                LOGGER.log(Level.WARNING, "Cannot read the op-log of topic " + topic + " to number its operations", e);
+                return false;
+            }
+            opLogSeededTopics.add(topic);
+            reportOperationsInDoubt(topic, newest);
+            return true;
+        } finally {
+            seedLock.unlock();
+        }
+    }
+
+    /** Raises, never lowers, the produced counter and the applied frontier of the topic to {@code sequence}. */
+    private void raiseSequencesTo(String topic, long sequence) {
+        if (sequence <= 0L) {
+            return;
+        }
+        acquireSequenceLock();
+        try {
+            sequenceByTopic.computeIfAbsent(topic, ignored -> new java.util.concurrent.atomic.AtomicLong())
+                    .accumulateAndGet(sequence, Math::max);
+            nextExpectedSequenceByTopic.merge(topic, sequence + 1L, Math::max);
+            sequenceStateDirty = true;
+        } finally {
+            sequenceBufferLock.unlock();
+        }
+    }
+
+    /** Logs the operations of the op-log above the saved frontier: this node may not have applied all of them. */
+    private void reportOperationsInDoubt(String topic, long newest) {
+        long savedFrontier = savedFrontierByTopic.getOrDefault(topic, 0L);
+        if (newest <= savedFrontier) {
+            return;
+        }
+        LOGGER.warning(() -> SEQUENCE_SEEDED_MARKER + " topic=" + topic + " savedFrontier=" + savedFrontier
+                + " savedCounter=" + savedCounterByTopic.getOrDefault(topic, 0L) + " opLogNewest=" + newest
+                + " inDoubt=" + (newest - savedFrontier) + " uncleanRestart=" + relayUncleanRestart
+                + ": operations " + (savedFrontier + 1L) + ".." + newest + " are in the op-log and the saved state does"
+                + " not say whether this node applied them. The frontier is saved about once per second, so after a"
+                + " process crash most or all of them are usually already applied. Any that were not applied were"
+                + " never confirmed to their writer; they are not re-applied here, and followers that fetched them"
+                + " may hold them. If this node installs a snapshot from a leader, this no longer applies.");
     }
 
     /**
