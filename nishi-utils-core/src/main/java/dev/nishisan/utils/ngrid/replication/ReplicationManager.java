@@ -229,6 +229,11 @@ public class ReplicationManager
      */
     static volatile Runnable BEFORE_RELAY_INGEST_LOCK_FOR_TEST;
     /**
+     * Test hook (8.16.0): runs in the apply loop of a topic after it saw the relay empty and before the drain gate is
+     * checked, with no lock held. {@code null} in production. Package-visible for tests.
+     */
+    static volatile Runnable BEFORE_RELAY_DRAIN_GATE_FOR_TEST;
+    /**
      * Test hook (8.16.0): runs right before {@code resetState} of a snapshot install (chunk 0), after the operator
      * authorization was re-checked and outside {@code operatorDiscardLock}. {@code null} in production.
      * Package-visible for tests.
@@ -3221,6 +3226,7 @@ public class ReplicationManager
     private void handleRelayStreamBatch(ClusterMessage message) {
         RelayStreamBatchPayload batch = message.payload(RelayStreamBatchPayload.class);
         String topic = batch.topic();
+        long epoch = coordinator.getLeaderEpoch(); // read before the leader; both are checked again at the ingestion
         // Fencing by leader IDENTITY (Fase 0.2): accept the stream only from the currently agreed
         // leader. An in-flight fetch can straddle a leadership change, and a delayed batch from a
         // superseded leader must NOT advance the cursor, update watermarks or apply stale ops. This
@@ -3352,6 +3358,18 @@ public class ReplicationManager
         ingest.lock();
         int persisted = 0;
         try {
+            NodeId currentLeader = coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null);
+            if (!leader.equals(currentLeader) || coordinator.getLeaderEpoch() != epoch) {
+                // 8.16.0: the leadership changed after the batch was classified. If this node leads now, the topic may
+                // already have left the drain gate (see maybeReleaseRelayDrainGate), and the frames would be applied
+                // over its own writes. The epoch here is the one this node sees, not the one of the frames: it tells a
+                // leadership that went away and came back to the same node. Nothing moves, so the next fetch asks for
+                // the same range.
+                LOGGER.fine(() -> "Discarding in-flight relay-stream batch for topic " + topic + " from " + leader
+                        + ": the leadership changed (now " + currentLeader + ")");
+                releaseFetchOfDiscardedBatch(topic, answersFetch);
+                return;
+            }
             if (syncingTopics.contains(topic) || relayPendingBootstrap.contains(topic)) {
                 // A snapshot is installing (or a bootstrap is pending): an in-flight batch must not
                 // append around the cutover — it would land sequences past the new watermark before the
@@ -3423,6 +3441,15 @@ public class ReplicationManager
             if (batch.frames().isEmpty()) {
                 checkFollowerAheadOfLeader(topic, message.source(), batch.leaderHighWatermark());
             }
+        }
+    }
+
+    /** Lets the next fetch go out at once, unless one sent after the discarded batch is already in flight. */
+    private void releaseFetchOfDiscardedBatch(String topic, boolean answersFetch) {
+        RelayFetchInFlight inFlight = relayFetchInFlightFromByTopic.get(topic);
+        if (answersFetch && (inFlight == null || inFlight.answered())) {
+            relayFetchPendingUntilByTopic.put(topic, 0L);
+            signalFetch(topic);
         }
     }
 
@@ -4821,8 +4848,21 @@ public class ReplicationManager
      * Called by a topic's apply consumer when its relay has fully drained. While a failover drain-gate
      * is held (leaderSyncing), this releases the topic; once all gated topics have drained, the write
      * gate opens and the promoted node may lead.
+     *
+     * <p><b>Invariant (8.16.0).</b> Once a topic leaves the gate, no batch of a former leader enters its relay, even
+     * while other topics still drain. The gate is raised by the promotion callback, which the coordinator runs after it
+     * changed the leader, so the new role is visible before the first topic is checked here. The relay is checked, and
+     * the topic removed, under the ingest lock: a batch that took the lock first left the relay with something to
+     * drain, and one that takes it later sees the new role in {@code handleRelayStreamBatch} and is discarded. The same
+     * holds for a topic registered after the promotion, which never enters the gate: its batches reach the ingestion
+     * only after the handler is there. The ingest lock is also taken under the coordinator lock, so nothing here may
+     * wait for the coordinator while holding it.
      */
-    private void maybeReleaseRelayDrainGate(String topic) {
+    private void maybeReleaseRelayDrainGate(String topic) throws IOException {
+        Runnable beforeGate = BEFORE_RELAY_DRAIN_GATE_FOR_TEST;
+        if (beforeGate != null) {
+            beforeGate.run();
+        }
         if (hasTransactionalSnapshotFailures() || !physicalSnapshotInstalls.isEmpty()) return;
         if (!leaderSyncing.get()) {
             return;
@@ -4835,7 +4875,16 @@ public class ReplicationManager
             // it — otherwise the window lapses and the gate releases below on the next drained tick.
             return;
         }
-        if (leaderSyncTopics.remove(topic) && leaderSyncTopics.isEmpty()) {
+        ReentrantLock ingest = relayIngestLock(topic);
+        ingest.lock();
+        try {
+            if (relayFor(topic).peek().isPresent() || !leaderSyncTopics.remove(topic)) {
+                return; // a batch landed after the apply loop saw the relay empty: drain it first
+            }
+        } finally {
+            ingest.unlock();
+        }
+        if (leaderSyncTopics.isEmpty()) {
             leaderSyncing.set(false);
             LOGGER.info(() -> "Relay drained on promotion; releasing write gate for leadership.");
         }

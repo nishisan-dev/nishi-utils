@@ -142,8 +142,21 @@ final class LeaderApplyTestNode implements AutoCloseable {
     }
 
     private void deliverRivalHeartbeat() {
+        deliverRivalHeartbeat(coordinator.getLeaderEpoch());
+    }
+
+    private void deliverRivalHeartbeat(long epoch) {
         transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", RIVAL, null,
-                HeartbeatPayload.now(rivalWatermark, coordinator.getLeaderEpoch(), rivalLeads)));
+                HeartbeatPayload.now(rivalWatermark, epoch, rivalLeads)));
+    }
+
+    /** O rival, ainda líder, anuncia uma época acima da que este nó conhece. */
+    void raiseRivalEpoch() throws InterruptedException {
+        long epoch = coordinator.getLeaderEpoch() + 1;
+        TopicHoldTestSupport.awaitCondition(() -> {
+            deliverRivalHeartbeat(epoch);
+            return coordinator.getLeaderEpoch() == epoch;
+        }, 10_000, "o nó deve adotar a época do rival");
     }
 
     /** Rebaixa este nó: o rival anuncia estar à frente e passa a liderar. */
@@ -193,6 +206,13 @@ final class LeaderApplyTestNode implements AutoCloseable {
     long fetches(String topic) {
         return transport.sentOfType(MessageType.RELAY_STREAM_FETCH).stream()
                 .filter(message -> message.payload(RelayStreamFetchPayload.class).topic().equals(topic)).count();
+    }
+
+    /** Pedidos de stream do tópico a partir desta sequência. */
+    long fetchesFrom(String topic, long from) {
+        return transport.sentOfType(MessageType.RELAY_STREAM_FETCH).stream()
+                .map(message -> message.payload(RelayStreamFetchPayload.class))
+                .filter(fetch -> fetch.topic().equals(topic) && fetch.fromSequence() == from).count();
     }
 
     /** Fronteira aplicada do tópico. */

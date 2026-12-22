@@ -243,6 +243,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   rebaixamento, pelo handback, pelo snapshot e pela parada, ou é recusada se a mudança veio antes. Se a liderança mudou
   enquanto a escrita começava, mesmo que o nó já lidere de novo, ela é recusada com `LeaderSyncingException` e pode ser
   repetida. Vale com `leaderLocalApply` ligado, que é o padrão.
+- **Lote do stream que atravessa uma promoção:** um lote do líder anterior ainda por gravar quando a liderança muda é
+  descartado e pedido de novo se preciso, em vez de ser aplicado por cima das escritas do nó promovido. O nó só volta a
+  aceitar escritas depois de conferir, no momento de soltar cada tópico, que não sobrou nada do líder anterior por
+  aplicar.
 - **A parada do líder espera a aplicação do que já está no op-log**, por até 5 s. Se sobrar operação por aplicar, o
   marcador de parada limpa não é gravado e o próximo start refaz os tópicos pelo líder.
 
