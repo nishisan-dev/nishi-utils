@@ -3120,8 +3120,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
-    /** Reavalia quais nós estão parados ({@link NodeBuffer#refreshStalled}); chamado a cada tick. */
-    private void refreshStalledNodes() {
+    /**
+     * Reavalia quais nós estão parados ({@link NodeBuffer#refreshStalled}); chamado a cada tick. Visível ao pacote para
+     * os testes.
+     */
+    void refreshStalledNodes() {
         if (spillSettings == null) {
             return;
         }
@@ -3131,13 +3134,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
-    private boolean hasRoom(NodeBuffer buf) {
-        buf.lock.lock();
-        try {
-            return buf.queue.size() < capacityOf(buf);
-        } finally {
-            buf.lock.unlock();
-        }
+    /** O nó está parado para o spill ({@link NodeBuffer#refreshStalled}) — visível para testes. */
+    boolean nodeStalled(String node) {
+        NodeBuffer buf = buffers.get(node);
+        return buf != null && buf.stalled;
     }
 
     /** A rota saiu do mapa (troca de geração): deixa de contar como redirecionada no spill. Sob {@code route.lock}. */
@@ -4612,8 +4612,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
         @Override
         public boolean stalled(String node) {
-            NodeBuffer target = buffers.get(node);
-            return target != null && target.stalled;
+            return nodeStalled(node);
         }
 
         @Override
@@ -4621,20 +4620,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             if (held()) {
                 return List.of();
             }
-            // Só as séries cujo destino tem espaço e está drenando: com o destino cheio ou parado (em backoff de
-            // transporte), uma varredura não as entregaria, e elas esperam o destino liberar. A leitura de owner sem o
-            // lock da rota é só uma dica; a entrega confere tudo sob os locks.
-            // Um lock por destino, não por rota (A5).
+            // Sem olhar o espaço do destino: a varredura da principal tira dela até a amostra que ele não absorve, que
+            // passa para a faixa dele. Quem está parado, o NodeSpill confere.
             List<Long> ids = new ArrayList<>(buf.pausedRoutes.size());
-            Map<String, Boolean> draining = new HashMap<>();
             for (SeriesRoute route : buf.pausedRoutes) {
-                boolean eligible = draining.computeIfAbsent(route.owner, owner -> {
-                    NodeBuffer dest = buffers.get(owner);
-                    return dest == null || (hasRoom(dest) && !dest.isRateFrozen());
-                });
-                if (eligible) {
-                    ids.add(route.id);
-                }
+                ids.add(route.id);
             }
             return ids;
         }

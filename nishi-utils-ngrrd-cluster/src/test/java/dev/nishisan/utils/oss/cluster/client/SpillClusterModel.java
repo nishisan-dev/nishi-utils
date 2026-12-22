@@ -48,8 +48,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Modelo do cluster visto por um {@link NodeSpill}: faz o papel do dispatcher, com as decisões do {@code SpillSink}
- * (espaço do dono, metade da memória de A para reabastecer e, em {@link #redirectedRoutes}, só destinos no ar e com
- * espaço). As séries x saíram do nó A (o do spill) para o nó B logo depois da carga, y continua em A, e
+ * (espaço do dono, metade da memória de A para reabastecer e, em {@link #redirectedRoutes}, as rotas de outro
+ * dono). As séries x saíram do nó A (o do spill) para o nó B logo depois da carga, y continua em A, e
  * cada nó tem uma memória com capacidade. A rota 0 é y; as demais são x.
  *
  * <p>A unidade de tempo é a passada da thread do spill ({@code afterProgress}, chamada uma vez por passada): em cada
@@ -294,8 +294,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
         List<Long> ids = new ArrayList<>();
         if (!held) {
             for (Route route : routes) {
-                if (route.pending > 0 && !route.detached && route.owner != nodeA && !route.owner.stopped
-                        && route.owner.hasRoom()) {
+                if (route.pending > 0 && !route.detached && route.owner != nodeA) {
                     ids.add((long) route.id);
                 }
             }

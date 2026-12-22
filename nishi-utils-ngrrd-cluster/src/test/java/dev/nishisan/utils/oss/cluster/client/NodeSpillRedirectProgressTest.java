@@ -181,6 +181,22 @@ class NodeSpillRedirectProgressTest {
     }
 
     /**
+     * A parado e B no ar, mas sempre com a memória cheia: a varredura tira x da principal mesmo assim, para a faixa de
+     * B, e não se repete, nem com x nova chegando.
+     */
+    @Test
+    void comONoParadoEODonoNovoSempreCheioUmaVarreduraBasta() throws Exception {
+        SpillClusterModel model = stoppedNode(200, 0.2, 1, 1_000_000);
+        model.nodeB.memory = model.nodeB.capacity;
+        model.admit(0.2, 10, 200);
+        Report report = run(model, () -> model.steps >= 10_000L);
+        assertAll(
+                () -> assertTrue(report.redirectedLeft() > 0L, "B não absorve x: " + report),
+                () -> assertWorkBounded(report),
+                () -> assertSweeps(1L, report));
+    }
+
+    /**
      * Faixa de B com muito dele e, no fim, uma série que passou para C, no ar. B fica no limiar, alternando entre
      * parado e não parado mais depressa do que uma varredura termina: ela chega ao fim da faixa mesmo assim, e a série
      * não sai no ritmo de B.
