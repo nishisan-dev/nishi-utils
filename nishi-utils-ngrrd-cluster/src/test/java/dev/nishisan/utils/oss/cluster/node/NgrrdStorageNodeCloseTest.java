@@ -16,6 +16,7 @@ import java.net.ServerSocket;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -70,6 +71,18 @@ class NgrrdStorageNodeCloseTest {
         }
     }
 
+    /** Espera a thread do fechamento entrar em {@code method} ({@code Classe.metodo}), com o journal ainda aberto. */
+    private void awaitInStack(Thread closer, String method, String message) throws InterruptedException {
+        long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (Arrays.stream(closer.getStackTrace())
+                .noneMatch(frame -> (frame.getClassName() + "." + frame.getMethodName()).endsWith("." + method))) {
+            assertTrue(journal.isOpen(), "um fechamento fechou o journal com uma gravação em curso");
+            assertTrue(closer.isAlive(), closer.getName() + " voltou antes da gravação");
+            assertTrue(System.nanoTime() < limit, message);
+            Thread.sleep(5L);
+        }
+    }
+
     private static Thread start(String name, Runnable action) {
         Thread thread = new Thread(action, name);
         thread.setDaemon(true);
@@ -81,12 +94,14 @@ class NgrrdStorageNodeCloseTest {
     @ValueSource(booleans = {false, true})
     void segundoFechamentoEsperaOPrimeiroTerminar(boolean abrupt) throws Exception {
         holdDurableWriter();
-        Thread first = ThreadGate.closing(node::close);
+        Thread first = start("test-first-closer", node::close);
+        awaitInStack(first, "CloseBudget.await", "o primeiro fechamento não chegou à espera pela gravação");
         Thread second = start("test-second-closer", abrupt ? node::closeAbruptly : node::close);
+        // Até o segundo estar parado na vez dele: sem isso, um que seguisse em frente podia não ter chegado ao journal ainda.
+        awaitInStack(second, "CloseGuard.acquire", "o segundo fechamento não esperou o primeiro");
 
-        assertJournalStaysOpen("o segundo fechamento fechou o journal com uma gravação em curso");
         assertTrue(first.isAlive(), "o primeiro fechamento ainda espera a gravação");
-        assertTrue(second.isAlive(), "o segundo fechamento voltou antes do primeiro");
+        assertTrue(journal.isOpen(), "o segundo fechamento fechou o journal com uma gravação em curso");
         gate.open();
         ThreadGate.join(first);
         ThreadGate.join(second);
