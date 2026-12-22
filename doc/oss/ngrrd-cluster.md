@@ -1261,7 +1261,8 @@ catálogo, seção 3 — e `redirectConfirmations`/`redirectOverrides`/`redirect
 `NGRRD_REBALANCE_MOVE` a cada ciclo de rebalanceamento, `NGRRD_REBALANCE_DEST_EXCLUDED` quando o
 conjunto de destinos excluídos por lag do catálogo muda de um ciclo para o outro (issue #177),
 `NGRRD_NODE_DRAINED` quando o `Rebalancer`
-promove um nó a `DRAINED`, `NGRRD_RECONCILE`/`NGRRD_RECONCILE_ORPHAN_DELETED`/`RECONCILE_UNPLACED`
+promove um nó a `DRAINED`, `NGRRD_NODE_DRAINED_MIGRATING` (`WARNING`, 8.16.0, uma vez por promoção, com `series=`,
+`exemplo=` e `destino=`) quando o nó promovido ainda é dono de série em `MIGRATING` que o líder não conduz, `NGRRD_RECONCILE`/`NGRRD_RECONCILE_ORPHAN_DELETED`/`RECONCILE_UNPLACED`
 a cada ciclo do reconciliador (com `forgottenPruned`, marcas de série esquecida descartadas no
 ciclo), `NGRRD_OWNER_REDIRECT_OVERRIDE` (nível `FINE`, por série, quando o líder diverge da réplica
 local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (processo pronto, emitido por

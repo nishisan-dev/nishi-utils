@@ -232,6 +232,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   migrações de entrada, e aceitava esquecer um nó com séries em `MIGRATING`. Agora recusa, diz quantas são, dá um exemplo
   e indica a saída. O registro só anda quando um nó assume a liderança; o procedimento está no guia de operação, em
   "Migração parada em `MIGRATING`". O defeito já existia na 8.15.
+- **Aviso na promoção a `DRAINED`:** um nó é promovido sem esperar por registros `MIGRATING` que o líder não conduz.
+  Isso não mudou, mas o líder agora emite `NGRRD_NODE_DRAINED_MIGRATING` em `WARNING`, uma vez por promoção, com a
+  quantidade e um exemplo: um nó nessa situação não pode ser desligado ainda.
 - **O que estas correções não cobrem:** o fechamento ainda interrompe o serviço de geometria, o rebalanceador, o
   reconciliador de custódia, o relatório de status (só depois de 5 s) e os pedidos de outros nós em atendimento.
 

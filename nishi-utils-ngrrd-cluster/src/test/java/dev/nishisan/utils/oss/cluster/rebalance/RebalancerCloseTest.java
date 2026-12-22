@@ -172,13 +172,7 @@ class RebalancerCloseTest {
     void cicloQuePlanejaDepoisDoFechamentoNaoLogaFalhaInesperada() throws Exception {
         coordinator.close(); // a série segue ACTIVE no nó em drain: todo ciclo planeja e é recusado pelo pool
         List<LogRecord> severe = new CopyOnWriteArrayList<>();
-        Handler capture = new Handler() {
-            @Override public void publish(LogRecord record) {
-                if (record.getLevel() == Level.SEVERE) severe.add(record);
-            }
-            @Override public void flush() { }
-            @Override public void close() { }
-        };
+        Handler capture = capture(Level.SEVERE, severe);
         AtomicInteger cycles = new AtomicInteger();
         readsOfReachable = cycles::incrementAndGet;
         Logger logger = Logger.getLogger(Rebalancer.class.getName());
@@ -190,6 +184,39 @@ class RebalancerCloseTest {
             logger.removeHandler(capture);
         }
         assertEquals(List.of(), severe.stream().map(LogRecord::getMessage).toList());
+    }
+
+    private static Handler capture(Level level, List<LogRecord> records) {
+        return new Handler() {
+            @Override public void publish(LogRecord record) {
+                if (record.getLevel() == level) records.add(record);
+            }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+    }
+
+    @Test
+    void promocaoDeNoDonoDeMigracaoParadaAvisaUmaVez() {
+        // Registro que nenhuma condução deste líder conhece: a promoção não espera por ele, mas avisa.
+        SeriesPlacement active = catalog.placementStrong(SERIES).orElseThrow();
+        catalog.putPlacement(SERIES, SeriesPlacement.migrating(active, "storage-b", "m-parada", 2_000L));
+        List<LogRecord> warnings = new CopyOnWriteArrayList<>();
+        Handler capture = capture(Level.WARNING, warnings);
+        Logger logger = Logger.getLogger(Rebalancer.class.getName());
+        logger.addHandler(capture);
+        try {
+            rebalancer.triggerNow(); // plano vazio: a promoção roda antes de a chamada voltar
+            assertEquals(NodeState.DRAINED, state("storage-a"));
+            rebalancer.triggerNow();
+        } finally {
+            logger.removeHandler(capture);
+        }
+        List<String> stranded = warnings.stream().map(LogRecord::getMessage)
+                .filter(message -> message.startsWith("NGRRD_NODE_DRAINED_MIGRATING ")).toList();
+        assertEquals(1, stranded.size(), "um aviso por promoção: " + stranded);
+        assertTrue(stranded.get(0).contains("nodeId=storage-a series=1 exemplo=" + SERIES + " destino=storage-b"),
+                stranded.get(0));
     }
 
     @Test

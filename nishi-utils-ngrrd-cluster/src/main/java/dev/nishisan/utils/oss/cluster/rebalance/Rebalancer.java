@@ -381,7 +381,8 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
      * 1 da spec do M4: um nó já sem séries só precisa desta verificação, sem nenhum movimento a fazer).
      * Best-effort: uma falha ao gravar (ex.: liderança perdida entre a leitura e a escrita) só é logada —
      * o próximo ciclo tenta de novo. Com o coordenador em fechamento nada é promovido: a condução parada deixa a série
-     * {@code MIGRATING} no nó, e quem decide é o próximo líder.
+     * {@code MIGRATING} no nó, e quem decide é o próximo líder. Um nó promovido com registro {@code MIGRATING} parado gera
+     * um aviso ({@link #warnStrandedMigrations}).
      */
     private void promoteDrainedNodes() {
         if (!leaderView.isLeader() || !nodesCaughtUp.getAsBoolean()) {
@@ -422,10 +423,32 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
                 }
                 catalog.putNodeStatus(fresh.get().withState(NodeState.DRAINED, now));
                 LOGGER.info("NGRRD_NODE_DRAINED nodeId=" + status.nodeId());
+                warnStrandedMigrations(status.nodeId());
             } catch (RuntimeException e) {
                 LOGGER.log(Level.FINE, "Falha ao promover " + status.nodeId() + " para DRAINED "
                         + "(o próximo ciclo tenta de novo)", e);
             }
+        }
+    }
+
+    /**
+     * Avisa que o nó recém-promovido ainda é dono de séries {@code MIGRATING} que ninguém conduz: {@code DRAINED} não basta
+     * para desligá-lo, a cópia dele pode ser a única. Roda uma vez por promoção, porque só um nó {@code DRAINING} chega
+     * até aqui. Só informa: uma falha ao ler o catálogo não desfaz nem interrompe as promoções.
+     */
+    private void warnStrandedMigrations(String nodeId) {
+        try {
+            OutboundMigrations stranded = OutboundMigrations.of(catalog.placementsLocal(), nodeId);
+            if (!stranded.isEmpty()) {
+                LOGGER.warning("NGRRD_NODE_DRAINED_MIGRATING nodeId=" + nodeId + " series=" + stranded.count()
+                        + " exemplo=" + stranded.exampleSeries() + " destino=" + stranded.exampleTarget()
+                        + ": o nó foi promovido a DRAINED, mas ainda é dono de série(s) em MIGRATING que este líder não"
+                        + " conduz. Não o desligue nem apague os dados dele. Se o líder mudou há menos de 1 min, aguarde;"
+                        + " senão, siga \"Migração parada em MIGRATING\" no guia de operação");
+            }
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.WARNING, "Não foi possível conferir se " + nodeId
+                    + ", promovido a DRAINED, ainda é dono de série em MIGRATING", e);
         }
     }
 

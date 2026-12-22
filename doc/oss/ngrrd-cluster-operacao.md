@@ -523,7 +523,8 @@ os buffers dos produtores já em execução.
 
 Nos logs, procure `NGRRD_REBALANCE` (resultado agregado dos ciclos agendados),
 `NGRRD_REBALANCE_MOVE` (resultado dos movimentos disparados manualmente; sucesso em nível
-`FINE`, falhas/skip em `WARNING`), `NGRRD_NODE_DRAINED` e `NGRRD_NODE_STATUS`.
+`FINE`, falhas/skip em `WARNING`), `NGRRD_NODE_DRAINED`, `NGRRD_NODE_DRAINED_MIGRATING` (nó promovido que
+ainda não pode ser desligado) e `NGRRD_NODE_STATUS`.
 
 ## Referências de implementação
 
