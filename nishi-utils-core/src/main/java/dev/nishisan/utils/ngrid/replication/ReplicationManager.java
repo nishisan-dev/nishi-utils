@@ -1617,6 +1617,8 @@ public class ReplicationManager
         private long announcedAtNanos;
         /** Whether the node led when the lane was announced: a change of role is announced at once. */
         private boolean announcedAsLeader;
+        /** Whether the lane was announced as unable to recover by itself: finding that out is announced at once. */
+        private boolean announcedAsPermanent;
         /** Start of the latest stall already seen, so one shorter than the inspection period is not missed. */
         private TopicApplyLane.Stall seenStall;
     }
@@ -1646,9 +1648,11 @@ public class ReplicationManager
                 && (report.seenStall == null || report.seenStall.sinceNanos() != stall.sinceNanos());
         report.seenStall = stall;
         long runningMs = TimeUnit.NANOSECONDS.toMillis(status.runningNanos());
+        boolean ioError = status.stall() != null || newStall;
+        boolean permanent = status.stall() != null && status.stall().permanent();
         String reason;
-        if (status.stall() != null || newStall) {
-            reason = "io-error";
+        if (ioError) {
+            reason = permanent ? "io-error-permanent" : "io-error";
         } else if (runningMs >= APPLY_LANE_SLOW_APPLY_MS) {
             reason = "slow-apply";
         } else if (status.queued() >= TopicApplyLane.maxQueued) {
@@ -1664,14 +1668,15 @@ public class ReplicationManager
         long now = System.nanoTime();
         boolean leading = coordinator.isLeader();
         boolean roleChanged = report.announced && report.announcedAsLeader != leading;
-        if (!roleChanged && report.announcedAtNanos != 0L && now - report.announcedAtNanos
+        boolean becamePermanent = report.announced && permanent && !report.announcedAsPermanent;
+        if (!roleChanged && !becamePermanent && report.announcedAtNanos != 0L && now - report.announcedAtNanos
                 < TimeUnit.MILLISECONDS.toNanos(APPLY_LANE_LOG_INTERVAL_MS)) {
             return;
         }
         report.announced = true;
         report.announcedAtNanos = now;
         report.announcedAsLeader = leading;
-        boolean ioError = reason.equals("io-error");
+        report.announcedAsPermanent = permanent;
         LOGGER.log(Level.SEVERE, "NGRID_APPLY_LANE_STALLED topic=" + topic
                 + " seq=" + (ioError ? stall.sequence() : status.runningSequence())
                 + " role=" + (leading ? "leader" : "demoted")
@@ -1683,7 +1688,11 @@ public class ReplicationManager
                 + (leading
                         ? ": the local state of the topic does not advance until this operation is applied"
                         : ": until this operation is applied, this node neither follows the leader on the topic nor"
-                                + " keeps a copy of its writes"),
+                                + " keeps a copy of its writes")
+                + (permanent
+                        ? "; repeating it does not help while the files stay as they are: fix the cause and restart the"
+                                + " node"
+                        : ""),
                 ioError ? stall.cause() : null);
     }
 

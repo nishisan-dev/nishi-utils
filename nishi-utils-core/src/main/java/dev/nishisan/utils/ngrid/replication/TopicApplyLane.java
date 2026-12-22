@@ -18,9 +18,11 @@ package dev.nishisan.utils.ngrid.replication;
 
 import com.fasterxml.jackson.core.JacksonException;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.ObjectStreamException;
 import java.io.UTFDataFormatException;
+import java.nio.channels.ClosedChannelException;
 import java.nio.charset.CharacterCodingException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -79,8 +81,9 @@ final class TopicApplyLane {
      * @param cause       error of the latest attempt
      * @param attempts    failed attempts so far
      * @param sinceNanos  {@link System#nanoTime()} of the first failed attempt
+     * @param permanent   whether the latest error says that repeating cannot help: see {@link #isPermanent}
      */
-    record Stall(long sequence, Throwable cause, int attempts, long sinceNanos) {
+    record Stall(long sequence, Throwable cause, int attempts, long sinceNanos, boolean permanent) {
     }
 
     /**
@@ -567,8 +570,9 @@ final class TopicApplyLane {
         lock.lock();
         try {
             stall = stall == null
-                    ? new Stall(operation.sequence(), error, 1, System.nanoTime())
-                    : new Stall(stall.sequence(), error, stall.attempts() + 1, stall.sinceNanos());
+                    ? new Stall(operation.sequence(), error, 1, System.nanoTime(), isPermanent(error, null))
+                    : new Stall(stall.sequence(), error, stall.attempts() + 1, stall.sinceNanos(),
+                            isPermanent(error, stall.cause()));
             lastStall = stall;
             attempting = false;
             changed.signalAll();
@@ -640,6 +644,34 @@ final class TopicApplyLane {
             storage |= cause instanceof IOException;
         }
         return storage;
+    }
+
+    /**
+     * Whether a storage failure cannot heal by repeating the operation on the files as they are open now: the file was
+     * closed, it ends before a record it should have, or a new error brings the very cause of the previous one, which
+     * means that the storage was not even tried (a map whose persistence stopped answers like that). Only the log
+     * tells the two kinds apart. The operation is repeated in both, because skipping it would leave this node without
+     * something the op-log and the followers have.
+     */
+    static boolean isPermanent(Throwable error, Throwable previous) {
+        int depth = 0;
+        for (Throwable cause = error; cause != null && depth < 32; cause = cause.getCause(), depth++) {
+            if (cause instanceof ClosedChannelException || cause instanceof EOFException
+                    || (cause != error && error != previous && isCausedBy(previous, cause))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isCausedBy(Throwable error, Throwable expected) {
+        int depth = 0;
+        for (Throwable cause = error; cause != null && depth < 32; cause = cause.getCause(), depth++) {
+            if (cause == expected) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

@@ -949,8 +949,9 @@ operações do tópico esperam aplicação.
 **Como reconhecer.** O log do nó traz:
 
 - `NGRID_APPLY_LANE_STALLED topic= seq= role= reason= sinceMs= attempts= queued= refused= cause=` (SEVERE), no máximo uma
-  vez a cada 60 s por tópico. `reason` é `io-error` (repetindo por erro de disco), `slow-apply` (uma aplicação passou de
-  10 s) ou `queue-full`. `refused` conta as escritas recusadas até ali;
+  vez a cada 60 s por tópico. `reason` é `io-error` (repetindo por erro de disco), `io-error-permanent`
+  (repetindo, mas só o reinício resolve), `slow-apply` (uma aplicação passou de 10 s) ou `queue-full`. `refused` conta
+  as escritas recusadas até ali;
 - `NGRID_APPLY_LANE_RESUMED topic= queued= refused=` (INFO), quando o tópico volta a andar;
 - `NGRID_APPLY_LANE_THREAD_DIED topic= unfinishedSeq=` (SEVERE) e `NGRID_APPLY_LANE_THREAD_RESTARTED topic=` (WARNING),
   quando a thread que aplica o tópico morre por um erro da JVM, como falta de memória, e outra assume em cerca de 1 s. A
@@ -962,8 +963,13 @@ operações do tópico esperam aplicação.
 
 1. Confira o espaço livre e a saúde do disco em que ficam os dados do tópico.
 2. Corrija a causa. Na maioria dos casos o tópico volta sozinho na tentativa seguinte.
-3. Se a causa traz `fail-stopped; restart required`, `ClosedChannelException` ou outro sinal de arquivo já fechado, a
-   repetição não vai funcionar: corrija o disco e reinicie o nó.
+3. Com `reason=io-error-permanent`, a repetição não vai funcionar: corrija a causa e reinicie o nó. O aviso sai assim
+   que isso é percebido. Acontece quando:
+   - o mapa parou de gravar por uma falha de checkpoint (`fail-stopped; restart required`);
+   - o arquivo da fila foi fechado (`ClosedChannelException`), por exemplo porque uma thread da aplicação foi
+     interrompida no meio de uma leitura ou escrita da fila;
+   - o arquivo termina antes do registro que deveria ter (`EOFException`), sinal de arquivo cortado ou alterado por
+     fora.
 4. Com outro nó no ar, o nó reiniciado refaz os tópicos por snapshot do líder. **Num cluster de um nó só, reiniciar com o
    tópico parado perde o que estava no op-log e ainda não tinha sido aplicado**: não há de quem copiar. Quem fez essas
    escritas recebeu timeout ou erro, nunca sucesso.
@@ -976,6 +982,10 @@ nesse nó:
   nesse intervalo, o que ele produziu no tópico se perde;
 - o detector que reinstala um nó que está à frente do líder (`NGRID_FOLLOWER_AHEAD_OF_LEADER`) não roda. Se o líder antigo
   tinha escritas que o novo não recebeu, a diferença pode não ser percebida quando o tópico voltar. Compare os dois nós.
+
+**Mapa destruído.** `destroy` não deixa o tópico parado: uma escrita que ficou para depois dele termina com
+`Map persistence is closed`, mesmo que o mapa já estivesse com a gravação parada. Se o tópico já está parado, o
+`destroy` também é recusado até ele voltar.
 
 A parada termina quando o disco volta, quando um snapshot do tópico é instalado com sucesso ou quando o nó é parado. Se o nó
 voltar a liderar ainda parado, só esse tópico recusa escritas. Um pedido de handback feito a um líder com tópico parado é

@@ -480,8 +480,12 @@ public final class NMapPersistence<K, V> implements Closeable {
     }
 
     void ensureWritable() {
-        if (checkpointFailure != null) throw new IllegalStateException("Map persistence is fail-stopped; restart required", checkpointFailure);
+        // Closed comes first: for a map closed or destroyed, an earlier storage failure no longer matters, and the
+        // caller must not take it for one that may still be worth repeating.
         if (closeRequested) throw new IllegalStateException("Map persistence is closed");
+        if (checkpointFailure != null) {
+            throw new IllegalStateException("Map persistence is fail-stopped; restart required", checkpointFailure);
+        }
     }
 
     private void failCheckpoint(IOException failure) {

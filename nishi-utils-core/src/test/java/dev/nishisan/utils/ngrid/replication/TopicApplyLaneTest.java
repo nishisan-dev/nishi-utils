@@ -20,7 +20,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.io.EOFException;
 import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -247,6 +249,20 @@ class TopicApplyLaneTest {
             lane.revive();
             assertTrue(lane.awaitTermination(deadline(10_000)), "uma pista derrubada não ganha outra thread");
         }
+    }
+
+    @Test
+    void soAFalhaQueNaoSeCuraRepetindoEPermanente() {
+        IOException stopped = new IOException("checkpoint");
+        IllegalStateException first = new IllegalStateException("fail-stopped", stopped);
+        assertFalse(TopicApplyLane.isPermanent(first, null), "a primeira falha ainda pode ser passageira");
+        assertTrue(TopicApplyLane.isPermanent(new IllegalStateException("fail-stopped", stopped), first),
+                "um erro novo com a mesma causa: o armazenamento nem foi tentado");
+        assertFalse(TopicApplyLane.isPermanent(new IllegalStateException("x", new IOException("checkpoint")), first),
+                "a causa é outra: o armazenamento foi tentado de novo");
+        assertTrue(TopicApplyLane.isPermanent(new IllegalStateException(new ClosedChannelException()), null));
+        assertTrue(TopicApplyLane.isPermanent(new IllegalStateException(new EOFException()), null));
+        assertFalse(TopicApplyLane.isPermanent(new IOException("No space left on device"), null));
     }
 
     private void submit(RecordingOperation operation) {
