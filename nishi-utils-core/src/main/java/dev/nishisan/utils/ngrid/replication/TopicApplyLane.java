@@ -48,6 +48,11 @@ import java.util.logging.Logger;
  * same operation, in its turn and with no limit of attempts, and refuses new operations until it goes through. Any
  * other error fails the operation and the lane moves on.
  *
+ * <p>The thread survives what an operation throws, but not every {@link Error}. A lane whose thread died gets another
+ * one from the next {@link #reserve()} or {@link #revive()}, and nothing is skipped nor applied twice: the operation in
+ * progress keeps its place at the head and is attempted again unless its apply had already returned, in which case only
+ * its report may be missing. An apply cut short is repeated like one that failed on storage.
+ *
  * <p>A snapshot install replaces the local state, so what the lane still holds must neither run over the new state nor
  * be reported after it. The install {@link #suspend() suspends} the lane, which starts no other attempt, comes back
  * once the one in progress has ended, then {@link #discardPending() discards} what is pending, and resumes the lane.
@@ -61,6 +66,8 @@ final class TopicApplyLane {
 
     private static final long FIRST_RETRY_DELAY_MS = 10L;
     private static final long MAX_RETRY_DELAY_MS = 1_000L;
+    /** Pause before repeating an operation whose turn was cut short by an unexpected error. */
+    private static final long CUT_SHORT_RETRY_DELAY_MS = 100L;
 
     /** Operations waiting behind the running one before the lane refuses more. Not final only for the tests. */
     static volatile int maxQueued = 10_000;
@@ -130,6 +137,11 @@ final class TopicApplyLane {
     private int reserved;
     /** The operation taken from the queue, until its last callback returned. */
     private Operation running;
+    /**
+     * Whether {@link #running} must not be applied again: its apply returned, or failed for good. Written by the lane
+     * thread right after the apply, with nothing in between that can fail, and published by the lane lock.
+     */
+    private boolean settled;
     /** Whether an attempt of {@link #running}, or the callback that ends it, is executing right now. */
     private boolean attempting;
     /** No attempt starts while set. */
@@ -137,7 +149,9 @@ final class TopicApplyLane {
     /** Raised by {@link #discardPending()}; an operation taken under an older generation must not run any more. */
     private long generation;
     private long runningGeneration;
+    /** {@code null} before the first use, and after the thread died until another one replaces it. */
     private Thread thread;
+    private boolean threadDied;
     private boolean closed;
     /** Set by {@link #shutdownNow()}: no further attempt, not even the last one of an orderly close. */
     private boolean forced;
@@ -250,12 +264,31 @@ final class TopicApplyLane {
             return Admission.FULL;
         }
         if (thread == null) {
-            Thread starting = new Thread(this::run, "ngrid-apply-" + topic);
-            starting.setDaemon(true);
-            starting.start();
-            thread = starting;
+            startThread();
         }
         return Admission.ACCEPTED;
+    }
+
+    /** Called under the lane lock. If the system refuses the thread, the lane stays without one and may try again. */
+    private void startThread() {
+        boolean replacement = threadDied;
+        Thread starting = new Thread(() -> run(replacement), "ngrid-apply-" + topic);
+        starting.setDaemon(true);
+        starting.start();
+        thread = starting;
+        threadDied = false;
+    }
+
+    /** Replaces the thread of the lane if it died, so what is pending does not wait for the next write. */
+    void revive() {
+        lock.lock();
+        try {
+            if (threadDied && !forced) {
+                startThread();
+            }
+        } finally {
+            lock.unlock();
+        }
     }
 
     Status status() {
@@ -349,6 +382,7 @@ final class TopicApplyLane {
         } finally {
             lock.unlock();
         }
+        revive();
     }
 
     /**
@@ -379,7 +413,12 @@ final class TopicApplyLane {
         try {
             closed = true;
             forced = true;
-            dropped = new ArrayList<>(queued);
+            dropped = new ArrayList<>();
+            if (threadDied && running != null) {
+                dropped.add(running); // no thread is left to end it
+                running = null;
+            }
+            dropped.addAll(queued);
             queued.clear();
             incomplete |= !dropped.isEmpty();
             if (thread != null) {
@@ -412,17 +451,44 @@ final class TopicApplyLane {
         return !worker.isAlive();
     }
 
-    private void run() {
-        Operation operation;
-        while ((operation = takeNext()) != null) {
-            try {
-                process(operation);
-            } catch (Throwable t) {
-                // A callback failed. The thread must survive it, or the topic would stop applying in silence.
-                LOGGER.log(Level.SEVERE, "Unexpected error in the apply lane of topic " + topic, t);
-            } finally {
-                finish();
+    private void run(boolean replacement) {
+        try {
+            if (replacement) {
+                LOGGER.warning("NGRID_APPLY_LANE_THREAD_RESTARTED topic=" + topic);
             }
+            Operation operation;
+            while ((operation = takeNext()) != null) {
+                try {
+                    process(operation);
+                } catch (Throwable t) {
+                    // A callback failed. The thread must survive it, or the topic would stop applying in silence.
+                    LOGGER.log(Level.SEVERE, "Unexpected error in the apply lane of topic " + topic, t);
+                } finally {
+                    finish();
+                }
+            }
+        } catch (Throwable fatal) {
+            // Whatever broke the loop, logging included, may break it again: end here and let another thread go on.
+            long unfinished = recordThreadDeath();
+            LOGGER.log(Level.SEVERE, "NGRID_APPLY_LANE_THREAD_DIED topic=" + topic + " unfinishedSeq=" + unfinished
+                    + ": another thread takes over the lane", fatal);
+        }
+    }
+
+    /**
+     * Records that the thread is ending with the lane still open to work.
+     *
+     * @return sequence of the operation the next thread starts with, or {@code -1} when none was in progress
+     */
+    private long recordThreadDeath() {
+        lock.lock();
+        try {
+            finish();
+            thread = null;
+            threadDied = true;
+            return running == null ? -1L : running.sequence();
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -436,6 +502,7 @@ final class TopicApplyLane {
                 return;
             }
             if (!isStorageFailure(error)) {
+                settled = true;
                 endStall();
                 operation.failed(error);
                 return;
@@ -446,7 +513,7 @@ final class TopicApplyLane {
             }
             delayMs = Math.min(delayMs * 2, MAX_RETRY_DELAY_MS);
         }
-        giveUp(operation); // a no-op when it was discarded, which is the usual way here
+        giveUp(operation); // a no-op when it was discarded
     }
 
     /**
@@ -454,7 +521,7 @@ final class TopicApplyLane {
      * {@link #finish()} ends the attempt, nobody can suspend the lane, so the operation cannot be discarded between
      * its apply and the callback that reports it.
      *
-     * @return {@code false} when the operation was discarded meanwhile, or the lane was shut down while suspended
+     * @return {@code false} when the operation was discarded meanwhile, or the lane was shut down
      */
     private boolean beginAttempt() {
         lock.lock();
@@ -463,16 +530,17 @@ final class TopicApplyLane {
                 changed.awaitUninterruptibly();
             }
             // Shut down while suspended: whoever suspended the lane may still be replacing the state.
-            attempting = !suspended && generation == runningGeneration;
+            attempting = !forced && generation == runningGeneration;
             return attempting;
         } finally {
             lock.unlock();
         }
     }
 
-    private static Throwable tryApply(Operation operation) {
+    private Throwable tryApply(Operation operation) {
         try {
             operation.apply();
+            settled = true;
             return null;
         } catch (Throwable error) {
             // Throwable (not Exception): an Error must neither kill the lane thread nor skip the cleanup.
@@ -574,10 +642,25 @@ final class TopicApplyLane {
         return storage;
     }
 
-    /** The next operation in order, or {@code null} once the lane is closed and empty. */
+    /**
+     * The next operation in order, or {@code null} once the lane is closed and empty. An operation whose turn was cut
+     * short comes back first, after a short pause.
+     */
     private Operation takeNext() {
         lock.lock();
         try {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CUT_SHORT_RETRY_DELAY_MS);
+            while (running != null) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L || forced) {
+                    return running;
+                }
+                try {
+                    changed.awaitNanos(remaining);
+                } catch (InterruptedException e) {
+                    // As in awaitRetry(): only shutdownNow() ends the lane.
+                }
+            }
             while (queued.isEmpty()) {
                 if (closed && (reserved == 0 || forced)) {
                     return null;
@@ -586,6 +669,7 @@ final class TopicApplyLane {
             }
             // A handler may leave the interrupt flag set; it must not leak into the next operation.
             Thread.interrupted();
+            settled = false;
             running = queued.pollFirst();
             runningSinceNanos = System.nanoTime();
             runningGeneration = generation;
@@ -595,10 +679,13 @@ final class TopicApplyLane {
         }
     }
 
+    /** Ends the turn of the running operation, which leaves the lane unless it still has to be applied. */
     private void finish() {
         lock.lock();
         try {
-            running = null;
+            if (settled) {
+                running = null;
+            }
             attempting = false;
             changed.signalAll();
         } finally {

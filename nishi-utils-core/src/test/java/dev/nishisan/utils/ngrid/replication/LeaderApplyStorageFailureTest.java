@@ -137,6 +137,23 @@ class LeaderApplyStorageFailureTest {
     }
 
     @Test
+    void threadMortaVoltaSemEsperarOutraEscrita() throws Exception {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, Duration.ofSeconds(60), TOPIC);
+                ApplyLaneThreadKiller killer = ApplyLaneThreadKiller.attach()) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            handler.failNext("n", ApplyLaneThreadKiller.unclassifiable());
+
+            CompletableFuture<ReplicationResult> write = node.write(TOPIC, "n");
+
+            killer.awaitThreadDeath(TOPIC);
+            write.get(10, TimeUnit.SECONDS); // a inspeção periódica refaz a thread
+            assertEquals(List.of("n"), handler.applied);
+            assertEquals(2, handler.attempts("n"));
+            assertEquals(1L, node.frontier(TOPIC));
+        }
+    }
+
+    @Test
     void fecharONoCancelaARepeticao() throws Exception {
         LeaderApplyTestNode.GatedHandler handler;
         CompletableFuture<ReplicationResult> first;

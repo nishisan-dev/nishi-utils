@@ -32,11 +32,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Suspensão e descarte da pista, usados pela instalação de snapshot, sem nó nem transporte. */
+/** Suspensão e descarte da pista, usados pela instalação de snapshot, reserva e troca da thread, sem nó. */
 @Timeout(value = 30, unit = TimeUnit.SECONDS)
 class TopicApplyLaneTest {
 
     private final TopicApplyLane lane = new TopicApplyLane("map:catalog");
+    /** Sequências na ordem em que o {@code apply} terminou bem. */
+    private final List<Long> appliedOrder = new CopyOnWriteArrayList<>();
 
     @AfterEach
     void shutdown() {
@@ -182,6 +184,71 @@ class TopicApplyLaneTest {
         }
     }
 
+    @Test
+    void threadQueMorreERefeitaSemReaplicarOQueJaFoiAplicado() throws Exception {
+        try (ApplyLaneThreadKiller killer = ApplyLaneThreadKiller.attach()) {
+            RecordingOperation reportFails = new RecordingOperation(1L);
+            reportFails.release = new CountDownLatch(1);
+            reportFails.brokenReport = true;
+            submit(reportFails);
+            submit(new RecordingOperation(2L));
+            reportFails.release.countDown();
+            killer.awaitThreadDeath("map:catalog");
+            assertEquals(List.of(1L), appliedOrder);
+            assertTrue(lane.hasPending(), "a operação que esperava continua na fila");
+
+            RecordingOperation next = new RecordingOperation(3L);
+            submit(next); // a escrita seguinte refaz a thread
+
+            assertTrue(next.ended.await(10, TimeUnit.SECONDS));
+            assertEquals(List.of(1L, 2L, 3L), appliedOrder, "nem pulada nem aplicada duas vezes");
+            assertTrue(killer.logged("NGRID_APPLY_LANE_THREAD_DIED topic=map:catalog unfinishedSeq=-1"));
+            assertTrue(killer.logged("NGRID_APPLY_LANE_THREAD_RESTARTED topic=map:catalog"));
+        }
+    }
+
+    @Test
+    void operacaoSemResultadoVoltaPrimeiroNaThreadNova() throws Exception {
+        try (ApplyLaneThreadKiller killer = ApplyLaneThreadKiller.attach()) {
+            RecordingOperation cutShort = new RecordingOperation(1L);
+            cutShort.release = new CountDownLatch(1);
+            cutShort.failure = ApplyLaneThreadKiller.unclassifiable();
+            submit(cutShort);
+            submit(new RecordingOperation(2L));
+            cutShort.release.countDown();
+            killer.awaitThreadDeath("map:catalog");
+            assertEquals(List.of(), appliedOrder);
+            assertTrue(killer.logged("NGRID_APPLY_LANE_THREAD_DIED topic=map:catalog unfinishedSeq=1"));
+            assertTrue(lane.suspend(), "uma thread morta não conta como tentativa em curso");
+            lane.resume();
+
+            cutShort.failure = null;
+            lane.revive();
+
+            TopicHoldTestSupport.awaitCondition(() -> !lane.hasPending(), 10_000, "a fila anda até o fim");
+            assertEquals(List.of(1L, 2L), appliedOrder);
+            assertEquals(2, cutShort.attempts.get());
+            assertEquals(List.of("applied"), cutShort.outcomes);
+        }
+    }
+
+    @Test
+    void pistaDerrubadaComAThreadMortaDescartaOQueSobrou() throws Exception {
+        try (ApplyLaneThreadKiller killer = ApplyLaneThreadKiller.attach()) {
+            RecordingOperation cutShort = new RecordingOperation(1L);
+            cutShort.failure = ApplyLaneThreadKiller.unclassifiable();
+            submit(cutShort);
+            killer.awaitThreadDeath("map:catalog");
+
+            lane.shutdownNow();
+
+            assertEquals(List.of("discarded"), cutShort.outcomes);
+            assertFalse(lane.hasPending());
+            lane.revive();
+            assertTrue(lane.awaitTermination(deadline(10_000)), "uma pista derrubada não ganha outra thread");
+        }
+    }
+
     private void submit(RecordingOperation operation) {
         try (TopicApplyLane.Reservation reservation = lane.reserve()) {
             assertEquals(TopicApplyLane.Admission.ACCEPTED, reservation.admission());
@@ -205,7 +272,7 @@ class TopicApplyLaneTest {
         return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
     }
 
-    private static final class RecordingOperation implements TopicApplyLane.Operation {
+    private final class RecordingOperation implements TopicApplyLane.Operation {
         private final long sequence;
         private final AtomicInteger attempts = new AtomicInteger();
         private final CountDownLatch entered = new CountDownLatch(1);
@@ -214,6 +281,8 @@ class TopicApplyLaneTest {
         private final List<String> outcomes = new CopyOnWriteArrayList<>();
         private volatile CountDownLatch release;
         private volatile IOException failure;
+        /** Faz os dois avisos do fim da operação falharem, depois de ela já ter sido aplicada. */
+        private volatile boolean brokenReport;
 
         private RecordingOperation(long sequence) {
             this.sequence = sequence;
@@ -237,16 +306,25 @@ class TopicApplyLaneTest {
             if (error != null) {
                 throw error;
             }
+            appliedOrder.add(sequence);
         }
 
         @Override
         public void applied() {
+            failReport();
             end("applied");
         }
 
         @Override
         public void failed(Throwable error) {
+            failReport();
             end("failed");
+        }
+
+        private void failReport() {
+            if (brokenReport) {
+                throw new IllegalStateException("aviso quebrado pelo teste");
+            }
         }
 
         @Override

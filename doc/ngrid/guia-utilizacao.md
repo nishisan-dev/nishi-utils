@@ -952,6 +952,9 @@ operações do tópico esperam aplicação.
   vez a cada 60 s por tópico. `reason` é `io-error` (repetindo por erro de disco), `slow-apply` (uma aplicação passou de
   10 s) ou `queue-full`. `refused` conta as escritas recusadas até ali;
 - `NGRID_APPLY_LANE_RESUMED topic= queued= refused=` (INFO), quando o tópico volta a andar;
+- `NGRID_APPLY_LANE_THREAD_DIED topic= unfinishedSeq=` (SEVERE) e `NGRID_APPLY_LANE_THREAD_RESTARTED topic=` (WARNING),
+  quando a thread que aplica o tópico morre por um erro da JVM, como falta de memória, e outra assume em cerca de 1 s. A
+  operação em curso não é pulada. Investigue a causa, que vem no log;
 - `NGRID_LEADER_APPLY_FAILED topic= seq=` (SEVERE), quando o erro não é de disco. Essa operação não é repetida: quem chamou
   recebe o erro, os seguidores a aplicam se conseguirem, e o líder pode ficar diferente deles.
 

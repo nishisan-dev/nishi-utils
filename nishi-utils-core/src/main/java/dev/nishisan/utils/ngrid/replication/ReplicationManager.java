@@ -1621,13 +1621,17 @@ public class ReplicationManager
         private TopicApplyLane.Stall seenStall;
     }
 
-    /** Makes a stopped apply lane visible, with a limited frequency per topic, and says when it moves again. */
+    /**
+     * Makes a stopped apply lane visible, with a limited frequency per topic, and says when it moves again. A lane
+     * whose thread died gets another one here.
+     */
     private void reportApplyLanes() {
         if (!running) {
             return;
         }
         for (Map.Entry<String, TopicApplyLane> lane : applyLanes.entrySet()) {
             try {
+                lane.getValue().revive();
                 reportApplyLane(lane.getKey(), lane.getValue().status());
             } catch (Throwable t) {
                 LOGGER.log(Level.SEVERE, "Unexpected error reporting the apply lane of topic " + lane.getKey(), t);
