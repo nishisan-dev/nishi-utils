@@ -368,6 +368,60 @@ class ResendLogFileIoTest {
         assertReopenedContent(tempDir, 1_000, expected);
     }
 
+    @ParameterizedTest(name = "registro inteiro no arquivo={0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("O fechamento corta a sobra que ficou pendente")
+    void fechamentoCortaASobraPendente(boolean wholeRecord) throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (ResendLog log = open(tempDir, 1_000, false)) {
+            appendExpecting(log, expected, 1L, 40);
+            FailingFile file = new FailingFile(onlySegment(tempDir));
+            replaceFile(activeSegment(log), file);
+            file.failNextWrite = true;
+            file.wholeBeforeFailure = wholeRecord;
+            file.failTruncate = true;
+            assertFalse(log.append(2L, TIMESTAMP, frame(2L, 400)));
+
+            file.failTruncate = false;
+        }
+        assertFileHoldsExactly(onlySegment(tempDir), expected);
+        assertReopenedContent(tempDir, 1_000, expected);
+    }
+
+    /**
+     * O corte também falha no fechamento: nada é lançado e todos os segmentos são fechados. Ao reabrir, um
+     * registro pela metade é descartado como cauda rasgada. Um registro inteiro não tem marca que o
+     * diferencie de um aceito e volta: é o limite conhecido do formato.
+     */
+    @ParameterizedTest(name = "registro inteiro no arquivo={0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("Corte que falha no fechamento não impede de fechar todos os segmentos")
+    void corteQueFalhaNoFechamentoNaoImpedeDeFechar(boolean wholeRecord) throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        byte[] refused = frame(4L, 400);
+        ResendLog log = open(tempDir, 2, false);
+        appendExpecting(log, expected, 1L, 40);
+        RandomAccessFile first = (RandomAccessFile) segmentField("raf").get(activeSegment(log));
+        appendExpecting(log, expected, 2L, 40);
+        appendExpecting(log, expected, 3L, 40);
+        FailingFile second = new FailingFile(segments(tempDir).get(1));
+        replaceFile(activeSegment(log), second);
+        second.failNextWrite = true;
+        second.wholeBeforeFailure = wholeRecord;
+        second.failTruncate = true;
+        assertFalse(log.append(4L, TIMESTAMP, refused));
+
+        log.close();
+
+        assertFalse(first.getFD().valid(), "o segmento anterior ficou aberto");
+        assertFalse(second.getFD().valid(), "o segmento com a sobra ficou aberto");
+        if (wholeRecord) {
+            expected.put(4L, refused);
+        }
+        assertReopenedContent(tempDir, 2, expected);
+        assertDirectoryHoldsExactly(tempDir, expected);
+    }
+
     /**
      * O registro chega inteiro ao arquivo e o fsync falha: a gravação é recusada, o arquivo volta ao que
      * era e o corte, que também precisa de fsync, fica pendente enquanto o arquivo não sincronizar.
@@ -583,10 +637,11 @@ class ResendLogFileIoTest {
         assertReopenedContent(tempDir, 5, expected);
     }
 
-    /** Arquivo de segmento que, quando pedido, grava só metade da próxima gravação ou recusa o corte. */
+    /** Arquivo de segmento que, quando pedido, falha na próxima gravação, no meio ou no fim, ou no corte. */
     private static final class FailingFile extends RandomAccessFile {
 
         private boolean failNextWrite;
+        private boolean wholeBeforeFailure;
         private boolean failTruncate;
 
         FailingFile(Path file) throws IOException {
@@ -597,8 +652,8 @@ class ResendLogFileIoTest {
         public void write(byte[] bytes) throws IOException {
             if (failNextWrite) {
                 failNextWrite = false;
-                super.write(bytes, 0, bytes.length / 2);
-                throw new IOException("falha simulada no meio da gravação");
+                super.write(bytes, 0, wholeBeforeFailure ? bytes.length : bytes.length / 2);
+                throw new IOException("falha simulada na gravação");
             }
             super.write(bytes);
         }

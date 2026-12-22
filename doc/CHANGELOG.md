@@ -210,8 +210,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Gravação do op-log que falha não deixa rastro:** quando a gravação de um registro ou o `fsync` dela falha (disco
   cheio, por exemplo), o arquivo é cortado de volta ao fim do último registro aceito. Antes, o registro recusado podia
   voltar depois do restart, e o resto de uma gravação parcial podia ficar atrás de um registro mais curto e impedir a
-  reabertura do op-log do tópico. Se o corte também falhar, ele é repetido antes da próxima gravação, e as escritas do
-  tópico são recusadas até ele funcionar.
+  reabertura do op-log do tópico. Se o corte também falhar, ele é repetido antes da próxima gravação e no fechamento, e
+  as escritas do tópico são recusadas até ele funcionar.
 - **`Replication operation interrupted` quer dizer resultado desconhecido, não recusa:** a escrita pode ter sido
   gravada e replicada, e repeti-la grava de novo (numa fila, o item duplica). A ambiguidade não é nova: já acontecia
   quando a interrupção chegava durante a espera da confirmação. Com a correção acima, vale também para a thread que já

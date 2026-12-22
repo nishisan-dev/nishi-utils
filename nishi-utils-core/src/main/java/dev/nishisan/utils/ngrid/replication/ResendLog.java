@@ -87,7 +87,8 @@ import java.util.logging.Logger;
  * <p>Failed appends: a record whose write or {@code fsync} fails is refused, and the file is cut back
  * to where the record started, so a restart can neither bring the refused record back nor find its
  * remains behind a shorter one. If the cut fails too, it is retried before the next append (and before
- * the segment rolls), which is refused for as long as the cut does not succeed.
+ * the segment rolls), which is refused for as long as the cut does not succeed, and once more on
+ * {@link #close}.
  */
 final class ResendLog implements Closeable {
 
@@ -376,6 +377,15 @@ final class ResendLog implements Closeable {
                 return;
             }
             closed = true;
+            if (active != null) {
+                // Only the active segment can hold a refused tail: a roll requires the cut.
+                try {
+                    active.dropRefusedTail();
+                } catch (IOException e) {
+                    LOGGER.log(Level.WARNING, "Failed to cut a refused record from " + active.file
+                            + " on close; if it is whole, it comes back when the log reopens", e);
+                }
+            }
             for (Segment segment : segments) {
                 segment.close();
             }
