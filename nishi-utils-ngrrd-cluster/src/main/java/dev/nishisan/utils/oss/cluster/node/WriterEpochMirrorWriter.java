@@ -40,8 +40,8 @@ import java.util.logging.Logger;
  * <p><b>Uma execução por vez.</b> {@code scheduled} fica verdadeiro do agendamento ao fim da execução, e o pedido só
  * sai de {@code pending} com o lock tomado, logo antes de gravar. Com uma gravação presa, os pedidos novos se fundem
  * em {@code pending} sem acumular execuções, e a última configuração pedida é a última gravada. Ao terminar, a
- * execução solta {@code scheduled} e só então relê {@code pending}: o pedido que chegou depois da última leitura e
- * achou {@code scheduled} ainda verdadeiro ganha outra execução.</p>
+ * execução solta {@code scheduled} e só então relê {@code pending}: o pedido que achou {@code scheduled} ainda
+ * verdadeiro aparece nessa leitura e ganha outra execução; o que chega depois da soltura agenda a sua.</p>
  *
  * <p><b>Falhas.</b> Nenhuma deixa {@code scheduled} preso. A gravação é de melhor esforço: {@link RuntimeException}
  * vai para o log e o pedido se perde (o líder reafirma o espelho na próxima alocação). {@link Error} não é engolido:
@@ -76,6 +76,8 @@ final class WriterEpochMirrorWriter implements AutoCloseable {
     private volatile boolean ran;
     private volatile boolean closed;
     private volatile Runnable beforeReleaseHook = () -> {
+    };
+    private volatile Runnable afterReleaseHook = () -> {
     };
 
     /**
@@ -131,9 +133,14 @@ final class WriterEpochMirrorWriter implements AutoCloseable {
         return applied.get();
     }
 
-    /** Gancho de teste: roda depois da última leitura de {@code pending} e antes de soltar {@code scheduled}. */
+    /** Gancho de teste: roda imediatamente antes de o fim da execução soltar {@code scheduled}. */
     void beforeReleaseHook(Runnable hook) {
         this.beforeReleaseHook = Objects.requireNonNull(hook, "hook");
+    }
+
+    /** Gancho de teste: roda logo depois de o fim da execução soltar {@code scheduled}. */
+    void afterReleaseHook(Runnable hook) {
+        this.afterReleaseHook = Objects.requireNonNull(hook, "hook");
     }
 
     private void schedule() {
@@ -155,15 +162,21 @@ final class WriterEpochMirrorWriter implements AutoCloseable {
         Request leftPending = null;
         try {
             leftPending = writeLatest();
-            beforeReleaseHook.run();
         } finally {
-            scheduled.set(false);
+            release();
             // Só depois de soltar: quem pediu antes disto achou scheduled verdadeiro e não agendou.
             Request next = pending.get();
             if (next != null && next != leftPending) {
                 schedule();
             }
         }
+    }
+
+    /** Solta a vaga da execução; os ganchos ficam colados à soltura, dos dois lados. */
+    private void release() {
+        beforeReleaseHook.run();
+        scheduled.set(false);
+        afterReleaseHook.run();
     }
 
     /**

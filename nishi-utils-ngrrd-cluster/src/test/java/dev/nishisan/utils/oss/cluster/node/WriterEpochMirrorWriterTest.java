@@ -55,8 +55,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Gravação assíncrona do espelho de votantes do registrador de época (M-b da revisão): a alocação, sob o lock do
- * alocador, nunca espera o {@code put} do espelho; pedidos seguidos se fundem no último, uma execução por vez; o reset descarta
- * a gravação pendente; o fechamento não espera a gravação em curso.
+ * alocador, nunca espera o {@code put} do espelho; pedidos seguidos se fundem no último, uma execução por vez; o
+ * reset descarta a gravação pendente; o fechamento não espera a gravação em curso.
  */
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
 class WriterEpochMirrorWriterTest {
@@ -284,9 +284,12 @@ class WriterEpochMirrorWriterTest {
         assertEquals(List.of(B), written);
     }
 
-    /** O instante do pedido perdido: depois da última leitura de {@code pending} e antes de soltar {@code scheduled}. */
+    /**
+     * O instante do pedido perdido: imediatamente antes de soltar {@code scheduled}. O pedido não agenda (a vaga está
+     * ocupada), então a leitura de {@code pending} tem de vir depois da soltura; lida antes, o pedido fica parado.
+     */
     @Test
-    void pedidoEntreAUltimaLeituraEOFimDaExecucaoDisparaOutra() {
+    void pedidoImediatamenteAntesDeSoltarAVagaDisparaOutraExecucao() {
         ManualExecutor executor = new ManualExecutor();
         List<Map<String, Long>> written = new ArrayList<>();
         WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(written::add, executor, Duration.ZERO);
@@ -300,6 +303,24 @@ class WriterEpochMirrorWriterTest {
         executor.runFrom(1);
         assertEquals(List.of(A, B), written);
         assertEquals(2, executor.scheduled(), "sem pedido novo, nenhuma execução a mais");
+    }
+
+    /** O caso simétrico: logo depois da soltura, o pedido agenda a própria execução, e a que termina não agenda outra. */
+    @Test
+    void pedidoLogoDepoisDeSoltarAVagaAgendaUmaSoExecucao() {
+        ManualExecutor executor = new ManualExecutor();
+        List<Map<String, Long>> written = new ArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(written::add, executor, Duration.ZERO);
+        writer.afterReleaseHook(once(() -> {
+            writer.request(B);
+            assertEquals(2, executor.scheduled(), "a vaga já está livre");
+        }));
+        writer.request(A);
+        executor.run(0);
+        assertEquals(2, executor.scheduled(), "a execução que terminou não agendou outra para o mesmo pedido");
+        executor.runFrom(1);
+        assertEquals(List.of(A, B), written);
+        assertEquals(2, executor.scheduled());
     }
 
     @Test
