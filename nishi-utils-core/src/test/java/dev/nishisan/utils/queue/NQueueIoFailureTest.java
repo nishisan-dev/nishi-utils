@@ -175,6 +175,33 @@ class NQueueIoFailureTest {
         assertEquals(List.of("a"), NQueueFaults.reopenAndDrain(tempDir, NAME));
     }
 
+    /**
+     * O corte da sobra também falhou, e o registro seguinte é menor que ela: os outros dois do lote recusado
+     * continuariam inteiros e alinhados no arquivo, e a reconstrução pelo log os traria de volta.
+     */
+    @Test
+    void sobraQueNaoPodeSerCortadaNaoEEsquecidaDepoisDeUmaGravacaoMenor() throws Exception {
+        NQueue.Options options = options().withResetOnRestart(true);
+        Path log = tempDir.resolve(NAME).resolve("data.log");
+        try (NQueue<String> queue = filled(options, "a")) {
+            long recordSize = Files.size(log);
+            queue.testSetIoHook(NQueueFaults.fail(QueueIoProbe.Step.META_WRITE, false, 1));
+            assertThrows(IOException.class, () -> queue.offerBatchLocked(
+                    List.of(pending("x"), pending("y"), pending("z")), true));
+            assertEquals(4 * recordSize, Files.size(log), "o lote chegou ao log antes de falhar");
+
+            queue.testSetIoHook(NQueueFaults.fail(QueueIoProbe.Step.DATA_TRUNCATE, false, 1));
+            queue.offer("b");
+            assertEquals(4 * recordSize, Files.size(log), "o corte falhou, e o offer não depende dele");
+            queue.sync();
+            assertEquals(2 * recordSize, Files.size(log), "a operação seguinte corta o que restou");
+            queue.testSetIoHook(null);
+        }
+        try (NQueue<String> queue = NQueue.open(tempDir, NAME, options)) {
+            assertEquals(List.of("a", "b"), NQueueFaults.drain(queue));
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({ "DATA_WRITE,false", "DATA_WRITE,true", "DATA_SYNC,false", "DATA_SYNC,true", "META_WRITE,false",
             "META_WRITE,true" })
@@ -308,6 +335,10 @@ class NQueueIoFailureTest {
     /** Sem compactação enquanto houver item: os passos observados são só os da operação. */
     private static NQueue.Options options() {
         return NQueue.Options.defaults().withShortCircuit(false).withCompactionWasteThreshold(1.0d);
+    }
+
+    private static NQueue.PendingItem<String> pending(String item) {
+        return new NQueue.PendingItem<>(item, null, NQueueHeaders.empty(), null);
     }
 
     private NQueue<String> filled(NQueue.Options options, String... items) throws IOException {

@@ -1310,6 +1310,8 @@ public class NQueue<T> implements Closeable {
         if (items.isEmpty())
             return -1;
         settlePendingStateLocked();
+        // Still set if the leftovers of an earlier failure could not be cut: this batch may be shorter than them.
+        boolean leftovers = tailDirty;
         long firstStart = producerOffset, newLastIndex = globalSequence.get();
         tailDirty = true;
         recordAppender.begin(dataFile, firstStart);
@@ -1333,7 +1335,7 @@ public class NQueue<T> implements Closeable {
         commitStateLocked(recordCount == 0 ? firstStart : consumerOffset, newProducerOffset,
                 recordCount + items.size(), newLastIndex);
         globalSequence.set(newLastIndex);
-        tailDirty = false;
+        tailDirty = leftovers;
         approximateSize.addAndGet(items.size());
         notEmpty.signalAll();
         compactIfNeededLocked();
@@ -1498,11 +1500,13 @@ public class NQueue<T> implements Closeable {
             writeMetaLocked(consumerOffset, producerOffset, recordCount, lastIndex);
         if (tailDirty) {
             try {
+                ioProbe.before(QueueIoProbe.Step.DATA_TRUNCATE);
                 dataFile.truncate(producerOffset);
+                ioProbe.after(QueueIoProbe.Step.DATA_TRUNCATE);
                 tailDirty = false;
             } catch (IOException ignored) {
-                // Nothing reads past producerOffset and the next append overwrites it. Cutting it only
-                // keeps a rebuild from the log from finding records whose offer failed.
+                // Nothing reads past producerOffset. Cutting it only keeps a rebuild from the log from
+                // finding records whose offer failed; the next operation tries again.
             }
         }
     }
