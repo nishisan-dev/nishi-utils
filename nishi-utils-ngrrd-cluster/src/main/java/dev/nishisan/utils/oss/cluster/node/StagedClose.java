@@ -31,7 +31,8 @@ public interface StagedClose extends AutoCloseable {
 
     /**
      * Sinaliza a parada, se preciso, e espera o que está em curso dentro de {@code budget}. Só a primeira chamada
-     * espera: uma segunda, mesmo concorrente, volta na hora.
+     * espera: uma segunda, mesmo concorrente, volta na hora. Quem fecha o nó a partir de várias threads serializa por fora
+     * ({@link CloseGuard}).
      */
     void closeWithin(CloseBudget budget);
 

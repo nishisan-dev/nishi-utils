@@ -1,0 +1,93 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+package dev.nishisan.utils.oss.cluster.node;
+
+import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.logging.Logger;
+
+/**
+ * Garante um único fechamento por vez de um nó. A segunda chamada, vinda de outra thread, espera a primeira terminar: se
+ * seguisse em frente, fecharia journal, volume e rede enquanto a primeira ainda espera quem grava neles. A chamada feita de
+ * dentro do próprio fechamento, na mesma thread, volta na hora.
+ *
+ * <p>A espera tem limite, acima da soma dos prazos das etapas. Ele só importa para quem chama {@code close()} de um callback
+ * que segura um lock de que o fechamento precisa, como o de troca de liderança do NGrid: sem limite, as duas threads
+ * travariam uma na outra. Vencido o limite, a segunda chamada volta com aviso e sem fechar nada.</p>
+ */
+final class CloseGuard {
+    private static final Logger LOGGER = Logger.getLogger(CloseGuard.class.getName());
+    /** Acima da soma nominal das etapas do fechamento de um nó com tudo preso (cerca de 85 s). */
+    private static final Duration CONCURRENT_WAIT = Duration.ofMinutes(2);
+
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Duration concurrentWait;
+    /** Só sob o lock. */
+    private boolean finished;
+
+    CloseGuard() {
+        this(CONCURRENT_WAIT);
+    }
+
+    CloseGuard(Duration concurrentWait) {
+        this.concurrentWait = Objects.requireNonNull(concurrentWait, "concurrentWait");
+    }
+
+    /**
+     * Roda {@code shutdown} se nenhum fechamento terminou antes. Um que saiu com exceção não conta como terminado: a
+     * chamada seguinte tenta de novo.
+     */
+    void run(Runnable shutdown) {
+        if (lock.isHeldByCurrentThread()) {
+            return;
+        }
+        if (!acquire()) {
+            LOGGER.warning("Fechamento iniciado por outra thread não terminou em " + concurrentWait.toSeconds()
+                    + " s; esta chamada volta sem esperar mais");
+            return;
+        }
+        try {
+            if (!finished) {
+                shutdown.run();
+                finished = true;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Espera a vez até o limite. Uma interrupção não encurta a espera; a flag volta ligada na saída. */
+    private boolean acquire() {
+        long deadline = System.nanoTime() + concurrentWait.toNanos();
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    return lock.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+}

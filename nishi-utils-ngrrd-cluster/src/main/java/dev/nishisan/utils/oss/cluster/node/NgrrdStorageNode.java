@@ -135,6 +135,9 @@ public final class NgrrdStorageNode implements Closeable {
     /** Reflip pela cadeia de tags e liberação administrativa, no líder (8.16.0). */
     private dev.nishisan.utils.oss.cluster.rebalance.CustodyReconciler custodyReconciler;
 
+    /** Um fechamento por vez, venha de {@link #close()} ou de {@link #closeAbruptly()}. */
+    private final CloseGuard closing = new CloseGuard();
+
     /** Intervalo da coleta dos cercamentos de custódia (§2.5). */
     private static final Duration CUSTODY_FENCE_GC_INTERVAL = Duration.ofHours(1);
 
@@ -810,19 +813,27 @@ public final class NgrrdStorageNode implements Closeable {
      * de force ({@code shutdown} + espera de 5 s, só depois do registry) → nó NGrid → registro de
      * volumes. Erros de cada etapa são logados, não propagados — um recurso não fechado não deve
      * impedir o fechamento dos demais.
+     *
+     * <p>Idempotente. Chamado enquanto outra thread já fecha o nó, espera esse fechamento terminar; chamado de dentro do
+     * próprio fechamento, volta na hora (ver {@link CloseGuard}).</p>
      */
     @Override
     public void close() {
-        close(false);
+        closing.run(() -> close(false));
     }
 
     /**
      * <strong>Só para testes</strong> (não faz parte da API): simula a queda abrupta do processo quanto à definição
      * persistida. Derruba o transporte primeiro, como uma queda de rede, e abandona o {@link BindingCommitter} sem o
      * último commit: os vínculos da janela em curso se perdem, como numa queda real. O resto fecha como em
-     * {@link #close()}, para liberar o volume e o journal no mesmo processo e permitir subir o nó de novo.
+     * {@link #close()}, para liberar o volume e o journal no mesmo processo e permitir subir o nó de novo. Divide com
+     * {@link #close()} a regra de um fechamento por vez.
      */
     void closeAbruptly() {
+        closing.run(this::shutdownAbruptly);
+    }
+
+    private void shutdownAbruptly() {
         bindingCommitter.abandon();
         safely("NGrid node", () -> {
             try {

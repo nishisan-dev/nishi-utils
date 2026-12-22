@@ -1,0 +1,100 @@
+package dev.nishisan.utils.oss.cluster.node;
+
+import dev.nishisan.utils.oss.cluster.rebalance.ThreadGate;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.net.ServerSocket;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Quem chama {@link NgrrdStorageNode#close()} e em que condições: os recursos só fecham depois de quem grava neles. */
+@Timeout(value = 120, unit = TimeUnit.SECONDS)
+class NgrrdStorageNodeCloseTest {
+    /** Folga para um fechamento indevido chegar ao journal; menor que o prazo comum (10 s) que segura o devido. */
+    private static final Duration OBSERVED = Duration.ofSeconds(4);
+
+    @TempDir Path base;
+    private NgrrdStorageNode node;
+    private FileChannel journal;
+    private final ThreadGate gate = new ThreadGate();
+
+    @BeforeEach
+    void setUp() throws Exception {
+        node = NgrrdStorageNode.start(StorageNodeConfig.builder()
+                .nodeId("storage-solo").port(freePort())
+                .dataDir(base.resolve("data")).volumeDir(base.resolve("volume"))
+                .shardCount(2).segmentBytes(1L << 20).initialShardCapacityBytes(1L << 20)
+                .bootDiscoveryWindow(Duration.ZERO).build());
+        journal = (FileChannel) read(node.registry().lifecycle().journal(), "channel");
+    }
+
+    @AfterEach
+    void tearDown() {
+        gate.open();
+        node.close();
+    }
+
+    /** Prende a thread da recuperação de exclusões, a primeira que o fechamento espera, até o portão abrir. */
+    private void holdDurableWriter() throws Exception {
+        SeriesDeleteHandler deleteHandler = (SeriesDeleteHandler) read(node, "deleteHandler");
+        deleteHandler.closeTimeoutForTests(Duration.ofSeconds(60)); // vale o prazo comum
+        ((ExecutorService) read(deleteHandler, "recovery")).execute(gate);
+        gate.awaitHolder();
+    }
+
+    private void assertJournalStaysOpen(String message) throws InterruptedException {
+        long deadline = System.nanoTime() + OBSERVED.toNanos();
+        while (System.nanoTime() < deadline) {
+            assertTrue(journal.isOpen(), message);
+            Thread.sleep(20L);
+        }
+    }
+
+    private static Thread start(String name, Runnable action) {
+        Thread thread = new Thread(action, name);
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void segundoFechamentoEsperaOPrimeiroTerminar(boolean abrupt) throws Exception {
+        holdDurableWriter();
+        Thread first = ThreadGate.closing(node::close);
+        Thread second = start("test-second-closer", abrupt ? node::closeAbruptly : node::close);
+
+        assertJournalStaysOpen("o segundo fechamento fechou o journal com uma gravação em curso");
+        assertTrue(first.isAlive(), "o primeiro fechamento ainda espera a gravação");
+        assertTrue(second.isAlive(), "o segundo fechamento voltou antes do primeiro");
+        gate.open();
+        ThreadGate.join(first);
+        ThreadGate.join(second);
+        assertFalse(journal.isOpen());
+    }
+
+    private static Object read(Object target, String name) throws ReflectiveOperationException {
+        Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
+    }
+
+    private static int freePort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+}
