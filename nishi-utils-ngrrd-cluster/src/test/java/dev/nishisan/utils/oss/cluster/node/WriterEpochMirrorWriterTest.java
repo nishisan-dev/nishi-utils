@@ -52,7 +52,6 @@ import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -69,8 +68,23 @@ class WriterEpochMirrorWriterTest {
     private static final Map<String, Long> B = Map.of("A", 1L, "B", 2L);
     private static final Map<String, Long> C = Map.of("A", 1L, "B", 2L, "C", 3L);
 
-    private static Executor virtualThreads() {
-        return command -> Thread.ofVirtual().start(command);
+    /** Uma thread virtual por execução, como em produção, com como esperar todas terminarem. */
+    private static final class VirtualThreadExecutor implements Executor {
+        private final List<Thread> threads = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void execute(Runnable execution) {
+            Thread thread = Thread.ofVirtual().unstarted(execution);
+            threads.add(thread);
+            thread.start();
+        }
+
+        /** Uma execução agenda a seguinte antes de terminar, então o laço também alcança as reagendadas. */
+        void joinAll() throws InterruptedException {
+            for (int i = 0; i < threads.size(); i++) {
+                join(threads.get(i));
+            }
+        }
     }
 
     /** Executor que só guarda as execuções agendadas: o teste decide quando e em que thread cada uma roda. */
@@ -162,32 +176,25 @@ class WriterEpochMirrorWriterTest {
         };
     }
 
+    /** Com threads virtuais, como em produção: os pedidos voltam com a gravação presa e se fundem no último. */
     @Test
     void pedidoVoltaNaHoraComAGravacaoBloqueadaEPedidosSeFundemNoUltimo() throws Exception {
-        CountDownLatch release = new CountDownLatch(1);
-        CountDownLatch started = new CountDownLatch(1);
-        List<Map<String, Long>> applied = new CopyOnWriteArrayList<>();
-        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(voters -> {
-            started.countDown();
-            try {
-                release.await();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            applied.add(voters);
-        }, virtualThreads(), Duration.ZERO);
-        writer.request(Map.of("A", 1L));
-        assertTrue(started.await(10, TimeUnit.SECONDS));
-        // A gravação só é solta depois dos pedidos: se um deles a esperasse, o teste não passaria daqui.
-        writer.request(Map.of("A", 1L, "B", 2L));
-        writer.request(Map.of("A", 1L, "B", 2L, "C", 3L));
-        release.countDown();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (writer.applied() < 2 && System.nanoTime() < deadline) {
-            Thread.sleep(10);
-        }
-        assertEquals(2, applied.size(), "o primeiro e o último; o do meio se fundiu: " + applied);
-        assertEquals(Set.of("A", "B", "C"), applied.get(1).keySet());
+        VirtualThreadExecutor executor = new VirtualThreadExecutor();
+        StuckFirstWrite write = new StuckFirstWrite();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(write, executor, Duration.ZERO);
+        writer.request(A);
+        write.awaitStarted();
+        Thread requests = Thread.ofPlatform().daemon().start(() -> {
+            writer.request(B);
+            writer.request(C);
+        });
+        // A gravação só é solta depois: se um pedido a esperasse, esta thread não terminaria.
+        join(requests);
+        assertEquals(List.of(A), write.written, "a primeira gravação segue presa");
+        write.release();
+        executor.joinAll();
+        assertEquals(List.of(A, C), write.written, "o primeiro e o último; o do meio se fundiu");
+        assertEquals(2, writer.applied());
     }
 
     @Test
@@ -309,7 +316,7 @@ class WriterEpochMirrorWriterTest {
         assertEquals(2, executor.scheduled(), "sem pedido novo, nenhuma execução a mais");
     }
 
-    /** O caso simétrico: logo depois da soltura, o pedido agenda a própria execução, e a que termina não agenda outra. */
+    /** O caso simétrico: logo depois da soltura, o pedido agenda a própria execução; a que termina, nenhuma. */
     @Test
     void pedidoLogoDepoisDeSoltarAVagaAgendaUmaSoExecucao() {
         ManualExecutor executor = new ManualExecutor();
@@ -430,6 +437,27 @@ class WriterEpochMirrorWriterTest {
         waiting.interrupt();
         join(waiting);
         assertEquals(List.of(A), written);
+    }
+
+    /** A gravação que falhou também conta para o intervalo: com o catálogo fora, o escritor não insiste sem pausa. */
+    @Test
+    void gravacaoSeguinteAUmaFalhaEsperaOIntervaloMinimo() throws Exception {
+        ManualExecutor executor = new ManualExecutor();
+        List<Map<String, Long>> attempts = new CopyOnWriteArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(voters -> {
+            attempts.add(voters);
+            throw new IllegalStateException("sem líder");
+        }, executor, Duration.ofHours(1));
+        writer.request(A);
+        executor.run(0);
+        writer.request(B);
+        Thread second = executor.start(1);
+        awaitState(second, Thread.State.TIMED_WAITING);
+        assertEquals(List.of(A), attempts, "a segunda gravação espera o intervalo");
+        second.interrupt();
+        join(second);
+        assertEquals(List.of(A), attempts);
+        assertTrue(WriterEpochRequestHandler.MIRROR_MIN_INTERVAL.isPositive(), "produção tem intervalo mínimo");
     }
 
     @Test
@@ -799,32 +827,31 @@ class WriterEpochMirrorWriterTest {
     void alocacaoNaoEsperaOPutDoEspelho() throws Exception {
         WriterEpochTestCluster cluster = new WriterEpochTestCluster("A", "B", "C");
         WriterEpochTestCluster.LeaderView view = cluster.leader("L", "A", cluster.ids());
-        CountDownLatch release = new CountDownLatch(1);
-        CountDownLatch blocked = new CountDownLatch(1);
-        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(voters -> {
-            blocked.countDown();
-            try {
-                release.await();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }, virtualThreads(), Duration.ZERO);
+        VirtualThreadExecutor executor = new VirtualThreadExecutor();
+        StuckFirstWrite write = new StuckFirstWrite();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(write, executor, Duration.ZERO);
         WriterEpochLeader.Environment base = view.environment("A");
         WriterEpochAllocator allocator = new WriterEpochAllocator(new WriterEpochLeader(view.waves(),
                 new AsyncMirror(base, writer), Set.of()));
+        List<Long> epochs = new CopyOnWriteArrayList<>();
         try {
-            allocator.init(cluster.ids(), Set.of(), Duration.ofSeconds(5));
-            assertTrue(blocked.await(10, TimeUnit.SECONDS), "a gravação do espelho está bloqueada");
-            long before = System.nanoTime();
-            for (int i = 0; i < 20; i++) {
-                assertNotNull(allocator.acquire("t", Duration.ofSeconds(5)));
-            }
-            assertTrue(System.nanoTime() - before < TimeUnit.SECONDS.toNanos(5),
-                    "20 alocações com o put do espelho bloqueado");
+            // O init já pede o espelho sob o lock do alocador: ele e as alocações têm de terminar com o put preso.
+            Thread allocations = Thread.ofPlatform().daemon().start(() -> {
+                allocator.init(cluster.ids(), Set.of(), Duration.ofSeconds(30));
+                awaitQuietly(write.started);
+                for (int i = 0; i < 20; i++) {
+                    epochs.add(allocator.acquire("t", Duration.ofSeconds(30)));
+                }
+            });
+            join(allocations);
+            assertEquals(20, epochs.size(), "20 alocações com o put do espelho bloqueado");
+            assertEquals(1, write.written.size(), "a primeira gravação segue presa");
+            assertEquals(0, writer.applied());
         } finally {
-            release.countDown();
+            write.release();
             allocator.close();
         }
+        executor.joinAll();
     }
 
     /** Ambiente que delega tudo e manda o espelho para o {@link WriterEpochMirrorWriter}, como o de produção. */
