@@ -107,8 +107,13 @@ final class ResendLogStore implements Closeable {
         if (hook != null) {
             hook.accept(topic);
         }
-        return new ResendLog(topic, baseDir.resolve(dirName(topic)), segmentMaxEntries, segmentMaxAge, segmentMaxBytes,
+        return new ResendLog(topic, directoryOf(topic), segmentMaxEntries, segmentMaxAge, segmentMaxBytes,
                 retentionTime, maxEntries, maxSegments, fsync);
+    }
+
+    /** Directory of the topic's log, whether or not it exists. */
+    Path directoryOf(String topic) {
+        return baseDir.resolve(dirName(topic));
     }
 
     /**
