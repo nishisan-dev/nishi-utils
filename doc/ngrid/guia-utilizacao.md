@@ -566,7 +566,7 @@ Limites que valem para todas as chamadas:
 - **`peek()` não reserva o item.** Se o líder muda entre o `peek()` e o `poll()`, o `poll()` pode avançar por cima de um item diferente do que foi lido.
 - **Replicação assíncrona.** Uma escrita confirmada, inclusive a do cursor, pode se perder na queda do líder.
 - **Retenção.** Um consumidor atrasado além da retenção é avançado para o item mais antigo disponível.
-- **Cursor e snapshot.** O cursor guarda o número do registro na fila do líder, e cada nó numera os registros da própria fila. Um nó reinstalado por snapshot recomeça a numeração. Se ele vira líder, um consumidor com o cursor maior que o fim da fila dele recebe vazio até a fila alcançar aquele número, e o que chegar até lá é pulado.
+- **Cursor e snapshot.** O cursor guarda o número do registro na fila do líder, e cada nó numera os registros da própria fila. Um nó reinstalado por snapshot recomeça a numeração. Se ele vira líder, um consumidor com o cursor maior que o fim da fila dele recebe vazio até a fila alcançar aquele número, e o que chegar até lá é pulado. Com o cursor dentro da fila, ele pode pular ou repetir itens na troca, sem nenhum sinal.
 - **Vários consumidores.** Use um consumidor por vez para cada par `groupId`/`consumerId`. Numa fila `DELETE_ON_CONSUME`, vários `poll()` simultâneos no líder podem receber o mesmo item e perder outro.
 
 Quando o líder muda, só relê itens o consumidor cujo cursor nenhum nó lembra. Quem continua no mesmo nó envia o cursor que tem ali, e o novo líder parte dele.

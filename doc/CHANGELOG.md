@@ -286,7 +286,8 @@ gravar.
 ### Limitações conhecidas
 - Fila distribuída, cursor de consumidor: ele guarda o número do registro na fila do líder, e um nó instalado por
   snapshot recomeça a numeração da própria fila. Se esse nó vira líder, um consumidor com o cursor maior que o fim da
-  fila recebe vazio até ela alcançar aquele número, e os itens que chegarem até lá são pulados.
+  fila recebe vazio até ela alcançar aquele número, e os itens que chegarem até lá são pulados. Com o cursor dentro da
+  fila, ele pode pular ou repetir itens na troca, sem nenhum sinal.
 - Fila distribuída `DELETE_ON_CONSUME`: vários `poll()` simultâneos no líder podem receber o mesmo item e perder outro.
 - Replicação assíncrona do NGrid: escrita confirmada pode se perder numa queda abrupta do líder; é a raiz das
   ressalvas do `FENCED` e da regressão do catálogo forte. Séries sem marca de custódia seguem expostas a ela.
