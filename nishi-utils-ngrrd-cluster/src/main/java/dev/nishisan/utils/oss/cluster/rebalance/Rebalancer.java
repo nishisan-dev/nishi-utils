@@ -375,7 +375,8 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
      * todo ciclo (agendado ou {@link #triggerNow()}), inclusive quando o plano do ciclo veio vazio (seção
      * 1 da spec do M4: um nó já sem séries só precisa desta verificação, sem nenhum movimento a fazer).
      * Best-effort: uma falha ao gravar (ex.: liderança perdida entre a leitura e a escrita) só é logada —
-     * o próximo ciclo tenta de novo.
+     * o próximo ciclo tenta de novo. Com o coordenador em fechamento nada é promovido: a condução parada deixa a série
+     * {@code MIGRATING} no nó, e quem decide é o próximo líder.
      */
     private void promoteDrainedNodes() {
         if (!leaderView.isLeader() || !nodesCaughtUp.getAsBoolean()) {
@@ -387,6 +388,12 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
         // varredura do catálogo — um placement MIGRATING solto (ex.: de uma migração já resolvida por
         // outro líder, catálogo ainda não convergiu) não deveria mais bloquear a promoção a DRAINED.
         Set<String> migratingSources = coordinator.activeSourceNodeIds();
+        // Nesta ordem: no fechamento o coordenador liga a parada antes de qualquer condução sair, e só então o id dela deixa
+        // o conjunto lido acima. Se um id faltou ali por causa do fechamento, a parada já é visível aqui; parada ainda não
+        // visível significa que nenhum faltou por esse motivo.
+        if (coordinator.isClosed()) {
+            return;
+        }
         long now = clock.millis();
         for (StorageNodeStatus status : catalog.nodesLocal()) {
             if (status.state() != NodeState.DRAINING) {
@@ -404,6 +411,9 @@ public final class Rebalancer implements LeadershipListener, ClusterCoordinator.
                         .filter(current -> current.state() == NodeState.DRAINING);
                 if (fresh.isEmpty()) {
                     continue;
+                }
+                if (coordinator.isClosed()) {
+                    return; // o nó começou a fechar enquanto esta thread esperava o lock: a decisão fica para o próximo líder
                 }
                 catalog.putNodeStatus(fresh.get().withState(NodeState.DRAINED, now));
                 LOGGER.info("NGRRD_NODE_DRAINED nodeId=" + status.nodeId());

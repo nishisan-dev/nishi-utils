@@ -961,6 +961,16 @@ public final class MigrationCoordinator implements LeadershipListener, StagedClo
                 .collect(Collectors.toUnmodifiableSet());
     }
 
+    /**
+     * Se o fechamento já foi sinalizado ({@link #signalClose()}). Quem usa {@link #activeSourceNodeIds()} para concluir que
+     * um nó não tem migração de saída confere isto <strong>depois</strong> daquela leitura: no fechamento a condução para
+     * com o placement ainda {@code MIGRATING} e o id sai de {@link #activeMigrationIds}, mas {@code closed} já estava
+     * ligado antes disso.
+     */
+    boolean isClosed() {
+        return closed;
+    }
+
     /** Quantidade de migrações que este coordenador está ativamente conduzindo agora. */
     public int activeMigrationCount() {
         return activeMigrationIds.size();
