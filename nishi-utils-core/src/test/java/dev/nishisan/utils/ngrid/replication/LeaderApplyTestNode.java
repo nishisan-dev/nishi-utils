@@ -42,6 +42,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -164,6 +165,8 @@ final class LeaderApplyTestNode implements AutoCloseable {
         volatile Consumer<String> onEncodedValue;
         private final Map<String, Gate> gates = new ConcurrentHashMap<>();
         private final Map<String, ConcurrentLinkedQueue<Throwable>> failures = new ConcurrentHashMap<>();
+        private final Map<String, Exception> brokenValues = new ConcurrentHashMap<>();
+        private final Map<String, AtomicInteger> attempts = new ConcurrentHashMap<>();
 
         /** Segura o {@code apply} do valor até o teste liberar. */
         Gate gate(String value) {
@@ -173,6 +176,21 @@ final class LeaderApplyTestNode implements AutoCloseable {
         /** Faz as próximas aplicações do valor lançarem estes erros, um por tentativa. */
         void failNext(String value, Throwable... errors) {
             failures.computeIfAbsent(value, ignored -> new ConcurrentLinkedQueue<>()).addAll(List.of(errors));
+        }
+
+        /** Faz toda aplicação do valor lançar este erro, até {@link #heal}. */
+        void breakOn(String value, Exception error) {
+            brokenValues.put(value, error);
+        }
+
+        void heal(String value) {
+            brokenValues.remove(value);
+        }
+
+        /** Quantas vezes o {@code apply} do valor começou. */
+        int attempts(String value) {
+            AtomicInteger count = attempts.get(value);
+            return count == null ? 0 : count.get();
         }
 
         void releaseAll() {
@@ -196,6 +214,7 @@ final class LeaderApplyTestNode implements AutoCloseable {
         public void apply(UUID operationId, Object payload) throws Exception {
             String value = new String((byte[]) payload, StandardCharsets.UTF_8);
             applyThreads.add(Thread.currentThread().getName());
+            attempts.computeIfAbsent(value, ignored -> new AtomicInteger()).incrementAndGet();
             Gate gate = gates.get(value);
             if (gate != null) {
                 gate.entered.countDown();
@@ -208,6 +227,10 @@ final class LeaderApplyTestNode implements AutoCloseable {
             }
             if (failure instanceof Exception exception) {
                 throw exception;
+            }
+            Exception broken = brokenValues.get(value);
+            if (broken != null) {
+                throw broken;
             }
             applied.add(value);
         }

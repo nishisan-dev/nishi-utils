@@ -16,6 +16,12 @@
  */
 package dev.nishisan.utils.ngrid.replication;
 
+import com.fasterxml.jackson.core.JacksonException;
+
+import java.io.IOException;
+import java.io.ObjectStreamException;
+import java.io.UTFDataFormatException;
+import java.nio.charset.CharacterCodingException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +40,10 @@ import java.util.logging.Logger;
  * its own FIFO queue and its own thread: the caller enqueues under the topic's emission lock, right after the op-log
  * accepted the operation, so the queue order is the sequence order, and a slow topic only delays itself.
  *
+ * <p>A storage failure does not skip the operation: the op-log has it and the followers apply it. The lane repeats the
+ * same operation, in its turn and with no limit of attempts, and refuses new operations until it goes through. Any
+ * other error fails the operation and the lane moves on.
+ *
  * <p>Locking: the lane lock is a leaf. No callback of an {@link Operation} runs under it, and enqueuing never waits
  * for an apply. The lane thread holds no lock of its own while it applies.
  */
@@ -41,11 +51,31 @@ final class TopicApplyLane {
 
     private static final Logger LOGGER = Logger.getLogger(TopicApplyLane.class.getName());
 
+    private static final long FIRST_RETRY_DELAY_MS = 10L;
+    private static final long MAX_RETRY_DELAY_MS = 1_000L;
+
+    /** Operations waiting behind the running one before the lane refuses more. Not final only for the tests. */
+    static volatile int maxQueued = 10_000;
+
+    /** Answer of {@link #admit()}. */
+    enum Admission {
+        ACCEPTED,
+        /** The node is stopping. */
+        CLOSED,
+        /** The operation at the head is failing on storage. */
+        STALLED,
+        /** Too many operations are waiting. */
+        FULL
+    }
+
     /**
-     * One operation to apply. {@link #apply()} is followed by exactly one of {@link #applied()} and
-     * {@link #failed(Throwable)}; an operation dropped before that gets {@link #discarded()} instead.
+     * One operation to apply. It ends with {@link #applied()}, {@link #failed(Throwable)} or, when the lane gives up
+     * on it, {@link #discarded()}. {@link #apply()} alone may run more than once.
      */
     interface Operation {
+
+        /** Position of the operation in the topic stream. */
+        long sequence();
 
         /** Applies the operation to the local state. */
         void apply() throws Throwable;
@@ -68,6 +98,12 @@ final class TopicApplyLane {
     private Operation running;
     private Thread thread;
     private boolean closed;
+    /** Set by {@link #shutdownNow()}: no further attempt, not even the last one of an orderly close. */
+    private boolean forced;
+    /** Whether a closed lane already used the one extra attempt it grants to a failing operation. */
+    private boolean lastAttemptUsed;
+    /** Storage failure of the running operation, or {@code null} while the lane is not stalled. */
+    private Throwable stallCause;
 
     TopicApplyLane(String topic) {
         this.topic = Objects.requireNonNull(topic, "topic");
@@ -77,11 +113,17 @@ final class TopicApplyLane {
      * Whether the lane takes a new operation, starting its thread on first use. Asked before the op-log write, so a
      * lane that cannot run anything refuses while the write can still be refused without a trace.
      */
-    boolean admit() {
+    Admission admit() {
         lock.lock();
         try {
             if (closed) {
-                return false;
+                return Admission.CLOSED;
+            }
+            if (stallCause != null) {
+                return Admission.STALLED;
+            }
+            if (queued.size() >= maxQueued) {
+                return Admission.FULL;
             }
             if (thread == null) {
                 Thread starting = new Thread(this::run, "ngrid-apply-" + topic);
@@ -89,14 +131,15 @@ final class TopicApplyLane {
                 starting.start();
                 thread = starting;
             }
-            return true;
+            return Admission.ACCEPTED;
         } finally {
             lock.unlock();
         }
     }
 
     /**
-     * Appends an admitted operation. Never waits for an apply.
+     * Appends an admitted operation. Never waits for an apply. Takes it even if the lane stalled or filled up after
+     * the admission: by now the op-log has the operation.
      *
      * @return {@code false} when the lane closed after {@link #admit()}; the operation will not run
      */
@@ -114,7 +157,20 @@ final class TopicApplyLane {
         }
     }
 
-    /** Refuses new operations. The ones already enqueued are still applied, and then the thread ends. */
+    /** The storage failure the lane is retrying, or {@code null}. */
+    Throwable stallCause() {
+        lock.lock();
+        try {
+            return stallCause;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Refuses new operations. The ones already enqueued are still applied, and then the thread ends. An operation
+     * failing on storage gets one more attempt; if that fails too, the lane drops it and the rest.
+     */
     void close() {
         lock.lock();
         try {
@@ -131,6 +187,7 @@ final class TopicApplyLane {
         lock.lock();
         try {
             closed = true;
+            forced = true;
             dropped = new ArrayList<>(queued);
             queued.clear();
             if (thread != null) {
@@ -178,13 +235,117 @@ final class TopicApplyLane {
     }
 
     private void process(Operation operation) {
+        long delayMs = FIRST_RETRY_DELAY_MS;
+        while (true) {
+            Throwable error = tryApply(operation);
+            if (error == null) {
+                setStallCause(null);
+                complete(operation);
+                return;
+            }
+            if (!isStorageFailure(error)) {
+                setStallCause(null);
+                operation.failed(error);
+                return;
+            }
+            if (!awaitRetry(error, delayMs)) {
+                giveUp(operation);
+                return;
+            }
+            delayMs = Math.min(delayMs * 2, MAX_RETRY_DELAY_MS);
+        }
+    }
+
+    private static Throwable tryApply(Operation operation) {
         try {
             operation.apply();
-            operation.applied();
+            return null;
         } catch (Throwable error) {
             // Throwable (not Exception): an Error must neither kill the lane thread nor skip the cleanup.
+            return error;
+        }
+    }
+
+    /** Reports the applied operation. An error here never repeats the apply, which already took effect. */
+    private static void complete(Operation operation) {
+        try {
+            operation.applied();
+        } catch (Throwable error) {
             operation.failed(error);
         }
+    }
+
+    /**
+     * Records the storage failure and waits for the next attempt.
+     *
+     * @return {@code false} when there is no next attempt, because the lane is closing
+     */
+    private boolean awaitRetry(Throwable error, long delayMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs);
+        lock.lock();
+        try {
+            stallCause = error;
+            changed.signalAll();
+            while (!closed) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L) {
+                    return true;
+                }
+                try {
+                    changed.awaitNanos(remaining);
+                } catch (InterruptedException e) {
+                    // Only shutdownNow() ends the lane, and it closes the lane first. A stray interrupt left by a
+                    // handler does not cancel the wait.
+                }
+            }
+            if (forced || lastAttemptUsed) {
+                return false;
+            }
+            lastAttemptUsed = true;
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void setStallCause(Throwable cause) {
+        lock.lock();
+        try {
+            stallCause = cause;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Drops the failing operation of a closing lane and everything behind it, which must not run without it. */
+    private void giveUp(Operation operation) {
+        List<Operation> dropped;
+        lock.lock();
+        try {
+            dropped = new ArrayList<>(queued);
+            queued.clear();
+        } finally {
+            lock.unlock();
+        }
+        discard(operation);
+        dropped.forEach(this::discard);
+    }
+
+    /**
+     * Whether the error came from reading or writing storage, so repeating the same operation can succeed. An
+     * unreadable payload is also reported through an {@link IOException}, but repeating it never succeeds.
+     */
+    static boolean isStorageFailure(Throwable error) {
+        boolean storage = false;
+        int depth = 0;
+        for (Throwable cause = error; cause != null && depth < 32; cause = cause.getCause(), depth++) {
+            if (cause instanceof JacksonException || cause instanceof ObjectStreamException
+                    || cause instanceof CharacterCodingException || cause instanceof UTFDataFormatException) {
+                return false;
+            }
+            storage |= cause instanceof IOException;
+        }
+        return storage;
     }
 
     /** The next operation in order, or {@code null} once the lane is closed and empty. */

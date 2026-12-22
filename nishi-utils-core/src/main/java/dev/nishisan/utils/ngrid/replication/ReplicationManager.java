@@ -1434,6 +1434,7 @@ public class ReplicationManager
     /**
      * Refuses the operation, before it gets a sequence, when its lane cannot take it (8.16.0). Called under the
      * topic's emission lock. Nothing of a refused operation remains: no sequence, no op-log record, no pending entry.
+     * The refusal is of this topic only: it never raises {@code leaderSyncing}.
      */
     private void admitToApplyLane(PendingOperation operation) {
         if (!config.leaderLocalApply()) {
@@ -1445,10 +1446,15 @@ public class ReplicationManager
             if (stopped) {
                 lane.close(); // created, or about to be used, after stop() went through the lanes
             }
-            if (!lane.admit()) {
-                throw new IllegalStateException("ReplicationManager is shutting down; write rejected");
+            switch (lane.admit()) {
+                case ACCEPTED -> admitted = true;
+                case CLOSED -> throw new IllegalStateException(
+                        "ReplicationManager is shutting down; write rejected");
+                case STALLED -> throw new LeaderSyncingException("Leader cannot apply topic " + operation.topic
+                        + " because of a storage failure and is retrying, write rejected", lane.stallCause());
+                case FULL -> throw new LeaderSyncingException("Leader has too many writes of topic "
+                        + operation.topic + " waiting to be applied, write rejected");
             }
-            admitted = true;
         } finally {
             if (!admitted) {
                 pending.remove(operation.operationId, operation);
@@ -1488,6 +1494,11 @@ public class ReplicationManager
             this.operation = operation;
             this.handler = handler;
             this.inFlight = inFlight;
+        }
+
+        @Override
+        public long sequence() {
+            return operation.sequence;
         }
 
         @Override
