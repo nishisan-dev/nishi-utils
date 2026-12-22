@@ -19,12 +19,11 @@ package dev.nishisan.utils.ngrid.replication;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -74,6 +73,14 @@ import java.util.logging.Logger;
  * JDK 21 a virtual thread blocked entering a monitor pins its carrier, so a few fetch handlers waiting
  * behind a slow segment read starved the whole virtual-thread scheduler (heartbeats included). A
  * virtual thread waiting on the lock unmounts and frees its carrier.
+ *
+ * <p>Interruption: segment I/O goes through {@link RandomAccessFile}, never through a
+ * {@code FileChannel} (not even {@link RandomAccessFile#getChannel()}). The leader appends on the
+ * thread that called {@code put}/{@code offer}, and interruptible-channel I/O on an interrupted
+ * thread closes the file: every later append to the active segment would fail, and a record already
+ * written could be reported as refused. {@code RandomAccessFile} neither closes the file nor touches
+ * the caller's interrupt flag. Its file pointer is shared, though, so every access runs under the
+ * lock and seeks explicitly to its own position.
  */
 final class ResendLog implements Closeable {
 
@@ -383,16 +390,21 @@ final class ResendLog implements Closeable {
         }
     }
 
-    /** One append-only segment file plus its compact, sequence-sorted in-memory index. */
+    /**
+     * One append-only segment file plus its compact, sequence-sorted in-memory index. Not thread-safe:
+     * the file has a single pointer, so every method runs under the owning log's lock.
+     */
     private static final class Segment {
 
         private final Path file;
-        private final FileChannel channel;
+        private final RandomAccessFile raf;
         private final boolean fsync;
         /** Sorted ascending by sequence (binary insertion on append). */
         private long[] sequences;
         /** Byte offset of each record's length prefix, parallel to {@link #sequences}. */
         private long[] offsets;
+        /** Record length (timestamp + frame) of each entry, parallel to {@link #sequences}. */
+        private int[] recordLengths;
         private int count;
         private long writePosition;
         private long minSequence = Long.MAX_VALUE;
@@ -400,52 +412,53 @@ final class ResendLog implements Closeable {
         private long maxTimestamp;
         private final long firstAppendMillis;
 
-        private Segment(Path file, FileChannel channel, boolean fsync) {
+        private Segment(Path file, RandomAccessFile raf, boolean fsync) {
             this.file = file;
-            this.channel = channel;
+            this.raf = raf;
             this.fsync = fsync;
             this.sequences = new long[16];
             this.offsets = new long[16];
+            this.recordLengths = new int[16];
             this.firstAppendMillis = System.currentTimeMillis();
         }
 
         static Segment create(Path file, boolean fsync) throws IOException {
-            FileChannel channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.READ,
-                    StandardOpenOption.WRITE);
-            channel.truncate(0);
-            return new Segment(file, channel, fsync);
+            RandomAccessFile raf = new RandomAccessFile(file.toFile(), "rw");
+            if (raf.length() > 0L) {
+                // Only for leftovers: ext4 answers a truncate to zero, even of an empty file, by flushing
+                // the whole segment when it is closed, which stalls the append that drops it.
+                raf.setLength(0L);
+            }
+            return new Segment(file, raf, fsync);
         }
 
         static Segment recover(Path file, boolean fsync) throws IOException {
-            FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
-            Segment segment = new Segment(file, channel, fsync);
-            long size = channel.size();
+            RandomAccessFile raf = new RandomAccessFile(file.toFile(), "rw");
+            Segment segment = new Segment(file, raf, fsync);
+            long size = raf.length();
             long pos = 0;
             ByteBuffer lenBuf = ByteBuffer.allocate(LEN_PREFIX);
             while (pos + LEN_PREFIX <= size) {
-                lenBuf.clear();
-                if (!readFully(channel, lenBuf, pos)) {
+                if (!readFully(raf, lenBuf.array(), pos)) {
                     break;
                 }
-                lenBuf.flip();
-                int recordLen = lenBuf.getInt();
+                int recordLen = lenBuf.getInt(0);
                 if (recordLen < TIMESTAMP_BYTES || pos + LEN_PREFIX + recordLen > size) {
                     break; // torn tail
                 }
                 ByteBuffer record = ByteBuffer.allocate(recordLen);
-                if (!readFully(channel, record, pos + LEN_PREFIX)) {
+                if (!readFully(raf, record.array(), pos + LEN_PREFIX)) {
                     break;
                 }
-                record.flip();
                 long timestamp = record.getLong();
                 byte[] frame = new byte[recordLen - TIMESTAMP_BYTES];
                 record.get(frame);
                 RelayEntry entry = RelayEntryCodec.decode(frame);
-                segment.indexRecord(entry.sequence(), timestamp, pos);
+                segment.indexRecord(entry.sequence(), timestamp, pos, recordLen);
                 pos += LEN_PREFIX + recordLen;
             }
             if (pos < size) {
-                channel.truncate(pos); // drop the torn trailing record
+                raf.setLength(pos); // drop the torn trailing record
             }
             segment.writePosition = pos;
             return segment;
@@ -469,31 +482,35 @@ final class ResendLog implements Closeable {
             buf.putInt(recordLen);
             buf.putLong(timestamp);
             buf.put(frame);
-            buf.flip();
             long startOffset = writePosition;
-            while (buf.hasRemaining()) {
-                writePosition += channel.write(buf, writePosition);
-            }
+            raf.seek(startOffset);
+            raf.write(buf.array());
+            // Advances only over a whole record: after a write that failed halfway, the next append
+            // starts at the same offset instead of leaving a partial record before a valid one.
+            writePosition = startOffset + buf.capacity();
             if (fsync) {
-                channel.force(false);
+                raf.getFD().sync();
             }
-            indexRecord(sequence, timestamp, startOffset);
+            indexRecord(sequence, timestamp, startOffset, recordLen);
         }
 
-        /** Inserts (sequence, offset) keeping {@link #sequences} sorted ascending. */
-        private void indexRecord(long sequence, long timestamp, long offset) {
+        /** Inserts (sequence, offset, length) keeping {@link #sequences} sorted ascending. */
+        private void indexRecord(long sequence, long timestamp, long offset, int recordLen) {
             if (count == sequences.length) {
                 sequences = Arrays.copyOf(sequences, sequences.length * 2);
                 offsets = Arrays.copyOf(offsets, offsets.length * 2);
+                recordLengths = Arrays.copyOf(recordLengths, recordLengths.length * 2);
             }
             int pos = Arrays.binarySearch(sequences, 0, count, sequence);
             int insertAt = pos >= 0 ? pos : -(pos + 1);
             if (insertAt < count) {
                 System.arraycopy(sequences, insertAt, sequences, insertAt + 1, count - insertAt);
                 System.arraycopy(offsets, insertAt, offsets, insertAt + 1, count - insertAt);
+                System.arraycopy(recordLengths, insertAt, recordLengths, insertAt + 1, count - insertAt);
             }
             sequences[insertAt] = sequence;
             offsets[insertAt] = offset;
+            recordLengths[insertAt] = recordLen;
             count++;
             if (sequence < minSequence) {
                 minSequence = sequence;
@@ -529,22 +546,9 @@ final class ResendLog implements Closeable {
 
         private byte[] readFrameAt(int index) {
             try {
-                long offset = offsets[index];
-                ByteBuffer lenBuf = ByteBuffer.allocate(LEN_PREFIX);
-                if (!readFully(channel, lenBuf, offset)) {
-                    return null;
-                }
-                lenBuf.flip();
-                int recordLen = lenBuf.getInt();
-                ByteBuffer record = ByteBuffer.allocate(recordLen);
-                if (!readFully(channel, record, offset + LEN_PREFIX)) {
-                    return null;
-                }
-                record.flip();
-                record.position(TIMESTAMP_BYTES); // skip the stored timestamp
-                byte[] frame = new byte[recordLen - TIMESTAMP_BYTES];
-                record.get(frame);
-                return frame;
+                // The frame alone, in one read: its length comes from the index, not from the prefix on disk.
+                byte[] frame = new byte[recordLengths[index] - TIMESTAMP_BYTES];
+                return readFully(raf, frame, offsets[index] + LEN_PREFIX + TIMESTAMP_BYTES) ? frame : null;
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "ResendLog read failed for index " + index + " in " + file, e);
                 return null;
@@ -553,7 +557,7 @@ final class ResendLog implements Closeable {
 
         void close() {
             try {
-                channel.close();
+                raf.close();
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "Failed to close resend-log segment " + file, e);
             }
@@ -569,15 +573,16 @@ final class ResendLog implements Closeable {
         }
     }
 
-    /** Reads exactly {@code buf.remaining()} bytes at {@code position}; false if EOF reached first. */
-    private static boolean readFully(FileChannel channel, ByteBuffer buf, long position) throws IOException {
-        long pos = position;
-        while (buf.hasRemaining()) {
-            int read = channel.read(buf, pos);
+    /** Fills {@code bytes} from {@code position}, seeking there first; false if EOF reached first. */
+    private static boolean readFully(RandomAccessFile raf, byte[] bytes, long position) throws IOException {
+        raf.seek(position);
+        int filled = 0;
+        while (filled < bytes.length) {
+            int read = raf.read(bytes, filled, bytes.length - filled);
             if (read < 0) {
                 return false;
             }
-            pos += read;
+            filled += read;
         }
         return true;
     }
