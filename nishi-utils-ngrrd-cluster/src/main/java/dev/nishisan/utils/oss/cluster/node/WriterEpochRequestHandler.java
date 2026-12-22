@@ -24,6 +24,7 @@ import dev.nishisan.utils.ngrid.structures.NGridNode;
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
+import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
@@ -58,7 +59,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -100,6 +100,7 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
     private final NodeId self;
     private final WriterEpochState state;
     private final WriterEpochAllocator allocator;
+    private final WriterEpochLeader.Environment environment;
     private final ClusterRpc rpc;
     private final PlacementRequestHandler.LeaderView leaderView;
     private final Duration requestTimeout;
@@ -127,8 +128,8 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             throw new IllegalArgumentException("requestTimeout deve ser > 0");
         }
         this.rpc = Objects.requireNonNull(rpc, "rpc");
-        this.allocator = new WriterEpochAllocator(new WriterEpochLeader(new RpcWaves(rpc),
-                Objects.requireNonNull(environment, "environment"), Set.of()));
+        this.environment = Objects.requireNonNull(environment, "environment");
+        this.allocator = new WriterEpochAllocator(new WriterEpochLeader(new RpcWaves(rpc), environment, Set.of()));
     }
 
     private static Set<String> union(Set<String> a, Set<String> b) {
@@ -156,33 +157,43 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
     }
 
     /** Ambiente de produção do líder: catálogo local, malha, espelho em {@code ngrrd.nodes} e relógio do sistema. */
-    static WriterEpochLeader.Environment environment(String self, CatalogService catalog, Supplier<Set<String>> mesh,
+    static WriterEpochLeader.Environment environment(String self, CatalogView catalog, Supplier<Set<String>> mesh,
             PlacementRequestHandler.LeaderView leaderView, BooleanSupplier nodesCaughtUp, Clock clock,
             Duration requestTimeout) {
         SecureRandom random = new SecureRandom();
-        // Grava ou limpa a marca de votante sob o lock do nó; sem divergência na réplica local, não toma o lock.
-        BiConsumer<String, Boolean> mark = (node, voter) -> {
-            if (catalog.nodeStatusLocal(node).map(status -> status.writerEpochVoter() == voter).orElse(true)) {
-                return;
-            }
-            try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(node))) {
-                catalog.nodeStatusLocal(node)
-                        .filter(status -> status.writerEpochVoter() != voter)
-                        .ifPresent(status -> catalog.putNodeStatus(
-                                status.withWriterEpochVoterSince(voter ? clock.millis() : null)));
-            } catch (RuntimeException e) {
-                LOGGER.log(Level.FINE, "Espelho do votante de época não gravado para " + node, e);
-            }
-        };
         ThreadFactory mirrorThreads = Thread.ofVirtual().name("ngrrd-writer-epoch-mirror")
                 .factory();
-        // O put do espelho pode esperar vários requestTimeout sem líder: fora do lock do alocador e da alocação.
-        WriterEpochMirrorWriter mirrorWriter = new WriterEpochMirrorWriter(voters -> {
-            for (StorageNodeStatus status : catalog.nodesLocal()) {
-                mark.accept(status.nodeId(), voters.containsKey(status.nodeId()));
-            }
-        }, command -> mirrorThreads.newThread(command).start(), MIRROR_MIN_INTERVAL);
         return new WriterEpochLeader.Environment() {
+            // O put do espelho pode esperar vários requestTimeout sem líder: fora do lock do alocador e da alocação.
+            private final WriterEpochMirrorWriter mirrorWriter = new WriterEpochMirrorWriter(this::writeMirror,
+                    command -> mirrorThreads.newThread(command).start(), MIRROR_MIN_INTERVAL);
+
+            /** Grava as marcas de {@code voters}, nó a nó; depois do fechamento, não começa a do nó seguinte. */
+            private void writeMirror(Map<String, Long> voters) {
+                for (StorageNodeStatus status : catalog.nodesLocal()) {
+                    mark(status.nodeId(), voters.containsKey(status.nodeId()), mirrorWriter::closed);
+                }
+            }
+
+            /**
+             * Grava ou limpa a marca de votante sob o lock do nó, salvo se {@code cancelled}; sem divergência na
+             * réplica local, não toma o lock.
+             */
+            private void mark(String node, boolean voter, BooleanSupplier cancelled) {
+                if (cancelled.getAsBoolean() || catalog.nodeStatusLocal(node)
+                        .map(status -> status.writerEpochVoter() == voter).orElse(true)) {
+                    return;
+                }
+                try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(node))) {
+                    catalog.nodeStatusLocal(node)
+                            .filter(status -> status.writerEpochVoter() != voter && !cancelled.getAsBoolean())
+                            .ifPresent(status -> catalog.putNodeStatus(
+                                    status.withWriterEpochVoterSince(voter ? clock.millis() : null)));
+                } catch (RuntimeException e) {
+                    LOGGER.log(Level.FINE, "Espelho do votante de época não gravado para " + node, e);
+                }
+            }
+
             @Override
             public String self() {
                 return self;
@@ -230,7 +241,12 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             /** Síncrono (comando de reset): descarta a gravação pendente e limpa as marcas. */
             @Override
             public void clearMirror(Collection<String> nodes) {
-                mirrorWriter.clear(() -> nodes.forEach(node -> mark.accept(node, false)));
+                mirrorWriter.clear(() -> nodes.forEach(node -> mark(node, false, () -> false)));
+            }
+
+            @Override
+            public void closeMirror() {
+                mirrorWriter.close();
             }
 
             @Override
@@ -393,6 +409,7 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
     public void close() {
         fanOutExecutor.shutdownNow();
         allocator.close();
+        environment.closeMirror();
     }
 
     /**

@@ -17,34 +17,145 @@
 
 package dev.nishisan.utils.oss.cluster.node;
 
+import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
+import dev.nishisan.utils.oss.cluster.catalog.NodeState;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
+import dev.nishisan.utils.oss.cluster.protocol.WriterEpochRegister;
+import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Gravação assíncrona do espelho de votantes do registrador de época (M-b da revisão): a alocação, sob o lock do
- * alocador, nunca espera o {@code put} do espelho; pedidos seguidos se fundem; o reset descarta a gravação pendente.
+ * alocador, nunca espera o {@code put} do espelho; pedidos seguidos se fundem no último, uma execução por vez; o reset descarta
+ * a gravação pendente; o fechamento não espera a gravação em curso.
  */
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
 class WriterEpochMirrorWriterTest {
 
+    private static final Map<String, Long> A = Map.of("A", 1L);
+    private static final Map<String, Long> B = Map.of("A", 1L, "B", 2L);
+    private static final Map<String, Long> C = Map.of("A", 1L, "B", 2L, "C", 3L);
+
     private static Executor virtualThreads() {
         return command -> Thread.ofVirtual().start(command);
+    }
+
+    /** Executor que só guarda as execuções agendadas: o teste decide quando e em que thread cada uma roda. */
+    private static final class ManualExecutor implements Executor {
+        private final List<Runnable> executions = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void execute(Runnable execution) {
+            executions.add(execution);
+        }
+
+        int scheduled() {
+            return executions.size();
+        }
+
+        void run(int index) {
+            executions.get(index).run();
+        }
+
+        Thread start(int index) {
+            return Thread.ofPlatform().daemon().start(executions.get(index));
+        }
+
+        /** Roda em ordem as execuções ainda não rodadas, inclusive as que elas agendarem. */
+        void runFrom(int first) {
+            for (int i = first; i < executions.size(); i++) {
+                run(i);
+            }
+        }
+    }
+
+    /** Gravação que registra o que grava; a primeira fica presa até {@link #release}. */
+    private static final class StuckFirstWrite implements Consumer<Map<String, Long>> {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+        private final List<Map<String, Long>> written = new CopyOnWriteArrayList<>();
+        private volatile boolean interrupted;
+
+        @Override
+        public void accept(Map<String, Long> voters) {
+            written.add(voters);
+            if (written.size() == 1) {
+                started.countDown();
+                interrupted = !awaitQuietly(released);
+            }
+        }
+
+        void awaitStarted() throws InterruptedException {
+            assertTrue(started.await(30, TimeUnit.SECONDS), "a primeira gravação começou");
+        }
+
+        void release() {
+            released.countDown();
+        }
+    }
+
+    /** Espera sem limite; {@code false} se a thread foi interrompida. */
+    private static boolean awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await();
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static void awaitState(Thread thread, Thread.State state) throws InterruptedException {
+        while (thread.getState() != state) {
+            assertTrue(thread.isAlive(), "a thread terminou sem passar por " + state);
+            Thread.sleep(1);
+        }
+    }
+
+    private static void join(Thread thread) throws InterruptedException {
+        thread.join(TimeUnit.SECONDS.toMillis(30));
+        assertFalse(thread.isAlive(), "a thread terminou");
+    }
+
+    /** Configuração {@code voters} que roda {@code during} enquanto o pedido a copia, com o pedido já criado. */
+    private static Map<String, Long> votersCopiedDuring(Map<String, Long> voters, Runnable during) {
+        Runnable duringFirstRead = once(during);
+        return new AbstractMap<>() {
+            @Override
+            public Set<Entry<String, Long>> entrySet() {
+                duringFirstRead.run();
+                return voters.entrySet();
+            }
+        };
     }
 
     @Test
@@ -63,11 +174,9 @@ class WriterEpochMirrorWriterTest {
         }, virtualThreads(), Duration.ZERO);
         writer.request(Map.of("A", 1L));
         assertTrue(started.await(10, TimeUnit.SECONDS));
-        long before = System.nanoTime();
+        // A gravação só é solta depois dos pedidos: se um deles a esperasse, o teste não passaria daqui.
         writer.request(Map.of("A", 1L, "B", 2L));
         writer.request(Map.of("A", 1L, "B", 2L, "C", 3L));
-        assertTrue(System.nanoTime() - before < TimeUnit.MILLISECONDS.toNanos(200),
-                "o pedido não espera a gravação em curso");
         release.countDown();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (writer.applied() < 2 && System.nanoTime() < deadline) {
@@ -90,61 +199,477 @@ class WriterEpochMirrorWriterTest {
         assertEquals(List.of("limpo"), cleared);
     }
 
+    /** Com a primeira gravação presa, N pedidos dão só mais uma gravação, a última, e uma só execução por vez. */
+    @Test
+    void comAGravacaoPresaNPedidosDaoSoAPrimeiraEAUltimaComUmaExecucaoPorVez() throws Exception {
+        ManualExecutor executor = new ManualExecutor();
+        StuckFirstWrite write = new StuckFirstWrite();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(write, executor, Duration.ZERO);
+        writer.request(Map.of("A", 0L));
+        Thread first = executor.start(0);
+        write.awaitStarted();
+        for (long i = 1; i <= 50; i++) {
+            writer.request(Map.of("A", i));
+            assertEquals(1, executor.scheduled(), "nenhuma execução além da que está gravando");
+        }
+        write.release();
+        join(first);
+        assertEquals(2, executor.scheduled(), "uma execução para os 50 pedidos");
+        executor.runFrom(1);
+        assertEquals(2, executor.scheduled());
+        assertEquals(List.of(Map.of("A", 0L), Map.of("A", 50L)), write.written);
+        assertEquals(2, writer.applied());
+    }
+
     /**
-     * O caso que a geração protege: a execução já tirou o pedido da fila antes do reset e só grava depois dele. A
-     * primeira gravação segura o lock do escritor; a segunda execução tira o pedido seguinte e para no lock; o reset
-     * entra (pela mesma thread que segura o lock, que é reentrante) e conclui antes dela. Sem a conferência da
-     * geração, a segunda execução recolocaria a marca depois do reset.
+     * A última configuração pedida é a última gravada, com o escalonamento mais hostil: se o segundo pedido ganhar
+     * execução própria, ela para no lock com ele na mão, e a do terceiro passa à frente (na thread que segura o
+     * lock, como na passagem de um lock não justo).
      */
     @Test
-    void gravacaoQueJaTirouOPedidoAntesDoResetNaoGravaDepoisDele() throws Exception {
-        List<Thread> threads = new CopyOnWriteArrayList<>();
-        Executor platformThreads = command -> {
-            Thread thread = Thread.ofPlatform().daemon().unstarted(command);
-            threads.add(thread);
-            thread.start();
+    void aUltimaConfiguracaoPedidaEAUltimaGravada() throws Exception {
+        ManualExecutor executor = new ManualExecutor();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<Map<String, Long>> written = new CopyOnWriteArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(voters -> {
+            written.add(voters);
+            if (written.size() == 1) {
+                started.countDown();
+                awaitQuietly(release);
+                executor.runFrom(2);
+            }
+        }, executor, Duration.ZERO);
+        writer.request(A);
+        Thread first = executor.start(0);
+        assertTrue(started.await(30, TimeUnit.SECONDS));
+        writer.request(B);
+        Thread second = null;
+        if (executor.scheduled() > 1) {
+            second = executor.start(1);
+            awaitState(second, Thread.State.WAITING);
+        }
+        writer.request(C);
+        release.countDown();
+        join(first);
+        if (second != null) {
+            join(second);
+        } else {
+            executor.runFrom(1);
+        }
+        assertEquals(C, written.getLast(), "gravadas: " + written);
+    }
+
+    /** O pedido só sai da fila com o lock: um pedido novo durante a espera do lock (reset em curso) o substitui. */
+    @Test
+    void pedidoFeitoComAExecucaoEsperandoOLockSubstituiOAnterior() throws Exception {
+        ManualExecutor executor = new ManualExecutor();
+        List<Map<String, Long>> written = new CopyOnWriteArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(written::add, executor, Duration.ZERO);
+        CountDownLatch clearing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread reset = Thread.ofPlatform().daemon().start(() -> writer.clear(() -> {
+            clearing.countDown();
+            awaitQuietly(release);
+        }));
+        assertTrue(clearing.await(30, TimeUnit.SECONDS));
+        writer.request(A);
+        Thread execution = executor.start(0);
+        awaitState(execution, Thread.State.WAITING);
+        writer.request(B);
+        release.countDown();
+        join(reset);
+        join(execution);
+        executor.runFrom(1);
+        assertEquals(List.of(B), written);
+    }
+
+    /** O instante do pedido perdido: depois da última leitura de {@code pending} e antes de soltar {@code scheduled}. */
+    @Test
+    void pedidoEntreAUltimaLeituraEOFimDaExecucaoDisparaOutra() {
+        ManualExecutor executor = new ManualExecutor();
+        List<Map<String, Long>> written = new ArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(written::add, executor, Duration.ZERO);
+        writer.beforeReleaseHook(once(() -> {
+            writer.request(B);
+            assertEquals(1, executor.scheduled(), "a execução em curso ainda ocupa a vaga");
+        }));
+        writer.request(A);
+        executor.run(0);
+        assertEquals(2, executor.scheduled(), "o pedido feito no fim da execução agendou outra");
+        executor.runFrom(1);
+        assertEquals(List.of(A, B), written);
+        assertEquals(2, executor.scheduled(), "sem pedido novo, nenhuma execução a mais");
+    }
+
+    @Test
+    void resetSeguidoDePedidoNoFimDaExecucaoDisparaOutra() {
+        ManualExecutor executor = new ManualExecutor();
+        List<Object> events = new ArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(events::add, executor, Duration.ZERO);
+        writer.beforeReleaseHook(once(() -> {
+            writer.request(B);
+            writer.clear(() -> events.add("limpo"));
+            writer.request(C);
+        }));
+        writer.request(A);
+        executor.run(0);
+        assertEquals(2, executor.scheduled(), "o pedido posterior ao reset agendou outra execução");
+        executor.runFrom(1);
+        assertEquals(List.of(A, "limpo", C), events);
+    }
+
+    /** Roda {@code action} só na primeira vez. */
+    private static Runnable once(Runnable action) {
+        AtomicBoolean done = new AtomicBoolean();
+        return () -> {
+            if (done.compareAndSet(false, true)) {
+                action.run();
+            }
         };
-        CountDownLatch firstStarted = new CountDownLatch(1);
-        CountDownLatch resetNow = new CountDownLatch(1);
-        List<Map<String, Long>> applied = new CopyOnWriteArrayList<>();
-        List<String> cleared = new CopyOnWriteArrayList<>();
+    }
+
+    @Test
+    void excecaoNaGravacaoNaoImpedeAsSeguintes() {
+        ManualExecutor executor = new ManualExecutor();
+        List<Map<String, Long>> written = new ArrayList<>();
         AtomicReference<WriterEpochMirrorWriter> self = new AtomicReference<>();
         WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(voters -> {
-            applied.add(voters);
-            if (applied.size() == 1) {
-                firstStarted.countDown();
-                try {
-                    assertTrue(resetNow.await(30, TimeUnit.SECONDS));
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-                self.get().clear(() -> cleared.add("limpo"));
+            if (voters.equals(A)) {
+                self.get().request(B);
+                throw new IllegalStateException("sem líder");
             }
-        }, platformThreads, Duration.ZERO);
+            written.add(voters);
+        }, executor, Duration.ZERO);
         self.set(writer);
+        writer.request(A);
+        executor.run(0);
+        assertEquals(2, executor.scheduled(), "o pedido feito durante a gravação que falhou agendou outra execução");
+        executor.runFrom(1);
+        writer.request(C);
+        executor.runFrom(2);
+        assertEquals(List.of(B, C), written);
+        assertEquals(2, writer.applied());
+    }
 
-        writer.request(Map.of("A", 1L));
-        assertTrue(firstStarted.await(10, TimeUnit.SECONDS), "a primeira gravação começou e segura o lock");
-        writer.request(Map.of("A", 1L, "B", 2L));
-        assertEquals(2, threads.size(), "a segunda execução foi agendada");
-        Thread second = threads.get(1);
-        // A segunda execução não dorme (nenhuma gravação concluída) e o único ponto de espera dela é o lock, depois
-        // de tirar o pedido da fila.
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (second.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
-            Thread.sleep(1);
-        }
-        assertEquals(Thread.State.WAITING, second.getState(), "a segunda execução parou no lock");
-        resetNow.countDown();
-        for (Thread thread : threads) {
-            thread.join(TimeUnit.SECONDS.toMillis(10));
-        }
+    /** O {@link Error} chega ao executor (não é engolido) e não prende a vaga. */
+    @Test
+    void errorNaGravacaoSaiParaOExecutorENaoImpedeAsSeguintes() {
+        ManualExecutor executor = new ManualExecutor();
+        List<Map<String, Long>> written = new ArrayList<>();
+        AtomicReference<WriterEpochMirrorWriter> self = new AtomicReference<>();
+        Error failure = new OutOfMemoryError("simulado");
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(voters -> {
+            if (voters.equals(A)) {
+                self.get().request(B);
+                throw failure;
+            }
+            written.add(voters);
+        }, executor, Duration.ZERO);
+        self.set(writer);
+        writer.request(A);
+        assertSame(failure, assertThrows(OutOfMemoryError.class, () -> executor.run(0)));
+        assertEquals(2, executor.scheduled(), "o pedido feito durante a gravação que falhou agendou outra execução");
+        executor.runFrom(1);
+        writer.request(C);
+        executor.runFrom(2);
+        assertEquals(List.of(B, C), written);
+    }
 
-        assertEquals(List.of("limpo"), cleared);
-        assertEquals(List.of(Map.of("A", 1L)), applied,
-                "o pedido tirado da fila antes do reset não recoloca a marca depois dele");
+    /**
+     * Interrompida na espera do intervalo, a execução termina sem gravar nem se reagendar sozinha; o pedido seguinte
+     * agenda outra, que volta a esperar o intervalo. O intervalo de uma hora garante que há o que esperar.
+     */
+    @Test
+    void interrupcaoNaEsperaDoIntervaloNaoImpedeAExecucaoSeguinte() throws Exception {
+        ManualExecutor executor = new ManualExecutor();
+        List<Map<String, Long>> written = new CopyOnWriteArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(written::add, executor, Duration.ofHours(1));
+        writer.request(A);
+        executor.run(0);
+        writer.request(B);
+        Thread.currentThread().interrupt();
+        executor.run(1);
+        assertTrue(Thread.interrupted(), "a interrupção continua sinalizada na thread");
+        assertEquals(2, executor.scheduled(), "o pedido que ficou espera o próximo");
+
+        writer.beforeReleaseHook(once(() -> writer.request(C)));
+        writer.request(B);
+        assertEquals(3, executor.scheduled(), "o pedido seguinte agenda outra execução");
+        Thread.currentThread().interrupt();
+        executor.run(2);
+        assertTrue(Thread.interrupted());
+        assertEquals(4, executor.scheduled(), "o pedido feito no fim da execução interrompida também");
+        Thread waiting = executor.start(3);
+        awaitState(waiting, Thread.State.TIMED_WAITING);
+        waiting.interrupt();
+        join(waiting);
+        assertEquals(List.of(A), written);
+    }
+
+    @Test
+    void execucaoRecusadaPeloExecutorNaoImpedeOPedidoSeguinte() {
+        ManualExecutor executor = new ManualExecutor();
+        AtomicReference<Throwable> refusal = new AtomicReference<>();
+        List<Map<String, Long>> written = new ArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(written::add, execution -> {
+            if (refusal.get() instanceof RuntimeException e) {
+                throw e;
+            }
+            if (refusal.get() instanceof Error e) {
+                throw e;
+            }
+            executor.execute(execution);
+        }, Duration.ZERO);
+
+        refusal.set(new RejectedExecutionException("cheio"));
+        writer.request(A);
+        assertEquals(0, executor.scheduled());
+        refusal.set(null);
+        writer.request(B);
+        executor.runFrom(0);
+        assertEquals(List.of(B), written);
+
+        // Falha do executor que não é recusa: sai para quem pediu, sem prender a vaga.
+        refusal.set(new OutOfMemoryError("sem thread nativa"));
+        assertThrows(OutOfMemoryError.class, () -> writer.request(A));
+        refusal.set(null);
+        writer.request(C);
+        executor.runFrom(1);
+        assertEquals(List.of(B, C), written);
+
+        // Recusa ao reagendar no fim da execução: o pedido fica para a execução do seguinte.
+        writer.beforeReleaseHook(once(() -> {
+            refusal.set(new RejectedExecutionException("cheio"));
+            writer.request(B);
+        }));
+        writer.request(A);
+        executor.run(2);
+        assertEquals(3, executor.scheduled());
+        refusal.set(null);
+        writer.request(C);
+        executor.runFrom(3);
+        assertEquals(List.of(B, C, A, C), written);
+    }
+
+    /**
+     * O caso que a geração protege: um pedido criado antes do reset só chega à fila depois dele. Sem a conferência
+     * da geração, a execução recolocaria a marca depois do reset.
+     */
+    @Test
+    void pedidoCriadoAntesDoResetEPostoNaFilaDepoisNaoGravaDepoisDele() {
+        ManualExecutor executor = new ManualExecutor();
+        List<Object> events = new ArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(events::add, executor, Duration.ZERO);
+        writer.request(votersCopiedDuring(B, () -> writer.clear(() -> events.add("limpo"))));
+        assertEquals(1, executor.scheduled(), "o pedido foi posto na fila depois do reset");
+        executor.runFrom(0);
+        assertEquals(List.of("limpo"), events, "o pedido anterior ao reset não recoloca a marca");
+        assertEquals(0, writer.applied());
+
+        writer.request(C);
+        executor.runFrom(1);
+        assertEquals(List.of("limpo", C), events, "o pedido posterior ao reset grava");
+    }
+
+    /** O pedido anterior ao reset, posto na fila por último, não descarta o que foi feito depois do reset. */
+    @Test
+    void pedidoAnteriorAoResetNaoTomaOLugarDoPosterior() {
+        ManualExecutor executor = new ManualExecutor();
+        List<Object> events = new ArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(events::add, executor, Duration.ZERO);
+        writer.request(votersCopiedDuring(A, () -> {
+            writer.clear(() -> events.add("limpo"));
+            writer.request(B);
+        }));
+        executor.runFrom(0);
+        assertEquals(List.of("limpo", B), events);
+    }
+
+    /**
+     * Reset pedido com uma gravação em curso e outra pendente: espera a primeira terminar e, depois dele, nenhuma
+     * das duas grava.
+     */
+    @Test
+    void resetEsperaAGravacaoEmCursoENadaAnteriorAEleGravaDepois() throws Exception {
+        ManualExecutor executor = new ManualExecutor();
+        StuckFirstWrite write = new StuckFirstWrite();
+        List<Object> atClear = new CopyOnWriteArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(write, executor, Duration.ZERO);
+        writer.request(A);
+        Thread first = executor.start(0);
+        write.awaitStarted();
+        writer.request(B);
+        Thread reset = Thread.ofPlatform().daemon().start(() -> writer.clear(() -> atClear.add(writer.applied())));
+        awaitState(reset, Thread.State.WAITING);
+        assertEquals(List.of(), atClear, "o reset espera a gravação em curso");
+        write.release();
+        join(reset);
+        join(first);
+        executor.runFrom(1);
+        assertEquals(List.of(1L), atClear, "a limpeza rodou depois da gravação em curso");
+        assertEquals(List.of(A), write.written, "o pedido pendente foi descartado pelo reset");
+    }
+
+    /** O fechamento só sinaliza: volta com a gravação presa, sem interrompê-la, e nenhuma outra começa. */
+    @Test
+    void fechamentoNaoEsperaNemInterrompeAGravacaoPresaENenhumaOutraComeca() throws Exception {
+        ManualExecutor executor = new ManualExecutor();
+        StuckFirstWrite write = new StuckFirstWrite();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(write, executor, Duration.ZERO);
+        writer.request(A);
+        Thread first = executor.start(0);
+        write.awaitStarted();
+        writer.request(B);
+        Thread closing = Thread.ofPlatform().daemon().start(writer::close);
+        join(closing);
+        assertTrue(writer.closed());
+        assertTrue(first.isAlive(), "a gravação presa segue em curso");
+        writer.request(C);
+        write.release();
+        join(first);
+        assertFalse(write.interrupted, "a gravação presa não foi interrompida");
+        writer.request(C);
+        assertEquals(1, executor.scheduled(), "nenhuma execução agendada depois do fechamento");
+        assertEquals(List.of(A), write.written);
         assertEquals(1, writer.applied());
+    }
+
+    @Test
+    void execucaoJaAgendadaNoFechamentoNaoGrava() {
+        ManualExecutor executor = new ManualExecutor();
+        List<Map<String, Long>> written = new ArrayList<>();
+        WriterEpochMirrorWriter writer = new WriterEpochMirrorWriter(written::add, executor, Duration.ZERO);
+        writer.request(A);
+        // O pedido em andamento durante o fechamento chega à fila depois dele.
+        writer.request(votersCopiedDuring(B, writer::close));
+        executor.runFrom(0);
+        assertEquals(List.of(), written);
+        assertEquals(1, executor.scheduled());
+    }
+
+    /**
+     * O caminho de produção: {@link WriterEpochRequestHandler#close} volta com o {@code put} do espelho preso, e a
+     * gravação em curso não passa ao nó seguinte do catálogo.
+     */
+    @Test
+    void fechamentoDoHandlerNaoEsperaOPutPresoENenhumPutNovoComeca() throws Exception {
+        StuckCatalog catalog = new StuckCatalog("A", "B", "C");
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog);
+        WriterEpochRequestHandler handler = handler(environment);
+        environment.mirror(C);
+        assertTrue(catalog.started.await(30, TimeUnit.SECONDS), "o primeiro put do espelho está preso");
+        Thread closing = Thread.ofPlatform().daemon().start(handler::close);
+        join(closing);
+        environment.mirror(C);
+        catalog.release.countDown();
+        // Sem gravação em curso, o reset obtém o lock: a execução que estava presa já terminou.
+        environment.clearMirror(Set.of());
+        assertEquals(1, catalog.puts.size(), "nenhum put novo depois do fechamento: " + catalog.puts);
+        assertFalse(catalog.interrupted, "o put preso não foi interrompido");
+    }
+
+    /** O fechamento com a gravação à espera do lock do status do nó: o {@code put} ainda não começou e não começa. */
+    @Test
+    void fechamentoComAGravacaoEsperandoOLockDoNoNaoFazOPut() throws Exception {
+        StuckCatalog catalog = new StuckCatalog("A", "B", "C");
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog);
+        WriterEpochRequestHandler handler = handler(environment);
+        try (var guard = CoordinationLocks.acquire(catalog)) {
+            environment.mirror(C);
+            assertTrue(catalog.lockRequested.await(30, TimeUnit.SECONDS), "a gravação chegou ao lock do nó");
+            handler.close();
+        }
+        catalog.release.countDown();
+        environment.clearMirror(Set.of());
+        assertEquals(List.of(), catalog.puts);
+    }
+
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
+
+    private static final PlacementRequestHandler.LeaderView LEADER_VIEW = new PlacementRequestHandler.LeaderView() {
+        @Override
+        public boolean isLeader() {
+            return true;
+        }
+
+        @Override
+        public Optional<String> leaderId() {
+            return Optional.of("A");
+        }
+
+        @Override
+        public Set<String> reachableNodeIds() {
+            return Set.of("A", "B", "C");
+        }
+    };
+
+    private static WriterEpochLeader.Environment productionEnvironment(CatalogView catalog) {
+        return WriterEpochRequestHandler.environment("A", catalog, LEADER_VIEW::reachableNodeIds, LEADER_VIEW,
+                () -> true, Clock.systemUTC(), REQUEST_TIMEOUT);
+    }
+
+    private static WriterEpochRequestHandler handler(WriterEpochLeader.Environment environment) {
+        return new WriterEpochRequestHandler(new MigrationCommitDurabilityTest.FakeTransport(), NodeId.of("A"),
+                WriterEpochState.inMemory("A", WriterEpochRegister.blank(1L, 0L, false), () -> 1L, Set.of()),
+                new MigrationCommitDurabilityTest.NoRpc(), LEADER_VIEW, environment, REQUEST_TIMEOUT);
+    }
+
+    /** Catálogo de nós sem marca de votante cujo primeiro {@code put} de status fica preso até {@link #release}. */
+    private static final class StuckCatalog implements CatalogView {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final CountDownLatch lockRequested = new CountDownLatch(1);
+        private final Map<String, StorageNodeStatus> nodes = new ConcurrentHashMap<>();
+        private final List<String> puts = new CopyOnWriteArrayList<>();
+        private volatile boolean interrupted;
+
+        StuckCatalog(String... ids) {
+            for (String id : ids) {
+                nodes.put(id, new StorageNodeStatus(id, NodeState.ACTIVE, 0L, 0L, 0L, 0L));
+            }
+        }
+
+        @Override
+        public Optional<SeriesPlacement> placementStrong(String seriesKey) {
+            return Optional.empty();
+        }
+
+        @Override
+        public Optional<StorageNodeStatus> nodeStatusStrong(String nodeId) {
+            return Optional.ofNullable(nodes.get(nodeId));
+        }
+
+        @Override
+        public Collection<StorageNodeStatus> nodesLocal() {
+            return List.copyOf(nodes.values());
+        }
+
+        @Override
+        public Map<String, SeriesPlacement> placementsLocal() {
+            return Map.of();
+        }
+
+        @Override
+        public void putPlacement(String seriesKey, SeriesPlacement placement) {
+            throw new UnsupportedOperationException("putPlacement");
+        }
+
+        @Override
+        public Object nodeStatusLock(String nodeId) {
+            lockRequested.countDown();
+            return this;
+        }
+
+        @Override
+        public void putNodeStatus(StorageNodeStatus status) {
+            puts.add(status.nodeId());
+            if (puts.size() == 1) {
+                started.countDown();
+                interrupted = !awaitQuietly(release);
+            }
+            nodes.put(status.nodeId(), status);
+        }
     }
 
     /** A alocação, sob o lock do alocador, devolve a época sem esperar o put do espelho (bloqueado aqui). */

@@ -135,6 +135,13 @@ final class WriterEpochLeader {
         /** Espelho, com melhor esforço: limpa a marca de {@code nodes}. */
         void clearMirror(Collection<String> nodes);
 
+        /**
+         * Fecha a gravação assíncrona do espelho, sem esperar nem interromper a que estiver em curso: nenhuma outra
+         * começa depois. A implementação padrão não faz nada.
+         */
+        default void closeMirror() {
+        }
+
         /** Se a réplica local de {@code ngrrd.nodes} já alcançou os peers. */
         boolean caughtUp();
 
