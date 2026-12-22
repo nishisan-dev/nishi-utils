@@ -208,6 +208,19 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   ela já estava ainda termina, inclusive a exclusão do objeto cuja custódia acabou de ser revogada, com o mesmo efeito de
   uma queda entre os dois passos. O defeito não existia na 8.15: a gravação no journal por essas duas threads é nova da
   8.16.
+- **Fechamento do nó durante exclusão, reconciliação ou migração conduzida pelo líder:** o fechamento também interrompia
+  a recuperação de exclusões, o reconciliador local e o coordenador de migração, que gravam no journal de lifecycle e no
+  WAL do volume. Com a interrupção, o journal ou o WAL parava de aceitar gravação até o nó subir de novo, vínculos de
+  definição pendentes se perdiam e, se o processo caísse antes de terminar o fechamento, uma exclusão já confirmada podia
+  voltar a aparecer. As três threads passam a ser fechadas sem interrupção. O defeito já existia na 8.15; só a perda de
+  vínculos de definição é própria da 8.16.
+- **Fechamento do nó durante um voto do registrador de época:** a interrupção podia deixar o registrador do nó em falha
+  até a próxima subida, sem perder voto confirmado. A gravação em curso agora termina. O registrador é novo da 8.16.
+- **Tempo de fechamento do nó:** os seis componentes fechados sem interrupção recebem o sinal de parada juntos e dividem
+  um prazo de 10 s, em vez de somar 5 s cada um. As outras etapas do fechamento mantêm os próprios limites. Mesmo assim, um
+  fechamento com trabalho em curso pode levar mais tempo que na 8.15, porque espera o que antes interrompia: com a
+  confirmação de uma migração presa no líder, até 5 s onde antes saía na hora. Confira se o prazo de parada do gerenciador
+  de processos comporta essa espera. Desde o início do fechamento, o nó já recusa conduzir migração e conceder época.
 
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
