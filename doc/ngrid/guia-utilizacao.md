@@ -896,17 +896,25 @@ public class StatsUtilsExample {
 
 Quando a gravação de um registro no op-log falha (disco cheio, por exemplo), a escrita é recusada e o arquivo é
 cortado de volta ao fim do último registro aceito. Se o corte também falhar, o tópico passa a recusar todas as escritas
-até ele funcionar: aceitar outra por cima deixaria o registro recusado no op-log. Os outros tópicos não são afetados.
+até ele funcionar: aceitar outra por cima deixaria o registro recusado no op-log. Cada tópico tem o seu arquivo, então a
+recusa vale só para ele; se a causa for o disco, os outros tópicos do nó tendem a falhar também.
 
 **O que quem chama recebe.** No líder, `put`/`offer` lança `IllegalStateException("Replication operation failed")`, com a
 causa `RELAY_STREAM op-log append failed (seq ..., topic ...)`. Num nó que encaminha a escrita ao líder, a exceção tem a
 mesma mensagem, sem a causa, e só sai depois das repetições automáticas. A escrita não foi aplicada no líder.
 
-**Como reconhecer.** O log do nó traz o motivo; a exceção, não:
+**Como reconhecer.** O log do líder traz o motivo; a exceção, não:
 
-- `NGRID_OPLOG_WRITES_REFUSED topic= file= position= refused= cause=` (SEVERE), quando a recusa começa e, enquanto
-  houver tentativas, no máximo uma vez a cada 60 s por tópico. `refused` conta as gravações recusadas até ali;
-- `NGRID_OPLOG_WRITES_RESUMED topic= file= position= refused=` (INFO), quando a primeira gravação volta a ser aceita.
+- `NGRID_OPLOG_WRITES_REFUSED topic= file= position= refused= tail= cause=` (SEVERE), em qualquer recusa da gravação, no
+  máximo uma vez a cada 60 s por tópico, mesmo que o disco oscile. `refused` conta as gravações recusadas desde a
+  última linha de volta, inclusive as que não tiveram linha própria. `tail` diz o estado do arquivo naquela hora:
+  - `tail=cut`: nada da escrita recusada ficou no arquivo, e a próxima é tentada normalmente (disco cheio, em geral);
+  - `tail=pending`: o corte falhou, e o tópico recusa tudo até ele funcionar;
+- `NGRID_OPLOG_WRITES_RESUMED topic= file= position= refused=` (INFO), quando a primeira gravação é aceita depois de uma
+  linha de recusa.
+
+Se o op-log do tópico nem abrir, os marcadores não saem: cada escrita gera um WARNING `RELAY_STREAM op-log append failed`
+com o tópico e a causa.
 
 Num seguidor, o marcador não recusa escrita de ninguém: o nó continua aplicando o que recebe, mas a cópia dele do op-log
 fica sem os registros desse período. Se ele assumir a liderança, um seguidor atrasado que precise desse trecho pode
@@ -915,10 +923,11 @@ parar de avançar.
 **O que fazer.**
 
 1. Confira o espaço livre, a saúde do disco e se o sistema de arquivos de `file` não passou a somente leitura.
-2. Corrija a causa. Não é preciso reiniciar: a próxima escrita repete o corte e, se ele funcionar, o tópico volta ao
-   normal e sai o `NGRID_OPLOG_WRITES_RESUMED`.
-3. Evite reiniciar o nó antes disso. O reinício não conserta o disco e pode mudar o que aconteceu com a última escrita
-   que falhou na gravação:
+2. Corrija a causa. Em geral não é preciso reiniciar: a próxima escrita repete o corte e, se ele funcionar, o tópico
+   volta ao normal e sai o `NGRID_OPLOG_WRITES_RESUMED`. A exceção é o sistema de arquivos que passou a somente leitura:
+   pare o nó, verifique e remonte o sistema de arquivos e suba o nó de novo. O item 3 vale também aí.
+3. Evite reiniciar o nó antes de corrigir a causa. O reinício não conserta o disco e pode mudar o que aconteceu com a
+   última escrita que falhou na gravação:
    - se só um pedaço do registro chegou ao arquivo, ele é descartado na abertura e nada muda. Se nem na abertura der para
      cortá-lo, o op-log do tópico não abre e as escritas continuam recusadas;
    - se o registro chegou inteiro e o que falhou foi o `fsync` (só com `relayDurability(ALWAYS)`), ele volta ao op-log
