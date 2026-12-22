@@ -562,13 +562,13 @@ public final class NgrrdStorageNode implements Closeable {
                 started.custodyReconciler = custodyReconciler;
                 return started;
             } catch (IOException | RuntimeException e) {
-                signalClose(startupCustodyWorker, startupWriterEpoch, startupDeleteHandler);
+                signalClose(cfg.nodeId(), startupCustodyWorker, startupWriterEpoch, startupDeleteHandler);
                 CloseBudget budget = new CloseBudget(STAGED_CLOSE_BUDGET);
                 if (startupCustodyReconciler != null) startupCustodyReconciler.close();
-                if (startupCustodyWorker != null) startupCustodyWorker.closeWithin(budget);
-                if (startupWriterEpoch != null) startupWriterEpoch.closeWithin(budget);
+                closeStarted(cfg.nodeId(), startupCustodyWorker, budget);
+                closeStarted(cfg.nodeId(), startupWriterEpoch, budget);
                 if (startupCheckpointer != null) startupCheckpointer.close();
-                if (startupDeleteHandler != null) startupDeleteHandler.closeWithin(budget);
+                closeStarted(cfg.nodeId(), startupDeleteHandler, budget);
                 if (startupCommitter != null) startupCommitter.close();
                 if (startupStore != null) startupStore.close();
                 try {
@@ -848,8 +848,8 @@ public final class NgrrdStorageNode implements Closeable {
 
     private void close(boolean abrupt) {
         // Todos param ao mesmo tempo; cada espera, na ordem abaixo, sai do mesmo prazo.
-        signalClose(deleteHandler, localReconciler, migrationCoordinator, custodyWorker, migrationExecutor,
-                writerEpochHandler);
+        signalClose(config.nodeId(), deleteHandler, localReconciler, migrationCoordinator, custodyWorker,
+                migrationExecutor, writerEpochHandler);
         CloseBudget budget = new CloseBudget(STAGED_CLOSE_BUDGET);
         safely("series deletion recovery", () -> deleteHandler.closeWithin(budget));
         safely("geometry service", geometryService::close);
@@ -922,21 +922,36 @@ public final class NgrrdStorageNode implements Closeable {
         safely("blob volume registry", volumeRegistry::close);
     }
 
-    /** Sinaliza a parada de cada componente já criado ({@link StagedClose#signalClose()}); nenhuma espera. */
-    private static void signalClose(StagedClose... components) {
+    /**
+     * Sinaliza a parada de cada componente já criado ({@link StagedClose#signalClose()}); nenhuma espera. A falha de um é
+     * logada e não impede o sinal dos demais nem o resto do fechamento.
+     */
+    private static void signalClose(String nodeId, StagedClose... components) {
         for (StagedClose component : components) {
             if (component != null) {
-                component.signalClose();
+                runSafely("sinalizar a parada de " + component.getClass().getSimpleName(), nodeId,
+                        component::signalClose);
             }
+        }
+    }
+
+    /** {@link StagedClose#closeWithin} de um componente que a subida interrompida pode não ter criado. */
+    private static void closeStarted(String nodeId, StagedClose component, CloseBudget budget) {
+        if (component != null) {
+            runSafely("fechar " + component.getClass().getSimpleName(), nodeId, () -> component.closeWithin(budget));
         }
     }
 
     private void safely(String what, Runnable action) {
         closing.holdInterrupt(); // uma etapa que devolve a flag ligada não encurta as esperas nem fecha os canais das seguintes
+        runSafely("fechar " + what, config.nodeId(), action);
+    }
+
+    private static void runSafely(String what, String nodeId, Runnable action) {
         try {
             action.run();
         } catch (RuntimeException e) {
-            LOGGER.log(Level.WARNING, "Falha ao fechar " + what + " do storage node " + config.nodeId(), e);
+            LOGGER.log(Level.WARNING, "Falha ao " + what + " do storage node " + nodeId, e);
         }
     }
 

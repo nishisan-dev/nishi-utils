@@ -11,14 +11,19 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.net.ServerSocket;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -120,6 +125,33 @@ class NgrrdStorageNodeCloseTest {
         gate.open();
         ThreadGate.join(closer);
         assertTrue(flag.get(), "flag de interrupção perdida");
+    }
+
+    @Test
+    void falhaAoSinalizarUmComponenteNaoImpedeOsDemaisNemOFechamento() throws Exception {
+        Object reconciler = read(node, "localReconciler");
+        ((ExecutorService) read(reconciler, "scheduler")).shutdown(); // o sinal não chega até aqui: sem esperar por ele
+        AtomicBoolean thrown = new AtomicBoolean();
+        Field task = reconciler.getClass().getDeclaredField("periodicTask");
+        task.setAccessible(true);
+        task.set(reconciler, Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{ScheduledFuture.class},
+                (proxy, method, args) -> {
+                    thrown.set(true);
+                    throw new IllegalStateException("falha simulada no sinal");
+                }));
+        Map<String, String> executors = Map.of("deleteHandler", "recovery", "migrationCoordinator", "pool",
+                "custodyWorker", "executor", "migrationExecutor", "transferExecutor", "writerEpochHandler",
+                "fanOutExecutor");
+        Map<String, ExecutorService> components = new HashMap<>();
+        for (Map.Entry<String, String> entry : executors.entrySet()) {
+            components.put(entry.getKey(), (ExecutorService) read(read(node, entry.getKey()), entry.getValue()));
+        }
+
+        assertDoesNotThrow(node::close);
+
+        assertTrue(thrown.get(), "o sinal do reconciliador deveria ter falhado");
+        components.forEach((name, executor) -> assertTrue(executor.isShutdown(), name + " sem sinal"));
+        assertFalse(journal.isOpen(), "o fechamento parou no sinal que falhou");
     }
 
     private static Object read(Object target, String name) throws ReflectiveOperationException {
