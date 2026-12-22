@@ -882,6 +882,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         queue.close();
     }
 
+    /** The text is an answer that {@code DistributedQueue} repeats a poll for: use it nowhere else. */
     private void ensureLeaderReady() {
         if (replicationManager.isLeaderSyncing()) {
             throw new LeaderSyncingException("Leader sync in progress");

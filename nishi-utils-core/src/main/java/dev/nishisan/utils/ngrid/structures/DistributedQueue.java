@@ -65,6 +65,15 @@ public final class DistributedQueue<T>
     private static final String COMMAND_PREFIX_OFFER = "queue.offer:";
     private static final String COMMAND_PREFIX_POLL = "queue.poll:";
     private static final String COMMAND_PREFIX_PEEK = "queue.peek:";
+    private static final int MAX_LEADER_ATTEMPTS = 3;
+    private static final String NOT_THE_LEADER = "Not the leader";
+    /** Text of the check that opens every read of {@link QueueClusterService}, before anything is touched. */
+    private static final String LEADER_SYNCING = "Leader sync in progress";
+    /**
+     * Up to 8.15, a leader deposed in the middle of a poll could answer {@link #NOT_THE_LEADER} too, coming from
+     * the write of the consumer offset, which only gives up after 3 s of retries.
+     */
+    private static final Duration IMMEDIATE_REFUSAL_LIMIT = Duration.ofSeconds(2);
 
     private final Transport transport;
     private final ClusterCoordinator coordinator;
@@ -192,7 +201,7 @@ public final class DistributedQueue<T>
         }
         queueService.syncOffsetsIfNeeded();
         Long offsetHint = queueService.getCurrentOffset(cursor.offsetStoreKey());
-        Object result = invokeLeader(queuePollCommand, new QueueReadRequestPayload(cursor.offsetStoreKey(), offsetHint));
+        Object result = pollLeader(new QueueReadRequestPayload(cursor.offsetStoreKey(), offsetHint));
         if (result instanceof SerializableOptional) {
             SerializableOptional<?> opt = (SerializableOptional<?>) result;
             if (opt.isPresent()) {
@@ -329,6 +338,50 @@ public final class DistributedQueue<T>
         subscribedLeader = null;
     }
 
+    /**
+     * Forwards a poll to the leader. A poll that executed has already moved the group past the item, so unlike
+     * the other commands it is repeated only when the answer proves that it did not execute. After a timeout, a
+     * lost connection or any other error the outcome is unknown, and repeating would skip one more item.
+     */
+    private Object pollLeader(QueueReadRequestPayload body) {
+        for (int attempt = 1;; attempt++) {
+            NodeInfo leaderInfo = coordinator.leaderInfo()
+                    .orElseThrow(() -> new IllegalStateException("No leader available"));
+            if (leaderInfo.nodeId().equals(localNodeId)) {
+                return executeLocal(queuePollCommand, body, localNodeId);
+            }
+            ClusterMessage request = ClusterMessage.request(MessageType.CLIENT_REQUEST,
+                    queuePollCommand,
+                    localNodeId,
+                    leaderInfo.nodeId(),
+                    new ClientRequestPayload(UUID.randomUUID(), queuePollCommand, body));
+            long sentAt = System.nanoTime();
+            ClientResponsePayload response = transport.sendAndAwait(request).join()
+                    .payload(ClientResponsePayload.class);
+            if (response.success()) {
+                return response.body();
+            }
+            if (attempt == MAX_LEADER_ATTEMPTS
+                    || !provesNotExecuted(response.error(), System.nanoTime() - sentAt)) {
+                throw new IllegalStateException(response.error());
+            }
+            LOGGER.info(() -> "Leader refused the poll of queue " + queueName + " (" + response.error()
+                    + "); retrying from " + localNodeId);
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted during retry", e);
+            }
+        }
+    }
+
+    /** A closed list: each text is only answered before the poll touches the queue or the consumer offset. */
+    private static boolean provesNotExecuted(String error, long elapsedNanos) {
+        return LEADER_SYNCING.equals(error)
+                || NOT_THE_LEADER.equals(error) && elapsedNanos < IMMEDIATE_REFUSAL_LIMIT.toNanos();
+    }
+
     private Object invokeLeader(String command, Object body) {
         int attempts = 0;
         while (attempts < 3) {
@@ -349,7 +402,7 @@ public final class DistributedQueue<T>
                 ClusterMessage response = future.join();
                 ClientResponsePayload responsePayload = response.payload(ClientResponsePayload.class);
                 if (!responsePayload.success()) {
-                    if ("Not the leader".equals(responsePayload.error()) && attempts < 3) {
+                    if (NOT_THE_LEADER.equals(responsePayload.error()) && attempts < 3) {
                         LOGGER.info(() -> "Leader rejected request; retrying " + command + " from "
                                 + transport.local().nodeId());
                         try {
@@ -485,7 +538,7 @@ public final class DistributedQueue<T>
         if (!coordinator.isLeader()) {
             LOGGER.fine(() -> "Rejecting client request (not leader) for " + payload.command() + " from "
                     + message.source());
-            responsePayload = new ClientResponsePayload(payload.requestId(), false, null, "Not the leader");
+            responsePayload = new ClientResponsePayload(payload.requestId(), false, null, NOT_THE_LEADER);
         } else {
             try {
                 Object result = executeLocal(payload.command(), payload.body(), message.source());
@@ -495,6 +548,11 @@ public final class DistributedQueue<T>
                 responsePayload = new ClientResponsePayload(payload.requestId(), true, result, null);
             } catch (RuntimeException e) {
                 String messageText = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                if (queuePollCommand.equals(payload.command()) && NOT_THE_LEADER.equals(messageText)) {
+                    // Leadership was lost with the poll under way: the bare text would tell the caller that
+                    // nothing executed.
+                    messageText = "Leadership lost during the poll; its outcome is unknown";
+                }
                 responsePayload = new ClientResponsePayload(payload.requestId(), false, null, messageText);
             }
         }
