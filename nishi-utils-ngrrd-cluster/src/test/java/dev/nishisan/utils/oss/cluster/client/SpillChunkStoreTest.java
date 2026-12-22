@@ -246,6 +246,42 @@ class SpillChunkStoreTest {
         assertEquals(2, lane.blocks(), "o que passou da metade fica para depois");
     }
 
+    /** O diretório é percorrido de tempos em tempos, e não a cada pedaço criado. */
+    @Test
+    void diretorioNaoEPercorridoACadaPedacoCriado() throws Exception {
+        disk.directoryScans = 0;
+        int chunks = 3 * (int) SpillChunkStore.CHUNKS_PER_CHECK;
+        for (int i = 0; i < chunks; i++) {
+            Chunk chunk = store.create(1L);
+            store.append(chunk, block(60, i));
+            if (i % 2 == 0) {
+                store.delete(chunk);
+            }
+        }
+        assertEquals(3, disk.directoryScans);
+        assertEquals(onDisk(), store.physicalBytes());
+    }
+
+    /** Pedaço que não deu para apagar: segue contado, sem ser esquecido, e sai da conta quando a exclusão passa. */
+    @Test
+    void pedacoQueNaoFoiApagadoSegueContadoESaiNaTentativaSeguinte() throws Exception {
+        Chunk stuck = twoBlocks();
+        long bytes = store.physicalBytes();
+        Path file = onlyFile();
+        // Um diretório com conteúdo no lugar do arquivo: a exclusão falha seja qual for o usuário do teste.
+        Files.delete(file);
+        Files.createDirectory(file);
+        Path child = Files.createFile(file.resolve("child"));
+        store.delete(stuck);
+        assertEquals(bytes, store.physicalBytes(), "segue contado");
+        store.create(1L);
+        assertEquals(bytes, store.physicalBytes(), "a nova tentativa também falhou");
+        Files.delete(child);
+        store.create(1L);
+        assertEquals(0L, store.physicalBytes(), "apagado na tentativa seguinte");
+        assertFalse(Files.exists(file));
+    }
+
     private Chunk twoBlocks() throws IOException {
         Chunk chunk = store.create(Long.MAX_VALUE);
         store.append(chunk, block(100, 1));
@@ -285,9 +321,11 @@ class SpillChunkStoreTest {
         volatile boolean failWrites;
         int opened;
         int maxOpen;
+        int directoryScans;
 
         @Override
         public long directoryBytes(Path dir) throws IOException {
+            directoryScans++;
             return SpillSizing.REAL_DISK.directoryBytes(dir);
         }
 

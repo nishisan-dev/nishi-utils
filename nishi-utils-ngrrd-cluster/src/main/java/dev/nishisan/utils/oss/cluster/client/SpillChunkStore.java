@@ -22,6 +22,8 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.logging.Level;
@@ -42,7 +44,9 @@ import java.util.zip.CRC32C;
  * interrupção de thread não fecha.</p>
  *
  * <p><strong>Uso físico.</strong> É contado a cada gravação e a cada pedaço apagado, e conferido com o diretório a cada
- * pedaço criado. Não é thread-safe: só a thread do spill usa esta classe.</p>
+ * {@value #CHUNKS_PER_CHECK} pedaços criados: percorrê-lo a cada um custaria uma passada por bloco quando os blocos são
+ * maiores que o pedaço. Um pedaço que não deu para apagar segue contado, e a exclusão é tentada de novo a cada pedaço
+ * criado. Não é thread-safe: só a thread do spill usa esta classe.</p>
  */
 final class SpillChunkStore {
 
@@ -56,6 +60,8 @@ final class SpillChunkStore {
     static final long CHUNKS_PER_CEILING = 1_024L;
     /** Maior pedaço, seja qual for o teto. */
     static final long MAX_CHUNK_BYTES = 16L << 20;
+    /** Pedaços criados entre duas conferências do uso físico com o diretório. */
+    static final long CHUNKS_PER_CHECK = 256L;
 
     /** Um pedaço: arquivo e posições. */
     static final class Chunk {
@@ -83,6 +89,8 @@ final class SpillChunkStore {
     private final Path dir;
     private final SpillSizing.Disk disk;
     private final LinkedHashMap<Chunk, RandomAccessFile> open = new LinkedHashMap<>(16, 0.75f, true);
+    /** Pedaços lidos por inteiro cuja exclusão falhou: ainda ocupam o disco. */
+    private final Deque<Chunk> undeleted = new ArrayDeque<>();
     private long physicalBytes;
     private int chunks;
     private int maxOpenFiles;
@@ -105,9 +113,14 @@ final class SpillChunkStore {
         physicalBytes = disk.directoryBytes(dir);
     }
 
-    /** Abre um pedaço novo de {@code limit} bytes e confere o uso contado com o do diretório. */
+    /** Abre um pedaço novo de {@code limit} bytes; de tempos em tempos, confere o uso contado com o do diretório. */
     Chunk create(long limit) throws IOException {
-        physicalBytes = disk.directoryBytes(dir);
+        while (!undeleted.isEmpty() && tryDelete(undeleted.peekFirst(), Level.FINE)) {
+            undeleted.pollFirst();
+        }
+        if (created % CHUNKS_PER_CHECK == CHUNKS_PER_CHECK - 1L) {
+            physicalBytes = disk.directoryBytes(dir);
+        }
         Chunk chunk = new Chunk(dir.resolve("chunk-" + created++), limit);
         file(chunk);
         chunks++;
@@ -160,16 +173,24 @@ final class SpillChunkStore {
         return block;
     }
 
-    /** Fecha e apaga um pedaço. Se não der para apagar, ele segue contado no uso físico. */
+    /** Fecha e apaga um pedaço. Se não der para apagar, ele segue contado no uso físico até uma nova tentativa. */
     void delete(Chunk chunk) {
         closeQuietly(chunk, open.remove(chunk));
         chunks--;
+        if (!tryDelete(chunk, Level.WARNING)) {
+            undeleted.addLast(chunk);
+        }
+    }
+
+    private boolean tryDelete(Chunk chunk, Level failureLevel) {
         try {
             Files.deleteIfExists(chunk.file);
-            physicalBytes = Math.max(0L, physicalBytes - chunk.writePosition);
         } catch (IOException e) {
-            LOGGER.log(Level.WARNING, "Falha ao apagar o pedaço do spill " + chunk.file, e);
+            LOGGER.log(failureLevel, "Falha ao apagar o pedaço do spill " + chunk.file, e);
+            return false;
         }
+        physicalBytes = Math.max(0L, physicalBytes - chunk.writePosition);
+        return true;
     }
 
     /** Fecha todos os arquivos; os pedaços continuam no disco até o diretório ser apagado. */

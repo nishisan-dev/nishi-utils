@@ -796,6 +796,10 @@ final class NodeSpill {
                     largest = lane;
                 }
             }
+            if (largest == null || largest.tail().isEmpty()) {
+                // A conta diz que há amostras em caudas e não há: sem esta saída, o laço não terminaria.
+                return;
+            }
             if (!flushTail(largest)) {
                 return;
             }
