@@ -26,12 +26,14 @@ import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogView;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.node.CloseBudget;
 import dev.nishisan.utils.oss.cluster.node.CustodyFenceStore;
 import dev.nishisan.utils.oss.cluster.node.CustodyWorker;
 import dev.nishisan.utils.oss.cluster.node.MigrationTag;
 import dev.nishisan.utils.oss.cluster.node.SeriesHandleRegistry;
 import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal;
 import dev.nishisan.utils.oss.cluster.node.SeriesLifecycleService;
+import dev.nishisan.utils.oss.cluster.node.StagedClose;
 import dev.nishisan.utils.oss.cluster.node.WriterFencing;
 import dev.nishisan.utils.oss.definition.ObjectNaming;
 import dev.nishisan.utils.oss.storage.StorageKey;
@@ -69,7 +71,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -91,7 +92,7 @@ import java.util.logging.Logger;
  * memória) e o destino só até o próximo ciclo de rebalanceamento decidir o que
  * fazer com a série.</p>
  */
-public final class MigrationExecutor extends RequestHandlerSupport {
+public final class MigrationExecutor extends RequestHandlerSupport implements StagedClose {
 
     private static final Logger LOGGER = Logger.getLogger(MigrationExecutor.class.getName());
     /** Espera máxima do {@link #close()} pelas transferências em curso. */
@@ -156,6 +157,8 @@ public final class MigrationExecutor extends RequestHandlerSupport {
     private final ExecutorService transferExecutor;
     private volatile Duration closeTimeout = CLOSE_TIMEOUT;
     private volatile boolean closed;
+    /** Se a espera do {@link #closeWithin(CloseBudget)} já foi feita. */
+    private volatile boolean closeAwaited;
 
     // Shared with OPEN and physical metadata inspection; transfers release it before network chunks.
     private Object seriesLock(String seriesKey) {
@@ -1585,29 +1588,36 @@ public final class MigrationExecutor extends RequestHandlerSupport {
      * Encerra as transferências ({@code ngrrd-migration-src}) sem interromper gravação: a thread grava a marca "cedida" no
      * journal, e uma interrupção ali fecharia o canal para o nó inteiro. Sinaliza o cancelamento, visto por
      * {@link #transferActive} entre as etapas e dentro da espera de banda, acorda só a espera por outro nó
-     * ({@link CancellableRpc}) e espera até {@link #CLOSE_TIMEOUT}. Uma thread que passe do limite sai na próxima checagem,
-     * sem marca nova; a que já gravou a marca só envia o commit e atualiza o estado em memória.
-     *
-     * <p>As reservas de entrada são liberadas depois da espera: as transferências de saída não as usam, e assim as
-     * admitidas durante ela também saem. Não fecha o volume nem o registry. Idempotente: só a primeira chamada espera.</p>
+     * ({@link CancellableRpc}); o {@link #close()} espera até {@link #CLOSE_TIMEOUT} e libera as reservas de entrada. Uma
+     * thread que passe do limite sai na próxima checagem, sem marca nova; a que já gravou a marca só envia o commit e
+     * atualiza o estado em memória. Não fecha o volume nem o registry.
      */
-    public void close() {
+    @Override
+    public void signalClose() {
         if (closed) {
             return;
         }
         closed = true;
         cancellableRpc.cancel();
         transferExecutor.shutdown();
-        try {
-            if (!transferExecutor.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
-                LOGGER.warning("Transferências de migração do nó " + self + " não pararam em " + closeTimeout.toMillis()
-                        + " ms; seguem sem interrupção e não começam marca nova");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    }
+
+    @Override
+    public void closeWithin(CloseBudget budget) {
+        if (closeAwaited) {
+            return;
         }
+        closeAwaited = true;
+        signalClose();
+        budget.await(transferExecutor, closeTimeout, LOGGER, "Transferências de migração do nó " + self);
+        // Depois da espera: as transferências de saída não usam as reservas de entrada, e as admitidas durante ela saem aqui.
         staging.keySet().forEach(volume.storage()::releaseReservation);
         staging.clear();
+    }
+
+    @Override
+    public void close() {
+        closeWithin(new CloseBudget(closeTimeout));
     }
 
     /** Gancho de teste: teto da espera do {@link #close()}. */

@@ -1,0 +1,153 @@
+package dev.nishisan.utils.oss.cluster.node;
+
+import dev.nishisan.utils.oss.cluster.rebalance.ThreadGate;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.net.ServerSocket;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Logger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Prazo comum do fechamento do nó: {@link CloseBudget} e o uso dele no {@link NgrrdStorageNode#close()}. */
+@Timeout(value = 120, unit = TimeUnit.SECONDS)
+class CloseBudgetTest {
+    private static final Logger LOG = Logger.getLogger(CloseBudgetTest.class.getName());
+
+    private final List<ThreadGate> gates = new ArrayList<>();
+    private final List<ExecutorService> executors = new ArrayList<>();
+
+    @AfterEach
+    void tearDown() {
+        gates.forEach(ThreadGate::open);
+        executors.forEach(ExecutorService::shutdown);
+    }
+
+    /** Ocupa uma thread de {@code executor} com um trabalho que ignora interrupção, como um disco preso. */
+    private void block(ExecutorService executor) throws InterruptedException {
+        ThreadGate gate = new ThreadGate();
+        gates.add(gate);
+        executor.execute(gate);
+        gate.awaitHolder();
+    }
+
+    private ExecutorService blocked() throws InterruptedException {
+        ExecutorService executor = idle();
+        block(executor);
+        executor.shutdown();
+        return executor;
+    }
+
+    private ExecutorService idle() {
+        ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "test-close-budget");
+            thread.setDaemon(true);
+            return thread;
+        });
+        executors.add(executor);
+        return executor;
+    }
+
+    private static Duration timed(Runnable action) {
+        long startedAt = System.nanoTime();
+        action.run();
+        return Duration.ofNanos(System.nanoTime() - startedAt);
+    }
+
+    @Test
+    void esperasPresasDividemOMesmoPrazo() throws Exception {
+        CloseBudget budget = new CloseBudget(Duration.ofMillis(500));
+        List<ExecutorService> stuck = List.of(blocked(), blocked(), blocked());
+        Duration spent = timed(() -> stuck.forEach(e -> budget.await(e, Duration.ofSeconds(30), LOG, "preso")));
+        assertTrue(spent.compareTo(Duration.ofMillis(500)) >= 0, "gastou " + spent);
+        assertTrue(spent.compareTo(Duration.ofSeconds(20)) < 0, "gastou " + spent);
+    }
+
+    @Test
+    void oLimiteDoComponenteValeQuandoSobraPrazo() throws Exception {
+        CloseBudget budget = new CloseBudget(Duration.ofSeconds(60));
+        ExecutorService stuck = blocked();
+        Duration spent = timed(() -> budget.await(stuck, Duration.ofMillis(50), LOG, "preso"));
+        assertTrue(spent.compareTo(Duration.ofSeconds(20)) < 0, "gastou " + spent);
+    }
+
+    @Test
+    void trabalhoOciosoNaoGastaOPrazoDosSeguintes() throws Exception {
+        CloseBudget budget = new CloseBudget(Duration.ofMillis(500));
+        ExecutorService done = idle();
+        done.shutdown();
+        budget.await(done, Duration.ofSeconds(30), LOG, "ocioso");
+        Duration spent = timed(() -> {
+            try {
+                budget.await(blocked(), Duration.ofSeconds(30), LOG, "preso");
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        assertTrue(spent.compareTo(Duration.ofMillis(300)) >= 0, "gastou " + spent);
+    }
+
+    /**
+     * Os seis componentes com uma thread presa em disco: todos recebem o sinal antes de a primeira espera acabar, e o
+     * fechamento gasta o prazo comum (10 s), não a soma dos limites (30 s).
+     */
+    @Test
+    void noComTodosOsComponentesPresosFechaDentroDoPrazoComum(@TempDir Path base) throws Exception {
+        NgrrdStorageNode node = NgrrdStorageNode.start(StorageNodeConfig.builder()
+                .nodeId("storage-solo").port(freePort())
+                .dataDir(base.resolve("data")).volumeDir(base.resolve("volume"))
+                .shardCount(2).segmentBytes(1L << 20).initialShardCapacityBytes(1L << 20)
+                .bootDiscoveryWindow(Duration.ZERO).build());
+        Map<String, ExecutorService> components = new LinkedHashMap<>();
+        components.put("deleteHandler", executor(node, "deleteHandler", "recovery"));
+        components.put("localReconciler", executor(node, "localReconciler", "scheduler"));
+        components.put("migrationCoordinator", executor(node, "migrationCoordinator", "pool"));
+        components.put("custodyWorker", executor(node, "custodyWorker", "executor"));
+        components.put("migrationExecutor", executor(node, "migrationExecutor", "transferExecutor"));
+        components.put("writerEpochHandler", executor(node, "writerEpochHandler", "fanOutExecutor"));
+        for (ExecutorService component : components.values()) {
+            block(component);
+        }
+
+        long startedAt = System.nanoTime();
+        Thread closer = ThreadGate.closing(node::close);
+        Duration signalled = Duration.ofNanos(System.nanoTime() - startedAt);
+        components.forEach((name, component) -> assertTrue(component.isShutdown(), name + " sem sinal"));
+        assertTrue(signalled.compareTo(Duration.ofSeconds(4)) < 0, "o sinal levou " + signalled);
+        closer.join(Duration.ofSeconds(60));
+        Duration spent = Duration.ofNanos(System.nanoTime() - startedAt);
+
+        assertFalse(closer.isAlive(), "o fechamento não terminou");
+        assertTrue(spent.compareTo(Duration.ofSeconds(18)) < 0, "gastou " + spent);
+    }
+
+    private static ExecutorService executor(NgrrdStorageNode node, String component, String field)
+            throws ReflectiveOperationException {
+        return (ExecutorService) read(read(node, component), field);
+    }
+
+    private static Object read(Object target, String name) throws ReflectiveOperationException {
+        Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
+    }
+
+    private static int freePort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+}

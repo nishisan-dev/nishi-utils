@@ -34,7 +34,6 @@ import dev.nishisan.utils.oss.cluster.rpc.CancellableRpc;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 
-import java.io.Closeable;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -60,7 +59,7 @@ import java.util.logging.Logger;
  * Stale migration copies require a confirmed live owner, a grace interval and two cycles
  * before collection. Open handles and local migrations are preserved.
  */
-public final class LocalReconciler implements Closeable, LeadershipListener {
+public final class LocalReconciler implements StagedClose, LeadershipListener {
 
     private static final Logger LOGGER = Logger.getLogger(LocalReconciler.class.getName());
 
@@ -125,6 +124,8 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     private volatile boolean closed = false;
     /** Aberto por {@link #close()}: acorda a espera de {@link #awaitCatalogStable} sem interromper a thread. */
     private final CountDownLatch closing = new CountDownLatch(1);
+    /** Se a espera do {@link #closeWithin(CloseBudget)} já foi feita. */
+    private volatile boolean closeAwaited;
     private volatile Duration closeTimeout = CLOSE_TIMEOUT;
     /** Trabalho da custódia (8.16.0): resolvedor da marca e limpeza de cópias com reivindicação; pode ser nulo. */
     private volatile CustodyWorker custodyWorker;
@@ -646,12 +647,12 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
      * exclusão de uma órfã ao WAL do volume, e uma interrupção ali (ou pendente quando a gravação começa) fecha o canal para
      * o nó inteiro. Por isso não há {@code shutdownNow()}: sinaliza a parada, conferida antes de cada série e de cada
      * gravação, acorda a espera de {@link #awaitCatalogStable} (MÉDIO-C: saída em bem menos de 1 s mesmo com a malha sem
-     * líder, em vez do {@link #STABLE_AWAIT_TIMEOUT} inteiro) e a espera por outro nó ({@link CancellableRpc}), e espera o
-     * ciclo em curso até {@link #CLOSE_TIMEOUT}. Um ciclo que passe do limite sai na próxima checagem. Idempotente: só a
-     * primeira chamada espera.
+     * líder, em vez do {@link #STABLE_AWAIT_TIMEOUT} inteiro) e a espera por outro nó ({@link CancellableRpc}); o
+     * {@link #close()} espera o ciclo em curso até {@link #CLOSE_TIMEOUT}. Um ciclo que passe do limite sai na próxima
+     * checagem.
      */
     @Override
-    public void close() {
+    public void signalClose() {
         if (closed) {
             return;
         }
@@ -663,14 +664,21 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
             task.cancel(false);
         }
         scheduler.shutdown();
-        try {
-            if (!scheduler.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
-                LOGGER.log(Level.WARNING, "Reconciliador local do nó " + self + " não parou em " + closeTimeout.toMillis()
-                        + " ms; segue sem interrupção e para na próxima checagem");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    }
+
+    @Override
+    public void closeWithin(CloseBudget budget) {
+        if (closeAwaited) {
+            return;
         }
+        closeAwaited = true;
+        signalClose();
+        budget.await(scheduler, closeTimeout, LOGGER, "Reconciliador local do nó " + self);
+    }
+
+    @Override
+    public void close() {
+        closeWithin(new CloseBudget(closeTimeout));
     }
 
     /** Gancho de teste: teto da espera do {@link #close()}. */

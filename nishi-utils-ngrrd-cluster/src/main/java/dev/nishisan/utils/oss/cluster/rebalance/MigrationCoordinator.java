@@ -28,7 +28,9 @@ import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.metrics.LatencyHistogram;
 import dev.nishisan.utils.oss.cluster.metrics.LatencySnapshot;
+import dev.nishisan.utils.oss.cluster.node.CloseBudget;
 import dev.nishisan.utils.oss.cluster.node.PlacementRequestHandler;
+import dev.nishisan.utils.oss.cluster.node.StagedClose;
 import dev.nishisan.utils.oss.cluster.placement.DestinationEligibility;
 import dev.nishisan.utils.oss.cluster.placement.PlacementRules;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
@@ -66,7 +68,7 @@ import java.util.stream.Collectors;
  * fala com {@link MigrationExecutor} da origem/destino via {@link ClusterRpc} e
  * com o catálogo via {@link CatalogView}.
  */
-public final class MigrationCoordinator implements LeadershipListener {
+public final class MigrationCoordinator implements LeadershipListener, StagedClose {
 
     private static final Logger LOGGER = Logger.getLogger(MigrationCoordinator.class.getName());
 
@@ -245,6 +247,8 @@ public final class MigrationCoordinator implements LeadershipListener {
     private volatile boolean closed;
     /** Aberto por {@link #close()}: acorda as esperas entre tentativas ({@link #pause}) sem interromper a thread. */
     private final CountDownLatch closing = new CountDownLatch(1);
+    /** Se a espera do {@link #closeWithin(CloseBudget)} já foi feita. */
+    private volatile boolean closeAwaited;
     private volatile Duration closeTimeout = CLOSE_TIMEOUT;
 
     public MigrationCoordinator(CatalogView catalog, ClusterRpc rpc, PlacementRequestHandler.LeaderView leaderView,
@@ -979,10 +983,11 @@ public final class MigrationCoordinator implements LeadershipListener {
      * destino, a condução roda o {@code MIGRATE_FINISH}/{@code MIGRATE_ABORT} na própria thread, que apaga a cópia (WAL do
      * volume) e grava no journal; uma interrupção ali fecharia o canal para o nó inteiro. Sinaliza a parada
      * ({@link #driving()}), acorda as esperas entre tentativas ({@link #pause}) e a espera por outro nó
-     * ({@link CancellableRpc}), e espera até {@link #CLOSE_TIMEOUT}. Uma condução que passe do limite sai na próxima
-     * checagem, sem RPC nem escrita no catálogo. Idempotente: só a primeira chamada espera.
+     * ({@link CancellableRpc}); o {@link #close()} espera até {@link #CLOSE_TIMEOUT}. Uma condução que passe do limite sai na
+     * próxima checagem, sem RPC nem escrita no catálogo.
      */
-    public void close() {
+    @Override
+    public void signalClose() {
         if (closed) {
             return;
         }
@@ -990,14 +995,21 @@ public final class MigrationCoordinator implements LeadershipListener {
         closing.countDown();
         rpc.cancel();
         pool.shutdown();
-        try {
-            if (!pool.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
-                LOGGER.warning("Conduções de migração não pararam em " + closeTimeout.toMillis()
-                        + " ms; seguem sem interrupção e param na próxima checagem");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    }
+
+    @Override
+    public void closeWithin(CloseBudget budget) {
+        if (closeAwaited) {
+            return;
         }
+        closeAwaited = true;
+        signalClose();
+        budget.await(pool, closeTimeout, LOGGER, "Conduções de migração");
+    }
+
+    @Override
+    public void close() {
+        closeWithin(new CloseBudget(closeTimeout));
     }
 
     /** Gancho de teste: teto da espera do {@link #close()}. */

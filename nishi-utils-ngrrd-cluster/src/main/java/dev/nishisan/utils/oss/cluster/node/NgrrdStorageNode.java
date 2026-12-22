@@ -175,6 +175,11 @@ public final class NgrrdStorageNode implements Closeable {
 
     /** Prazo de espera pelos forces em voo ao encerrar o pool de force. */
     private static final long FORCE_POOL_TERMINATION_SECONDS = 5L;
+    /**
+     * Prazo comum das esperas dos componentes que não são interrompidos no fechamento ({@link StagedClose}): recuperação de
+     * exclusões, reconciliador, coordenador e executor de migração, custódia e registrador de época.
+     */
+    private static final Duration STAGED_CLOSE_BUDGET = Duration.ofSeconds(10);
 
     /**
      * Cria o pool fixo {@code ngrrd-checkpoint-force-N} (threads daemon, fila sem limite: a entrada já é
@@ -554,11 +559,13 @@ public final class NgrrdStorageNode implements Closeable {
                 started.custodyReconciler = custodyReconciler;
                 return started;
             } catch (IOException | RuntimeException e) {
+                signalClose(startupCustodyWorker, startupWriterEpoch, startupDeleteHandler);
+                CloseBudget budget = new CloseBudget(STAGED_CLOSE_BUDGET);
                 if (startupCustodyReconciler != null) startupCustodyReconciler.close();
-                if (startupCustodyWorker != null) startupCustodyWorker.close();
-                if (startupWriterEpoch != null) startupWriterEpoch.close();
+                if (startupCustodyWorker != null) startupCustodyWorker.closeWithin(budget);
+                if (startupWriterEpoch != null) startupWriterEpoch.closeWithin(budget);
                 if (startupCheckpointer != null) startupCheckpointer.close();
-                if (startupDeleteHandler != null) startupDeleteHandler.close();
+                if (startupDeleteHandler != null) startupDeleteHandler.closeWithin(budget);
                 if (startupCommitter != null) startupCommitter.close();
                 if (startupStore != null) startupStore.close();
                 try {
@@ -828,23 +835,27 @@ public final class NgrrdStorageNode implements Closeable {
     }
 
     private void close(boolean abrupt) {
-        safely("series deletion recovery", deleteHandler::close);
+        // Todos param ao mesmo tempo; cada espera, na ordem abaixo, sai do mesmo prazo.
+        signalClose(deleteHandler, localReconciler, migrationCoordinator, custodyWorker, migrationExecutor,
+                writerEpochHandler);
+        CloseBudget budget = new CloseBudget(STAGED_CLOSE_BUDGET);
+        safely("series deletion recovery", () -> deleteHandler.closeWithin(budget));
         safely("geometry service", geometryService::close);
         safely("status reporter", statusReporter::close);
-        safely("local reconciler", localReconciler::close);
+        safely("local reconciler", () -> localReconciler.closeWithin(budget));
         if (localCheckpointer != null) {
             safely("local checkpointer", localCheckpointer::close);
         }
         safely("rebalancer", rebalancer::close);
-        safely("migration coordinator", migrationCoordinator::close);
+        safely("migration coordinator", () -> migrationCoordinator.closeWithin(budget));
         safely("custody reconciler", () -> {
             if (custodyReconciler != null) custodyReconciler.close();
         });
         safely("custody worker", () -> {
-            if (custodyWorker != null) custodyWorker.close();
+            if (custodyWorker != null) custodyWorker.closeWithin(budget);
         });
-        safely("migration executor", migrationExecutor::close);
-        safely("writer epoch", writerEpochHandler::close);
+        safely("migration executor", () -> migrationExecutor.closeWithin(budget));
+        safely("writer epoch", () -> writerEpochHandler.closeWithin(budget));
         safely("handlers", () -> {
             node.transport().removeListener(deleteHandler);
             rpc.unregisterLocalHandler(deleteHandler);
@@ -897,6 +908,15 @@ public final class NgrrdStorageNode implements Closeable {
             });
         }
         safely("blob volume registry", volumeRegistry::close);
+    }
+
+    /** Sinaliza a parada de cada componente já criado ({@link StagedClose#signalClose()}); nenhuma espera. */
+    private static void signalClose(StagedClose... components) {
+        for (StagedClose component : components) {
+            if (component != null) {
+                component.signalClose();
+            }
+        }
     }
 
     private void safely(String what, Runnable action) {

@@ -17,7 +17,7 @@ import java.util.logging.*;
 import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.*;
 
 /** Leader coordinates prepare/commit/apply; local phases are durable and generation fenced. */
-public final class SeriesDeleteHandler extends RequestHandlerSupport implements AutoCloseable {
+public final class SeriesDeleteHandler extends RequestHandlerSupport implements StagedClose {
     private static final Logger LOG = Logger.getLogger(SeriesDeleteHandler.class.getName());
     private final CatalogView catalog;
     private final ClusterRpc rpc;
@@ -44,6 +44,8 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
     private final CancellableRpc recoveryRpc;
     private volatile Thread recoveryThread;
     private volatile boolean closed;
+    /** Se a espera do {@link #closeWithin(CloseBudget)} já foi feita. */
+    private volatile boolean closeAwaited;
     /** Teto da espera do {@link #close()} pelo ciclo de recuperação em curso. */
     private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
     private volatile Duration closeTimeout = CLOSE_TIMEOUT;
@@ -951,23 +953,27 @@ public final class SeriesDeleteHandler extends RequestHandlerSupport implements 
     /**
      * Encerra a recuperação sem interromper gravação: o ciclo grava no journal e apaga do volume na própria thread quando
      * o participante é este nó, e uma interrupção ali fecharia o canal para o nó inteiro. Sinaliza a parada (conferida
-     * antes de cada entrada e de cada fase), acorda só a espera por outro nó ({@link #rpc()}) e espera o ciclo em curso até
-     * {@link #CLOSE_TIMEOUT}. Um ciclo que passe do limite sai na próxima checagem, sem fase nova; o que ficou pendente é
-     * retomado pelo journal e pela reserva no catálogo. Idempotente: só a primeira chamada espera.
+     * antes de cada entrada e de cada fase), acorda só a espera por outro nó ({@link #rpc()}); o {@link #close()} espera o ciclo em
+     * curso até {@link #CLOSE_TIMEOUT}. Um ciclo que passe do limite sai na próxima checagem, sem fase nova; o que ficou
+     * pendente é retomado pelo journal e pela reserva no catálogo.
      */
-    @Override public void close() {
+    @Override public void signalClose() {
         if (closed) return;
         closed = true;
         recoveryRpc.cancel();
         recovery.shutdown();
         // As inspeções do gate também gravam no journal (auto-inspeção) e já têm prazo próprio.
         inspections.shutdown();
-        try {
-            if (!recovery.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS))
-                LOG.warning("Recuperação de exclusões não parou em " + closeTimeout.toMillis()
-                        + " ms; segue sem interrupção e para na próxima checagem");
-        } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
+
+    @Override public void closeWithin(CloseBudget budget) {
+        if (closeAwaited) return;
+        closeAwaited = true;
+        signalClose();
+        budget.await(recovery, closeTimeout, LOG, "Recuperação de exclusões");
+    }
+
+    @Override public void close() { closeWithin(new CloseBudget(closeTimeout)); }
 
     /** Gancho de teste: teto da espera do {@link #close()}. */
     void closeTimeoutForTests(Duration timeout) { this.closeTimeout = Objects.requireNonNull(timeout, "timeout"); }

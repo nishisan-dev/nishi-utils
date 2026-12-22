@@ -82,7 +82,7 @@ import java.util.stream.Collectors;
  * catálogo {@code ngrrd.nodes} é só espelho e nunca decide quórum.</p>
  */
 public final class WriterEpochRequestHandler extends RequestHandlerSupport implements LeadershipListener,
-        AutoCloseable {
+        StagedClose {
 
     private static final Logger LOGGER = Logger.getLogger(WriterEpochRequestHandler.class.getName());
     /** Intervalo mínimo entre duas gravações do espelho de votantes. */
@@ -110,6 +110,8 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
     private volatile PeerHooks peerHooks = NO_PEER_HOOKS;
     /** Ligado por {@link #close()}: nenhum pedido novo ao registrador local sai das ondas deste nó. */
     private volatile boolean closed;
+    /** Se a espera do {@link #closeWithin(CloseBudget)} já foi feita. */
+    private volatile boolean closeAwaited;
     private volatile Duration closeTimeout = CLOSE_TIMEOUT;
 
     /**
@@ -398,13 +400,12 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
     /**
      * Encerra as ondas sem interromper gravação: o pedido ao próprio nó grava o registrador em disco na thread da onda, e
      * uma interrupção ali o deixaria em {@link WriterEpochReply.Outcome#FAILED} até reiniciar, com o voto perdido. Acorda
-     * só a espera pelos pares ({@link CancellableRpc}), recusa pedidos novos e espera os em curso até
+     * só a espera pelos pares ({@link CancellableRpc}) e recusa pedidos novos; o {@link #close()} espera os em curso até
      * {@link #CLOSE_TIMEOUT}. Um pedido local que passe do limite termina a própria gravação, que é por arquivo temporário
-     * e rename. Os pedidos que chegam dos pares seguem atendidos até o nó remover o handler. Idempotente: só a primeira
-     * chamada espera.
+     * e rename. Os pedidos que chegam dos pares seguem atendidos até o nó remover o handler.
      */
     @Override
-    public void close() {
+    public void signalClose() {
         if (closed) {
             return;
         }
@@ -412,14 +413,21 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
         rpc.cancel();
         fanOutExecutor.shutdown();
         allocator.close();
-        try {
-            if (!fanOutExecutor.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
-                LOGGER.warning("Pedidos do registrador de época do nó " + self + " não terminaram em "
-                        + closeTimeout.toMillis() + " ms; seguem sem interrupção e nenhum novo começa");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    }
+
+    @Override
+    public void closeWithin(CloseBudget budget) {
+        if (closeAwaited) {
+            return;
         }
+        closeAwaited = true;
+        signalClose();
+        budget.await(fanOutExecutor, closeTimeout, LOGGER, "Pedidos do registrador de época do nó " + self);
+    }
+
+    @Override
+    public void close() {
+        closeWithin(new CloseBudget(closeTimeout));
     }
 
     /** Gancho de teste: teto da espera do {@link #close()}. */

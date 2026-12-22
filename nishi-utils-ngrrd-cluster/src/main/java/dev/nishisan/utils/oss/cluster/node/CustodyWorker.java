@@ -70,7 +70,7 @@ import java.util.logging.Logger;
  * <p>O {@link #close()} nunca interrompe a thread fora de uma espera de RPC: ela grava no journal, nos cercamentos e no
  * WAL do volume, e uma interrupção ali fecharia o canal para o nó inteiro.</p>
  */
-public final class CustodyWorker implements AutoCloseable {
+public final class CustodyWorker implements StagedClose {
 
     private static final Logger LOGGER = Logger.getLogger(CustodyWorker.class.getName());
 
@@ -147,6 +147,8 @@ public final class CustodyWorker implements AutoCloseable {
     private volatile Duration rpcTimeout = Duration.ofSeconds(20);
     private volatile Duration closeTimeout = CLOSE_TIMEOUT;
     private volatile boolean closed;
+    /** Se a espera do {@link #closeWithin(CloseBudget)} já foi feita. */
+    private volatile boolean closeAwaited;
 
     public CustodyWorker(SeriesHandleRegistry registry, BlobVolume volume, CatalogView catalog, ClusterRpc rpc,
             String self, String seriesObjectPrefix, Clock clock) {
@@ -592,26 +594,32 @@ public final class CustodyWorker implements AutoCloseable {
     }
 
     /**
-     * Encerra sem interromper gravação: acorda só a espera por outro nó ({@link CancellableRpc}), descarta a fila e espera
-     * a rodada em curso até {@link #CLOSE_TIMEOUT}. Uma thread que passe do limite (disco ou leitura forte presos) sai na
-     * próxima checagem de {@code closed}. A etapa em que ela já estivesse segue até o fim: uma gravação no journal termina
-     * antes do fechamento dele, que toma o mesmo lock, ou falha no canal fechado; na limpeza, o delete do objeto pode
-     * começar depois do {@code revokeIn}, como numa retomada após queda entre os dois passos. Idempotente: só a primeira
-     * chamada espera.
+     * Encerra sem interromper gravação: acorda só a espera por outro nó ({@link CancellableRpc}) e descarta a fila; o
+     * {@link #close()} espera a rodada em curso até {@link #CLOSE_TIMEOUT}. Uma thread que passe do limite (disco ou
+     * leitura forte presos) sai na próxima checagem de {@code closed}. A etapa em que ela já estivesse segue até o fim: uma
+     * gravação no journal termina antes do fechamento dele, que toma o mesmo lock, ou falha no canal fechado; na limpeza, o
+     * delete do objeto pode começar depois do {@code revokeIn}, como numa retomada após queda entre os dois passos.
      */
     @Override
-    public void close() {
+    public void signalClose() {
         if (closed) return;
         closed = true;
         rpc.cancel();
         executor.shutdown();
-        try {
-            if (!executor.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
-                LOGGER.warning("Trabalho de custódia do nó " + self + " não parou em " + closeTimeout.toMillis()
-                        + " ms; segue sem interrupção e para na próxima checagem");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    }
+
+    @Override
+    public void closeWithin(CloseBudget budget) {
+        if (closeAwaited) {
+            return;
         }
+        closeAwaited = true;
+        signalClose();
+        budget.await(executor, closeTimeout, LOGGER, "Trabalho de custódia do nó " + self);
+    }
+
+    @Override
+    public void close() {
+        closeWithin(new CloseBudget(closeTimeout));
     }
 }
