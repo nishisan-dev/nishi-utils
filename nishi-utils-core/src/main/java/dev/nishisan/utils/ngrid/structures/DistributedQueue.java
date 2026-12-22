@@ -527,6 +527,7 @@ public final class DistributedQueue<T>
             return;
         }
         subscribedLeader = null;
+        queueService.onLeadershipLost();
         queueService.syncOffsetsIfNeeded();
         subscribeIfLeaderPresent();
     }

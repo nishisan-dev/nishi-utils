@@ -64,6 +64,10 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             false);
     private final java.util.concurrent.ConcurrentMap<String, CachedReadPosition> readPositionCache =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int MAX_UNDELIVERED = 1024;
+    /** Records whose poll failed while the offset was being written, by consumer. Lives only on the leader. */
+    private final java.util.concurrent.ConcurrentMap<String, Undelivered> undelivered =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * Creates a queue cluster service with default options.
@@ -199,32 +203,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
                     cursor != null ? cursor.offsetStoreKey() : null, queue.getRetentionPolicy(), queueName));
             ensureLogicalCursorSupported(cursor);
             if (cursor != null && queue.getRetentionPolicy() == NQueue.Options.RetentionPolicy.TIME_BASED) {
-                Optional<dev.nishisan.utils.queue.NQueueReadResult> result = resolveReadResult(cursor, hintOffset, true);
-                if (result.isPresent()) {
-                    dev.nishisan.utils.queue.NQueueRecord record = result.get().getRecord();
-                    // Deserialize payload
-                    try (java.io.ByteArrayInputStream bis = new java.io.ByteArrayInputStream(record.payload());
-                            java.io.ObjectInputStream ois = new java.io.ObjectInputStream(bis)) {
-                        @SuppressWarnings("unchecked")
-                        T item = (T) ois.readObject();
-
-                        // Advance offset to next record
-                        long newOffset = record.meta().getIndex() + 1;
-                        safeUpdateOffset(cursor.offsetStoreKey(), newOffset);
-                        cacheReadPosition(cursor.offsetStoreKey(), newOffset, result.get().getNextOffset());
-
-                        return Optional.of(item);
-                    } catch (Exception e) {
-                        LOGGER.log(Level.SEVERE, "Failed to deserialize record", e);
-                        // Skip poison pill
-                        long newOffset = result.get().getRecord().meta().getIndex() + 1;
-                        safeUpdateOffset(cursor.offsetStoreKey(), newOffset);
-                        cacheReadPosition(cursor.offsetStoreKey(), newOffset, result.get().getNextOffset());
-                        return Optional.empty();
-                    }
-                } else {
-                    return Optional.empty();
-                }
+                return pollCursor(cursor, hintOffset);
             }
 
             // Legacy/Queue Mode (Destructive)
@@ -260,6 +239,106 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         }
     }
 
+    /**
+     * Reads the next record of a group and advances its offset. Runs under {@code clientLock}, which keeps the
+     * polls of this leader in series.
+     *
+     * <p>
+     * Only a record that cannot be deserialized is skipped. If the offset cannot be confirmed, the poll fails
+     * without delivering, and the record is remembered: the offset may have been written, and the next poll of
+     * the group has to deliver this record, not the following one.
+     */
+    private Optional<T> pollCursor(QueueConsumerCursor cursor, Long hintOffset) throws IOException {
+        String consumerKey = cursor.offsetStoreKey();
+        long storedOffset = getCurrentOffset(consumerKey);
+        Optional<dev.nishisan.utils.queue.NQueueReadResult> result = readUndelivered(consumerKey, storedOffset);
+        if (result.isEmpty()) {
+            result = resolveReadResult(cursor, hintOffset, true);
+        }
+        if (result.isEmpty()) {
+            return Optional.empty();
+        }
+        long index = result.get().getRecord().meta().getIndex();
+        Optional<T> item;
+        try {
+            item = deserialize(result.get().getRecord());
+        } catch (IllegalStateException e) {
+            LOGGER.log(Level.SEVERE, "Skipping record " + index + " of queue " + queueName
+                    + ", which cannot be deserialized", e);
+            item = Optional.empty();
+        }
+        rememberUndelivered(consumerKey, index, storedOffset);
+        commitOffset(consumerKey, index + 1);
+        undelivered.remove(consumerKey);
+        cacheReadPosition(consumerKey, index + 1, result.get().getNextOffset());
+        return item;
+    }
+
+    /** The record a failed poll left undelivered, unless the group was repositioned or retention discarded it. */
+    private Optional<dev.nishisan.utils.queue.NQueueReadResult> readUndelivered(String consumerKey, long storedOffset)
+            throws IOException {
+        Undelivered pending = undelivered.get(consumerKey);
+        if (pending == null) {
+            return Optional.empty();
+        }
+        boolean samePosition = storedOffset == pending.storedOffset() || storedOffset == pending.index()
+                || storedOffset == pending.index() + 1;
+        Optional<dev.nishisan.utils.queue.NQueueReadResult> result = samePosition
+                ? queue.readRecordAtIndex(pending.index())
+                : Optional.empty();
+        if (result.isEmpty()) {
+            undelivered.remove(consumerKey, pending);
+        }
+        return result;
+    }
+
+    /** Called before the offset moves: past the limit, dropping an entry later would lose its record. */
+    private void rememberUndelivered(String consumerKey, long index, long storedOffset) {
+        if (undelivered.size() >= MAX_UNDELIVERED && !undelivered.containsKey(consumerKey)) {
+            throw new IllegalStateException("Queue " + queueName + " already has " + MAX_UNDELIVERED
+                    + " consumers whose offset could not be written; poll refused");
+        }
+        undelivered.put(consumerKey, new Undelivered(index, storedOffset));
+    }
+
+    /**
+     * Writes the offset, insisting while the calling thread is interrupted: the offset only moves forward, so
+     * repeating the write is harmless, and giving up halfway would leave its outcome unknown. The interrupt
+     * status is restored at the end.
+     */
+    private void commitOffset(String consumerKey, long offset) {
+        long start = System.nanoTime();
+        boolean interrupted = Thread.interrupted();
+        try {
+            while (true) {
+                try {
+                    safeUpdateOffset(consumerKey, offset);
+                    return;
+                } catch (RuntimeException e) {
+                    if (!Thread.interrupted()) {
+                        throw e;
+                    }
+                    interrupted = true;
+                    if (System.nanoTime() - start >= replicationManager.operationTimeout().toNanos()) {
+                        throw e;
+                    }
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /**
+     * Forgets what only makes sense while this node leads. Called by the distributed queue when another node
+     * becomes the leader: the records left undelivered here are not known there.
+     */
+    public void onLeadershipLost() {
+        undelivered.clear();
+    }
+
     public Optional<T> peek(QueueConsumerCursor cursor) {
         Objects.requireNonNull(cursor, "cursor");
         ensureTimeBasedRetention();
@@ -267,7 +346,12 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         clientLock.lock();
         operationLock.lock();
         try {
-            Optional<dev.nishisan.utils.queue.NQueueReadResult> result = resolveReadResult(cursor, null, true);
+            // The record the next poll delivers, which may be one that a failed poll left behind.
+            Optional<dev.nishisan.utils.queue.NQueueReadResult> result = readUndelivered(cursor.offsetStoreKey(),
+                    getCurrentOffset(cursor.offsetStoreKey()));
+            if (result.isEmpty()) {
+                result = resolveReadResult(cursor, null, true);
+            }
             if (result.isEmpty()) {
                 return Optional.empty();
             }
@@ -400,6 +484,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
 
     private void forceOffset(String consumerKey, long offset) {
         readPositionCache.remove(consumerKey);
+        undelivered.remove(consumerKey);
         if (distributedOffsetStore != null) {
             distributedOffsetStore.forceOffset(consumerKey, offset);
             pendingOffsetSync.set(false);
@@ -604,12 +689,14 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         // clients past INDEX-N-0, causing duplicate deliveries.
         //
         // We clear these stale offsets unconditionally on every leader promotion.
-        // Clients that previously read ahead will simply re-read from the current
-        // queue head on their next poll(), which is correct "at-least-once" behaviour.
+        // Only a consumer that no node remembers re-reads from the queue head: the
+        // offsets.dat of this node is kept, and a consumer that stays on the same
+        // node sends the offset it has there as a hint.
         if (distributedOffsetStore != null) {
             distributedOffsetStore.reset();
         }
         readPositionCache.clear();
+        undelivered.clear();
     }
 
     @Override
@@ -629,6 +716,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         // Reset local consumer offsets so they align with the new snapshot indices.
         localOffsetStore.reset();
         readPositionCache.clear();
+        undelivered.clear();
         // Also clear the distributed offset store. After a snapshot install the
         // queue index counter restarts from 0 (or 1). Any stale per-consumer
         // offset that survives in the distributed map would cause the leader to
@@ -671,6 +759,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     /** {@inheritDoc} */
     @Override
     public void close() throws IOException {
+        undelivered.clear();
         queue.close();
     }
 
@@ -844,6 +933,10 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     }
 
     private record CachedReadPosition(long index, long offset) {
+    }
+
+    /** Record {@code index}, read when the stored offset of the consumer was {@code storedOffset}. */
+    private record Undelivered(long index, long storedOffset) {
     }
 
     private Optional<T> deserialize(dev.nishisan.utils.queue.NQueueRecord record) {
