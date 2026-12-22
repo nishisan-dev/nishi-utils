@@ -45,6 +45,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -637,6 +641,57 @@ class WriterEpochMirrorWriterTest {
         assertEquals(List.of(), catalog.puts);
     }
 
+    /** O reset já aceito termina depois do fechamento: as marcas saem, sem recolocar nem deixar nenhuma. */
+    @Test
+    void limpezaDoResetDepoisDoFechamentoTiraAsMarcas() {
+        StuckCatalog catalog = new StuckCatalog("A", "B", "C");
+        catalog.release.countDown();
+        catalog.markVoters("A", "B");
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, new SwitchableLeader());
+        handler(environment).close();
+        environment.clearMirror(List.of("A", "B", "C"));
+        assertEquals(List.of("A", "B"), catalog.puts, "só os nós com marca são gravados");
+        assertTrue(catalog.nodesLocal().stream().noneMatch(StorageNodeStatus::writerEpochVoter));
+    }
+
+    /** A marca que o reset não conseguiu tirar vira aviso com o nó, e as dos outros nós saem assim mesmo. */
+    @Test
+    void falhaDaLimpezaDoResetViraAvisoENaoImpedeADosOutrosNos() {
+        StuckCatalog catalog = new StuckCatalog("A", "B", "C");
+        catalog.release.countDown();
+        catalog.markVoters("A", "B");
+        catalog.failingNode = "A";
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, new SwitchableLeader());
+        List<LogRecord> warnings = new CopyOnWriteArrayList<>();
+        Handler capture = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record.getLevel() == Level.WARNING) {
+                    warnings.add(record);
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        Logger logger = Logger.getLogger(WriterEpochRequestHandler.class.getName());
+        logger.addHandler(capture);
+        try {
+            environment.clearMirror(List.of("A", "B"));
+        } finally {
+            logger.removeHandler(capture);
+        }
+        assertEquals(1, warnings.size(), "um aviso, do nó que falhou");
+        assertTrue(warnings.getFirst().getMessage().contains("não gravado para A"), warnings.getFirst().getMessage());
+        assertEquals(List.of("A", "B"), catalog.puts);
+        assertFalse(catalog.nodes.get("B").writerEpochVoter(), "a marca do outro nó saiu");
+    }
+
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
 
     /** Visão de liderança com os três nós alcançáveis; este nó é o líder até {@link #leader} mudar. */
@@ -679,10 +734,18 @@ class WriterEpochMirrorWriterTest {
         private final Map<String, StorageNodeStatus> nodes = new ConcurrentHashMap<>();
         private final List<String> puts = new CopyOnWriteArrayList<>();
         private volatile boolean interrupted;
+        /** Nó cujo {@code put} de status falha; {@code null} = nenhum. */
+        private volatile String failingNode;
 
         StuckCatalog(String... ids) {
             for (String id : ids) {
                 nodes.put(id, new StorageNodeStatus(id, NodeState.ACTIVE, 0L, 0L, 0L, 0L));
+            }
+        }
+
+        void markVoters(String... ids) {
+            for (String id : ids) {
+                nodes.computeIfPresent(id, (key, status) -> status.withWriterEpochVoterSince(1L));
             }
         }
 
@@ -723,6 +786,9 @@ class WriterEpochMirrorWriterTest {
             if (puts.size() == 1) {
                 started.countDown();
                 interrupted = !awaitQuietly(release);
+            }
+            if (status.nodeId().equals(failingNode)) {
+                throw new IllegalStateException("sem líder");
             }
             nodes.put(status.nodeId(), status);
         }

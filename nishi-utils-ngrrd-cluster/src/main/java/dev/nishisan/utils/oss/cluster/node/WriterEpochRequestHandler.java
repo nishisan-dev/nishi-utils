@@ -186,15 +186,15 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             private void writeMirror(Map<String, Long> voters) {
                 for (StorageNodeStatus status : catalog.nodesLocal()) {
                     mark(status.nodeId(), voters.containsKey(status.nodeId()),
-                            () -> mirrorWriter.closed() || !leaderView.isLeader());
+                            () -> mirrorWriter.closed() || !leaderView.isLeader(), Level.FINE);
                 }
             }
 
             /**
              * Grava ou limpa a marca de votante sob o lock do nó, salvo se {@code cancelled}; sem divergência na
-             * réplica local, não toma o lock.
+             * réplica local, não toma o lock. A falha do {@code put} vai para o log em {@code failureLevel}.
              */
-            private void mark(String node, boolean voter, BooleanSupplier cancelled) {
+            private void mark(String node, boolean voter, BooleanSupplier cancelled, Level failureLevel) {
                 if (cancelled.getAsBoolean() || catalog.nodeStatusLocal(node)
                         .map(status -> status.writerEpochVoter() == voter).orElse(true)) {
                     return;
@@ -205,7 +205,8 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                             .ifPresent(status -> catalog.putNodeStatus(
                                     status.withWriterEpochVoterSince(voter ? clock.millis() : null)));
                 } catch (RuntimeException e) {
-                    LOGGER.log(Level.FINE, "Espelho do votante de época não gravado para " + node, e);
+                    LOGGER.log(failureLevel, "Espelho do votante de época não gravado para " + node
+                            + (voter ? "" : ": a marca de votante continua no catálogo"), e);
                 }
             }
 
@@ -253,10 +254,14 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                 mirrorWriter.request(voters);
             }
 
-            /** Síncrono (comando de reset): descarta a gravação pendente e limpa as marcas. */
+            /**
+             * Síncrono (comando de reset): descarta a gravação pendente e limpa as marcas. Funciona também depois do
+             * fechamento, como fim de um reset que já apagou os registradores. O reset não falha por causa da marca
+             * que não saiu, por isso ela vai para o log como aviso: nenhuma alocação a corrige depois.
+             */
             @Override
             public void clearMirror(Collection<String> nodes) {
-                mirrorWriter.clear(() -> nodes.forEach(node -> mark(node, false, () -> false)));
+                mirrorWriter.clear(() -> nodes.forEach(node -> mark(node, false, () -> false, Level.WARNING)));
             }
 
             @Override
