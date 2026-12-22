@@ -52,6 +52,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -178,13 +179,22 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
             LeaderStatusWriter statusWriter, Supplier<Set<String>> mesh,
             PlacementRequestHandler.LeaderView leaderView, BooleanSupplier nodesCaughtUp, Clock clock,
             Duration requestTimeout) {
-        SecureRandom random = new SecureRandom();
         ThreadFactory mirrorThreads = Thread.ofVirtual().name("ngrrd-writer-epoch-mirror")
                 .factory();
+        return environment(self, catalog, statusWriter, mesh, leaderView, nodesCaughtUp, clock, requestTimeout,
+                command -> mirrorThreads.newThread(command).start());
+    }
+
+    /** Como o anterior, com o executor das gravações do espelho escolhido por quem chama (testes). */
+    static WriterEpochLeader.Environment environment(String self, CatalogView catalog,
+            LeaderStatusWriter statusWriter, Supplier<Set<String>> mesh,
+            PlacementRequestHandler.LeaderView leaderView, BooleanSupplier nodesCaughtUp, Clock clock,
+            Duration requestTimeout, Executor mirrorExecutor) {
+        SecureRandom random = new SecureRandom();
         return new WriterEpochLeader.Environment() {
             // A gravação do espelho pode esperar o prazo de replicação: fora do lock do alocador e da alocação.
             private final WriterEpochMirrorWriter mirrorWriter = new WriterEpochMirrorWriter(this::writeMirror,
-                    command -> mirrorThreads.newThread(command).start(), MIRROR_MIN_INTERVAL);
+                    mirrorExecutor, MIRROR_MIN_INTERVAL);
 
             /**
              * Grava as marcas de {@code voters}, nó a nó; depois do fechamento ou da perda da liderança, não começa

@@ -55,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Gravação assíncrona do espelho de votantes do registrador de época (M-b da revisão): a alocação, sob o lock do
@@ -458,6 +459,35 @@ class WriterEpochMirrorWriterTest {
         join(second);
         assertEquals(List.of(A), attempts);
         assertTrue(WriterEpochRequestHandler.MIRROR_MIN_INTERVAL.isPositive(), "produção tem intervalo mínimo");
+    }
+
+    /**
+     * O espelho montado para produção usa o intervalo mínimo. Interrompida antes de começar, a segunda execução só
+     * deixa de gravar se tiver intervalo a esperar. O relógio não mede nada: descarta a rodada em que a máquina parou
+     * por mais que o intervalo entre as duas execuções.
+     */
+    @Test
+    void ambienteDeProducaoEsperaOIntervaloMinimoEntreGravacoes() {
+        for (int round = 0; round < 20; round++) {
+            StuckCatalog catalog = new StuckCatalog("A", "B");
+            catalog.release.countDown();
+            ManualExecutor executor = new ManualExecutor();
+            SwitchableLeader view = new SwitchableLeader();
+            WriterEpochLeader.Environment environment = WriterEpochRequestHandler.environment("A", catalog, catalog,
+                    view::reachableNodeIds, view, () -> true, Clock.systemUTC(), REQUEST_TIMEOUT, executor);
+            long start = System.nanoTime();
+            environment.mirror(A);
+            executor.run(0);
+            environment.mirror(B);
+            Thread.currentThread().interrupt();
+            executor.run(1);
+            assertTrue(Thread.interrupted(), "a interrupção continua sinalizada na thread");
+            if (System.nanoTime() - start < WriterEpochRequestHandler.MIRROR_MIN_INTERVAL.toNanos()) {
+                assertEquals(List.of("A"), catalog.puts, "a segunda gravação espera o intervalo");
+                return;
+            }
+        }
+        fail("nenhuma rodada coube no intervalo mínimo");
     }
 
     @Test
