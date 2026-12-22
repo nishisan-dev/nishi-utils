@@ -31,10 +31,14 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
@@ -62,6 +66,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * geração, perdidas e ainda no spill somam as admitidas, e que o uso do spill cabe no teto. O diretório é percorrido
  * logo depois de toda gravação que pode levar o uso a um novo máximo, então o pico real é visto no disco, e não só na
  * conta do spill. As duas medidas também têm de bater a cada {@value #DISK_CHECK_STEPS} passadas e no fim.</p>
+ *
+ * <p>Com um {@link SharedTotal}, vários modelos dividem um teto total e avançam uma passada cada um por vez.</p>
  */
 final class SpillClusterModel implements NodeSpill.Sink {
 
@@ -114,9 +120,13 @@ final class SpillClusterModel implements NodeSpill.Sink {
 
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition spaceAvailable = lock.newCondition();
-    private NodeSpill spill;
+    private volatile NodeSpill spill;
     private Path dir;
     private BooleanSupplier goal;
+    /** Teto total dividido com outros modelos, ou {@code null}. */
+    private SharedTotal total;
+    private final Semaphore turn = new Semaphore(0);
+    private boolean inTurn;
     /** Maior uso do disco, medido no diretório depois das gravações. */
     long maxOnDisk;
     /** Maior uso contado pelo spill no fim de uma passada. */
@@ -331,7 +341,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
 
     @Override
     public boolean totalAllows(long incomingBytes) {
-        return true;
+        return total == null || total.allows(incomingBytes);
     }
 
     @Override
@@ -348,10 +358,29 @@ final class SpillClusterModel implements NodeSpill.Sink {
         if (held) {
             return;
         }
+        if (total != null && !inTurn) {
+            awaitTurn();
+            inTurn = true;
+        }
         // Com o spill vazio, uma passada da thread dele não faz nada: o modelo avança sozinho até a próxima admissão.
         do {
             advance();
         } while (!held && spill.liveSamples() == 0L);
+        if (total != null) {
+            total.endTurn(this);
+        }
+    }
+
+    /** Espera a vez no {@link SharedTotal}. */
+    private void awaitTurn() {
+        try {
+            if (!turn.tryAcquire(REAL_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("rodízio dos modelos parado na passada " + steps);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("rodízio dos modelos interrompido", e);
+        }
     }
 
     private void advance() {
@@ -485,6 +514,9 @@ final class SpillClusterModel implements NodeSpill.Sink {
         spill.start();
         try {
             load();
+            if (total != null) {
+                total.awaitLoaded();
+            }
             lock.lock();
             try {
                 held = false;
@@ -554,6 +586,90 @@ final class SpillClusterModel implements NodeSpill.Sink {
     }
 
     // ------------------------------------------------------------------ tipos
+
+    /**
+     * Teto total ({@code maxBytesTotal}) dividido por vários modelos, cada um com o spill dele, na regra de admissão do
+     * dispatcher. Depois da carga de todos, eles avançam em rodízio, uma passada cada um, então a sequência não depende
+     * da máquina. A cada passada, soma o uso dos spills; num novo máximo da soma, percorre todos os diretórios.
+     */
+    static final class SharedTotal {
+        final long max;
+        private final List<SpillClusterModel> members;
+        private final CyclicBarrier loaded;
+        /** Posição do modelo da vez. Só quem está na vez muda isto e o resto do estado abaixo. */
+        private int next;
+        private final Set<SpillClusterModel> finishedMembers = new HashSet<>();
+        /** Maior soma do uso contado e do medido nos diretórios. */
+        long maxCounted;
+        long maxOnDisk;
+
+        SharedTotal(long max, List<SpillClusterModel> members) {
+            this.max = max;
+            this.members = List.copyOf(members);
+            this.loaded = new CyclicBarrier(members.size());
+            members.forEach(member -> member.total = this);
+            members.get(0).turn.release();
+        }
+
+        /**
+         * Limite calculado da soma física: a admissão garante {@code físico + vivo ≤ total}; depois dela, cada amostra
+         * viva pode ser copiada uma vez antes de o original sair do disco (13/12 do vivo, que é até metade do total), e
+         * a principal de cada spill ainda pode ter dois pedaços lidos em parte.
+         */
+        long limit() {
+            long limit = max + max / 24L;
+            for (SpillClusterModel member : members) {
+                limit += 2L * (SpillChunkStore.chunkBytes(member.ceiling) + MAX_RECORD_BYTES);
+            }
+            return limit;
+        }
+
+        private boolean allows(long incomingBytes) {
+            long used = 0L;
+            for (SpillClusterModel member : members) {
+                NodeSpill spill = member.spill;
+                used += spill == null ? 0L : spill.physicalBytes() + spill.recordedLiveBytes();
+            }
+            return used + 2L * incomingBytes <= max;
+        }
+
+        private void awaitLoaded() throws Exception {
+            loaded.await(REAL_WAIT_SECONDS, TimeUnit.SECONDS);
+        }
+
+        /** Mede, passa a vez e, se o modelo segue, só volta na próxima vez dele: a passada inteira é feita na vez. */
+        private void endTurn(SpillClusterModel member) {
+            measure();
+            if (member.held) {
+                finishedMembers.add(member);
+            }
+            for (int i = 0; i < members.size(); i++) {
+                next = (next + 1) % members.size();
+                if (!finishedMembers.contains(members.get(next))) {
+                    break;
+                }
+            }
+            members.get(next).turn.release();
+            if (!member.held) {
+                member.awaitTurn();
+            }
+        }
+
+        private void measure() {
+            long counted = 0L;
+            for (SpillClusterModel member : members) {
+                counted += finishedMembers.contains(member) ? 0L : member.spill.physicalBytes();
+            }
+            maxCounted = Math.max(maxCounted, counted);
+            if (counted > maxOnDisk) {
+                long onDisk = 0L;
+                for (SpillClusterModel member : members) {
+                    onDisk += finishedMembers.contains(member) ? 0L : member.onDisk();
+                }
+                maxOnDisk = Math.max(maxOnDisk, onDisk);
+            }
+        }
+    }
 
     /**
      * Contas de uma execução. {@code dataSamples}: admitidas no spill; {@code samplesWritten}: gravadas em disco, com
