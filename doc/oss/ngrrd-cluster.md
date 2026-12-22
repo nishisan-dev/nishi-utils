@@ -1319,7 +1319,7 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
   (`WARNING`, no máximo um por nó a cada 60 s: o dono não confirmou a cerca por escritor),
   `NGRRD_CLIENT_NODE_MAINTENANCE`/`_END` (`INFO`), e do spill `NGRRD_CLIENT_SPILL_FULL` e
   `NGRRD_CLIENT_SPILL_UNDERSIZED` (`WARNING`), `NGRRD_CLIENT_SPILL_FAILURE`, `NGRRD_CLIENT_SPILL_LOST`,
-  `NGRRD_CLIENT_SPILL_RESERVE_VIOLATION` e `NGRRD_CLIENT_SPILL_ORDER_VIOLATION` (`SEVERE`; os dois últimos indicam
+  `NGRRD_CLIENT_SPILL_CEILING_VIOLATION` e `NGRRD_CLIENT_SPILL_ORDER_VIOLATION` (`SEVERE`; os dois últimos indicam
   defeito).
 
 **Hold de tópico do NGrid (8.16.0).** O core segura um tópico replicado (por exemplo `map:ngrrd.catalog`) quando o
