@@ -892,6 +892,43 @@ public class StatsUtilsExample {
   num mapa, a repetição pode sobrescrever um valor mais novo. Se a duplicata importa, leve um identificador próprio no
   item e descarte repetidos no consumo.
 
+### Tópico que recusa escritas por falha no op-log
+
+Quando a gravação de um registro no op-log falha (disco cheio, por exemplo), a escrita é recusada e o arquivo é
+cortado de volta ao fim do último registro aceito. Se o corte também falhar, o tópico passa a recusar todas as escritas
+até ele funcionar: aceitar outra por cima deixaria o registro recusado no op-log. Os outros tópicos não são afetados.
+
+**O que quem chama recebe.** No líder, `put`/`offer` lança `IllegalStateException("Replication operation failed")`, com a
+causa `RELAY_STREAM op-log append failed (seq ..., topic ...)`. Num nó que encaminha a escrita ao líder, a exceção tem a
+mesma mensagem, sem a causa, e só sai depois das repetições automáticas. A escrita não foi aplicada no líder.
+
+**Como reconhecer.** O log do nó traz o motivo; a exceção, não:
+
+- `NGRID_OPLOG_WRITES_REFUSED topic= file= position= refused= cause=` (SEVERE), quando a recusa começa e, enquanto
+  houver tentativas, no máximo uma vez a cada 60 s por tópico. `refused` conta as gravações recusadas até ali;
+- `NGRID_OPLOG_WRITES_RESUMED topic= file= position= refused=` (INFO), quando a primeira gravação volta a ser aceita.
+
+Num seguidor, o marcador não recusa escrita de ninguém: o nó continua aplicando o que recebe, mas a cópia dele do op-log
+fica sem os registros desse período. Se ele assumir a liderança, um seguidor atrasado que precise desse trecho pode
+parar de avançar.
+
+**O que fazer.**
+
+1. Confira o espaço livre, a saúde do disco e se o sistema de arquivos de `file` não passou a somente leitura.
+2. Corrija a causa. Não é preciso reiniciar: a próxima escrita repete o corte e, se ele funcionar, o tópico volta ao
+   normal e sai o `NGRID_OPLOG_WRITES_RESUMED`.
+3. Evite reiniciar o nó antes disso. O reinício não conserta o disco e pode mudar o que aconteceu com a última escrita
+   que falhou na gravação:
+   - se só um pedaço do registro chegou ao arquivo, ele é descartado na abertura e nada muda. Se nem na abertura der para
+     cortá-lo, o op-log do tópico não abre e as escritas continuam recusadas;
+   - se o registro chegou inteiro e o que falhou foi o `fsync` (só com `relayDurability(ALWAYS)`), ele volta ao op-log
+     como se tivesse sido aceito. O líder não o aplica, mas pode entregá-lo aos seguidores, e a próxima escrita do tópico
+     recebe a mesma sequência. Um seguidor pode então ficar com a escrita recusada e sem a seguinte.
+4. Se o reinício foi inevitável com `relayDurability(ALWAYS)`, trate essa escrita como de resultado desconhecido e
+   compare o líder com os seguidores antes de repeti-la. `NGRID_FOLLOWER_AHEAD_OF_LEADER` indica que um seguidor recebeu
+   o que o líder não tem; nesse caso ele se reinstala sozinho. Se o tópico receber outra escrita antes disso, a diferença
+   não é detectada.
+
 ### Persistência (fila)
 
 - Se você quer mais durabilidade, mantenha `NQueue.Options.withFsync(true)` (default).

@@ -207,11 +207,15 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   quando a thread que chama `put`/`offer` está interrompida. Antes, o líder recusava todas as escritas seguintes
   daquele tópico até o segmento rolar (5 min, por padrão) ou o nó reiniciar, e um registro recusado podia voltar
   depois do restart. O defeito vinha de versões anteriores. O formato em disco não muda.
-- **Gravação do op-log que falha não deixa rastro:** quando a gravação de um registro ou o `fsync` dela falha (disco
+- **Gravação do op-log que falha não fica mais no arquivo:** quando a gravação de um registro ou o `fsync` dela falha (disco
   cheio, por exemplo), o arquivo é cortado de volta ao fim do último registro aceito. Antes, o registro recusado podia
   voltar depois do restart, e o resto de uma gravação parcial podia ficar atrás de um registro mais curto e impedir a
   reabertura do op-log do tópico. Se o corte também falhar, ele é repetido antes da próxima gravação e no fechamento, e
-  as escritas do tópico são recusadas até ele funcionar.
+  as escritas do tópico são recusadas com `Replication operation failed` até ele funcionar. Antes, o tópico voltava a
+  aceitar escritas com o resto no arquivo. O log marca o começo com `NGRID_OPLOG_WRITES_REFUSED` (no máximo uma linha
+  por minuto e por tópico) e o fim com `NGRID_OPLOG_WRITES_RESUMED`. Confira o espaço e a saúde do disco; não é preciso
+  reiniciar o nó. Com `relayDurability(ALWAYS)`, reiniciar antes de o corte funcionar ainda pode trazer de volta o
+  registro recusado. Ver "Tópico que recusa escritas por falha no op-log" no guia do NGrid.
 - **`Replication operation interrupted` quer dizer resultado desconhecido, não recusa:** a escrita pode ter sido
   gravada e replicada, e repeti-la grava de novo (numa fila, o item duplica). A ambiguidade não é nova: já acontecia
   quando a interrupção chegava durante a espera da confirmação. Com a correção acima, vale também para a thread que já

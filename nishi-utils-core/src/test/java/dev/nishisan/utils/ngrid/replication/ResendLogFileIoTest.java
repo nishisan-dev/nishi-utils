@@ -45,6 +45,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -52,6 +53,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -368,6 +373,62 @@ class ResendLogFileIoTest {
         assertReopenedContent(tempDir, 1_000, expected);
     }
 
+    /**
+     * O operador vê uma linha quando o tópico passa a recusar escritas, no máximo uma por intervalo
+     * enquanto durar, e uma quando a primeira escrita volta a ser aceita.
+     */
+    @Test
+    @DisplayName("A recusa de escritas por corte pendente e a volta ao normal aparecem no log, sem repetir")
+    void recusaPorCortePendenteEVoltaAparecemNoLog() throws Exception {
+        String topic = "map:orders/eu";
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (LogCapture capture = LogCapture.attach();
+                ResendLogStore store = new ResendLogStore(tempDir, 1_000, Duration.ZERO, 0L, Duration.ZERO,
+                        1_000_000L, 0, false)) {
+            ResendLog log = store.logFor(topic);
+            appendExpecting(log, expected, 1L, 40);
+            Path segmentFile = onlySegment(tempDir.resolve(ResendLogStore.dirName(topic)));
+            long position = log.totalBytes();
+            FailingFile file = new FailingFile(segmentFile);
+            replaceFile(activeSegment(log), file);
+            String where = " topic=" + topic + " file=" + segmentFile + " position=" + position + " ";
+
+            file.failNextWrite = true;
+            file.failTruncate = true;
+            for (int attempt = 1; attempt <= 6; attempt++) {
+                assertFalse(store.append(topic, 2L, TIMESTAMP, frame(2L, 40)));
+            }
+            List<LogRecord> refused = capture.records;
+            assertEquals(1, refused.size(), "a recusa deveria sair uma vez só: " + capture.messages());
+            assertEquals(Level.SEVERE, refused.get(0).getLevel());
+            String first = refused.get(0).getMessage();
+            assertTrue(first.startsWith("NGRID_OPLOG_WRITES_REFUSED" + where + "refused=1 "), first);
+            assertTrue(first.contains("falha simulada na gravação"), first);
+            assertEquals("falha simulada no corte", refused.get(0).getThrown().getSuppressed()[0].getMessage());
+
+            // Passado o intervalo, a próxima recusa volta a sair, com o total acumulado.
+            Field lastLog = ResendLog.class.getDeclaredField("lastRefusedLogNanos");
+            lastLog.setAccessible(true);
+            lastLog.setLong(log, System.nanoTime() - TimeUnit.SECONDS.toNanos(61));
+            assertFalse(store.append(topic, 2L, TIMESTAMP, frame(2L, 40)));
+            assertFalse(store.append(topic, 2L, TIMESTAMP, frame(2L, 40)));
+            assertEquals(2, capture.records.size(), capture.messages().toString());
+            String second = capture.records.get(1).getMessage();
+            assertTrue(second.startsWith("NGRID_OPLOG_WRITES_REFUSED" + where + "refused=7 "), second);
+
+            file.failTruncate = false;
+            appendExpecting(log, expected, 2L, 40);
+            appendExpecting(log, expected, 3L, 40);
+            assertEquals(3, capture.records.size(), capture.messages().toString());
+            assertEquals(Level.INFO, capture.records.get(2).getLevel());
+            String resumed = capture.records.get(2).getMessage();
+            assertTrue(resumed.startsWith("NGRID_OPLOG_WRITES_RESUMED topic=" + topic + " file=" + segmentFile),
+                    resumed);
+            assertTrue(resumed.endsWith("refused=8"), resumed);
+            assertContent(log, expected);
+        }
+    }
+
     @ParameterizedTest(name = "registro inteiro no arquivo={0}")
     @ValueSource(booleans = {false, true})
     @DisplayName("O fechamento corta a sobra que ficou pendente")
@@ -635,6 +696,37 @@ class ResendLogFileIoTest {
         assertEquals(3, segments(tempDir).size());
         assertDirectoryHoldsExactly(tempDir, expected);
         assertReopenedContent(tempDir, 5, expected);
+    }
+
+    /** Captura o que o {@link ResendLog} escreve no log. */
+    private static final class LogCapture extends Handler implements AutoCloseable {
+
+        private final Logger logger = Logger.getLogger(ResendLog.class.getName());
+        private final List<LogRecord> records = new CopyOnWriteArrayList<>();
+
+        static LogCapture attach() {
+            LogCapture capture = new LogCapture();
+            capture.logger.addHandler(capture);
+            return capture;
+        }
+
+        List<String> messages() {
+            return records.stream().map(LogRecord::getMessage).toList();
+        }
+
+        @Override
+        public void publish(LogRecord record) {
+            records.add(record);
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+            logger.removeHandler(this);
+        }
     }
 
     /** Arquivo de segmento que, quando pedido, falha na próxima gravação, no meio ou no fim, ou no corte. */

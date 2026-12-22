@@ -88,7 +88,8 @@ import java.util.logging.Logger;
  * to where the record started, so a restart can neither bring the refused record back nor find its
  * remains behind a shorter one. If the cut fails too, it is retried before the next append (and before
  * the segment rolls), which is refused for as long as the cut does not succeed, and once more on
- * {@link #close}.
+ * {@link #close}. While it lasts the log reports {@value #WRITES_REFUSED_MARKER} (rate-limited), and
+ * {@value #WRITES_RESUMED_MARKER} on the first append accepted again.
  */
 final class ResendLog implements Closeable {
 
@@ -100,6 +101,14 @@ final class ResendLog implements Closeable {
     private static final int LEN_PREFIX = 4;
     private static final int TIMESTAMP_BYTES = 8;
 
+    /** SEVERE marker: the topic refuses appends because a refused record could not be cut from the file. */
+    static final String WRITES_REFUSED_MARKER = "NGRID_OPLOG_WRITES_REFUSED";
+    /** INFO marker: the topic accepts appends again after {@link #WRITES_REFUSED_MARKER}. */
+    static final String WRITES_RESUMED_MARKER = "NGRID_OPLOG_WRITES_RESUMED";
+    private static final long WRITES_REFUSED_LOG_INTERVAL_NANOS = 60_000_000_000L;
+
+    /** Only for the log: the directory name is a sanitized, hashed form of it. */
+    private final String topic;
     private final Path dir;
     private final int segmentMaxEntries;
     private final long segmentMaxAgeMillis;
@@ -115,11 +124,23 @@ final class ResendLog implements Closeable {
     private long totalEntries;
     private long nextSegmentId;
     private boolean closed;
+    /** Set when a failed append could not be cut from the file; cleared by the next accepted append. */
+    private boolean refusingWrites;
+    /** Appends refused since {@link #refusingWrites} was set, the one that set it included. */
+    private long refusedAppends;
+    private long lastRefusedLogNanos;
     /** Guards every field above; replaces the former instance monitor (see the class Javadoc). */
     private final ReentrantLock lock = new ReentrantLock();
 
     ResendLog(Path dir, int segmentMaxEntries, Duration segmentMaxAge, long segmentMaxBytes,
             Duration retentionTime, long maxEntries, int maxSegments, boolean fsync) {
+        this(dir.getFileName().toString(), dir, segmentMaxEntries, segmentMaxAge, segmentMaxBytes,
+                retentionTime, maxEntries, maxSegments, fsync);
+    }
+
+    ResendLog(String topic, Path dir, int segmentMaxEntries, Duration segmentMaxAge, long segmentMaxBytes,
+            Duration retentionTime, long maxEntries, int maxSegments, boolean fsync) {
+        this.topic = topic;
         this.dir = dir;
         this.segmentMaxEntries = Math.max(1, segmentMaxEntries);
         this.segmentMaxAgeMillis = segmentMaxAge == null ? 0L : Math.max(0L, segmentMaxAge.toMillis());
@@ -205,14 +226,48 @@ final class ResendLog implements Closeable {
             active.append(sequence, timestamp, frame);
             totalEntries++;
             enforceRetention();
+            if (refusingWrites) {
+                reportWritesResumed();
+            }
             return true;
         } catch (IOException e) {
+            if (refusingWrites || (active != null && active.refusedTail)) {
+                reportWritesRefused(e);
+                return false;
+            }
             // The caller decides what an append failure means: best-effort for the push resend op-log
             // (only degrades a future resend into snapshot fallback), but load-bearing for RELAY_STREAM
             // (the binlog is the only delivery path — see ReplicationManager.appendStreamOpLog).
             LOGGER.log(Level.WARNING, "ResendLog append failed for sequence " + sequence + " at " + dir, e);
             return false;
         }
+    }
+
+    /** Logs at once when the refusal starts and then at most once per interval, with the count so far. */
+    private void reportWritesRefused(IOException cause) {
+        long now = System.nanoTime();
+        if (!refusingWrites) {
+            refusingWrites = true;
+            refusedAppends = 0L;
+            lastRefusedLogNanos = now - WRITES_REFUSED_LOG_INTERVAL_NANOS;
+        }
+        refusedAppends++;
+        if (now - lastRefusedLogNanos < WRITES_REFUSED_LOG_INTERVAL_NANOS) {
+            return;
+        }
+        lastRefusedLogNanos = now;
+        LOGGER.log(Level.SEVERE, WRITES_REFUSED_MARKER + " topic=" + topic
+                + " file=" + (active == null ? dir : active.file)
+                + " position=" + (active == null ? 0L : active.writePosition)
+                + " refused=" + refusedAppends + " cause=" + cause
+                + " action=refuse: a refused record could not be cut from the op-log; appends to the topic are"
+                + " refused until the cut succeeds, retried on each append. Check disk space and health", cause);
+    }
+
+    private void reportWritesResumed() {
+        refusingWrites = false;
+        LOGGER.info(() -> WRITES_RESUMED_MARKER + " topic=" + topic + " file=" + active.file
+                + " position=" + active.writePosition + " refused=" + refusedAppends);
     }
 
     private void rollSegment() throws IOException {
