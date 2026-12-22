@@ -20,7 +20,9 @@ package dev.nishisan.utils.oss.cluster.client;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.api.SeriesNotFoundException;
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
@@ -53,6 +55,19 @@ public final class PlacementResolver implements PlacementLookup {
     private final RetryPolicy retry;
     private final Clock clock;
     private final CatalogLookupClient catalogLookupClient;
+
+    /**
+     * Resolver com um cache de rotas próprio, do tamanho padrão. Mantido pela assinatura: desde a 8.17 a réplica de
+     * {@code catalog} não é lida, e o que o cache não conhece vem do líder.
+     *
+     * @param catalog exigido, mas não consultado
+     */
+    public PlacementResolver(CatalogService catalog, ClusterRpc rpc, RetryPolicy retry, Clock clock,
+            CatalogLookupClient catalogLookupClient) {
+        this(new BoundedRouteCache(NgrrdClusterConfig.DEFAULT_ROUTES_MAX_ENTRIES, clock), rpc, retry, clock,
+                catalogLookupClient);
+        Objects.requireNonNull(catalog, "catalog");
+    }
 
     /** {@code cache} é o mesmo do {@link WriteDispatcher} do cliente. */
     PlacementResolver(BoundedRouteCache cache, ClusterRpc rpc, RetryPolicy retry, Clock clock,

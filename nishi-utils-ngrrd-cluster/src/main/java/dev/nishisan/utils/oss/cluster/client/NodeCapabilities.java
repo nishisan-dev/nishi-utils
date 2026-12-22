@@ -19,6 +19,7 @@ package dev.nishisan.utils.oss.cluster.client;
 
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 
@@ -95,6 +96,12 @@ public final class NodeCapabilities {
         this.strongStatus = Objects.requireNonNull(strongStatus, "strongStatus");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
+    }
+
+    /** Capacidades lidas do catálogo {@code ngrrd.nodes} de {@code catalog}. */
+    public static NodeCapabilities from(CatalogService catalog) {
+        Objects.requireNonNull(catalog, "catalog");
+        return new NodeCapabilities(catalog::nodeStatusLocal, catalog::nodeStatusStrong);
     }
 
     /** Capacidades lidas de {@code ngrrd.nodes} pela visão do cliente. */
