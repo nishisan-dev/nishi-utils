@@ -30,6 +30,7 @@ import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesCustodyResponse;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesExistsRequest;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesExistsResponse;
+import dev.nishisan.utils.oss.cluster.rpc.CancellableRpc;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 
@@ -43,6 +44,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -67,6 +69,8 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     private static final int STABLE_TICKS_REQUIRED = 2;
     private static final Duration STABLE_POLL_INTERVAL = Duration.ofMillis(200L);
     private static final Duration STABLE_AWAIT_TIMEOUT = Duration.ofSeconds(30L);
+    /** Teto da espera do {@link #close()} pelo ciclo em curso. */
+    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5L);
     /** MÉDIO-7: chave sintética usada só para confirmar que uma leitura FORTE ao líder é possível. */
     private static final String STABLE_PROBE_KEY = "__ngrrd_reconciler_probe__";
     /**
@@ -97,7 +101,7 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
 
     private final BlobVolume volume;
     private final CatalogView catalog;
-    private final ClusterRpc rpc;
+    private final CancellableRpc rpc;
     private final SeriesHandleRegistry registry;
     private final String self;
     private final String seriesObjectPrefix;
@@ -114,8 +118,14 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     private final Set<String> unplacedExempt = ConcurrentHashMap.newKeySet();
     private volatile ReconcileReport lastReport = ReconcileReport.EMPTY;
     private volatile ScheduledFuture<?> periodicTask;
-    /** MÉDIO-C: sinaliza {@link #awaitCatalogStable} a sair imediatamente quando {@link #close()} é chamado. */
+    /**
+     * Ligado por {@link #close()}: {@link #awaitCatalogStable} sai na hora (MÉDIO-C) e o ciclo em curso para antes da
+     * próxima gravação (quarentena no journal, exclusão no volume).
+     */
     private volatile boolean closed = false;
+    /** Aberto por {@link #close()}: acorda a espera de {@link #awaitCatalogStable} sem interromper a thread. */
+    private final CountDownLatch closing = new CountDownLatch(1);
+    private volatile Duration closeTimeout = CLOSE_TIMEOUT;
     /** Trabalho da custódia (8.16.0): resolvedor da marca e limpeza de cópias com reivindicação; pode ser nulo. */
     private volatile CustodyWorker custodyWorker;
     /** Cópias marcadas que a guarda de entrega (§5.8) reteve; gauge {@code custody.retainedMarkedCopies}. */
@@ -146,7 +156,7 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
             BooleanSupplier leaderSupplier, Clock clock) {
         this.volume = Objects.requireNonNull(volume, "volume");
         this.catalog = Objects.requireNonNull(catalog, "catalog");
-        this.rpc = Objects.requireNonNull(rpc, "rpc");
+        this.rpc = new CancellableRpc(rpc);
         this.registry = Objects.requireNonNull(registry, "registry");
         this.self = Objects.requireNonNull(self, "self");
         this.seriesObjectPrefix = Objects.requireNonNull(seriesObjectPrefix, "seriesObjectPrefix");
@@ -192,7 +202,7 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
 
     @Override
     public void onLeaderChanged(NodeId newLeader) {
-        if (leaderSupplier.getAsBoolean()) {
+        if (!closed && leaderSupplier.getAsBoolean()) {
             scheduler.execute(this::runOnceSafely);
         }
     }
@@ -200,7 +210,7 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     private void runOnceSafely() {
         // m4: nunca deixa uma tarefa periódica/disparada por evento escapar com Throwable não tratado
         // (mesmo padrão de NodeStatusReporter#tick / MigrationCoordinator#onLeaderChanged).
-        if (!running.compareAndSet(false, true)) {
+        if (closed || !running.compareAndSet(false, true)) {
             return;
         }
         try {
@@ -228,6 +238,9 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
         Map<String, SeriesPlacement> placements = catalog.placementsLocal();
         List<String> seriesKeys = seriesKeysInVolume();
         for (String seriesKey : seriesKeys) {
+            if (closed) {
+                break;
+            }
             if (registry.isMigrating(seriesKey)) {
                 // Preserve local migrations; unplaced open handles are still quarantined below.
                 continue;
@@ -238,6 +251,9 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
                 // Failure of the strong read leaves the object untouched and unknown.
                 try {
                     Optional<SeriesPlacement> strong = catalog.placementStrong(seriesKey);
+                    if (closed) {
+                        break;
+                    }
                     if (strong.isEmpty()) {
                         unplaced++;
                         unplacedExempt.add(seriesKey);
@@ -329,6 +345,11 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
             LOGGER.log(Level.INFO, "NGRRD_RECONCILE_ORPHAN_DELETED série=" + seriesKey + " dono=" + strong.ownerNodeId());
         }
 
+        if (closed) {
+            // Fechamento no meio do ciclo: relatório parcial, sem as etapas seguintes nem o fim do primeiro ciclo.
+            return new ReconcileReport(adopted, orphansDeleted, unplaced, missing, clock.millis() - startedAt);
+        }
+
         // Catálogo ACTIVE em self, mas ausente do volume: nunca inventa dados, só loga e conta.
         for (Map.Entry<String, SeriesPlacement> entry : placements.entrySet()) {
             SeriesPlacement placement = entry.getValue();
@@ -389,7 +410,7 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
     boolean deleteOrphanUnderStripe(String seriesKey, SeriesPlacement expected, long expectedMark) {
         try (var guard = CoordinationLocks.acquire(registry.operationLock(seriesKey))) {
             Optional<SeriesPlacement> strong = safePlacementStrong(seriesKey);
-            if (strong.isEmpty() || strong.get().state() != PlacementState.ACTIVE || strong.get().isOwnedBy(self)
+            if (closed || strong.isEmpty() || strong.get().state() != PlacementState.ACTIVE || strong.get().isOwnedBy(self)
                     || strong.get().deletion() != null || !strong.get().ownerNodeId().equals(expected.ownerNodeId())
                     || !strong.get().generationId().equals(expected.generationId())) {
                 return false;
@@ -582,7 +603,7 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
         long deadline = clock.millis() + STABLE_AWAIT_TIMEOUT.toMillis();
         int stableTicks = 0;
         int lastSize = -1;
-        while (!closed && !Thread.currentThread().isInterrupted() && clock.millis() < deadline) {
+        while (!closed && clock.millis() < deadline) {
             boolean leaderPresent = rpc.leaderId().isPresent();
             boolean strongOk = leaderPresent && strongProbeSucceeds();
             int size = catalog.placementsLocal().size();
@@ -598,7 +619,7 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
                 lastSize = -1;
                 stableTicks = 0;
             }
-            sleepQuietly(STABLE_POLL_INTERVAL);
+            pause(STABLE_POLL_INTERVAL);
         }
     }
 
@@ -611,37 +632,49 @@ public final class LocalReconciler implements Closeable, LeadershipListener {
         }
     }
 
-    private static void sleepQuietly(Duration duration) {
+    /** Espera {@code duration}, ou menos se o reconciliador fechar. */
+    private void pause(Duration duration) {
         try {
-            Thread.sleep(Math.max(1L, duration.toMillis()));
+            closing.await(Math.max(1L, duration.toMillis()), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
     }
 
     /**
-     * MÉDIO-C do Refuter: {@code closed=true} primeiro (checado a cada volta de
-     * {@link #awaitCatalogStable}), depois {@code shutdownNow()} — não a parada graciosa usada por
-     * {@code NodeStatusReporter} — porque este scheduler nunca segura um recurso de I/O do volume
-     * durante o próprio {@code sleepQuietly}/espera de rede de {@link #awaitCatalogStable} ou
-     * uma consulta ao líder; interromper a thread aí é seguro e é o que garante saída em bem menos de 1 s
-     * mesmo com a malha sem líder algum, em vez de esperar o {@link #STABLE_AWAIT_TIMEOUT} inteiro
-     * (30 s por padrão).
+     * Encerra sem interromper gravação. O ciclo grava na própria thread: a quarentena vai ao journal de lifecycle e a
+     * exclusão de uma órfã ao WAL do volume, e uma interrupção ali (ou pendente quando a gravação começa) fecha o canal para
+     * o nó inteiro. Por isso não há {@code shutdownNow()}: sinaliza a parada, conferida antes de cada série e de cada
+     * gravação, acorda a espera de {@link #awaitCatalogStable} (MÉDIO-C: saída em bem menos de 1 s mesmo com a malha sem
+     * líder, em vez do {@link #STABLE_AWAIT_TIMEOUT} inteiro) e a espera por outro nó ({@link CancellableRpc}), e espera o
+     * ciclo em curso até {@link #CLOSE_TIMEOUT}. Um ciclo que passe do limite sai na próxima checagem. Idempotente: só a
+     * primeira chamada espera.
      */
     @Override
     public void close() {
+        if (closed) {
+            return;
+        }
         closed = true;
+        closing.countDown();
+        rpc.cancel();
         ScheduledFuture<?> task = periodicTask;
         if (task != null) {
             task.cancel(false);
         }
-        scheduler.shutdownNow();
+        scheduler.shutdown();
         try {
-            if (!scheduler.awaitTermination(5, TimeUnit.SECONDS)) {
-                LOGGER.log(Level.WARNING, "Scheduler do reconciliador local do nó " + self + " não parou em 5s");
+            if (!scheduler.awaitTermination(closeTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
+                LOGGER.log(Level.WARNING, "Reconciliador local do nó " + self + " não parou em " + closeTimeout.toMillis()
+                        + " ms; segue sem interrupção e para na próxima checagem");
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** Gancho de teste: teto da espera do {@link #close()}. */
+    void closeTimeoutForTests(Duration timeout) {
+        this.closeTimeout = Objects.requireNonNull(timeout, "timeout");
     }
 }
