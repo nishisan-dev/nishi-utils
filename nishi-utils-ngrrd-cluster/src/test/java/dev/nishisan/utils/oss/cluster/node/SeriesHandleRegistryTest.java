@@ -170,6 +170,19 @@ class SeriesHandleRegistryTest {
         }
     }
 
+    @Test
+    void closeIdleParaAntesDaProximaSerieQuandoONoFecha() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+        try (SeriesHandleRegistry registry = registry(Duration.ofMinutes(10), 10, clock)) {
+            registry.open("series-1", yaml, Ngrrd.OpenOptions.defaults());
+            registry.open("series-2", yaml, Ngrrd.OpenOptions.defaults());
+            clock.advance(Duration.ofMinutes(11));
+
+            assertEquals(1, registry.closeIdle(() -> registry.openCount() == 1), "o sinal chegou depois da primeira");
+            assertEquals(1, registry.openCount());
+        }
+    }
+
     private SeriesHandleRegistry registryWithStepFactor(Duration idleTtl, int stepFactor, Clock clock) {
         return new SeriesHandleRegistry(volume, VOLUME_NAME, idleTtl, stepFactor, 10, clock);
     }

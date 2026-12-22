@@ -125,11 +125,8 @@ class CloseDuringJournalForceTest {
                         "com a marca durável, o commit sai"));
     }
 
-    /**
-     * O relatório de status de A autocura uma migração sem {@code MIGRATE_FINISH} e zera a reivindicação de A no journal, na
-     * thread do tick. Volta com ela presa no {@code force}.
-     */
-    private NodeStatusReporter reporterHealingInForce() throws Exception {
+    /** A recebe "k" de B e a passa para C; o {@code MIGRATE_FINISH} se perde, e a autocura de A tem trabalho. */
+    private void finishLost() throws Exception {
         h.add("c");
         h.seed("k", "b", image(6_000, 1));
         assertEquals(MigrateStatus.COMMITTED, h.migrate("k", "b", "a", "x"));
@@ -139,7 +136,14 @@ class CloseDuringJournalForceTest {
                 ? new MigrateResponse(((MigrateResponse) response).status(), null, 0L) : response;
         assertEquals(MigrateStatus.COMMITTED, h.migrate("k", "a", "c", "y"));
         h.catalog.put("k", SeriesPlacement.completed(h.catalog.placementStrong("k").orElseThrow(), 2L));
+    }
 
+    /**
+     * O relatório de status de A autocura a migração e zera a reivindicação de A no journal, na thread do tick. Volta com
+     * ela presa no {@code force}.
+     */
+    private NodeStatusReporter reporterHealingInForce() throws Exception {
+        finishLost();
         var a = h.side("a");
         assertNotEquals(0L, a.entry("k").custody().inTag());
         NodeTestHooks.beforeJournalForce(a.journal, gate);
@@ -189,6 +193,17 @@ class CloseDuringJournalForceTest {
         ThreadGate.join(closer);
         assertTrue(releasedOnReturn.get(), "o fechamento voltou com a gravação ainda no force");
         assertTrue(flag.get(), "flag de interrupção perdida");
+    }
+
+    @Test
+    void autocuraNaoComecaAGravarDepoisDoSinalDeFechamento() throws Exception {
+        finishLost();
+        var a = h.side("a");
+        long inTag = a.entry("k").custody().inTag();
+        h.catalog.beforeStrongRead = a.executor::signalClose; // o fechamento chega durante a consulta ao líder
+        assertEquals(0, a.executor.healStuckMigrations(Duration.ofMillis(-1)));
+        assertTrue(a.hasObject("k"), "a autocura apagou a cópia depois do sinal");
+        assertEquals(inTag, a.entry("k").custody().inTag(), "a autocura gravou no journal depois do sinal");
     }
 
     private void closeWhileForcing(Runnable close) throws InterruptedException {
