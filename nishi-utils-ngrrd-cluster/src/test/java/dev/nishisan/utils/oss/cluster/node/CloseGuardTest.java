@@ -6,9 +6,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -112,8 +118,23 @@ class CloseGuardTest {
     void aEsperaTemLimiteENaoFechaPorConta() throws Exception {
         CloseGuard bounded = new CloseGuard(Duration.ofMillis(100));
         Thread first = startHeldShutdown(bounded);
-        bounded.run(shutdowns::incrementAndGet);
+        List<LogRecord> records = new CopyOnWriteArrayList<>();
+        Handler capture = new Handler() {
+            @Override public void publish(LogRecord record) { records.add(record); }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        Logger logger = Logger.getLogger(CloseGuard.class.getName());
+        logger.addHandler(capture);
+        try {
+            bounded.run(shutdowns::incrementAndGet);
+        } finally {
+            logger.removeHandler(capture);
+        }
         assertEquals(0, shutdowns.get(), "o segundo fechamento não roda por cima do primeiro");
+        assertEquals(1, records.size());
+        assertEquals(Level.SEVERE, records.get(0).getLevel(), "quem volta sem o nó fechado precisa saber");
+        assertTrue(records.get(0).getMessage().contains("o nó pode ainda estar aberto"), records.get(0).getMessage());
         gate.open();
         ThreadGate.join(first);
         assertEquals(1, shutdowns.get());

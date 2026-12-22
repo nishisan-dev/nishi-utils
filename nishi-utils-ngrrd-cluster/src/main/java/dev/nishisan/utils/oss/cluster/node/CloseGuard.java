@@ -27,16 +27,21 @@ import java.util.logging.Logger;
  * seguisse em frente, fecharia journal, volume e rede enquanto a primeira ainda espera quem grava neles. A chamada feita de
  * dentro do próprio fechamento, na mesma thread, volta na hora.
  *
- * <p>A espera tem limite, acima da soma dos prazos das etapas. Ele só importa para quem chama {@code close()} de um callback
- * que segura um lock de que o fechamento precisa, como o de troca de liderança do NGrid: sem limite, as duas threads
- * travariam uma na outra. Vencido o limite, a segunda chamada volta com aviso e sem fechar nada.</p>
+ * <p>A espera tem limite por causa de quem chama {@code close()} de um callback que segura um lock de que o fechamento
+ * precisa, como o de troca de liderança do NGrid: sem limite, as duas threads travariam uma na outra. Vencido o limite, a
+ * segunda chamada volta sem fechar nada e <strong>o nó pode ainda estar aberto</strong>; sai um log {@code SEVERE}, sem
+ * exceção. Isso também pode acontecer sem trava nenhuma: o limite passa da soma nominal das etapas, cerca de 80 s, mas ela
+ * não inclui o fechamento das séries (uma com o {@code force} preso pode custar 40 s, e elas fecham em sequência) nem o do
+ * NGrid.</p>
  *
- * <p>A interrupção da thread que fecha é guardada, com aviso, e só devolvida no fim: ligada, ela encurtaria as esperas por
- * quem grava em disco e fecharia os canais usados no checkpoint final.</p>
+ * <p>A interrupção da thread que fecha é guardada, com aviso, antes de cada etapa e só devolvida no fim. A que chega no meio
+ * de uma etapa não encurta as esperas por prazo comum ({@link CloseBudget}), pela publicação de status nem pelo último
+ * commit de vínculos, mas ainda pode encurtar as do serviço de geometria, do checkpoint local, do rebalanceador, do
+ * repositório de definições, do pool de force e do NGrid, e falhar uma gravação feita na própria thread que fecha.</p>
  */
 final class CloseGuard {
     private static final Logger LOGGER = Logger.getLogger(CloseGuard.class.getName());
-    /** Acima da soma nominal das etapas do fechamento de um nó com tudo preso (cerca de 85 s). */
+    /** Acima da soma nominal das etapas de um nó com tudo preso (cerca de 80 s), mas não de todo fechamento: ver a classe. */
     private static final Duration CONCURRENT_WAIT = Duration.ofMinutes(2);
 
     private final ReentrantLock lock = new ReentrantLock();
@@ -56,15 +61,16 @@ final class CloseGuard {
 
     /**
      * Roda {@code shutdown} se nenhum fechamento terminou antes. Um que saiu com exceção não conta como terminado: a
-     * chamada seguinte tenta de novo.
+     * chamada seguinte tenta de novo. O do nó não propaga a falha de uma etapa, então conta como terminado e a etapa não é
+     * refeita.
      */
     void run(Runnable shutdown) {
         if (lock.isHeldByCurrentThread()) {
             return;
         }
         if (!acquire()) {
-            LOGGER.warning("Fechamento iniciado por outra thread não terminou em " + concurrentWait.toSeconds()
-                    + " s; esta chamada volta sem esperar mais");
+            LOGGER.severe("Fechamento iniciado por outra thread não terminou em " + concurrentWait.toSeconds()
+                    + " s; esta chamada volta sem fechar nada, e o nó pode ainda estar aberto e gravando em disco");
             return;
         }
         try {

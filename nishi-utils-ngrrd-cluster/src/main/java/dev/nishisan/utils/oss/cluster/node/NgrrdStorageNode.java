@@ -814,9 +814,14 @@ public final class NgrrdStorageNode implements Closeable {
      * volumes. Erros de cada etapa são logados, não propagados — um recurso não fechado não deve
      * impedir o fechamento dos demais.
      *
-     * <p>Idempotente. Chamado enquanto outra thread já fecha o nó, espera esse fechamento terminar; chamado de dentro do
-     * próprio fechamento, volta na hora. Uma interrupção da thread que chama não encurta o fechamento: é guardada e
-     * devolvida no fim (ver {@link CloseGuard}).</p>
+     * <p>Idempotente: depois de um fechamento terminado, mesmo com falha numa etapa, uma nova chamada não refaz nada.
+     * Chamado de dentro do próprio fechamento, volta na hora. Chamado enquanto outra thread já fecha o nó, espera esse
+     * fechamento por <strong>até 2 min</strong>; se ele não terminar, volta com um log {@code SEVERE}, sem exceção, e o nó
+     * <strong>pode ainda não estar fechado</strong>: não reabra os mesmos diretórios nem os apague com base nessa volta.
+     * Um fechamento lento, com muitas séries presas em disco, pode passar desse limite.</p>
+     *
+     * <p>Uma interrupção da thread que chama é guardada e devolvida no fim. Ela não encurta as esperas por quem grava no
+     * journal de lifecycle; as exceções estão em {@link CloseGuard}.</p>
      */
     @Override
     public void close() {
