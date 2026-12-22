@@ -1,0 +1,86 @@
+/*
+ *  Copyright (C) 2020-2026 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+package dev.nishisan.utils.queue;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
+
+/** Falhas e quedas simuladas nos passos de disco da {@link NQueue}. */
+final class NQueueFaults {
+
+    private NQueueFaults() {
+    }
+
+    /** Falha as {@code times} primeiras passagens pelo passo; {@code completed} diz se ele já chegou ao disco. */
+    static QueueIoProbe.Hook fail(QueueIoProbe.Step target, boolean completed, int times) {
+        AtomicInteger remaining = new AtomicInteger(times);
+        return (step, done) -> {
+            if (step == target && done == completed && remaining.getAndDecrement() > 0) {
+                throw new IOException("falha simulada em " + target + (completed ? " (já no disco)" : ""));
+            }
+        };
+    }
+
+    /** Copia o diretório da fila na primeira passagem pelo passo: é o que uma queda ali deixaria. */
+    static QueueIoProbe.Hook crash(QueueIoProbe.Step target, boolean completed, Path queueDir, Path copy) {
+        AtomicInteger remaining = new AtomicInteger(1);
+        return (step, done) -> {
+            if (step == target && done == completed && remaining.getAndDecrement() > 0) {
+                copyDirectory(queueDir, copy);
+            }
+        };
+    }
+
+    static void copyDirectory(Path source, Path target) throws IOException {
+        Files.createDirectories(target);
+        try (Stream<Path> files = Files.list(source)) {
+            files.filter(Files::isRegularFile).forEach(file -> {
+                try {
+                    Files.copy(file, target.resolve(file.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        }
+    }
+
+    static <T> List<T> drain(NQueue<T> queue) throws IOException {
+        List<T> items = new ArrayList<>();
+        Optional<T> next = queue.poll(0, TimeUnit.MILLISECONDS);
+        while (next.isPresent()) {
+            items.add(next.get());
+            next = queue.poll(0, TimeUnit.MILLISECONDS);
+        }
+        return items;
+    }
+
+    /** Abre, esvazia e fecha a fila {@code name} de {@code baseDir}. */
+    static List<String> reopenAndDrain(Path baseDir, String name) throws IOException {
+        try (NQueue<String> queue = NQueue.open(baseDir, name, NQueue.Options.defaults())) {
+            return drain(queue);
+        }
+    }
+}

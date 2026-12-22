@@ -42,6 +42,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Persistent, thread-safe FIFO queue.
@@ -140,6 +142,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * @param <T> Serializable element type stored and retrieved in FIFO order.
  */
 public class NQueue<T> implements Closeable {
+    private static final Logger LOGGER = Logger.getLogger(NQueue.class.getName());
     private static final String DATA_FILE = "data.log";
     private static final String META_FILE = "queue.meta";
     /**
@@ -169,6 +172,13 @@ public class NQueue<T> implements Closeable {
     private final AtomicLong globalSequence;
 
     private long consumerOffset, producerOffset, recordCount, lastIndex;
+    /**
+     * Set while {@code queue.meta} may differ from the state in memory: a write that failed can still have
+     * reached the disk. Guarded by {@code lock}; see {@link #settlePendingStateLocked()}.
+     */
+    private boolean metaDirty;
+    /** Set while {@code data.log} may hold bytes of a failed append past {@code producerOffset}; guarded by {@code lock}. */
+    private boolean tailDirty;
     /** Bumped whenever byte offsets are invalidated (compaction, truncation); guarded by {@code lock}. */
     private long layoutGeneration;
     private long lastDeliveredIndex = -1;
@@ -268,9 +278,11 @@ public class NQueue<T> implements Closeable {
         // getRecordCount() and the persisted meta honest. Cheap: only the post-compaction
         // live records are scanned (headers only). Benign for DELETE_ON_CONSUME (it only
         // reclaims the already-consumed prefix, so the count is unchanged).
+        this.metaDirty = true;
+        this.tailDirty = false;
         this.recordCount = countRecordsInRange(this.dataFile, this.consumerOffset, this.producerOffset);
         this.approximateSize.set(this.recordCount);
-        persistCurrentStateLocked();
+        settlePendingStateLocked();
         if (stager != null) {
             stager.triggerDrainIfNeeded();
         }
@@ -427,7 +439,7 @@ public class NQueue<T> implements Closeable {
      * @return logical offset of the appended record, or {@link #OFFSET_HANDOFF}
      *         when handed off directly to a waiting consumer
      * @throws IOException if the enqueue cannot be acknowledged due to storage
-     *                     errors
+     *                     errors; the element was not enqueued and may be offered again
      */
     public long offer(byte[] key, NQueueHeaders headers, T object) throws IOException {
         Objects.requireNonNull(object);
@@ -497,7 +509,7 @@ public class NQueue<T> implements Closeable {
             // preserved, avoiding index gaps.
             lock.lock();
             try {
-                return offerBatchLocked(List.of(pItem), true);
+                return offerIndexedLocked(pItem);
             } finally {
                 lock.unlock();
             }
@@ -510,7 +522,8 @@ public class NQueue<T> implements Closeable {
      * becomes available.
      *
      * @return the next available element
-     * @throws IOException if the queue cannot read or persist consumption progress
+     * @throws IOException if the queue cannot read or persist consumption progress; the element was not
+     *                     consumed and the next call returns the same one
      */
     public Optional<T> poll() throws IOException {
         lock.lock();
@@ -553,7 +566,8 @@ public class NQueue<T> implements Closeable {
      * @param timeout maximum time to wait
      * @param unit    time unit for the timeout
      * @return the next available element or empty if the timeout elapses
-     * @throws IOException if the queue cannot read or persist consumption progress
+     * @throws IOException if the queue cannot read or persist consumption progress; the element was not
+     *                     consumed and the next call returns the same one
      */
     public Optional<T> poll(long timeout, TimeUnit unit) throws IOException {
         long nanos = unit.toNanos(timeout);
@@ -866,6 +880,7 @@ public class NQueue<T> implements Closeable {
         lock.lock();
         try {
             if (dataFile.isOpen()) {
+                settlePendingStateLocked();
                 syncDataLocked();
             }
         } finally {
@@ -924,6 +939,7 @@ public class NQueue<T> implements Closeable {
         lock.lock();
         try {
             shutdownRequested = true;
+            settleBeforeCloseLocked();
             compactionEngine.scheduleShutdownCompaction(consumerOffset);
         } finally {
             lock.unlock();
@@ -934,11 +950,23 @@ public class NQueue<T> implements Closeable {
         }
         lock.lock();
         try {
+            settleBeforeCloseLocked();
             dataFile.close();
             metaFile.close();
             closed = true;
         } finally {
             lock.unlock();
+        }
+    }
+
+    private void settleBeforeCloseLocked() {
+        if (!metaFile.isOpen())
+            return;
+        try {
+            settlePendingStateLocked();
+        } catch (IOException e) {
+            LOGGER.log(Level.WARNING, "Could not rewrite the metadata of " + dataPath.getParent()
+                    + " before closing; the operation that failed may show up as completed after reopening", e);
         }
     }
 
@@ -983,6 +1011,8 @@ public class NQueue<T> implements Closeable {
         this.handoffItem = null;
         this.closed = false;
         this.shutdownRequested = false;
+        this.metaDirty = true;
+        this.tailDirty = false;
 
         // Reinitialize MemoryStager (fresh buffer, no stale entries)
         if (enableMemoryBuffer) {
@@ -1007,7 +1037,7 @@ public class NQueue<T> implements Closeable {
         // Persist the empty state so recovery doesn't see stale metadata
         lock.lock();
         try {
-            persistCurrentStateLocked();
+            settlePendingStateLocked();
         } finally {
             lock.unlock();
         }
@@ -1106,7 +1136,8 @@ public class NQueue<T> implements Closeable {
      * expired head and consume the next record), dropping an entry from an otherwise contiguous log.
      *
      * @return the consumed head record, or empty if no element was available
-     * @throws IOException if reading or persisting consumption progress fails
+     * @throws IOException if reading or persisting consumption progress fails; the record was not
+     *                     consumed and the next call returns the same one
      */
     public Optional<NQueueRecord> pollRecord() throws IOException {
         lock.lock();
@@ -1144,27 +1175,43 @@ public class NQueue<T> implements Closeable {
 
     private long offerDirectLocked(byte[] key, NQueueHeaders headers, T object) throws IOException {
         long seq = globalSequence.incrementAndGet();
-        PreIndexedItem<T> pItem = new PreIndexedItem<>(object, seq, key, headers);
-        return offerBatchLocked(List.of(pItem), true);
+        return offerIndexedLocked(new PreIndexedItem<>(object, seq, key, headers));
     }
 
     /**
-     * Appends a batch of elements directly to durable storage.
+     * Appends one element whose index was already allocated. If that fails, the index is given back unless
+     * another producer took the next one meanwhile: readers by index treat a missing index as the end.
+     */
+    private long offerIndexedLocked(PreIndexedItem<T> pItem) throws IOException {
+        try {
+            return offerBatchLocked(List.of(pItem), true);
+        } catch (IOException | RuntimeException e) {
+            if (lastIndex != pItem.index())
+                globalSequence.compareAndSet(pItem.index(), pItem.index() - 1);
+            throw e;
+        }
+    }
+
+    /**
+     * Appends a batch of elements directly to durable storage: records first, then the metadata that points
+     * past them, and only then the state in memory. An exception means that the whole batch was not
+     * enqueued, and the batch may be offered again: it is written over what the failed attempt left.
      * Must be called while the queue lock is held.
      */
     long offerBatchLocked(List<PreIndexedItem<T>> items, boolean fsync) throws IOException {
         if (items.isEmpty())
             return -1;
-        long firstStart = producerOffset, initialCount = recordCount;
+        settlePendingStateLocked();
+        long firstStart = producerOffset, newLastIndex = lastIndex;
+        tailDirty = true;
         recordAppender.begin(dataFile, firstStart);
         for (PreIndexedItem<T> pItem : items) {
             T obj = pItem.item();
             byte[] payload = toBytes(obj);
-            long idx = pItem.index();
-            lastIndex = idx;
+            newLastIndex = pItem.index();
 
             NQueueRecordMetaData meta = new NQueueRecordMetaData(
-                    idx,
+                    newLastIndex,
                     System.currentTimeMillis(),
                     pItem.key(),
                     pItem.headers(),
@@ -1172,14 +1219,13 @@ public class NQueue<T> implements Closeable {
                     obj.getClass().getCanonicalName());
             recordAppender.append(meta.toByteBuffer(), payload);
         }
-        producerOffset = recordAppender.finish();
-        recordCount += items.size();
-        approximateSize.addAndGet(items.size());
-        if (initialCount == 0)
-            consumerOffset = firstStart;
-        persistCurrentStateLocked();
+        long newProducerOffset = recordAppender.finish();
         if (fsync && options.withFsync)
             syncDataLocked();
+        commitStateLocked(recordCount == 0 ? firstStart : consumerOffset, newProducerOffset,
+                recordCount + items.size(), newLastIndex);
+        tailDirty = false;
+        approximateSize.addAndGet(items.size());
         compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
         notEmpty.signalAll();
         statsUtils.notifyHitCounter(NQueueMetrics.OFFERED_EVENT);
@@ -1204,24 +1250,23 @@ public class NQueue<T> implements Closeable {
         ioProbe.after(QueueIoProbe.Step.DATA_SYNC);
     }
 
+    /**
+     * Consumes the head record. The advanced cursor is persisted before it is applied in memory, so an
+     * {@link IOException} means that nothing was consumed and the next call returns the same record.
+     */
     private Optional<NQueueRecord> consumeNextRecordLocked() throws IOException {
-        return readAtInternal(consumerOffset).map(res -> {
-            long currentIndex = res.getRecord().meta().getIndex();
-            recordDeliveryIndex(currentIndex);
-
-            consumerOffset = res.getNextOffset();
-            recordCount--;
-            approximateSize.decrementAndGet();
-            if (recordCount == 0)
-                consumerOffset = producerOffset;
-            try {
-                persistCurrentStateLocked();
-                compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
-            } catch (IOException e) {
-                throw new RuntimeException(e);
-            }
-            return res.getRecord();
-        });
+        settlePendingStateLocked();
+        Optional<NQueueReadResult> head = readAtInternal(consumerOffset);
+        if (head.isEmpty())
+            return Optional.empty();
+        NQueueRecord record = head.get().getRecord();
+        long remaining = recordCount - 1;
+        commitStateLocked(remaining == 0 ? producerOffset : head.get().getNextOffset(), producerOffset, remaining,
+                lastIndex);
+        recordDeliveryIndex(record.meta().getIndex());
+        approximateSize.decrementAndGet();
+        compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
+        return Optional.of(record);
     }
 
     /**
@@ -1244,12 +1289,12 @@ public class NQueue<T> implements Closeable {
 
         long expireMillis = TimeUnit.NANOSECONDS.toMillis(options.expireAfterWriteNanos);
         long now = System.currentTimeMillis();
-        long discarded = 0;
+        long discarded = 0, cursor = consumerOffset;
 
-        while (recordCount > 0) {
+        while (discarded < recordCount) {
             NQueueRecordMetaData meta;
             try {
-                meta = recordReader.readHeader(dataFile, consumerOffset, producerOffset);
+                meta = recordReader.readHeader(dataFile, cursor, producerOffset);
             } catch (IOException e) {
                 // Tolerant scan: stop on a truncated/corrupt head and let the normal
                 // read/recovery path handle it (mirrors findTimeBasedCutoff).
@@ -1260,28 +1305,65 @@ public class NQueue<T> implements Closeable {
             if (now - meta.getTimestamp() <= expireMillis)
                 break; // head still valid; expired prefix exhausted
 
-            consumerOffset += meta.totalHeaderSize() + (long) meta.getPayloadLen();
-            recordCount--;
-            approximateSize.decrementAndGet();
+            cursor += meta.totalHeaderSize() + (long) meta.getPayloadLen();
             discarded++;
-            statsUtils.notifyHitCounter(NQueueMetrics.EXPIRED_EVENT);
         }
 
         if (discarded > 0) {
-            if (recordCount == 0)
-                consumerOffset = producerOffset;
-            persistCurrentStateLocked();
+            settlePendingStateLocked();
+            long remaining = recordCount - discarded;
+            commitStateLocked(remaining == 0 ? producerOffset : cursor, producerOffset, remaining, lastIndex);
+            approximateSize.addAndGet(-discarded);
+            for (long i = 0; i < discarded; i++)
+                statsUtils.notifyHitCounter(NQueueMetrics.EXPIRED_EVENT);
             compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
         }
         return discarded;
     }
 
-    private void persistCurrentStateLocked() throws IOException {
+    /**
+     * Persists a new state and, only if that succeeded, applies it in memory. After an {@link IOException}
+     * the state in memory is the one from before the call.
+     */
+    private void commitStateLocked(long newConsumerOffset, long newProducerOffset, long newRecordCount,
+            long newLastIndex) throws IOException {
+        writeMetaLocked(newConsumerOffset, newProducerOffset, newRecordCount, newLastIndex);
+        consumerOffset = newConsumerOffset;
+        producerOffset = newProducerOffset;
+        recordCount = newRecordCount;
+        lastIndex = newLastIndex;
+    }
+
+    /**
+     * Brings the disk back in line with the state in memory after a failure. Runs before every operation
+     * that writes: a metadata write that failed may have reached the disk, and appending over the records it
+     * points to, or crashing later, would make the queue reopen in a state it never had.
+     *
+     * @throws IOException if the metadata still cannot be written; nothing changed in memory
+     */
+    private void settlePendingStateLocked() throws IOException {
+        if (metaDirty)
+            writeMetaLocked(consumerOffset, producerOffset, recordCount, lastIndex);
+        if (tailDirty) {
+            try {
+                dataFile.truncate(producerOffset);
+                tailDirty = false;
+            } catch (IOException ignored) {
+                // Nothing reads past producerOffset and the next append overwrites it. Cutting it only
+                // keeps a rebuild from the log from finding records whose offer failed.
+            }
+        }
+    }
+
+    private void writeMetaLocked(long newConsumerOffset, long newProducerOffset, long newRecordCount,
+            long newLastIndex) throws IOException {
         metaWriteLock.lock();
         try {
+            metaDirty = true;
             ioProbe.before(QueueIoProbe.Step.META_WRITE);
-            NQueueQueueMeta.update(metaFile, consumerOffset, producerOffset, recordCount, lastIndex);
+            NQueueQueueMeta.update(metaFile, newConsumerOffset, newProducerOffset, newRecordCount, newLastIndex);
             ioProbe.after(QueueIoProbe.Step.META_WRITE);
+            metaDirty = false;
         } finally {
             metaWriteLock.unlock();
         }
