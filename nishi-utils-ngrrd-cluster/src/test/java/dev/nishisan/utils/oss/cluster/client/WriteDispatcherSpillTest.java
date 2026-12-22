@@ -78,7 +78,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Política {@code SPILL} do {@link WriteDispatcher} (T11, spec 8.16.0, §5.3.2 e §12.1): transbordo com o nó
- * parado, ordem por série com redirecionamento e troca de geração, pausa por identidade, rotação do spill parado,
+ * parado, ordem por série com redirecionamento e troca de geração, pausa por identidade, varredura do spill parado,
  * teto em disco, spill efêmero, thread própria e {@code close}.
  */
 class WriteDispatcherSpillTest {
@@ -103,10 +103,10 @@ class WriteDispatcherSpillTest {
     void tearDown() {
         if (dispatcher != null) {
             long violations = dispatcher.spillOrderViolations();
-            long reserveViolations = dispatcher.spillReserveViolations();
+            long ceilingViolations = dispatcher.spillCeilingViolations();
             dispatcher.close(Duration.ofSeconds(2));
             assertEquals(0L, violations, "invariante de ordem do spill violado");
-            assertEquals(0L, reserveViolations, "uso do spill acima do teto");
+            assertEquals(0L, ceilingViolations, "uso do spill acima do teto");
         }
     }
 
@@ -355,9 +355,9 @@ class WriteDispatcherSpillTest {
         Await.untilTrue("x entregue em B sem esperar A drenar", AWAIT, () -> cluster.delivered("x", "gx").size() == 30);
         assertInOrder(cluster.delivered("x", "gx"), 0, 29);
         assertTrue(cluster.delivered("y", "gy").isEmpty());
-        // x sai no meio da rotação (a pausa cai quando a última amostra dela é entregue); a rotação conta no
+        // x sai no meio da varredura (a pausa cai quando a última amostra dela é entregue); a varredura conta no
         // fim dela, depois de regravar o resto de y.
-        Await.untilTrue("rotação do spill parado", AWAIT, () -> metrics(A).spillRotations() >= 1);
+        Await.untilTrue("varredura do spill parado", AWAIT, () -> metrics(A).spillSweeps() >= 1);
         assertEquals(0L, metrics(A).spillPausedSeries());
 
         cluster.forced.remove(A + "/y");
@@ -1271,7 +1271,7 @@ class WriteDispatcherSpillTest {
     }
 
     /**
-     * F1: com o spill cheio, x vai para B pela rotação e y, presa em MIGRATING, segura a memória de A. Quando y volta a drenar, a memória de A esvazia, o spill reabastece até zero e o
+     * F1: com o spill cheio, x vai para B pela varredura e y, presa em MIGRATING, segura a memória de A. Quando y volta a drenar, a memória de A esvazia, o spill reabastece até zero e o
      * escritor, bloqueado pelo spill cheio, termina.
      */
     @Test
@@ -1312,7 +1312,7 @@ class WriteDispatcherSpillTest {
         assertInOrder(cluster.delivered("y", "gy"), 0, 2_699);
     }
 
-    /** F1: a rotação começa com espaço e termina com admissões contínuas de x e y durante ela. */
+    /** F1: a varredura começa com espaço e termina com admissões contínuas de x e y durante ela. */
     @Test
     void rotacaoTerminaComAdmissoesContinuasDuranteEla() throws Exception {
         newDispatcher(10, 2, 8L << 20, new RecordingDisk(), key -> true);
@@ -1325,7 +1325,7 @@ class WriteDispatcherSpillTest {
         }
         AtomicLong round = new AtomicLong(1);
         AtomicLong yNext = new AtomicLong(9);
-        // Antes da rotação: x e y no disco de A (~5 mil blocos de 2 amostras).
+        // Antes da varredura: x e y no disco de A (~5 mil blocos de 2 amostras).
         for (; round.get() < 2_000; round.incrementAndGet()) {
             write("x", round.get());
             for (int i = 0; i < 4; i++) {
@@ -1337,7 +1337,7 @@ class WriteDispatcherSpillTest {
         cluster.owner.put("x", B);
         cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
         AtomicInteger stop = new AtomicInteger();
-        // Escritor com taxa limitada (~5 mil amostras/s), como uma carga real, durante toda a rotação.
+        // Escritor com taxa limitada (~5 mil amostras/s), como uma carga real, durante toda a varredura.
         Thread writer = Thread.ofPlatform().start(() -> {
             while (stop.get() == 0 && round.get() < 40_000) {
                 write("x", round.get());
@@ -1354,12 +1354,12 @@ class WriteDispatcherSpillTest {
             }
         });
         cluster.down.remove(A);
-        Await.untilTrue("rotação em curso", Duration.ofSeconds(60), () -> dispatcher.nodeSpill(A).isSweeping()
-                || metrics(A).spillRotations() >= 1);
+        Await.untilTrue("varredura em curso", Duration.ofSeconds(60), () -> dispatcher.nodeSpill(A).isSweeping()
+                || metrics(A).spillSweeps() >= 1);
         long roundAtStart = round.get();
-        Await.untilTrue("rotação concluída com admissões contínuas", Duration.ofSeconds(60),
-                () -> metrics(A).spillRotations() >= 1);
-        assertTrue(round.get() > roundAtStart, "houve admissões durante a rotação");
+        Await.untilTrue("varredura concluída com admissões contínuas", Duration.ofSeconds(60),
+                () -> metrics(A).spillSweeps() >= 1);
+        assertTrue(round.get() > roundAtStart, "houve admissões durante a varredura");
         stop.set(1);
         // y volta a drenar antes de esperar o escritor: com o spill cheio, ele pode estar bloqueado.
         cluster.forced.remove(A + "/y");
@@ -1372,7 +1372,7 @@ class WriteDispatcherSpillTest {
         assertInOrder(cluster.delivered("x", "gx"), 0, xTotal - 1);
         assertInOrder(cluster.delivered("y", "gy"), 0, yTotal - 1);
         Await.untilTrue("spill de A vazio", AWAIT, () -> dispatcher.nodeSpill(A).liveSamples() == 0L);
-        assertEquals(0L, dispatcher.spillReserveViolations());
+        assertEquals(0L, dispatcher.spillCeilingViolations());
     }
 
     /**
@@ -1400,11 +1400,11 @@ class WriteDispatcherSpillTest {
         cluster.forced.put(A + "/y", SeriesStatus.MIGRATING);
         cluster.down.remove(A);
 
-        Await.untilTrue("rotação concluída com B parado", AWAIT, () -> metrics(A).spillRotations() >= 1);
+        Await.untilTrue("varredura concluída com B parado", AWAIT, () -> metrics(A).spillSweeps() >= 1);
         Await.untilTrue("B cheio", AWAIT, () -> metrics(B).bufferSamples() >= 10);
-        long rotations = metrics(A).spillRotations();
+        long sweeps = metrics(A).spillSweeps();
         sleepQuietly(1_000);
-        assertEquals(rotations, metrics(A).spillRotations(), "rotação a cada passo com o destino cheio");
+        assertEquals(sweeps, metrics(A).spillSweeps(), "varredura a cada passo com o destino cheio");
         assertTrue(dispatcher.spilledPending("x") > 0L, "o resto de x ficou no spill de A");
         assertTrue(cluster.delivered("x", "gx").isEmpty());
 
@@ -1527,7 +1527,7 @@ class WriteDispatcherSpillTest {
     }
 
     /**
-     * Medição (não roda na suíte): duração de uma rotação com disco real, em que quase tudo é regravado (y presa em
+     * Medição (não roda na suíte): duração de uma varredura com disco real, em que quase tudo é regravado (y presa em
      * MIGRATING) e só x é entregue. Ativa com {@code -Dngrrd.spill.benchmark=true} e o volume em
      * {@code -Dngrrd.spill.benchmark.mib} (padrão 128). Como a saída dos testes não chega ao log do Maven, o resultado
      * sai na mensagem de uma falha proposital.
@@ -1574,19 +1574,19 @@ class WriteDispatcherSpillTest {
             cluster.forced.put(A + "/" + key, SeriesStatus.MIGRATING);
         }
         cluster.down.remove(A);
-        while (metrics(A).spillRotations() < 1 && System.currentTimeMillis() < deadline) {
+        while (metrics(A).spillSweeps() < 1 && System.currentTimeMillis() < deadline) {
             Thread.sleep(50);
         }
-        long rotationMillis = spill.lastSweepMillis();
+        long sweepMillis = spill.lastSweepMillis();
         double mib = live / (double) (1L << 20);
-        double secondsPerGib = rotationMillis / 1000.0 * 1024.0 / mib;
+        double secondsPerGib = sweepMillis / 1000.0 * 1024.0 / mib;
         String report = String.format(Locale.ROOT,
-                "SPILL_ROTATION_BENCHMARK vivo=%.1fMiB fisico=%.1fMiB rotacaoMs=%d sPorGiB=%.1f MiBps=%.1f "
-                        + "enchimentoMs=%d rotacoes=%d",
-                mib, physical / (double) (1L << 20), rotationMillis, secondsPerGib,
-                rotationMillis > 0 ? mib * 1000.0 / rotationMillis : Double.NaN, fillMillis,
-                metrics(A).spillRotations());
-        assertTrue(rotationMillis > 0 && metrics(A).spillRotations() >= 1, "rotação não concluiu: " + report);
+                "SPILL_SWEEP_BENCHMARK vivo=%.1fMiB fisico=%.1fMiB varreduraMs=%d sPorGiB=%.1f MiBps=%.1f "
+                        + "enchimentoMs=%d varreduras=%d",
+                mib, physical / (double) (1L << 20), sweepMillis, secondsPerGib,
+                sweepMillis > 0 ? mib * 1000.0 / sweepMillis : Double.NaN, fillMillis,
+                metrics(A).spillSweeps());
+        assertTrue(sweepMillis > 0 && metrics(A).spillSweeps() >= 1, "varredura não concluiu: " + report);
         fail(report);
     }
 
@@ -1642,7 +1642,7 @@ class WriteDispatcherSpillTest {
     /**
      * A1: B, saudável, fica cheio só com o backlog pausado de x0..x2, vindo de spills parados (A, C e D com y em
      * MIGRATING e lote de 1, então nenhum fica abaixo da metade). Nenhuma entrega encontra B cheio; a liberação
-     * periódica dos prefixos (tick) solta B, que drena, e a rotação entrega o resto.
+     * periódica dos prefixos (tick) solta B, que drena, e a varredura entrega o resto.
      */
     @Test
     void destinoCheioSoDeBacklogPausadoDeTresSpillsNaoPrendeAsSeries() {
@@ -1654,7 +1654,6 @@ class WriteDispatcherSpillTest {
         assertTrue(dispatcher.spillPausesReleased() > releasedBefore, "os prefixos pausados foram soltos");
         assertEquals(0L, metrics(B).spillPausedPrefixes());
         for (String node : nodes) {
-            assertEquals(0L, metrics(node).spillRotationDeferred(), "rotação adiada em " + node);
         }
         for (int i = 0; i < 3; i++) {
             assertInOrder(cluster.delivered("x" + i, "g" + i), 0, 29);
@@ -1667,7 +1666,7 @@ class WriteDispatcherSpillTest {
     /**
      * A1, spills pequenos: os de A, C e D ficam perto do teto. B, cheio só do backlog pausado e transbordando as séries
      * dele (w), não fica preso: os prefixos são soltos, B drena, w chega, e x0..x2 chegam inteiras com A, C e D ainda
-     * parados, porque a rotação não depende de espaço livre no teto.
+     * parados, porque a varredura não depende de espaço livre no teto.
      */
     @Test
     @Timeout(90)
@@ -1763,7 +1762,7 @@ class WriteDispatcherSpillTest {
         assertTrue(dispatcher.samplesFailed() > 0, "o disco de A foi perdido e contado");
     }
 
-    /** Controle do R1: sem a falha, a rotação entrega x a B e a admissão de x39 conclui. */
+    /** Controle do R1: sem a falha, a varredura entrega x a B e a admissão de x39 conclui. */
     @Test
     void semFalhaARotacaoSoltaASerieRedirecionada() throws Exception {
         Thread admission = redirectAfterSpillFailure(false);

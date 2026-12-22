@@ -178,7 +178,7 @@ class NodeSpillCeilingTest {
         void assertWithinCeiling() {
             assertTrue(sink.maxOnDisk.get() > 0L, "nenhuma medição do disco");
             assertTrue(sink.maxOnDisk.get() <= sink.ceiling, "uso real acima do teto: " + this);
-            assertEquals(0L, spill.reserveViolations(), "teto violado pela conta do spill: " + this);
+            assertEquals(0L, spill.ceilingViolations(), "teto violado pela conta do spill: " + this);
             assertEquals(0L, sink.miscounted.get(), "maior diferença entre o uso contado e o do disco: " + this);
         }
 

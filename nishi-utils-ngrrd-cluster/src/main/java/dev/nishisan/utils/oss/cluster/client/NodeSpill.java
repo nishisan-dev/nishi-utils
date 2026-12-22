@@ -393,7 +393,7 @@ final class NodeSpill {
     }
 
     /** Vezes em que o uso físico passou do teto (sempre 0). */
-    long reserveViolations() {
+    long ceilingViolations() {
         return ceilingViolations.get();
     }
 

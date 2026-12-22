@@ -2227,8 +2227,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     spillEnabled ? buf.bytesPerSample : 0.0, spillEnabled ? nodeSpillMax(buf) : 0L,
                     spillEnabled ? buf.spillCoverageSeconds : 0.0, buf.blockedNanos.sum(),
                     buf.rateFrozenWindows.sum(), spill == null ? 0L : spill.sweeps(),
-                    spill != null && spill.isFailed(), 0L,
-                    pausedPrefixes));
+                    spill != null && spill.isFailed(), pausedPrefixes));
         }
         return result;
     }
@@ -2283,12 +2282,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /** Vezes em que o uso físico de um spill passou do teto, em todos os spills (sempre 0) — visível para testes. */
-    long spillReserveViolations() {
+    long spillCeilingViolations() {
         long total = 0L;
         for (NodeBuffer buf : buffers.values()) {
             NodeSpill spill = buf.spill;
             if (spill != null) {
-                total += spill.reserveViolations();
+                total += spill.ceilingViolations();
             }
         }
         return total;

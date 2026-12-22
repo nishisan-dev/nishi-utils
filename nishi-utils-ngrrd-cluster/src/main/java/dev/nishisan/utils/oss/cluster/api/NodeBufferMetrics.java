@@ -30,7 +30,7 @@ package dev.nishisan.utils.oss.cluster.api;
  * @param spillSamples                 amostras no spill do nó (política {@code SPILL}), em disco e nos blocos ainda em
  *                                     memória
  * @param spillBytes                   bytes vivos do spill em disco (gravados menos consumidos; o uso físico, que inclui
- *                                     o desperdício antes da compactação, pode ser maior)
+ *                                     a parte já lida dos arquivos ainda não apagados, pode ser maior)
  * @param spillActive                  {@code true} com o nó em {@code SPILLING}
  * @param spillFullEpisodes            episódios em que o spill ficou cheio e o nó voltou a se comportar como {@code BLOCK}
  * @param spillPausedSeries            séries pausadas por terem amostras no spill de outro nó
@@ -38,20 +38,17 @@ package dev.nishisan.utils.oss.cluster.api;
  *                                     e, sem spill, num lote de saída codificado a cada minuto só para medir
  * @param spillEffectiveMaxBytes       teto efetivo do spill do nó, em bytes
  * @param spillProjectedCoverageSeconds segundos de taxa ofertada que o espaço restante do spill ainda cobre pela regra
- *                                     de admissão do teto (cada amostra ocupa o disco e reserva a cópia da
- *                                     compactação, com o registro do NQueue de cada bloco)
+ *                                     de admissão do teto (cada amostra conta duas vezes, no uso físico e no
+ *                                     vivo, com o cabeçalho do registro de cada bloco)
  * @param bufferBlockedNanos           tempo acumulado, em nanossegundos, que chamadores de {@code write} esperaram
  *                                     espaço neste buffer
  * @param bufferRateFrozenWindows      janelas de medição da taxa ofertada descartadas, desde a conexão, por o nó
  *                                     estar em backoff de transporte; cresce enquanto a taxa e a capacidade por
  *                                     tempo estão congeladas, e para de crescer quando o nó volta
- * @param spillRotations               rotações do spill (regravação do spill parado para entregar séries
- *                                     redirecionadas a outro dono)
+ * @param spillSweeps                  varreduras do spill terminadas, com as interrompidas: releituras de uma faixa
+ *                                     presa num nó parado, que soltam as séries de donos vivos e regravam o resto
  * @param spillFailed                  {@code true} depois de uma falha de I/O (ou defeito) no spill do nó: o disco
  *                                     deixa de ser usado e o nó fica em {@code BLOCK} até o restart do cliente
- * @param spillRotationDeferred        episódios em que a rotação do spill do nó era desejada e não começou por falta
- *                                     de reserva em disco (as séries redirecionadas seguem pausadas até o
- *                                     reabastecimento normal)
  * @param spillPausedPrefixes          séries com o prefixo pausado neste nó como destino, à espera do spill de outro
  *                                     nó ({@code spillPausedSeries} conta, no nó do spill, as séries dele que têm
  *                                     outro dono)
@@ -71,8 +68,7 @@ public record NodeBufferMetrics(
         double spillProjectedCoverageSeconds,
         long bufferBlockedNanos,
         long bufferRateFrozenWindows,
-        long spillRotations,
+        long spillSweeps,
         boolean spillFailed,
-        long spillRotationDeferred,
         long spillPausedPrefixes) {
 }

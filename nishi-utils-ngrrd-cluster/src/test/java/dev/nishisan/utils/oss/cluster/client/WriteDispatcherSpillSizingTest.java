@@ -75,10 +75,10 @@ class WriteDispatcherSpillSizingTest {
         }
         if (dispatcher != null) {
             long violations = dispatcher.spillOrderViolations();
-            long reserveViolations = dispatcher.spillReserveViolations();
+            long ceilingViolations = dispatcher.spillCeilingViolations();
             dispatcher.close(Duration.ofSeconds(2));
             assertEquals(0L, violations, "invariante de ordem do spill violado");
-            assertEquals(0L, reserveViolations, "uso do spill acima do teto");
+            assertEquals(0L, ceilingViolations, "uso do spill acima do teto");
         }
     }
 
