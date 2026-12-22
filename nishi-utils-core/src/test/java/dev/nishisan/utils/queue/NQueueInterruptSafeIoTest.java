@@ -79,13 +79,15 @@ class NQueueInterruptSafeIoTest {
                     .map(result -> text(result.getRecord())).orElseThrow());
             assertEquals(List.of("a", "b", "c", "d"),
                     interrupted(() -> queue.readIndexRange(queue.openIndexCursor(), 10)).items());
-            assertEquals(0L, interrupted(queue::flushExpired));
+            long expired = interrupted(queue::flushExpired);
+            assertEquals(0L, expired);
             interrupted(() -> {
                 queue.sync();
                 queue.flush();
                 return null;
             });
-            assertEquals(4L, interrupted(() -> queue.size()));
+            long size = interrupted(() -> queue.size());
+            assertEquals(4L, size);
             assertEquals(Optional.of("a"), interrupted(() -> queue.poll()));
             assertEquals(Optional.of("b"), interrupted(() -> queue.poll(1, TimeUnit.SECONDS)));
             assertEquals("c", interrupted(queue::pollRecord).map(NQueueInterruptSafeIoTest::text).orElseThrow());
