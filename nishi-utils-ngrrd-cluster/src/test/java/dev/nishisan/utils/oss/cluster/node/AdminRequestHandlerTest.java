@@ -726,8 +726,49 @@ class AdminRequestHandlerTest {
         assertTrue(response.message().contains("2 série(s) em MIGRATING (ex.: series-1 -> storage-a)"),
                 response.message());
         assertTrue(response.message().contains("reinicie o líder"), response.message());
+        // Origem perdida, destinos em outros nós: trocar o líder resolve, desde que o destino responda.
+        assertTrue(response.message().contains("Se o nó não volta mais, reinicie só o líder")
+                && response.message().contains("destino em REACHABLE=true"), response.message());
+        assertFalse(response.message().contains("não reinicie o líder"), response.message());
         assertTrue(decommissioned.isEmpty());
         assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "o catálogo não é tocado numa recusa");
+    }
+
+    @Test
+    void forgetNaoMandaReiniciarOLiderQueEDestinoDaMigracaoDeUmNoPerdido() {
+        leaderView.leader = true;
+        List<String> decommissioned = new CopyOnWriteArrayList<>();
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        // O exemplo da mensagem (menor chave) vai para outro nó: basta uma série com destino no líder.
+        catalog.putPlacement("series-1", SeriesPlacement.migrating(
+                SeriesPlacement.active("storage-old", 1_000L), "storage-a", "m-1", 1_000L));
+        catalog.putPlacement("series-2", SeriesPlacement.migrating(
+                SeriesPlacement.active("storage-old", 1_000L), SELF.value(), "m-2", 1_000L));
+
+        AdminForgetResponse response = (AdminForgetResponse) forgetHandler(decommissioned)
+                .handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
+
+        assertEquals(SeriesStatus.ERROR, response.status());
+        assertTrue(response.message().contains("Se o nó não volta mais, não reinicie o líder")
+                && response.message().contains("Não há procedimento testado"), response.message());
+        assertFalse(response.message().contains("reinicie só o líder"), response.message());
+        assertTrue(decommissioned.isEmpty());
+        assertTrue(catalog.nodeStatusLocal("storage-old").isPresent(), "o catálogo não é tocado numa recusa");
+    }
+
+    @Test
+    void forgetIgnoraMigracaoDeOutroDonoParaOLiderAoOrientarOReinicio() {
+        leaderView.leader = true;
+        catalog.putNodeStatus(new StorageNodeStatus("storage-old", NodeState.DRAINED, 0, 0, 0, 1_000L));
+        catalog.putPlacement("series-1", SeriesPlacement.migrating(
+                SeriesPlacement.active("storage-old", 1_000L), "storage-a", "m-1", 1_000L));
+        catalog.putPlacement("series-2", SeriesPlacement.migrating(
+                SeriesPlacement.active("storage-b", 1_000L), SELF.value(), "m-2", 1_000L));
+
+        AdminForgetResponse response = (AdminForgetResponse) forgetHandler(new CopyOnWriteArrayList<>())
+                .handle(Commands.ADMIN_FORGET, forget("storage-old", false), CLIENT);
+
+        assertTrue(response.message().contains("reinicie só o líder"), response.message());
     }
 
     @Test

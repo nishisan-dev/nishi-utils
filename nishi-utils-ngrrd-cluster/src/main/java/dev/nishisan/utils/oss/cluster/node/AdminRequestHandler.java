@@ -358,8 +358,11 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
                 .filter(placement -> target.equals(placement.targetNodeId())).count();
         OutboundMigrations outbound = OutboundMigrations.of(placements, target);
         if (owned > 0 || inbound > 0 || !outbound.isEmpty()) {
+            // Só um registro MIGRATING tem destino. Basta um com destino neste líder para o reinício dele ser arriscado.
+            boolean leaderIsDestination = placements.values().stream()
+                    .anyMatch(placement -> placement.isOwnedBy(target) && self.value().equals(placement.targetNodeId()));
             return AdminForgetResponse.of(SeriesStatus.ERROR, self.value(), target,
-                    forgetRefusal(owned, inbound, outbound, driving));
+                    forgetRefusal(owned, inbound, outbound, driving, leaderIsDestination));
         }
         WriterEpochAllocator allocator = writerEpochAllocator;
         if (allocator == null) {
@@ -384,8 +387,13 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
      * <p>Cada motivo leva à própria saída: drenar só serve para série {@code ACTIVE}, e só com o nó no ar; uma migração de
      * entrada não sai com o drain. Um nó que não volta mais e ainda é dono de série {@code ACTIVE} não tem saída por
      * comando, e o texto diz isso em vez de mandar repetir.</p>
+     *
+     * <p>Com a origem perdida e a migração parada, quem assume a liderança pergunta ao destino e, sem resposta, devolve a
+     * série à origem morta. Por isso o texto só manda reiniciar o líder se o destino é outro nó, no ar. Se o destino é o
+     * próprio líder ({@code leaderIsDestination}), o reinício derrubaria quem precisa responder.</p>
      */
-    private String forgetRefusal(long owned, long inbound, OutboundMigrations outbound, boolean driving) {
+    private String forgetRefusal(long owned, long inbound, OutboundMigrations outbound, boolean driving,
+            boolean leaderIsDestination) {
         StringBuilder text = new StringBuilder();
         if (owned > 0 || inbound > 0) {
             text.append("nó ainda tem ").append(owned).append(" série(s) e ").append(inbound)
@@ -408,13 +416,17 @@ public final class AdminRequestHandler extends RequestHandlerSupport {
             } else {
                 text.append(" que o líder ").append(self.value())
                         .append(" não está conduzindo; não apague os dados do nó. Se o líder mudou há menos de 1 min,")
-                        .append(" aguarde e repita. Senão, suba o nó de novo, reinicie o líder atual, refaça o drain e só")
-                        .append(" então pare o nó e repita (guia de operação, \"Migração parada em MIGRATING\").");
+                        .append(" aguarde e repita. Se o nó ainda pode voltar, suba-o de novo, reinicie o líder atual,")
+                        .append(" refaça o drain e só então pare o nó e repita (guia de operação, \"Migração parada em")
+                        .append(" MIGRATING\").");
             }
         }
-        if (stranded) {
-            text.append(" Se o nó não volta mais, reinicie só o líder, com o destino no ar: se o destino confirmar a cópia,")
-                    .append(" a série passa para ele; senão volta para este nó.");
+        if (stranded && leaderIsDestination) {
+            text.append(" Se o nó não volta mais, não reinicie o líder: ele é o destino da migração e pode ter a única cópia,")
+                    .append(" e o reinício pode devolver a série ao nó perdido. Não há procedimento testado para esse caso.");
+        } else if (stranded) {
+            text.append(" Se o nó não volta mais, reinicie só o líder, e só com o destino em REACHABLE=true: se o destino")
+                    .append(" confirmar a cópia, a série passa para ele; senão volta para este nó.");
         }
         if (owned > 0 || stranded) {
             text.append(" Nesta versão não há comando que esqueça um nó perdido que ainda é dono de série ACTIVE, e repetir")

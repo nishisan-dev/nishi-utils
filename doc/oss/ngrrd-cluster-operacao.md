@@ -428,6 +428,9 @@ ngrrd_admin forget-node storage-4  # esquece em todos os storages e remove do ca
 ngrrd_admin status                 # storage-4 não aparece mais
 ```
 
+**Rode o `forget-node` logo depois de parar o nó.** Entre uma coisa e outra, a criação de séries para no cluster inteiro e a
+exclusão falha, mesmo com o nó já `DRAINED`. Se o comando for recusado, continua assim até ele ser aceito ou o nó voltar.
+
 O líder recusa o comando enquanto `storage-4` ainda estiver alcançável ou tiver séries (ou
 migrações de entrada) no catálogo — drene e pare antes. Se ele se perdeu sem ter sido drenado, veja
 [Nó que não volta mais](#nó-que-não-volta-mais). Se algum storage estiver caído na hora, a
@@ -463,14 +466,20 @@ O que acontece depende de quem pode voltar:
 | volta | sem a cópia confirmada, ou fora do ar | A série volta `ACTIVE` à origem. Refaça o drain dela. |
 | não volta | sem a cópia confirmada, ou fora do ar | A série volta `ACTIVE` a um nó que não existe mais. O `forget-node` passa a recusar por isso, e trocar o líder de novo não muda nada: ver [Nó que não volta mais](#nó-que-não-volta-mais). |
 
-Se o destino está fora do ar mas pode voltar, **suba-o antes** de reiniciar o líder. Sem ele a migração é desfeita mesmo
-que ele já tenha a cópia, e com a origem perdida essa cópia pode ser a única.
+**Se a origem não volta, o reinício do líder só é seguro com o destino respondendo.** Sem ele a migração é desfeita mesmo que
+ele já tenha a cópia, e essa cópia pode ser a única. Antes de reiniciar, veja qual é o destino:
+
+- **O destino é outro nó:** só reinicie o líder com `REACHABLE=true` no destino. Se ele está fora do ar, suba-o antes. Se ele
+  também não volta, não reinicie.
+- **O destino é o próprio líder: não o reinicie.** O reinício derruba quem precisa responder, e a série pode voltar para a
+  origem morta. Esta versão não tem procedimento testado para esse caso. A recusa do `forget-node` avisa quando é ele.
 
 Não há comando para trocar o líder. A troca se faz reiniciando o processo dele. Num cluster de 3 com um nó já parado,
 isso deixa 1 de 3 no ar: não há líder até o nó reiniciado voltar. Faça com os outros dois saudáveis e fora do pico.
 
-1. Se o nó de origem (`storage-4` no exemplo) pode voltar, suba-o, com o **mesmo** id e os mesmos diretórios. Confira
-   `REACHABLE=true` nele em `ngrrd_admin status`. Suba também o destino citado na mensagem, se ele puder voltar.
+1. Se o nó de origem (`storage-4` no exemplo) pode voltar, suba-o, com o **mesmo** id e os mesmos diretórios. Em
+   `ngrrd_admin status`, confira `REACHABLE=true` nele e no destino citado na mensagem. Só siga sem o destino se ele não
+   volta mais **e** a origem está no ar. Se é a origem que não volta, siga antes a regra acima.
 2. Confira que os outros storages têm `CAT_LAG 0`. Reinicie o nó que aparece em `LIDER:`. Isso serve mesmo que o mesmo
    nó volte a ser o líder. Se o líder for o próprio `storage-4`, reinicie-o do mesmo jeito.
 3. Em `ngrrd_admin status`, veja o novo `LIDER:` e procure no log dele, para cada série,
@@ -499,7 +508,7 @@ recusa sempre, porque o catálogo ainda aponta para ele. A recusa por série `AC
 criou. **Esta versão também não tem procedimento testado para esse caso**, se os dados do nó não puderem ser recuperados.
 
 > **Enquanto um nó do catálogo estiver fora do ar, a criação de séries para no cluster inteiro, e a exclusão também
-> falha**, mesmo com maioria. Todo pedido de série nova responde `PLACEMENT_UNAVAILABLE`, como já ocorre desde a 8.10.0.
+> falha**, mesmo com maioria. O bloqueio existe desde a 8.9.0; a 8.10.0 trouxe o código de erro, `PLACEMENT_UNAVAILABLE`.
 > Séries que já existem nos outros nós seguem atendidas.
 
 **O que não resolve:**
@@ -521,7 +530,7 @@ criou. **Esta versão também não tem procedimento testado para esse caso**, se
 | Série nova | **A criação para no cluster inteiro** (acima): o líder só cria depois de consultar todos os storages. O log dele traz `NGRRD_PLACEMENT_UNAVAILABLE`. |
 | Exclusão | A de **qualquer** série falha com `ERROR`, não só as do nó. |
 | Séries do nó | Leitura indisponível. As escritas ficam no buffer do cliente, até o limite e a política dele. |
-| Placement e rebalanceamento | Não recebe série nova nem é destino. Se estiver `DRAINING`, cada ciclo tenta tirar séries dele e falha, com `WARNING` "abortada: falha ao iniciar migração na origem". `ngrrd_admin maintenance <nó>` para essas tentativas (nó 8.16.0). |
+| Placement e rebalanceamento | Não recebe série nova nem é destino. Se estiver `DRAINING`, cada ciclo tenta tirar séries dele e falha, com `WARNING` "abortada: falha ao iniciar migração na origem". `ngrrd_admin activate <nó>` para essas tentativas: fora do ar, um nó `ACTIVE` não é origem nem destino. Nos clientes nada muda: `open`, `flush` e `checkpoint` das séries dele falham no prazo normal. Não use `maintenance`: o cliente 8.16 passaria a esperar até `client.maintenanceTimeout` (15 min) por essas operações, sem `WARNING`, o que esconde a perda. Se o nó voltar, refaça o drain antes de retirá-lo: `ACTIVE`, ele recebe séries. |
 | Época do escritor | Se ele é votante, conta na maioria da configuração: com 2 de 3 a alocação segue, e com mais um fora ela é recusada. Se o registrador nunca foi formado, `acquireWriterEpoch` já falha com o nó fora do ar. |
 | `status` | Continua listado com `REACHABLE=false` e os números do **último** relatório dele. `SERIES` ali não diz quantas séries o catálogo ainda lhe atribui; a recusa do `forget-node` diz. |
 
@@ -529,13 +538,14 @@ criou. **Esta versão também não tem procedimento testado para esse caso**, se
 
 1. **Recuperar os dados do nó.** Traga o disco original ou o backup do volume e do journal, tirados juntos, e suba o nó
    com o mesmo id. Num backup, apague antes o `writer-epoch.state` (regra O2 em
-   [Registrador de época](#registrador-de-época-do-escritor)). Depois drene, pare e esqueça o nó como de costume. É a única
-   saída que preserva as séries.
+   [Registrador de época](#registrador-de-época-do-escritor)) e, com o nó no ar, rode `writer-epoch-admit <nó>` se ele era
+   votante. Depois drene, pare e esqueça o nó como de costume. É a única saída que preserva as séries.
 2. **Manter os outros storages no ar.** Cada um deles faz falta para a maioria. Não reinicie dois ao mesmo tempo.
-3. **Voltar a alocar época de escrita**, se for só isso que falta: `writer-epoch-init --expect <vivos> --absent <nó>` forma
-   o registrador sem o nó. Se ele já estava formado e ficou sem maioria, rode antes
-   `writer-epoch-reset --expect <vivos>`. Isso vale **só para a época**: não tira o nó do catálogo nem da maioria do
-   cluster, não libera séries e não faz o `forget-node` passar.
+3. **Voltar a alocar época de escrita, só se você desistiu de recuperar o nó** (passo 1):
+   `writer-epoch-init --expect <vivos> --absent <nó>` forma o registrador sem o nó. Se ele já estava formado e ficou sem
+   maioria, rode antes `writer-epoch-reset --expect <vivos>`. Isso vale **só para a época**: não tira o nó do catálogo nem da maioria do
+   cluster, não libera séries e não faz o `forget-node` passar. Se o nó voltar mesmo assim, ele só reentra com
+   `writer-epoch-reset --expect <nó>` seguido de `writer-epoch-admit <nó>`.
 
 Se os dados não puderem ser recuperados, não improvise um procedimento para tirar o nó: subir um nó vazio com o mesmo id,
 ou apagar arquivos do catálogo, pode destruir cópias boas que estejam em outros storages.
@@ -559,7 +569,7 @@ funciona como cancelamento imediato das migrações em curso.
 
 | Situação | Procedimento e resultado esperado |
 |---|---|
-| Reinício curto, mantendo dados no nó | Pare e reinicie com o mesmo `node.id`, `node.dataDir` e volume/configuração. As séries desse dono ficam indisponíveis no intervalo. Aguarde o retorno e a redução do backlog antes de reiniciar outro nó. |
+| Reinício curto, mantendo dados no nó | Pare e reinicie com o mesmo `node.id`, `node.dataDir` e volume/configuração. As séries desse dono ficam indisponíveis no intervalo e, até ele voltar, a criação de séries para no cluster inteiro e a exclusão falha. Aguarde o retorno e a redução do backlog antes de reiniciar outro nó. |
 | Queda sem drenagem | Restaure o processo, conectividade e volume originais. O cluster não transfere automaticamente séries de um nó caído para um nó vazio: elas não têm réplica. |
 | Disco/volume perdido | A recuperação depende de backup ou reprocessamento da fonte. Subir um nó vazio com o mesmo ID não recupera o histórico. Sem backup, veja [Nó que não volta mais](#nó-que-não-volta-mais). |
 | Mudar host ou porta mantendo o storage | Pare a instância antiga, preserve os diretórios e a identidade, ajuste endereço e seed/peers e inicie a nova instância. O catálogo referencia o ID; o NGrid divulga o novo endereço. Não execute simultaneamente duas instâncias com o mesmo ID/volume. Atualize seeds de clientes que apontavam ao endereço antigo. |
