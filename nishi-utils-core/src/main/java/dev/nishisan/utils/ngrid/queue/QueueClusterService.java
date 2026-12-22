@@ -241,7 +241,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
 
     /**
      * Reads the next record of a group and advances its offset. Runs under {@code clientLock}, which keeps the
-     * polls of this leader in series.
+     * polls of this leader in series, and releases {@code operationLock} before writing the offset.
      *
      * <p>
      * Only a record that cannot be deserialized is skipped. If the offset cannot be confirmed, the poll fails
@@ -268,6 +268,10 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             item = Optional.empty();
         }
         rememberUndelivered(consumerKey, index, storedOffset);
+        // The offers of this queue wait for operationLock in the pool that applies the offset: holding it here
+        // would stop the node until the write times out. Nothing read above depends on it any more: the item
+        // is in memory, and a cached position is checked against the index before being used.
+        operationLock.unlock();
         commitOffset(consumerKey, index + 1);
         undelivered.remove(consumerKey);
         cacheReadPosition(consumerKey, index + 1, result.get().getNextOffset());
@@ -347,21 +351,35 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         operationLock.lock();
         try {
             // The record the next poll delivers, which may be one that a failed poll left behind.
-            Optional<dev.nishisan.utils.queue.NQueueReadResult> result = readUndelivered(cursor.offsetStoreKey(),
-                    getCurrentOffset(cursor.offsetStoreKey()));
+            String consumerKey = cursor.offsetStoreKey();
+            Optional<dev.nishisan.utils.queue.NQueueReadResult> result = readUndelivered(consumerKey,
+                    getCurrentOffset(consumerKey));
             if (result.isEmpty()) {
                 result = resolveReadResult(cursor, null, true);
             }
             if (result.isEmpty()) {
                 return Optional.empty();
             }
-            return deserialize(result.get().getRecord());
+            Optional<T> item = deserialize(result.get().getRecord());
+            long index = result.get().getRecord().meta().getIndex();
+            if (skipsDiscardedRecords(consumerKey, index)) {
+                operationLock.unlock(); // see pollCursor
+                safeUpdateOffset(consumerKey, index);
+            }
+            return item;
         } catch (IOException e) {
             throw new IllegalStateException("Failed to peek queue cursor", e);
         } finally {
-            operationLock.unlock();
+            if (operationLock.isHeldByCurrentThread()) {
+                operationLock.unlock();
+            }
             clientLock.unlock();
         }
+    }
+
+    /** Whether retention discarded the record the consumer was at, so that it moves on to {@code index}. */
+    private boolean skipsDiscardedRecords(String consumerKey, long index) {
+        return index > getCurrentOffset(consumerKey);
     }
 
     public Optional<T> peek() {
@@ -900,7 +918,6 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
                 long requestedOffset = nextIndex;
                 LOGGER.fine(() -> "Consumer " + consumerKey + " offset " + requestedOffset
                         + " is behind/invalid. Fast-forwarding to " + oldestIndex);
-                safeUpdateOffset(consumerKey, oldestIndex);
                 Optional<dev.nishisan.utils.queue.NQueueReadResult> fastForwarded = queue.readRecordAtIndex(oldestIndex);
                 fastForwarded.ifPresent(read -> cacheReadPosition(consumerKey, oldestIndex, read.getOffset()));
                 return fastForwarded;

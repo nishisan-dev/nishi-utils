@@ -22,7 +22,14 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -193,6 +200,44 @@ class QueueGroupPollOffsetFailureTest {
             assertEquals(0L, refused.position());
             assertEquals(Optional.of("a"), cluster.queue.openConsumer("group-0", "c").poll());
             assertEquals(Optional.of("a"), refused.poll(), "com um pendente a menos, o grupo novo lê");
+        }
+    }
+
+    /**
+     * As aplicações de OFFER ocupam as quatro threads do líder que também aplicariam o offset. Se o poll as faz
+     * esperar enquanto ele próprio espera o offset, ninguém anda até o prazo estourar. Não há interrupção aqui.
+     */
+    @Test
+    void pollDeGrupoNaoTravaComMuitosProdutores() throws Exception {
+        try (QueueLeaderHarness cluster = cluster("a")) {
+            CountDownLatch applying = new CountDownLatch(4);
+            CountDownLatch release = new CountDownLatch(1);
+            cluster.queueHook = apply -> {
+                applying.countDown();
+                release.await();
+                apply.run();
+            };
+            ExecutorService producers = Executors.newFixedThreadPool(8);
+            try {
+                List<Future<?>> offers = new ArrayList<>();
+                for (int i = 0; i < 8; i++) {
+                    int item = i;
+                    offers.add(producers.submit(() -> cluster.queue.offer("item-" + item)));
+                }
+                assertTrue(applying.await(10, TimeUnit.SECONDS));
+                CompletableFuture<Optional<String>> poll = CompletableFuture.supplyAsync(
+                        () -> cluster.queue.openConsumer("group", "c").poll());
+                Thread.sleep(300); // o poll leu o item e já espera a gravação do offset
+                release.countDown();
+                assertEquals(Optional.of("a"), poll.get(20, TimeUnit.SECONDS));
+                for (Future<?> offer : offers) {
+                    offer.get(20, TimeUnit.SECONDS);
+                }
+                assertEquals(9, cluster.service.queue().getRecordCount());
+            } finally {
+                release.countDown();
+                producers.shutdownNow();
+            }
         }
     }
 
