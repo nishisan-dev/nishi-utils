@@ -20,6 +20,7 @@ package dev.nishisan.utils.oss.cluster.client;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.api.SeriesNotFoundException;
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
@@ -39,13 +40,19 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.logging.Level;
-import java.util.logging.Logger;
+import java.util.function.Function;
 
 /**
- * Resolve o dono de uma série no cliente: cache local de overrides, catálogo
- * replicado (leitura eventual) e, na ausência dos dois, {@code ngrrd.place} no
- * líder.
+ * Resolve o dono de uma série no cliente sobre o cache de rotas ({@link BoundedRouteCache}) e, na falta dele,
+ * {@code ngrrd.place} ou {@code ngrrd.catalog.lookup} no líder.
+ *
+ * <p>Dois modos, conforme o construtor:</p>
+ * <ul>
+ *   <li><b>Sem réplica</b> (8.17, §5.1): só o cache e o líder. Uma entrada vale até ser desmentida ou despejada.</li>
+ *   <li><b>Com a réplica do catálogo:</b> a réplica é a referência, e uma entrada do cache só vale por
+ *       {@link BoundedRouteCache#AUTHORITATIVE_HINT_HOLD} contra ela. Entre as duas, vence o maior
+ *       {@code updatedAtEpochMs}.</li>
+ * </ul>
  *
  * <p>Erros de rede/RPC não são traduzidos aqui — {@link ClusterRpc#call} já
  * lança {@link NgrrdClusterException} com {@link ErrorCode#TIMEOUT}/
@@ -53,71 +60,106 @@ import java.util.logging.Logger;
  */
 public final class PlacementResolver implements PlacementLookup {
 
-    private static final Logger LOGGER = Logger.getLogger(PlacementResolver.class.getName());
-
-    /**
-     * Por quanto tempo um override confirmado pelo líder ({@code ngrrd.place} ou
-     * {@code ngrrd.catalog.lookup}) resiste a uma dica de {@code WRONG_OWNER} que aponte outro dono
-     * (#177): a dica pode vir de um storage com a réplica do catálogo atrasada, e sobrepor a resposta
-     * que o líder acabou de dar recolocaria o cliente no pingue-pongue entre origem e destino.
-     */
-    static final Duration AUTHORITATIVE_HINT_HOLD = Duration.ofSeconds(2);
-
-    private final CatalogService catalog;
+    /** Leitura da réplica local do catálogo; {@code null} no cliente sem réplica. */
+    private final Function<String, Optional<SeriesPlacement>> replica;
+    private final BoundedRouteCache cache;
+    /** Geração apagada que a réplica atrasada ainda pode mostrar, por série. Só no cliente com réplica. */
+    private final ConcurrentMap<String, String> deletedGenerations = new ConcurrentHashMap<>();
     private final ClusterRpc rpc;
     private final RetryPolicy retry;
     private final Clock clock;
     private final CatalogLookupClient catalogLookupClient;
 
-    private final ConcurrentMap<String, CachedOverride> overrides = new ConcurrentHashMap<>();
-    private final ConcurrentMap<String, String> deletedGenerations = new ConcurrentHashMap<>();
-
-    /** Mask this generation even while the local replicated placement still lags its removal. */
-    @Override public void noteDeleted(String key, String generation) {
-        if (generation != null) deletedGenerations.put(key, generation);
-        overrides.remove(key);
-    }
-
-    /** Se há máscara de geração apagada para {@code key} — visível para testes. */
-    boolean masksDeletedGeneration(String key) {
-        return deletedGenerations.containsKey(key);
-    }
-
-    /**
-     * Aplica a máscara de geração apagada. Ela sai quando o placement visível mostra outra geração ou quando não
-     * há placement: a réplica local já mostra a remoção, que é definitiva, e a geração mascarada não volta.
-     */
-    private SeriesPlacement visible(String key, SeriesPlacement placement) {
-        String removed = deletedGenerations.get(key);
-        if (removed == null) return placement;
-        if (placement == null) {
-            deletedGenerations.remove(key, removed);
-            return null;
-        }
-        if (removed.equals(placement.generationId())) return null;
-        deletedGenerations.remove(key, removed);
-        return placement;
-    }
-
-    /**
-     * Override local de uma série.
-     *
-     * @param placement     placement conhecido
-     * @param authoritative {@code true} se veio do líder ({@code ngrrd.place} ou {@code ngrrd.catalog.lookup});
-     *                      {@code false} se é só uma dica de {@code WRONG_OWNER} ({@link #noteOwner})
-     * @param storedAtMs    quando o override foi gravado, no relógio do cliente — só para a retenção de
-     *                      {@link #AUTHORITATIVE_HINT_HOLD}, nunca comparado com {@code updatedAtEpochMs}
-     */
-    private record CachedOverride(SeriesPlacement placement, boolean authoritative, long storedAtMs) {
-    }
-
+    /** Cliente com a réplica do catálogo e um cache próprio, do tamanho padrão. */
     public PlacementResolver(CatalogService catalog, ClusterRpc rpc, RetryPolicy retry, Clock clock,
             CatalogLookupClient catalogLookupClient) {
-        this.catalog = Objects.requireNonNull(catalog, "catalog");
+        this(Objects.requireNonNull(catalog, "catalog")::placementLocal,
+                new BoundedRouteCache(NgrrdClusterConfig.DEFAULT_ROUTES_MAX_ENTRIES, clock), rpc, retry, clock,
+                catalogLookupClient);
+    }
+
+    /** Cliente sem réplica do catálogo (8.17, §5.1): {@code cache} é o mesmo do dispatcher e do {@link RouteResolver}. */
+    PlacementResolver(BoundedRouteCache cache, ClusterRpc rpc, RetryPolicy retry, Clock clock,
+            CatalogLookupClient catalogLookupClient) {
+        this(null, cache, rpc, retry, clock, catalogLookupClient);
+    }
+
+    private PlacementResolver(Function<String, Optional<SeriesPlacement>> replica, BoundedRouteCache cache,
+            ClusterRpc rpc, RetryPolicy retry, Clock clock, CatalogLookupClient catalogLookupClient) {
+        this.replica = replica;
+        this.cache = Objects.requireNonNull(cache, "cache");
         this.rpc = Objects.requireNonNull(rpc, "rpc");
         this.retry = Objects.requireNonNull(retry, "retry");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.catalogLookupClient = Objects.requireNonNull(catalogLookupClient, "catalogLookupClient");
+    }
+
+    /** Mask this generation even while the local replicated placement still lags its removal. */
+    @Override public void noteDeleted(String key, String generation) {
+        if (replica == null) {
+            cache.noteDeleted(key, generation);
+            return;
+        }
+        // A máscara vem antes: quem lê no meio já não vê a geração apagada.
+        if (generation != null) {
+            deletedGenerations.put(key, generation);
+        }
+        cache.invalidate(key);
+    }
+
+    /** Se há máscara de geração apagada para {@code key} — visível para testes. */
+    boolean masksDeletedGeneration(String key) {
+        if (replica != null) {
+            return deletedGenerations.containsKey(key);
+        }
+        RouteEntry entry = cache.get(key);
+        return entry != null && entry.state() == RouteEntry.State.DELETED;
+    }
+
+    private SeriesPlacement replicaPlacement(String seriesKey) {
+        return replica == null ? null : replica.apply(seriesKey).orElse(null);
+    }
+
+    /**
+     * Placement conhecido sem RPC, ou {@code null}.
+     *
+     * <p>A geração apagada nunca aparece. Sem réplica, quem a esconde é a lápide do cache, que só sai pela resposta do
+     * líder ou por despejo. Com réplica, é a máscara de {@link #deletedGenerations}, que a resposta do líder não tira: a
+     * réplica pode continuar atrasada depois dela.</p>
+     */
+    private SeriesPlacement known(String seriesKey) {
+        if (replica == null) {
+            RouteEntry entry = cache.get(seriesKey);
+            return entry == null || entry.state() == RouteEntry.State.DELETED ? null : toPlacement(entry);
+        }
+        // Lida antes da réplica: uma máscara gravada depois desta leitura não é retirada por um placement mais velho.
+        String deleted = deletedGenerations.get(seriesKey);
+        RouteEntry entry = cache.get(seriesKey);
+        if (entry != null
+                && clock.millis() - entry.storedAtMs() > BoundedRouteCache.AUTHORITATIVE_HINT_HOLD.toMillis()) {
+            cache.remove(seriesKey, entry);
+            entry = null;
+        }
+        SeriesPlacement cached = entry == null ? null : toPlacement(entry);
+        SeriesPlacement local = replicaPlacement(seriesKey);
+        if (deleted != null) {
+            boolean inCache = cached != null && deleted.equals(cached.generationId());
+            boolean inReplica = local != null && deleted.equals(local.generationId());
+            if (!inCache && !inReplica) {
+                // A réplica já mostra outra geração ou a remoção, que é definitiva: a geração apagada não volta.
+                deletedGenerations.remove(seriesKey, deleted);
+            }
+            cached = inCache ? null : cached;
+            local = inReplica ? null : local;
+        }
+        return freshest(cached, local);
+    }
+
+    /** O cache não guarda a criação nem a confirmação da geometria; ninguém no cliente as lê. */
+    private static SeriesPlacement toPlacement(RouteEntry entry) {
+        return new SeriesPlacement(entry.ownerNodeId(), null, PlacementState.ACTIVE, null, entry.updatedAtEpochMs(),
+                entry.updatedAtEpochMs(), entry.geometryId(), false, entry.definitionName(), entry.generationId(),
+                null);
     }
 
     @Override
@@ -145,32 +187,28 @@ public final class PlacementResolver implements PlacementLookup {
         Objects.requireNonNull(maxWait, "maxWait");
         long deadline = clock.millis() + Math.min(retry.timeout().toMillis(), maxWait.toMillis());
         LeaderCalls.remainingUntil(clock, deadline, "posicionar a série " + seriesKey);
-        // Override e catálogo local coexistem — nenhum tem precedência absoluta: um WRONG_OWNER
-        // recente pode ter atualizado o override depois da última replicação do catálogo local (ou
-        // vice-versa, se o override estiver simplesmente desatualizado). Vence quem tiver o
-        // updatedAtEpochMs mais recente (uma dica de WRONG_OWNER é carimbada com o maior updatedAt já
-        // conhecido, não com o relógio do cliente — ver noteOwner).
-        SeriesPlacement cached = cachedOverride(seriesKey);
-        SeriesPlacement local = catalog.placementLocal(seriesKey).orElse(null);
-        SeriesPlacement freshest = visible(seriesKey, freshest(cached, local));
+        // Cache e réplica coexistem — nenhum tem precedência absoluta: um WRONG_OWNER recente pode ter
+        // atualizado o cache depois da última replicação do catálogo (ou vice-versa, se a entrada estiver
+        // simplesmente desatualizada). Vence quem tiver o updatedAtEpochMs mais recente (uma dica de
+        // WRONG_OWNER é carimbada com o maior updatedAt já conhecido, não com o relógio do cliente — ver
+        // noteOwner).
+        SeriesPlacement freshest = known(seriesKey);
         if (freshest != null && freshest.state() == PlacementState.ACTIVE) {
             return freshest;
         }
-        return placeAtLeader(seriesKey, definitionHashHex, geometry, definitionName, deadline);
+        return placeAtLeader(seriesKey, definitionHashHex, geometry, definitionName, deadline, true);
     }
 
     @Override
     public SeriesPlacement resolveExisting(String seriesKey, Duration maxWait) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         Objects.requireNonNull(maxWait, "maxWait");
-        SeriesPlacement cached = cachedOverride(seriesKey);
-        SeriesPlacement local = catalog.placementLocal(seriesKey).orElse(null);
-        SeriesPlacement freshest = visible(seriesKey, freshest(cached, local));
+        SeriesPlacement freshest = known(seriesKey);
         if (freshest != null && freshest.state() == PlacementState.ACTIVE) {
             return freshest;
         }
-        // Ausente ou em MIGRATING: o catálogo local pode estar desatualizado ou ainda não ter
-        // recebido a entrada por replicação — só o líder confirma com autoridade se a série existe.
+        // Ausente ou em MIGRATING: o que se sabe aqui pode estar desatualizado ou ainda não ter chegado
+        // por replicação — só o líder confirma com autoridade se a série existe.
         return lookupAtLeader(seriesKey, maxWait);
     }
 
@@ -183,39 +221,30 @@ public final class PlacementResolver implements PlacementLookup {
 
     /**
      * Uma única consulta ({@code ngrrd.catalog.lookup}, paginada pelo {@link CatalogLookupClient}) para
-     * todas as chaves: as {@code ACTIVE} viram override autoritativo e as ausentes descartam o override
-     * que tiverem. Placements em {@code MIGRATING} são devolvidos sem mexer no override.
+     * todas as chaves: as {@code ACTIVE} viram entrada autoritativa do cache e as ausentes descartam a
+     * que tiverem. Placements em {@code MIGRATING} ou em exclusão são devolvidos sem entrar no cache.
      */
     @Override
     public Map<String, SeriesPlacement> resolveExistingAtLeader(Collection<String> seriesKeys, Duration maxWait) {
         Objects.requireNonNull(seriesKeys, "seriesKeys");
         Objects.requireNonNull(maxWait, "maxWait");
+        long askedAtMs = cache.now();
         Map<String, SeriesPlacement> found = catalogLookupClient.lookup(seriesKeys, maxWait);
         for (String seriesKey : new LinkedHashSet<>(seriesKeys)) {
-            SeriesPlacement placement = found.get(seriesKey);
-            if (placement == null) {
-                overrides.remove(seriesKey);
-            } else if (placement.state() == PlacementState.ACTIVE) {
-                storeAuthoritative(seriesKey, placement);
-            }
+            cache.leaderAnswered(seriesKey, found.get(seriesKey), askedAtMs);
         }
         return found;
     }
 
     /**
-     * Placement de {@code seriesKey} segundo o líder. Presente e {@code ACTIVE}, vira o override local
-     * (mais recente que uma réplica atrasada); ausente, descarta o override e lança
+     * Placement de {@code seriesKey} segundo o líder. Presente e {@code ACTIVE}, vira a entrada do cache
+     * (mais recente que uma réplica atrasada); ausente, descarta a entrada e lança
      * {@link SeriesNotFoundException} com {@code NOT_PLACED}.
      */
     private SeriesPlacement lookupAtLeader(String seriesKey, Duration maxWait) {
-        Map<String, SeriesPlacement> found = catalogLookupClient.lookup(List.of(seriesKey), maxWait);
-        SeriesPlacement placement = found.get(seriesKey);
+        SeriesPlacement placement = resolveExistingAtLeader(List.of(seriesKey), maxWait).get(seriesKey);
         if (placement == null) {
-            overrides.remove(seriesKey);
             throw new SeriesNotFoundException(seriesKey, SeriesNotFoundException.Reason.NOT_PLACED);
-        }
-        if (placement.state() == PlacementState.ACTIVE) {
-            storeAuthoritative(seriesKey, placement);
         }
         return placement;
     }
@@ -223,20 +252,7 @@ public final class PlacementResolver implements PlacementLookup {
     @Override
     public Optional<SeriesPlacement> placementCached(String seriesKey) {
         Objects.requireNonNull(seriesKey, "seriesKey");
-        return Optional.ofNullable(visible(seriesKey, freshest(cachedOverride(seriesKey), catalog.placementLocal(seriesKey).orElse(null))));
-    }
-
-    private SeriesPlacement cachedOverride(String seriesKey) {
-        CachedOverride cached = overrides.get(seriesKey);
-        if (cached != null && clock.millis() - cached.storedAtMs() > AUTHORITATIVE_HINT_HOLD.toMillis()) {
-            overrides.remove(seriesKey, cached);
-            return null;
-        }
-        return cached != null ? cached.placement() : null;
-    }
-
-    private void storeAuthoritative(String seriesKey, SeriesPlacement placement) {
-        overrides.put(seriesKey, new CachedOverride(placement, true, clock.millis()));
+        return Optional.ofNullable(known(seriesKey));
     }
 
     private static SeriesPlacement freshest(SeriesPlacement a, SeriesPlacement b) {
@@ -251,63 +267,48 @@ public final class PlacementResolver implements PlacementLookup {
 
     @Override
     public void invalidate(String seriesKey) {
-        overrides.remove(seriesKey);
+        cache.invalidate(seriesKey);
     }
 
     /**
      * Registra a dica de dono de um {@code WRONG_OWNER} (#177) sem deixá-la passar por mais fresca do que
-     * é: a dica é carimbada com o maior {@code updatedAtEpochMs} já conhecido para a série (override ou
+     * é: a dica é carimbada com o maior {@code updatedAtEpochMs} já conhecido para a série (cache ou
      * réplica local) — nunca com o relógio do cliente —, de modo que vence o empate com a entrada que
-     * contradiz, mas perde para uma entrada da réplica estritamente mais nova. Sem nada conhecido, usa o
-     * relógio do cliente. Uma dica que contradiga um override confirmado pelo líder há menos de
-     * {@link #AUTHORITATIVE_HINT_HOLD} é ignorada.
+     * contradiz, mas perde para uma entrada da réplica estritamente mais nova. Uma dica que contradiga uma
+     * resposta do líder com menos de {@link BoundedRouteCache#AUTHORITATIVE_HINT_HOLD} é ignorada.
+     *
+     * <p>Sem nada conhecido, o cliente com réplica guarda a dica com o relógio dele. O cliente sem réplica a
+     * ignora: a geração da série é desconhecida, e a próxima resolução pergunta ao líder.</p>
      */
     @Override
     public void noteOwner(String seriesKey, String ownerNodeId) {
         Objects.requireNonNull(seriesKey, "seriesKey");
         Objects.requireNonNull(ownerNodeId, "ownerNodeId");
-        SeriesPlacement local = catalog.placementLocal(seriesKey).orElse(null);
-        overrides.compute(seriesKey, (key, current) -> {
-            long now = clock.millis();
-            if (current != null && current.authoritative()
-                    && ownerNodeId.equals(current.placement().ownerNodeId())) {
-                // A dica só confirma o que o líder disse: preserva o override autoritativo.
-                return current;
-            }
-            if (current != null && current.authoritative()
-                    && now - current.storedAtMs() < AUTHORITATIVE_HINT_HOLD.toMillis()) {
-                LOGGER.log(Level.FINE, () -> "Dica de dono " + ownerNodeId + " para " + key
-                        + " ignorada: o líder confirmou " + current.placement().ownerNodeId() + " há "
-                        + (now - current.storedAtMs()) + " ms");
-                return current;
-            }
-            long stamp = Long.MIN_VALUE;
-            if (current != null) {
-                stamp = current.placement().updatedAtEpochMs();
-            }
-            if (local != null) {
-                stamp = Math.max(stamp, local.updatedAtEpochMs());
-            }
-            if (stamp == Long.MIN_VALUE) {
-                stamp = now;
-            }
-            SeriesPlacement known = current != null ? current.placement() : local;
-            SeriesPlacement hint = known == null ? SeriesPlacement.active(ownerNodeId, stamp)
-                    : new SeriesPlacement(ownerNodeId, null, PlacementState.ACTIVE, null, known.createdAtEpochMs(),
-                            stamp, known.geometryId(), known.geometryConfirmed(), known.definitionName(), known.generationId(), null);
-            return new CachedOverride(hint, false, now);
-        });
+        if (!cache.noteOwner(seriesKey, ownerNodeId, replicaPlacement(seriesKey)) && replica != null) {
+            cache.putHintIfAbsent(seriesKey, SeriesPlacement.active(ownerNodeId, clock.millis()));
+        }
     }
 
     @Override public SeriesPlacement resolveFresh(String key, String hash,
             dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor geometry, Duration wait, String definitionName) {
         return placeAtLeader(key, hash, geometry, definitionName,
-                clock.millis() + Math.min(wait.toMillis(), retry.timeout().toMillis()));
+                clock.millis() + Math.min(wait.toMillis(), retry.timeout().toMillis()), true);
+    }
+
+    /**
+     * {@code ngrrd.place} para a criação de uma série pela escrita direta ({@link RouteResolver.RoutePlacer}). Não grava
+     * no cache: até o {@code OPEN} dar certo, a série pode não existir no dono, e um acerto de cache pularia esse
+     * {@code OPEN}.
+     */
+    SeriesPlacement placeForRoute(String seriesKey, RouteResolver.RouteRequest request, Duration maxWait) {
+        DefinitionInterner.InternedDefinition definition = DefinitionInterner.fromRef(request.definition());
+        return placeAtLeader(seriesKey, definition.hashHex(), definition.geometry(), definition.definitionName(),
+                clock.millis() + Math.min(maxWait.toMillis(), retry.timeout().toMillis()), false);
     }
 
     private SeriesPlacement placeAtLeader(String seriesKey, String definitionHashHex,
             dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor geometry, String definitionName,
-            long deadline) {
+            long deadline, boolean store) {
         int attempt = 0;
         // B2 (achado do Refuter): quando o nó consultado responde NOT_LEADER indicando quem é o líder
         // atual, vamos direto a ele na próxima tentativa — só cai de volta em rpc.leaderId() (que pode
@@ -320,6 +321,7 @@ public final class PlacementResolver implements PlacementLookup {
             NodeId leader = leaderHint != null ? leaderHint
                     : LeaderCalls.awaitLeaderOrThrow(rpc, clock, deadline, description);
             leaderHint = null;
+            long askedAtMs = cache.now();
             PlaceResponse response;
             try {
                 // acceptsPlacementUnavailable=true: este cliente entende PLACEMENT_UNAVAILABLE (8.10.0+).
@@ -346,7 +348,9 @@ public final class PlacementResolver implements PlacementLookup {
             }
             switch (response.status()) {
                 case OK -> {
-                    storeAuthoritative(seriesKey, response.placement());
+                    if (store) {
+                        cache.leaderAnswered(seriesKey, response.placement(), askedAtMs);
+                    }
                     return response.placement();
                 }
                 case NOT_LEADER -> {

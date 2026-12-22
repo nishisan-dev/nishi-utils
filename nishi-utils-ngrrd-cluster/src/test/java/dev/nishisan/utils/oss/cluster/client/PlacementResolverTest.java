@@ -49,6 +49,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -651,16 +652,255 @@ class PlacementResolverTest {
                 "ACTIVE do lote vira override autoritativo");
     }
 
-    private PlacementResolver resolverWithClock(long[] now) {
+    // ------------------------------------------------------------ cliente com a réplica: validade da entrada
+
+    @Test
+    void comReplicaAEntradaDoCacheSoValeDoisSegundosContraEla() {
+        long[] now = {10_000L};
+        PlacementResolver clocked = resolverWithClock(now);
+        catalog.putPlacement("series-1", SeriesPlacement.active("storage-a", 1_000L));
+        rpc.respondNext((cmd, body) -> CatalogLookupResponse.ok(
+                Map.of("series-1", SeriesPlacement.active("storage-b", 4_000L))));
+        clocked.resolveExistingAtLeader("series-1", Duration.ofSeconds(1));
+
+        now[0] += 2_000L;
+        assertEquals("storage-b", clocked.placementCached("series-1").orElseThrow().ownerNodeId());
+        now[0] += 1L;
+        assertEquals("storage-a", clocked.placementCached("series-1").orElseThrow().ownerNodeId());
+    }
+
+    @Test
+    void comReplicaALapideValeMesmoComEntradaDeOutraGeracaoNoCache() {
+        SeriesPlacement removed = SeriesPlacement.active("storage-a", 1_000L);
+        catalog.putPlacement("series-1", removed);
+        rpc.respondNext((cmd, body) -> CatalogLookupResponse.ok(
+                Map.of("series-1", SeriesPlacement.active("storage-b", 4_000L))));
+        resolver.resolveExistingAtLeader("series-1", Duration.ofSeconds(1));
+
+        resolver.noteDeleted("series-1", removed.generationId());
+
+        assertTrue(resolver.placementCached("series-1").isEmpty(), "a réplica atrasada continua mascarada");
+    }
+
+    @Test
+    void comReplicaAAusenciaNoLiderNaoTiraAMascaraDaGeracaoApagada() {
+        long[] now = {10_000L};
+        PlacementResolver clocked = resolverWithClock(now);
+        SeriesPlacement removed = SeriesPlacement.active("storage-a", 1_000L);
+        catalog.putPlacement("series-1", removed);
+        clocked.noteDeleted("series-1", removed.generationId());
+        now[0] += 10L;
+        rpc.respondDefault((cmd, body) -> CatalogLookupResponse.ok(Map.of()));
+
+        assertThrows(SeriesNotFoundException.class,
+                () -> clocked.resolveExisting("series-1", Duration.ofSeconds(1)));
+
+        assertTrue(clocked.placementCached("series-1").isEmpty(), "a réplica atrasada não ressuscita a série");
+        clocked.noteDeleted("series-1", null);
+        assertTrue(clocked.placementCached("series-1").isEmpty());
+        assertThrows(SeriesNotFoundException.class,
+                () -> clocked.resolveExisting("series-1", Duration.ofSeconds(1)));
+    }
+
+    @Test
+    void comReplicaAMascaraSoSaiQuandoAReplicaDeixaDeMostrarAGeracaoApagada() {
+        long[] now = {10_000L};
+        PlacementResolver clocked = resolverWithClock(now);
+        SeriesPlacement removed = SeriesPlacement.active("storage-a", 1_000L);
+        SeriesPlacement recreated = SeriesPlacement.active("storage-b", 2_000L);
+        catalog.putPlacement("series-1", removed);
+        clocked.noteDeleted("series-1", removed.generationId());
+        now[0] += 10L;
+        rpc.respondDefault((cmd, body) -> CatalogLookupResponse.ok(Map.of("series-1", recreated)));
+
+        clocked.resolveExistingAtLeader("series-1", Duration.ofSeconds(1));
+        assertEquals(recreated.generationId(), clocked.placementCached("series-1").orElseThrow().generationId());
+        assertTrue(clocked.masksDeletedGeneration("series-1"), "a réplica ainda mostra a geração apagada");
+
+        now[0] += 2_001L;
+        assertTrue(clocked.placementCached("series-1").isEmpty(), "vencida a resposta do líder, vale perguntar");
+
+        catalog.putPlacement("series-1", recreated);
+        assertEquals(recreated, clocked.placementCached("series-1").orElseThrow());
+        assertFalse(clocked.masksDeletedGeneration("series-1"));
+    }
+
+    @Test
+    void comReplicaRespostaAntigaDoLiderNaoMostraAGeracaoApagada() {
+        SeriesPlacement removed = SeriesPlacement.active("storage-a", 1_000L);
+        catalog.putPlacement("series-1", removed);
+        rpc.respondNext((cmd, body) -> {
+            // A exclusão chega enquanto o líder responde com a geração que ela apagou.
+            resolver.noteDeleted("series-1", removed.generationId());
+            return CatalogLookupResponse.ok(Map.of("series-1", removed));
+        });
+
+        resolver.resolveExistingAtLeader("series-1", Duration.ofSeconds(1));
+        assertTrue(resolver.placementCached("series-1").isEmpty());
+
+        catalog.removePlacement("series-1");
+        assertTrue(resolver.placementCached("series-1").isEmpty(), "nem pela entrada que ficou no cache");
+    }
+
+    @Test
+    @Timeout(60)
+    void comReplicaAtrasadaAReaberturaDaSerieRecriadaNaoViraSeriesDeleted() {
+        AtomicLong skippedMs = new AtomicLong();
         Clock clock = new Clock() {
+            public ZoneId getZone() { return ZoneOffset.UTC; }
+            public Clock withZone(ZoneId zone) { return this; }
+            public Instant instant() { return Instant.ofEpochMilli(System.currentTimeMillis() + skippedMs.get()); }
+        };
+        RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(1), Duration.ofMillis(5));
+        PlacementResolver clocked = new PlacementResolver(catalog, rpc, retry, clock,
+                new CatalogLookupClient(rpc, retry, clock, 2000, NodeCapabilities.from(catalog)));
+        SeriesPlacement removed = SeriesPlacement.active("storage-a", 1_000L);
+        SeriesPlacement recreated = SeriesPlacement.active("storage-b", 2_000L);
+        catalog.putPlacement("series-1", removed);
+        clocked.noteDeleted("series-1", removed.generationId());
+        skippedMs.addAndGet(10L);
+        rpc.respondDefault((cmd, body) -> switch (cmd) {
+            case Commands.PLACE -> new PlaceResponse(SeriesStatus.OK, recreated, null, null);
+            case Commands.CATALOG_LOOKUP -> CatalogLookupResponse.ok(Map.of("series-1", recreated));
+            case Commands.OPEN -> new SeriesStatusResponse(SeriesStatus.OK, "storage-b", null, Boolean.TRUE);
+            default -> throw new AssertionError("comando inesperado: " + cmd);
+        });
+        RemoteSeriesHandle handle = new RemoteSeriesHandle("series-1", "yaml: fake", "hash-1", Map.of(),
+                Ngrrd.OpenOptions.defaults(), clocked, rpc, new DiscardingWriteBuffer(), retry,
+                Duration.ofSeconds(1), Duration.ofSeconds(1), clock, (key, closed) -> { },
+                CapabilityFixtures.advertisingAll(), () -> false);
+        handle.open();
+        assertEquals(recreated.generationId(), handle.generationId());
+        // Lida com a resposta do líder ainda valendo: a máscara não pode sair por causa dela.
+        assertTrue(clocked.placementCached("series-1").isPresent());
+        skippedMs.addAndGet(2_001L);
+
+        assertTrue(handle.reopen(), "a geração nova está viva no líder");
+        assertTrue(handle.isOpen());
+    }
+
+    // ------------------------------------------------------------ cliente sem réplica (8.17, §5.1)
+
+    @Test
+    void semReplicaAEntradaValeAteSerDesmentida() {
+        long[] now = {10_000L};
+        PlacementResolver light = resolverWithoutReplica(now);
+        // A réplica existe no nó do teste, mas este cliente não a lê.
+        catalog.putPlacement("series-1", SeriesPlacement.active("storage-x", 9_000L));
+        SeriesPlacement placed = SeriesPlacement.active("storage-b", 4_000L);
+        rpc.respondNext((cmd, body) -> CatalogLookupResponse.ok(Map.of("series-1", placed)));
+        light.resolveExisting("series-1", Duration.ofSeconds(1));
+
+        now[0] += 3_600_000L;
+
+        assertEquals(placed, light.resolveExisting("series-1", Duration.ofSeconds(1)));
+        assertEquals(placed, light.resolve("series-1", "hash-1"));
+        assertEquals(1, rpc.calls().size());
+    }
+
+    @Test
+    void semReplicaADicaSegueARetencaoDaRespostaDoLider() {
+        long[] now = {10_000L};
+        PlacementResolver light = resolverWithoutReplica(now);
+        SeriesPlacement atLeader = SeriesPlacement.active("storage-c", 5_000L);
+        rpc.respondNext((cmd, body) -> CatalogLookupResponse.ok(Map.of("series-1", atLeader)));
+        light.resolveExistingAtLeader("series-1", Duration.ofSeconds(1));
+
+        now[0] += 1_999L;
+        light.noteOwner("series-1", "storage-a");
+        assertEquals("storage-c", light.placementCached("series-1").orElseThrow().ownerNodeId());
+
+        now[0] += 1L;
+        light.noteOwner("series-1", "storage-a");
+        SeriesPlacement hinted = light.placementCached("series-1").orElseThrow();
+        assertEquals("storage-a", hinted.ownerNodeId());
+        assertEquals(5_000L, hinted.updatedAtEpochMs());
+        assertEquals(atLeader.generationId(), hinted.generationId());
+    }
+
+    @Test
+    void semReplicaADicaDeSerieDesconhecidaNaoInventaGeracao() {
+        long[] now = {10_000L};
+        PlacementResolver light = resolverWithoutReplica(now);
+        light.noteOwner("series-1", "storage-a");
+        assertTrue(light.placementCached("series-1").isEmpty());
+
+        SeriesPlacement placed = SeriesPlacement.active("storage-b", 4_000L);
+        rpc.respondNext((cmd, body) -> CatalogLookupResponse.ok(Map.of("series-1", placed)));
+        assertEquals(placed, light.resolveExisting("series-1", Duration.ofSeconds(1)));
+    }
+
+    @Test
+    void semReplicaALapideSoSaiPelaRespostaDoLider() {
+        long[] now = {10_000L};
+        PlacementResolver light = resolverWithoutReplica(now);
+        SeriesPlacement old = SeriesPlacement.active("storage-a", 1_000L);
+        light.noteDeleted("series-1", old.generationId());
+        light.invalidate("series-1");
+        assertTrue(light.placementCached("series-1").isEmpty());
+        assertTrue(light.masksDeletedGeneration("series-1"), "ler e invalidar não tiram a lápide");
+
+        now[0] += 10L;
+        SeriesPlacement fresh = SeriesPlacement.active("storage-b", 4_000L);
+        rpc.respondNext((cmd, body) -> new PlaceResponse(SeriesStatus.OK, fresh, null, null));
+        assertEquals(fresh, light.resolve("series-1", "hash-1"));
+        assertFalse(light.masksDeletedGeneration("series-1"));
+    }
+
+    @Test
+    void placeDaEscritaDiretaNaoGravaNoCache() {
+        long[] now = {10_000L};
+        PlacementResolver light = resolverWithoutReplica(now);
+        var definition = new DefinitionInterner.InternedDefinition("yaml: fake", "hash-1", null, "ifaceStats", "{a}");
+        SeriesPlacement placed = SeriesPlacement.active("storage-a", 1_000L);
+        rpc.respondNext((cmd, body) -> {
+            assertEquals(new PlaceRequest("series-1", "hash-1", null, null, "ifaceStats", false, true), body);
+            return new PlaceResponse(SeriesStatus.OK, placed, null, null);
+        });
+
+        SeriesPlacement resolved = light.placeForRoute("series-1",
+                new RouteResolver.RouteRequest(definition, true, 0L, null, null), Duration.ofSeconds(1));
+
+        assertEquals(placed, resolved);
+        assertTrue(light.placementCached("series-1").isEmpty(), "a série só existe no dono depois do OPEN");
+    }
+
+    private PlacementResolver resolverWithoutReplica(long[] now) {
+        Clock clock = clockOf(now);
+        RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(2), Duration.ofMillis(10), Duration.ofMillis(100));
+        return new PlacementResolver(new BoundedRouteCache(100, clock), rpc, retry, clock,
+                new CatalogLookupClient(rpc, retry, clock, 2000, NodeCapabilities.from(catalog)));
+    }
+
+    private static Clock clockOf(long[] now) {
+        return new Clock() {
             public ZoneId getZone() { return ZoneOffset.UTC; }
             public Clock withZone(ZoneId zone) { return this; }
             public Instant instant() { return Instant.ofEpochMilli(now[0]); }
             public long millis() { return now[0]; }
         };
+    }
+
+    private PlacementResolver resolverWithClock(long[] now) {
+        Clock clock = clockOf(now);
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(2), Duration.ofMillis(10), Duration.ofMillis(100));
         return new PlacementResolver(catalog, rpc, retry, clock,
                 new CatalogLookupClient(rpc, retry, clock, 2000, NodeCapabilities.from(catalog)));
+    }
+
+    /** {@link WriteBuffer} sem efeito, para um handle que abre e reabre sem escrever. */
+    private static final class DiscardingWriteBuffer implements WriteBuffer {
+        @Override
+        public void enqueue(String ownerNodeId, SeriesWrite write) {
+        }
+
+        @Override
+        public void flushNodeSync(String ownerNodeId) {
+        }
+
+        @Override
+        public void flushNodeSync(String ownerNodeId, Duration maxWait) {
+        }
     }
 
     /** {@link WriteBuffer} que falha se for usado: um handle somente leitura nunca escreve. */
