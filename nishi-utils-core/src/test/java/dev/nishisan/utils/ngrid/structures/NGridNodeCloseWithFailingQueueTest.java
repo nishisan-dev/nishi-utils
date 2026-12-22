@@ -32,6 +32,7 @@ import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.channels.ClosedChannelException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -41,11 +42,15 @@ import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
-/** O fechamento do nó informa a fila que não fechou direito e fecha todo o resto. */
+/**
+ * O fechamento do nó informa a fila que não fechou direito, fecha todo o resto e não marca o encerramento como
+ * limpo: a posição aplicada já conta os itens que a fila não gravou, e um seguidor que confiasse nela ficaria sem eles.
+ */
 class NGridNodeCloseWithFailingQueueTest {
 
     private static final String MAP_NAME = "close-map";
@@ -81,6 +86,7 @@ class NGridNodeCloseWithFailingQueueTest {
 
         IOException failure = assertThrows(IOException.class, node::close);
         assertTrue(failure.getMessage().startsWith("1 elements"), failure.getMessage());
+        assertFalse(Files.exists(cleanMarker()), "sem o marcador, o próximo início busca o estado com o líder");
 
         NQueueFaults.clear(storages.get(1));
         for (NQueue<Serializable> storage : storages) {
@@ -103,6 +109,11 @@ class NGridNodeCloseWithFailingQueueTest {
         } finally {
             restarted.close();
         }
+        assertTrue(Files.exists(cleanMarker()), "com todas as filas fechadas, o encerramento é limpo");
+    }
+
+    private Path cleanMarker() {
+        return tempDir.resolve("replication").resolve("relay").resolve(".clean-shutdown");
     }
 
     private NGridNode newNode(int port) {
