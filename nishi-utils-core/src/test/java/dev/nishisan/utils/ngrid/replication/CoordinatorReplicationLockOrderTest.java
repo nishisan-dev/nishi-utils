@@ -43,10 +43,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -89,6 +91,9 @@ class CoordinatorReplicationLockOrderTest {
     private final AtomicReference<Thread> rival = new AtomicReference<>();
     /** {@code null} enquanto o cutover não chegou à janela; depois, se a rival agiu dentro dela. */
     private volatile Boolean windowOpened;
+    /** A ação rival chegou ao fim sem exceção; uma thread que só terminou não prova que agiu. */
+    private volatile boolean rivalCompleted;
+    private final List<NodeId> leadersSetByRival = new CopyOnWriteArrayList<>();
     private volatile boolean deadlocked;
 
     @BeforeEach
@@ -110,6 +115,11 @@ class CoordinatorReplicationLockOrderTest {
             heartbeat();
             return LEADER.equals(currentLeader());
         }, 5_000);
+        coordinator.addLeadershipListener(newLeader -> {
+            if (Thread.currentThread() == rival.get()) {
+                leadersSetByRival.add(newLeader);
+            }
+        });
     }
 
     @AfterEach
@@ -146,6 +156,7 @@ class CoordinatorReplicationLockOrderTest {
 
         awaitWithoutDeadlock(() -> rivalDone() && installTaskLeft(), 10_000);
         awaitWithoutDeadlock(() -> !snapshotInstalls().containsKey(TOPIC) && physicalInstalls().isEmpty(), 5_000);
+        assertEquals(List.of(LOCAL), leadersSetByRival, "a rival deve promover o nó dentro da janela");
         assertEquals(1, handler.resets.get());
     }
 
@@ -159,6 +170,7 @@ class CoordinatorReplicationLockOrderTest {
 
         awaitWithoutDeadlock(() -> rivalDone() && installTaskLeft(), 10_000);
         awaitWithoutDeadlock(() -> !snapshotInstalls().containsKey(TOPIC) && physicalInstalls().isEmpty(), 5_000);
+        assertEquals(List.of(OTHER), leadersSetByRival, "a rival deve mudar a visão de líder dentro da janela");
     }
 
     @Test
@@ -179,7 +191,10 @@ class CoordinatorReplicationLockOrderTest {
         respond(request(), 0, false, 50L);
 
         awaitWithoutDeadlock(() -> rivalDone() && installTaskLeft(), 15_000);
+        assertEquals(Arrays.asList(LOCAL, null), leadersSetByRival,
+                "a rival deve promover o nó e parar o coordinator, que notifica a saída da liderança");
         assertFalse(coordinator.isLeader(), "um coordinator parado não responde como líder");
+        assertEquals(false, field("running"), "a rival deve fechar a replicação");
     }
 
     @Test
@@ -293,10 +308,12 @@ class CoordinatorReplicationLockOrderTest {
         // fecha ciclo com o fim do cutover.
         ReentrantLock coordinatorLock = coordinatorLock();
         ReentrantLock lifecycle = lifecycleLock();
+        AtomicBoolean tookBothLocks = new AtomicBoolean();
         armRivalInsideCutover("test-coordinator-lock", () -> {
             coordinatorLock.lock();
             try {
                 lifecycle.lock();
+                tookBothLocks.set(true);
                 lifecycle.unlock();
             } finally {
                 coordinatorLock.unlock();
@@ -308,6 +325,7 @@ class CoordinatorReplicationLockOrderTest {
         awaitWithoutDeadlock(() -> rivalDone() && installTaskLeft(), 10_000);
         awaitWithoutDeadlock(() -> !snapshotInstalls().containsKey(TOPIC)
                 && manager.appliedFrontiers().byTopic().getOrDefault(TOPIC, 0L) == 50L, 5_000);
+        assertTrue(tookBothLocks.get(), "a rival deve pegar o lock do snapshot segurando o do coordinator");
     }
 
     @Test
@@ -417,7 +435,10 @@ class CoordinatorReplicationLockOrderTest {
         ReentrantLock lifecycle = lifecycleLock();
         ReplicationManager.AFTER_SNAPSHOT_CUTOVER_FOR_TEST = () -> {
             ReplicationManager.AFTER_SNAPSHOT_CUTOVER_FOR_TEST = null;
-            Thread thread = new Thread(action, name);
+            Thread thread = new Thread(() -> {
+                action.run();
+                rivalCompleted = true;
+            }, name);
             thread.setDaemon(true);
             rival.set(thread);
             thread.start();
@@ -472,6 +493,7 @@ class CoordinatorReplicationLockOrderTest {
             }
             if (condition.getAsBoolean()) {
                 assertWindowOpened();
+                assertTrue(rivalCompleted, "a ação rival não chegou ao fim");
                 return;
             }
             Thread.sleep(10);

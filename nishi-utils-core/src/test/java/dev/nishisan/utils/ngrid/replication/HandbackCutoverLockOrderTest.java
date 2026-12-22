@@ -94,6 +94,8 @@ class HandbackCutoverLockOrderTest {
     private volatile Runnable rivalAction;
     /** {@code null} enquanto o corte não chegou à janela; depois, se a rival agiu dentro dela. */
     private volatile Boolean windowOpened;
+    /** A ação rival chegou ao fim sem exceção; uma thread que só terminou não prova que agiu. */
+    private volatile boolean rivalCompleted;
     private volatile long[] deadlockedThreads;
 
     @BeforeEach
@@ -180,6 +182,7 @@ class HandbackCutoverLockOrderTest {
 
         runHandbackCutover();
 
+        assertEquals(List.of(CANDIDATE), leadersSetByRival, "a rival deve promover o nó dentro da janela");
         assertHandbackCompleteSent();
     }
 
@@ -194,6 +197,11 @@ class HandbackCutoverLockOrderTest {
         };
 
         runHandbackCutover();
+
+        assertEquals(Arrays.asList(CANDIDATE, null), leadersSetByRival,
+                "a rival deve promover o nó e parar o coordinator, que notifica a saída da liderança");
+        // Não confere isLeader() no fim: o corte, que segue depois da rival, ainda chama
+        // assumeLeadershipForHandback, e hoje esse método promove mesmo um coordinator já parado.
     }
 
     // ------------------------------------------------------------------ apoio
@@ -223,6 +231,7 @@ class HandbackCutoverLockOrderTest {
 
         awaitWithoutDeadlock(() -> rivalDone() && installTaskLeft(), 20_000);
         assertWindowOpened();
+        assertTrue(rivalCompleted, "a ação rival não chegou ao fim");
     }
 
     /** O corte passou por {@code completeHandbackAsCandidate}: prova que o caminho B2 rodou. */
@@ -339,7 +348,10 @@ class HandbackCutoverLockOrderTest {
             rivalAction = null;
             ReentrantLock lifecycle = lifecycleLock();
             assertTrue(lifecycle.isHeldByCurrentThread(), "onSnapshotCommitted roda sob o lock do snapshot");
-            Thread thread = new Thread(action, "test-handback-rival");
+            Thread thread = new Thread(() -> {
+                action.run();
+                rivalCompleted = true;
+            }, "test-handback-rival");
             thread.setDaemon(true);
             rival.set(thread);
             thread.start();
