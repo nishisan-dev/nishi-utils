@@ -4,6 +4,7 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.node.CustodyWorker;
+import dev.nishisan.utils.oss.cluster.node.MigrationTag;
 import dev.nishisan.utils.oss.cluster.node.NodeTestHooks;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
 import dev.nishisan.utils.oss.cluster.protocol.MigratePrepareRequest;
@@ -20,6 +21,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -207,6 +209,30 @@ class CloseCancellationTest {
         assertFalse(a.journal.isFailed(), "nem chegou a tentar");
         assertTrue(reopened.entry("k").marked());
         assertEquals(CustodyWorker.Outcome.RELEASED, reopened.worker.resolveOnce("k"), "a próxima subida decide com prova");
+    }
+
+    @Test
+    void limpezaQuePassaDoLimiteNaoRevogaNemApagaDepoisDeONoFechar() throws Exception {
+        // B recebeu a série, a migração foi abortada e o operador liberou A: a origem prova, e a cópia de B pode sair.
+        h.seed("k", "a", image(6_000, 1));
+        assertEquals(MigrateStatus.COMMITTED, h.migrate("k", "a", "b", "x"));
+        h.catalog.put("k", SeriesPlacement.aborted(h.catalog.placementStrong("k").orElseThrow(), 2L));
+        long tag = MigrationTag.of("x");
+        assertTrue(h.side("a").journal.releaseCededAdmin("k", tag));
+        var b = h.side("b");
+        NodeTestHooks.closeTimeout(b.worker, SHORT);
+        h.rpc.interceptor = (target, command, body) -> {
+            if (Commands.SERIES_CUSTODY.equals(command) && target.value().equals("a")) gate.run();
+        };
+        var cleanup = CompletableFuture.supplyAsync(() -> b.worker.cleanupOnce("k", tag), h.async);
+        gate.awaitHolder(); // a resposta da origem, que autoriza a exclusão, chega depois do close()
+        byte[] before = journalFile("b");
+        assertTimeoutPreemptively(PROMPT, b.worker::close);
+        gate.open();
+        assertEquals(CustodyWorker.Outcome.RETRY, cleanup.get(15, TimeUnit.SECONDS));
+        assertArrayEquals(before, journalFile("b"), "nenhum byte depois do fechamento");
+        assertEquals(tag, b.entry("k").custody().inTag(), "a reivindicação fica para a próxima subida");
+        assertTrue(b.hasObject("k"), "a cópia fica para a próxima subida");
     }
 
     @Test

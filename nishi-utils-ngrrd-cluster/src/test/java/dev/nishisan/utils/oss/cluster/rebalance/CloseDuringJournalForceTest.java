@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -46,9 +47,8 @@ class CloseDuringJournalForceTest {
         h.close();
     }
 
-    @Test
-    void fecharOTrabalhoDeCustodiaDuranteOForceNaoDerrubaOJournalNemPerdeVinculo() throws Exception {
-        var a = h.side("a");
+    /** A cede a série "k" a B, o commit se perde e o coordenador aborta: A fica marcada e o resolvedor tem trabalho. */
+    private void ceded() throws Exception {
         h.seed("k", "a", image(6_000, 1));
         h.rpc.interceptor = (target, command, body) -> {
             if (Commands.MIGRATE_COMMIT.equals(command)) throw new NgrrdClusterException(ErrorCode.TIMEOUT, "commit perdido");
@@ -56,7 +56,30 @@ class CloseDuringJournalForceTest {
         assertEquals(MigrateStatus.ERROR, h.migrate("k", "a", "b", "x"));
         h.rpc.interceptor = (target, command, body) -> { };
         h.abort("k", "a", "b", "x");
-        assertTrue(a.entry("k").marked());
+        assertTrue(h.side("a").entry("k").marked());
+    }
+
+    @Test
+    void gravacaoDeCustodiaQuePassaDoLimiteTerminaSemDerrubarOJournal() throws Exception {
+        var a = h.side("a");
+        ceded();
+        NodeTestHooks.closeTimeout(a.worker, Duration.ofMillis(50));
+        NodeTestHooks.beforeJournalForce(a.journal, gate);
+        a.worker.hold(false);
+        a.worker.resolve("k");
+        Thread survivor = gate.awaitHolder();
+        a.worker.close(); // o prazo vence com a gravação no force
+        assertTrue(survivor.isAlive());
+        gate.open();
+        ThreadGate.join(survivor);
+        assertFalse(a.journal.isFailed(), "a espera vencida interrompeu a gravação");
+        assertFalse(h.restart("a").entry("k").marked(), "a liberação em voo ficou durável");
+    }
+
+    @Test
+    void fecharOTrabalhoDeCustodiaDuranteOForceNaoDerrubaOJournalNemPerdeVinculo() throws Exception {
+        var a = h.side("a");
+        ceded();
         SeriesPlacement other = h.seed("other", "a", image(6_000, 2));
 
         NodeTestHooks.beforeJournalForce(a.journal, gate);
