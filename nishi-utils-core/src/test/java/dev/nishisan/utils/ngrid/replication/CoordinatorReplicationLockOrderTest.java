@@ -316,9 +316,22 @@ class CoordinatorReplicationLockOrderTest {
         respond(request(), 0, true, 40L);
         awaitCondition(() -> handler.resets.get() == 1 && physicalInstalls().containsKey(TOPIC), 5_000);
 
-        coordinator.acceptHandbackWinner(OTHER, 7L);
+        // Um abandono adiado ficaria retido aqui: a asserção não depende de ele perder a corrida para o executor.
+        CountDownLatch release = new CountDownLatch(1);
+        ReplicationManager.BEFORE_DEFERRED_ABANDON_FOR_TEST = () -> {
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        try {
+            coordinator.acceptHandbackWinner(OTHER, 7L);
 
-        assertFalse(snapshotInstalls().containsKey(TOPIC), "a cadeia obsoleta sai na própria troca de líder");
+            assertFalse(snapshotInstalls().containsKey(TOPIC), "a cadeia obsoleta sai na própria troca de líder");
+        } finally {
+            release.countDown();
+        }
         awaitCondition(() -> physicalInstalls().isEmpty() && handler.aborted.get() == 1, 5_000);
     }
 
