@@ -690,6 +690,15 @@ class WriterEpochMirrorWriterTest {
         catalog.markVoters("A", "B");
         catalog.failingNode = "A";
         WriterEpochLeader.Environment environment = productionEnvironment(catalog, new SwitchableLeader());
+        List<LogRecord> warnings = warningsDuring(() -> environment.clearMirror(List.of("A", "B")));
+        assertEquals(1, warnings.size(), "um aviso, do nó que falhou");
+        assertTrue(warnings.getFirst().getMessage().contains("não gravado para A"), warnings.getFirst().getMessage());
+        assertEquals(List.of("A", "B"), catalog.puts);
+        assertFalse(catalog.nodes.get("B").writerEpochVoter(), "a marca do outro nó saiu");
+    }
+
+    /** Os avisos que o {@link WriterEpochRequestHandler} emite durante {@code action}. */
+    private static List<LogRecord> warningsDuring(Runnable action) {
         List<LogRecord> warnings = new CopyOnWriteArrayList<>();
         Handler capture = new Handler() {
             @Override
@@ -710,14 +719,86 @@ class WriterEpochMirrorWriterTest {
         Logger logger = Logger.getLogger(WriterEpochRequestHandler.class.getName());
         logger.addHandler(capture);
         try {
-            environment.clearMirror(List.of("A", "B"));
+            action.run();
         } finally {
             logger.removeHandler(capture);
         }
-        assertEquals(1, warnings.size(), "um aviso, do nó que falhou");
-        assertTrue(warnings.getFirst().getMessage().contains("não gravado para A"), warnings.getFirst().getMessage());
-        assertEquals(List.of("A", "B"), catalog.puts);
-        assertFalse(catalog.nodes.get("B").writerEpochVoter(), "a marca do outro nó saiu");
+        return warnings;
+    }
+
+    /**
+     * A liderança muda depois da conferência e antes da gravação, e o operador drena o nó no líder novo: a gravação
+     * do líder deposto é recusada em vez de levar a ele o status copiado antes do drain.
+     */
+    @Test
+    void drainNoLiderNovoPermaneceComAGravacaoDoLiderDepostoEmCurso() throws Exception {
+        StuckCatalog catalog = new StuckCatalog("A");
+        SwitchableLeader view = new SwitchableLeader();
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, view);
+        environment.mirror(A);
+        assertTrue(catalog.started.await(30, TimeUnit.SECONDS), "a gravação passou da conferência da liderança");
+        catalog.loseLeadership(view);
+        catalog.newLeaderNodes.computeIfPresent("A", (id, status) -> status.withState(NodeState.DRAINING, 1L));
+        catalog.release.countDown();
+        // Barreira: o reset só obtém o lock quando a gravação em curso termina.
+        environment.clearMirror(Set.of());
+        assertEquals(NodeState.DRAINING, catalog.newLeaderNodes.get("A").state(), "o drain do operador permanece");
+        assertFalse(catalog.newLeaderNodes.get("A").writerEpochVoter(), "nada do líder deposto chegou ao novo");
+        assertFalse(catalog.nodes.get("A").writerEpochVoter(), "a gravação recusada foi descartada");
+    }
+
+    /** O mesmo, com o nó esquecido no líder novo: ele não volta ao catálogo. */
+    @Test
+    void noEsquecidoNoLiderNovoNaoReapareceComAGravacaoDoLiderDepostoEmCurso() throws Exception {
+        StuckCatalog catalog = new StuckCatalog("A");
+        SwitchableLeader view = new SwitchableLeader();
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, view);
+        environment.mirror(A);
+        assertTrue(catalog.started.await(30, TimeUnit.SECONDS), "a gravação passou da conferência da liderança");
+        catalog.loseLeadership(view);
+        catalog.newLeaderNodes.remove("A");
+        catalog.release.countDown();
+        environment.clearMirror(Set.of());
+        assertEquals(Map.of(), catalog.newLeaderNodes, "o nó esquecido não reaparece");
+    }
+
+    /** O nó que sai do catálogo enquanto a gravação espera o lock dele não é gravado de volta. */
+    @Test
+    void noQueSaiuDoCatalogoNaEsperaDoLockNaoEGravado() throws Exception {
+        StuckCatalog catalog = new StuckCatalog("A");
+        catalog.release.countDown();
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, new SwitchableLeader());
+        try (var guard = CoordinationLocks.acquire(catalog)) {
+            environment.mirror(A);
+            assertTrue(catalog.lockRequested.await(30, TimeUnit.SECONDS), "a gravação chegou ao lock do nó");
+            catalog.nodes.remove("A");
+        }
+        environment.clearMirror(Set.of());
+        assertEquals(List.of(), catalog.puts);
+        assertEquals(Map.of(), catalog.nodes);
+    }
+
+    /** Reset com a liderança perdida no meio: a marca fica, o aviso diz por quê, e o líder novo não é tocado. */
+    @Test
+    void limpezaDoResetComLiderancaPerdidaDeixaAMarcaEAvisa() throws Exception {
+        StuckCatalog catalog = new StuckCatalog("A");
+        catalog.markVoters("A");
+        SwitchableLeader view = new SwitchableLeader();
+        WriterEpochLeader.Environment environment = productionEnvironment(catalog, view);
+        AtomicReference<List<LogRecord>> warnings = new AtomicReference<>();
+        Thread reset = Thread.ofPlatform().daemon()
+                .start(() -> warnings.set(warningsDuring(() -> environment.clearMirror(List.of("A")))));
+        assertTrue(catalog.started.await(30, TimeUnit.SECONDS), "a limpeza chegou à gravação");
+        catalog.loseLeadership(view);
+        catalog.newLeaderNodes.computeIfPresent("A", (id, status) -> status.withState(NodeState.DRAINING, 1L));
+        catalog.release.countDown();
+        join(reset);
+        assertEquals(NodeState.DRAINING, catalog.newLeaderNodes.get("A").state(), "o drain do operador permanece");
+        assertTrue(catalog.newLeaderNodes.get("A").writerEpochVoter(), "a marca continua no catálogo");
+        assertEquals(1, warnings.get().size());
+        String message = warnings.get().getFirst().getMessage();
+        assertTrue(message.contains("não gravado para A: este nó não é mais o líder"), message);
+        assertTrue(message.contains("a marca de votante continua no catálogo"), message);
     }
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
@@ -742,9 +823,8 @@ class WriterEpochMirrorWriterTest {
         }
     }
 
-    private static WriterEpochLeader.Environment productionEnvironment(CatalogView catalog,
-            PlacementRequestHandler.LeaderView view) {
-        return WriterEpochRequestHandler.environment("A", catalog, view::reachableNodeIds, view, () -> true,
+    private static WriterEpochLeader.Environment productionEnvironment(StuckCatalog catalog, SwitchableLeader view) {
+        return WriterEpochRequestHandler.environment("A", catalog, catalog, view::reachableNodeIds, view, () -> true,
                 Clock.systemUTC(), REQUEST_TIMEOUT);
     }
 
@@ -754,15 +834,21 @@ class WriterEpochMirrorWriterTest {
                 new MigrationCommitDurabilityTest.NoRpc(), new SwitchableLeader(), environment, REQUEST_TIMEOUT);
     }
 
-    /** Catálogo de nós sem marca de votante cujo primeiro {@code put} de status fica preso até {@link #release}. */
-    private static final class StuckCatalog implements CatalogView {
+    /**
+     * Catálogo de nós sem marca de votante cuja primeira gravação de status fica presa até {@link #release}. Tem a
+     * réplica deste nó e, depois de {@link #loseLeadership}, a do líder novo. A gravação só como líder recusa quando
+     * este nó não lidera; {@link #putNodeStatus} encaminha ao líder novo, como o {@code put} do mapa distribuído.
+     */
+    private static final class StuckCatalog implements CatalogView, LeaderStatusWriter {
         private final CountDownLatch started = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
         private final CountDownLatch lockRequested = new CountDownLatch(1);
         private final Map<String, StorageNodeStatus> nodes = new ConcurrentHashMap<>();
         private final List<String> puts = new CopyOnWriteArrayList<>();
+        private final Map<String, StorageNodeStatus> newLeaderNodes = new ConcurrentHashMap<>();
+        private volatile boolean leader = true;
         private volatile boolean interrupted;
-        /** Nó cujo {@code put} de status falha; {@code null} = nenhum. */
+        /** Nó cuja gravação de status falha; {@code null} = nenhum. */
         private volatile String failingNode;
 
         StuckCatalog(String... ids) {
@@ -775,6 +861,13 @@ class WriterEpochMirrorWriterTest {
             for (String id : ids) {
                 nodes.computeIfPresent(id, (key, status) -> status.withWriterEpochVoterSince(1L));
             }
+        }
+
+        /** Passa a liderança a outro nó, que começa com a réplica deste. */
+        void loseLeadership(SwitchableLeader view) {
+            newLeaderNodes.putAll(nodes);
+            leader = false;
+            view.leader = false;
         }
 
         @Override
@@ -809,7 +902,21 @@ class WriterEpochMirrorWriterTest {
         }
 
         @Override
+        public void putNodeStatusAsLeader(StorageNodeStatus status) {
+            enterWrite(status);
+            if (!leader) {
+                throw new NotLeaderException(status.nodeId(), null);
+            }
+            nodes.put(status.nodeId(), status);
+        }
+
+        @Override
         public void putNodeStatus(StorageNodeStatus status) {
+            enterWrite(status);
+            (leader ? nodes : newLeaderNodes).put(status.nodeId(), status);
+        }
+
+        private void enterWrite(StorageNodeStatus status) {
             puts.add(status.nodeId());
             if (puts.size() == 1) {
                 started.countDown();
@@ -818,7 +925,6 @@ class WriterEpochMirrorWriterTest {
             if (status.nodeId().equals(failingNode)) {
                 throw new IllegalStateException("sem líder");
             }
-            nodes.put(status.nodeId(), status);
         }
     }
 

@@ -152,44 +152,37 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                 .map(info -> info.nodeId().value())
                 .collect(Collectors.toUnmodifiableSet());
         return new WriterEpochRequestHandler(node.transport(), self, state, rpc, leaderView,
-                environment(self.value(), catalog, mesh, leaderView, nodesCaughtUp, Clock.systemUTC(), requestTimeout),
+                environment(self.value(), catalog, LeaderStatusWriter.of(node), mesh, leaderView, nodesCaughtUp,
+                        Clock.systemUTC(), requestTimeout),
                 requestTimeout);
     }
 
     /**
      * Ambiente de produção do líder: catálogo local, malha, espelho em {@code ngrrd.nodes} e relógio do sistema.
      *
-     * <p><b>Espelho e troca de líder.</b> A gravação assíncrona só faz o {@code put} da marca se este nó ainda for o
-     * líder, conferido sob o lock do status do nó. Resta uma janela: a liderança pode mudar entre a conferência e o
-     * {@code put}, que então retenta seguindo o líder novo e pode chegar segundos depois. O {@code put} leva o
-     * {@link StorageNodeStatus} inteiro, copiado da réplica do líder deposto, e o líder novo o aplica sem comparar.
-     * Um {@code put} atrasado pode, então:</p>
-     * <ul>
-     *   <li>recolocar a marca de votante depois de um {@code writer-epoch-reset} feito no líder novo: o
-     *       {@code writer-epoch-init} e o {@code forget-node --assume-uninitialized} passam a ser recusados. Saída,
-     *       ainda antes do {@code init}: repetir o {@code writer-epoch-reset} com os nós alcançáveis no
-     *       {@code --expect}. Um nó inalcançável não entra ali (o comando é recusado); a marca dele sai nesse mesmo
-     *       reset, que limpa a de todo nó inalcançável do catálogo;</li>
-     *   <li>tirar a marca de um votante admitido no líder novo. A alocação seguinte a repõe; até lá, falta a recusa
-     *       que protege de um {@code forget-node --assume-uninitialized} ou {@code init --absent} indevido;</li>
-     *   <li>desfazer um drain, um activate ou uma manutenção feitos no líder novo. O report do nó preserva o estado
-     *       errado, até o operador repetir o comando;</li>
-     *   <li>recriar no catálogo um nó recém-esquecido, até um novo {@code forget-node}. Enquanto ele estiver lá, o
-     *       {@code init} o recusa como inalcançável;</li>
-     *   <li>regredir os números medidos do nó, que o report seguinte corrige.</li>
-     * </ul>
-     * <p>Depois de uma troca de líder próxima de um desses comandos, o operador confere o {@code status} e repete o
-     * comando se preciso. O espelho não decide voto: nenhuma época errada é concedida. Fechar a janela exige gravação
-     * condicional no líder.</p>
+     * <p><b>Espelho e troca de líder.</b> A marca é gravada por {@code statusWriter}, só como líder: se a liderança
+     * muda depois da leitura do status, a gravação é recusada em vez de seguir para o líder novo, e o que o operador
+     * fez nele (drain, activate, manutenção, {@code writer-epoch-reset}, {@code forget-node}) fica como está. A
+     * gravação assíncrona recusada é descartada: o líder reafirma o espelho na alocação seguinte. A limpeza do reset
+     * recusada deixa a marca no catálogo e sai em WARNING; o operador repete o {@code writer-epoch-reset} no líder
+     * atual, antes do {@code init}, só com nós alcançáveis no {@code --expect} (um inalcançável é recusado ali, e a
+     * marca dele sai nesse mesmo reset).</p>
+     *
+     * <p>Fica de fora o líder deposto que ainda não sabe que foi deposto: enquanto o NGrid dele aceita gravações, a
+     * marca entra na réplica dele, e o destino dela é o de qualquer escrita aceita nesse intervalo. O espelho não
+     * decide voto: nenhuma época errada é concedida.</p>
+     *
+     * @param statusWriter grava as marcas de votante, só como líder
      */
-    static WriterEpochLeader.Environment environment(String self, CatalogView catalog, Supplier<Set<String>> mesh,
+    static WriterEpochLeader.Environment environment(String self, CatalogView catalog,
+            LeaderStatusWriter statusWriter, Supplier<Set<String>> mesh,
             PlacementRequestHandler.LeaderView leaderView, BooleanSupplier nodesCaughtUp, Clock clock,
             Duration requestTimeout) {
         SecureRandom random = new SecureRandom();
         ThreadFactory mirrorThreads = Thread.ofVirtual().name("ngrrd-writer-epoch-mirror")
                 .factory();
         return new WriterEpochLeader.Environment() {
-            // O put do espelho pode esperar vários requestTimeout sem líder: fora do lock do alocador e da alocação.
+            // A gravação do espelho pode esperar o prazo de replicação: fora do lock do alocador e da alocação.
             private final WriterEpochMirrorWriter mirrorWriter = new WriterEpochMirrorWriter(this::writeMirror,
                     command -> mirrorThreads.newThread(command).start(), MIRROR_MIN_INTERVAL);
 
@@ -206,7 +199,9 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
 
             /**
              * Grava ou limpa a marca de votante sob o lock do nó, salvo se {@code cancelled}; sem divergência na
-             * réplica local, não toma o lock. A falha do {@code put} vai para o log em {@code failureLevel}.
+             * réplica local, não toma o lock. Relê o status sob o lock e muda só a marca; um nó que saiu do catálogo
+             * não é gravado. A falha, inclusive a recusa por este nó não liderar mais, vai para o log em
+             * {@code failureLevel}.
              */
             private void mark(String node, boolean voter, BooleanSupplier cancelled, Level failureLevel) {
                 if (cancelled.getAsBoolean() || catalog.nodeStatusLocal(node)
@@ -216,11 +211,12 @@ public final class WriterEpochRequestHandler extends RequestHandlerSupport imple
                 try (var guard = CoordinationLocks.acquire(catalog.nodeStatusLock(node))) {
                     catalog.nodeStatusLocal(node)
                             .filter(status -> status.writerEpochVoter() != voter && !cancelled.getAsBoolean())
-                            .ifPresent(status -> catalog.putNodeStatus(
+                            .ifPresent(status -> statusWriter.putNodeStatusAsLeader(
                                     status.withWriterEpochVoterSince(voter ? clock.millis() : null)));
                 } catch (RuntimeException e) {
                     LOGGER.log(failureLevel, "Espelho do votante de época não gravado para " + node
-                            + (voter ? "" : ": a marca de votante continua no catálogo"), e);
+                            + (e instanceof LeaderStatusWriter.NotLeaderException ? ": este nó não é mais o líder" : "")
+                            + (voter ? "" : "; a marca de votante continua no catálogo"), e);
                 }
             }
 

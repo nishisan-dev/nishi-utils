@@ -33,9 +33,9 @@ import java.util.logging.Logger;
 /**
  * Gravação assíncrona do espelho de votantes do registrador de época ({@code writerEpochVoterSince} em
  * {@code ngrrd.nodes}, 8.16.0). O líder reafirma o espelho a cada decisão e a cada alocação, sob o lock do alocador;
- * a gravação ({@code DistributedMap.put}, que pode esperar vários {@code requestTimeout} sem líder) não pode ficar
- * nesse caminho. Aqui o pedido só guarda a configuração mais recente e agenda uma execução fora do lock; pedidos
- * seguidos se fundem no último, e as execuções respeitam um intervalo mínimo.
+ * a gravação ({@link LeaderStatusWriter}, que pode esperar o prazo de replicação) não pode ficar nesse caminho. Aqui
+ * o pedido só guarda a configuração mais recente e agenda uma execução fora do lock; pedidos seguidos se fundem no
+ * último, e as execuções respeitam um intervalo mínimo.
  *
  * <p><b>Uma execução por vez.</b> {@code scheduled} fica verdadeiro do agendamento ao fim da execução, e o pedido só
  * sai de {@code pending} com o lock tomado, logo antes de gravar. Com uma gravação presa, os pedidos novos se fundem
@@ -50,9 +50,9 @@ import java.util.logging.Logger;
  *
  * <p><b>Reset.</b> A limpeza do {@code writer-epoch-reset} ({@link #clear}) é síncrona, espera a gravação em curso e
  * descarta o pedido pendente. A geração cobre o pedido criado antes do reset e posto em {@code pending} depois dele:
- * ele não recoloca a marca nem toma o lugar de um pedido posterior ao reset. A garantia vale no mesmo processo: a
- * geração não conhece um reset feito em outro nó. Quem grava ({@code apply}) confere a liderança para reduzir essa
- * janela, sem fechá-la (ver {@link WriterEpochRequestHandler#environment}).</p>
+ * ele não recoloca a marca nem toma o lugar de um pedido posterior ao reset. A geração só vale
+ * no mesmo processo; contra um reset feito em outro nó, a proteção é de quem grava ({@code apply}), que só grava como
+ * líder (ver {@link WriterEpochRequestHandler#environment}).</p>
  *
  * <p><b>Fechamento.</b> {@link #close} só sinaliza: não espera nem interrompe a gravação em curso, e nenhuma outra
  * começa depois dele.</p>

@@ -567,7 +567,8 @@ class WriterEpochProviderClusterTest {
             }
         };
         WriterEpochLeader.Environment environment = WriterEpochRequestHandler.environment(node.nodeId(),
-                node.catalog(), everyone::reachableNodeIds, everyone, () -> true, FROZEN, REQUEST_TIMEOUT);
+                node.catalog(), LeaderStatusWriter.of(node.node()), everyone::reachableNodeIds, everyone, () -> true,
+                FROZEN, REQUEST_TIMEOUT);
         WriterEpochAllocator rogue = node.writerEpochHandler().detachedAllocator(environment);
         rogues.add(rogue);
         return rogue;
