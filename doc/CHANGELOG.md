@@ -259,6 +259,16 @@ gravar.
 - **`poll()` de fila `DELETE_ON_CONSUME` num seguidor é sempre recusado** (correção de documentação, sem mudança de
   comportamento). A documentação dizia que ele era encaminhado ao líder.
 
+### Fila distribuída: posição do consumidor na troca de líder (`nishi-utils-core`, NGrid)
+- **Uma fila instalada por snapshot numera a partir de 0, como uma fila nova.** Antes começava em 1. Com o mesmo
+  conteúdo e nada descartado pela retenção, a troca de líder repetia um item na ida e pulava um na volta. As filas que
+  já existem continuam a numeração que têm: um nó instalado por snapshot até a 8.15 segue uma posição à frente dos
+  outros, **e um nó reinstalado nesta versão fica uma posição atrás dele**.
+- **Marcador novo `NGRID_QUEUE_POSITION_PAST_END`** (WARNING, no máximo um por minuto para cada consumidor): a posição
+  do consumidor passou do fim da fila do líder. Ele recebe vazio até a fila alcançá-la, e pula o que chegar até lá. A
+  posição não é alterada. Os passos para sair estão em "Consumidor parado com itens na fila" no
+  [guia de utilização](ngrid/guia-utilizacao.md).
+
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
   leader" ao `CLIENT_REQUEST` de mapa em vez de descartá-lo em silêncio. O chamador repete o pedido, como já fazia,

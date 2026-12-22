@@ -571,6 +571,40 @@ Limites que valem para todas as chamadas:
 
 Quando o líder muda, só relê itens o consumidor cujo cursor nenhum nó lembra. Quem continua no mesmo nó envia o cursor que tem ali, e o novo líder parte dele.
 
+### Consumidor parado com itens na fila
+
+Sinal, no log do líder, no máximo uma vez por minuto para cada consumidor:
+
+```
+NGRID_QUEUE_POSITION_PAST_END queue=eventos group=billing consumer=worker-1 position=270 end=21: ...
+```
+
+O consumidor está na posição 270, e o último registro da fila deste líder é o 21. Ele recebe vazio até a fila passar da posição 270, e os itens gravados até lá são pulados. Acontece depois de uma troca de líder, quando o líder novo foi instalado por snapshot ou assumiu sem ter recebido os últimos registros do anterior. Um consumidor em dia (posição igual a `end + 1`) não gera o aviso. O NGrid não muda a posição sozinho, porque dela não dá para saber em que item o consumidor parou.
+
+Para sair, a aplicação abre o consumidor com um **`consumerId` que nunca foi usado** naquele grupo:
+
+1. Pare o consumidor antigo.
+2. Escolha de onde o novo começa:
+   - **sem perder nada, com repetição:** não faça mais nada. O consumidor novo começa no registro mais antigo que a retenção guardou.
+   - **só o que chegar daqui em diante:** chame `seek(end + 1)` antes do primeiro `poll()`, com o `end` do aviso. O que o consumidor antigo não leu fica para trás.
+   - **um meio-termo:** `seek(n)`, com `n` menor que `end + 1`, relê os últimos `end + 1 - n` registros.
+3. Troque o `consumerId` em toda configuração que abre esse consumidor. O antigo volta parado se for reaberto.
+
+```java
+DistributedQueueConsumer<String> consumer = events.openConsumer("billing", "worker-1b");
+consumer.seek(22L); // opcional: end + 1
+```
+
+Não há como retomar exatamente do ponto em que o consumidor parou. Não use `seek()` para trás no consumidor antigo: o mapa de cursores do cluster só aceita posição maior que a gravada, e a chamada pode ser ignorada sem erro.
+
+O `poll()` do próprio `DistributedQueue` usa o identificador do nó como consumidor (`node=` no aviso). Ele não tem `seek()`, e não há como reposicioná-lo: passe a usar `openConsumer`.
+
+#### Numeração depois de um snapshot
+
+Uma fila instalada por snapshot numera a partir de 0, como uma fila nova. Enquanto a retenção não descartou nada, ela numera igual à fila de origem, e a troca de líder não muda a posição do consumidor. Depois do primeiro descarte, as numerações são diferentes, e os limites de "Cursor e snapshot" valem.
+
+Nós instalados por snapshot até a 8.15 começaram em 1 e continuam assim. Entre um deles e um nó que começou em 0, a diferença de uma posição permanece: a troca de líder repete ou pula um item. Ela some quando o nó recebe um snapshot novo já nesta versão, de um líder que numera a partir de 0 e ainda não descartou nada.
+
 ### Resiliencia em filas (catch-up e reenvio)
 
 Quando um follower fica atrasado, o NGrid combina **reenvio de sequencias** com **snapshot em chunks**:
