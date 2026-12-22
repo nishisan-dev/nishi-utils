@@ -88,8 +88,9 @@ import java.util.logging.Logger;
  * to where the record started, so a restart can neither bring the refused record back nor find its
  * remains behind a shorter one. If the cut fails too, it is retried before the next append (and before
  * the segment rolls), which is refused for as long as the cut does not succeed, and once more on
- * {@link #close}. While it lasts the log reports {@value #WRITES_REFUSED_MARKER} (rate-limited), and
- * {@value #WRITES_RESUMED_MARKER} on the first append accepted again.
+ * {@link #close}. Every refusal, whether the cut worked or not, goes to the log through the same
+ * rate-limited {@value #WRITES_REFUSED_MARKER}, and the first append accepted again through
+ * {@value #WRITES_RESUMED_MARKER}.
  */
 final class ResendLog implements Closeable {
 
@@ -101,7 +102,7 @@ final class ResendLog implements Closeable {
     private static final int LEN_PREFIX = 4;
     private static final int TIMESTAMP_BYTES = 8;
 
-    /** SEVERE marker: the topic refuses appends because a refused record could not be cut from the file. */
+    /** SEVERE marker: an append to the topic was refused; {@code tail=} says whether its record was cut. */
     static final String WRITES_REFUSED_MARKER = "NGRID_OPLOG_WRITES_REFUSED";
     /** INFO marker: the topic accepts appends again after {@link #WRITES_REFUSED_MARKER}. */
     static final String WRITES_RESUMED_MARKER = "NGRID_OPLOG_WRITES_RESUMED";
@@ -124,7 +125,7 @@ final class ResendLog implements Closeable {
     private long totalEntries;
     private long nextSegmentId;
     private boolean closed;
-    /** Set when a failed append could not be cut from the file; cleared by the next accepted append. */
+    /** Set when an append is refused; cleared by the next accepted one. */
     private boolean refusingWrites;
     /** Appends refused since {@link #refusingWrites} was set, the one that set it included. */
     private long refusedAppends;
@@ -231,14 +232,10 @@ final class ResendLog implements Closeable {
             }
             return true;
         } catch (IOException e) {
-            if (refusingWrites || (active != null && active.refusedTail)) {
-                reportWritesRefused(e);
-                return false;
-            }
             // The caller decides what an append failure means: best-effort for the push resend op-log
             // (only degrades a future resend into snapshot fallback), but load-bearing for RELAY_STREAM
             // (the binlog is the only delivery path — see ReplicationManager.appendStreamOpLog).
-            LOGGER.log(Level.WARNING, "ResendLog append failed for sequence " + sequence + " at " + dir, e);
+            reportWritesRefused(e);
             return false;
         }
     }
@@ -256,12 +253,17 @@ final class ResendLog implements Closeable {
             return;
         }
         lastRefusedLogNanos = now;
+        boolean tailPending = active != null && active.refusedTail;
         LOGGER.log(Level.SEVERE, WRITES_REFUSED_MARKER + " topic=" + topic
                 + " file=" + (active == null ? dir : active.file)
                 + " position=" + (active == null ? 0L : active.writePosition)
-                + " refused=" + refusedAppends + " cause=" + cause
-                + " action=refuse: a refused record could not be cut from the op-log; appends to the topic are"
-                + " refused until the cut succeeds, retried on each append. Check disk space and health", cause);
+                + " refused=" + refusedAppends + " tail=" + (tailPending ? "pending" : "cut") + " cause=" + cause
+                + (tailPending
+                        ? " action=refuse: a refused record could not be cut from the op-log; appends to the topic"
+                                + " are refused until the cut succeeds, retried on each append."
+                        : " action=refuse: nothing of the refused record is left in the op-log; the next append"
+                                + " is tried as usual.")
+                + " Check disk space and health", cause);
     }
 
     private void reportWritesResumed() {

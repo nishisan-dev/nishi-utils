@@ -402,19 +402,17 @@ class ResendLogFileIoTest {
             assertEquals(1, refused.size(), "a recusa deveria sair uma vez só: " + capture.messages());
             assertEquals(Level.SEVERE, refused.get(0).getLevel());
             String first = refused.get(0).getMessage();
-            assertTrue(first.startsWith("NGRID_OPLOG_WRITES_REFUSED" + where + "refused=1 "), first);
+            assertTrue(first.startsWith("NGRID_OPLOG_WRITES_REFUSED" + where + "refused=1 tail=pending cause="), first);
             assertTrue(first.contains("falha simulada na gravação"), first);
             assertEquals("falha simulada no corte", refused.get(0).getThrown().getSuppressed()[0].getMessage());
 
             // Passado o intervalo, a próxima recusa volta a sair, com o total acumulado.
-            Field lastLog = ResendLog.class.getDeclaredField("lastRefusedLogNanos");
-            lastLog.setAccessible(true);
-            lastLog.setLong(log, System.nanoTime() - TimeUnit.SECONDS.toNanos(61));
+            expireLogInterval(log);
             assertFalse(store.append(topic, 2L, TIMESTAMP, frame(2L, 40)));
             assertFalse(store.append(topic, 2L, TIMESTAMP, frame(2L, 40)));
             assertEquals(2, capture.records.size(), capture.messages().toString());
             String second = capture.records.get(1).getMessage();
-            assertTrue(second.startsWith("NGRID_OPLOG_WRITES_REFUSED" + where + "refused=7 "), second);
+            assertTrue(second.startsWith("NGRID_OPLOG_WRITES_REFUSED" + where + "refused=7 tail=pending cause="), second);
 
             file.failTruncate = false;
             appendExpecting(log, expected, 2L, 40);
@@ -426,6 +424,65 @@ class ResendLogFileIoTest {
                     resumed);
             assertTrue(resumed.endsWith("refused=8"), resumed);
             assertContent(log, expected);
+        }
+    }
+
+    /** Disco cheio: encolher o arquivo costuma funcionar, então cada escrita falha sozinha e nada fica no arquivo. */
+    @Test
+    @DisplayName("A recusa com corte que funciona sai pelo mesmo marcador, sem repetir")
+    void recusaComCorteQueFuncionaApareceNoLog() throws Exception {
+        String topic = "map:orders/eu";
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (LogCapture capture = LogCapture.attach();
+                ResendLogStore store = new ResendLogStore(tempDir, 1_000, Duration.ZERO, 0L, Duration.ZERO,
+                        1_000_000L, 0, false)) {
+            ResendLog log = store.logFor(topic);
+            appendExpecting(log, expected, 1L, 40);
+            Path segmentFile = onlySegment(tempDir.resolve(ResendLogStore.dirName(topic)));
+            FailingFile file = new FailingFile(segmentFile);
+            replaceFile(activeSegment(log), file);
+
+            for (int attempt = 1; attempt <= 6; attempt++) {
+                file.failNextWrite = true;
+                assertFalse(store.append(topic, 2L, TIMESTAMP, frame(2L, 40)));
+            }
+            assertEquals(1, capture.records.size(), capture.messages().toString());
+            assertEquals(Level.SEVERE, capture.records.get(0).getLevel());
+            String refused = capture.records.get(0).getMessage();
+            assertTrue(refused.startsWith("NGRID_OPLOG_WRITES_REFUSED topic=" + topic + " file=" + segmentFile
+                    + " position=" + log.totalBytes() + " refused=1 tail=cut cause="), refused);
+
+            appendExpecting(log, expected, 2L, 40);
+            assertEquals(2, capture.records.size(), capture.messages().toString());
+            String resumed = capture.records.get(1).getMessage();
+            assertTrue(resumed.startsWith("NGRID_OPLOG_WRITES_RESUMED topic=" + topic), resumed);
+            assertTrue(resumed.endsWith("refused=6"), resumed);
+            assertFileHoldsExactly(segmentFile, expected);
+        }
+    }
+
+    /** O corte pendente funciona e a gravação seguinte falha de novo: a linha não pode culpar o corte. */
+    @Test
+    @DisplayName("O marcador diz o estado do corte na hora em que sai")
+    void marcadorDizOEstadoAtualDoCorte() throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (LogCapture capture = LogCapture.attach(); ResendLog log = open(tempDir, 1_000, false)) {
+            appendExpecting(log, expected, 1L, 40);
+            FailingFile file = new FailingFile(onlySegment(tempDir));
+            replaceFile(activeSegment(log), file);
+            file.failNextWrite = true;
+            file.failTruncate = true;
+            assertFalse(log.append(2L, TIMESTAMP, frame(2L, 40)));
+
+            file.failTruncate = false;
+            file.failNextWrite = true;
+            expireLogInterval(log);
+            assertFalse(log.append(2L, TIMESTAMP, frame(2L, 40)));
+
+            assertEquals(2, capture.records.size(), capture.messages().toString());
+            assertTrue(capture.messages().get(0).contains(" refused=1 tail=pending cause="), capture.messages().get(0));
+            assertTrue(capture.messages().get(1).contains(" refused=2 tail=cut cause="), capture.messages().get(1));
+            assertFileHoldsExactly(onlySegment(tempDir), expected);
         }
     }
 
@@ -819,6 +876,13 @@ class ResendLogFileIoTest {
         Field active = ResendLog.class.getDeclaredField("active");
         active.setAccessible(true);
         return active.get(log);
+    }
+
+    /** Faz a última linha de recusa parecer mais velha que o intervalo, sem esperar por ele. */
+    private static void expireLogInterval(ResendLog log) throws ReflectiveOperationException {
+        Field lastLog = ResendLog.class.getDeclaredField("lastRefusedLogNanos");
+        lastLog.setAccessible(true);
+        lastLog.setLong(log, System.nanoTime() - TimeUnit.SECONDS.toNanos(61));
     }
 
     private static Field segmentField(String name) throws ReflectiveOperationException {
