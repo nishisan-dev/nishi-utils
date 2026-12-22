@@ -49,6 +49,11 @@ public final class NQueueFaults {
         queue.testSetIoHook(fail(QueueIoProbe.Step.DATA_WRITE, false, Integer.MAX_VALUE));
     }
 
+    /** Faz só a próxima gravação de dados falhar. */
+    public static void failNextDataWrite(NQueue<?> queue) {
+        queue.testSetIoHook(fail(QueueIoProbe.Step.DATA_WRITE, false, 1));
+    }
+
     /** Desfaz {@link #failDataWrites}. */
     public static void clear(NQueue<?> queue) {
         queue.testSetIoHook(null);

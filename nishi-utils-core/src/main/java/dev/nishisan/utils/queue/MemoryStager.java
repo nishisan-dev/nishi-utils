@@ -66,12 +66,12 @@ class MemoryStager<T> {
     @FunctionalInterface
     interface FlushCallback<T> {
         /**
-         * Persists a pre-indexed batch. Called while the queue lock is held.
+         * Persists a batch. Called while the queue lock is held.
          *
          * @param batch ordered batch ready for durable append
          * @throws IOException if persistence fails
          */
-        void flush(List<NQueue.PreIndexedItem<T>> batch) throws IOException;
+        void flush(List<NQueue.PendingItem<T>> batch) throws IOException;
     }
 
     /** Callback invoked when the compaction engine reports it has finished. */
@@ -85,8 +85,8 @@ class MemoryStager<T> {
     private final CompactionStateSupplier compactionStateSupplier;
     private final ReentrantLock queueLock;
 
-    final BlockingQueue<NQueue.MemoryBufferEntry<T>> memoryBuffer;
-    final BlockingDeque<NQueue.MemoryBufferEntry<T>> drainingQueue;
+    final BlockingQueue<NQueue.PendingItem<T>> memoryBuffer;
+    final BlockingDeque<NQueue.PendingItem<T>> drainingQueue;
     final AtomicLong memoryBufferModeUntil = new AtomicLong(0);
     private final AtomicBoolean drainingInProgress = new AtomicBoolean(false);
     private final AtomicBoolean switchBackRequested = new AtomicBoolean(false);
@@ -140,9 +140,7 @@ class MemoryStager<T> {
      * only when the buffer is at capacity and no immediate fallback is possible, and
      * not past the point where the disk starts failing.
      *
-     * @param key              optional routing key
-     * @param headers          record headers
-     * @param item             pre-indexed item to stage
+     * @param item             element to stage
      * @param revalidateIfFull whether to reassess staging mode when saturated
      * @return a sentinel indicating deferred durability, or the result of a
      *         fallback direct append (delegated back via callback)
@@ -150,7 +148,7 @@ class MemoryStager<T> {
      *                     there is no room and the staged elements cannot be written;
      *                     the element was not staged
      */
-    long offerToMemory(byte[] key, NQueueHeaders headers, NQueue.PreIndexedItem<T> item, boolean revalidateIfFull)
+    long offerToMemory(NQueue.PendingItem<T> item, boolean revalidateIfFull)
             throws IOException {
         if (closing)
             return DIRECT_OFFER;
@@ -168,12 +166,10 @@ class MemoryStager<T> {
                     }
                 }
             }
-            NQueue.MemoryBufferEntry<T> e = new NQueue.MemoryBufferEntry<>(item.item(), item.index(), key, headers,
-                    item.payload());
             synchronized (this) {
                 // The timed offer refuses an interrupted thread even when there is room.
-                while (!memoryBuffer.offer(e)
-                        && !memoryBuffer.offer(e, FULL_BUFFER_CHECK_MILLIS, TimeUnit.MILLISECONDS)) {
+                while (!memoryBuffer.offer(item)
+                        && !memoryBuffer.offer(item, FULL_BUFFER_CHECK_MILLIS, TimeUnit.MILLISECONDS)) {
                     if (closing)
                         return DIRECT_OFFER;
                     if (drainFailed)
@@ -182,7 +178,7 @@ class MemoryStager<T> {
             }
             if (closing) {
                 // Either the closing thread drained it, or it is taken back and follows the direct path.
-                return withdraw(e) ? DIRECT_OFFER : -1L;
+                return withdraw(item) ? DIRECT_OFFER : -1L;
             }
             triggerDrainIfNeeded();
             return -1L;
@@ -192,10 +188,11 @@ class MemoryStager<T> {
         }
     }
 
-    private boolean withdraw(NQueue.MemoryBufferEntry<T> entry) {
+    private boolean withdraw(NQueue.PendingItem<T> item) {
         queueLock.lock();
         try {
-            return memoryBuffer.remove(entry) || drainingQueue.remove(entry);
+            // By identity: the same element may be staged twice.
+            return memoryBuffer.removeIf(staged -> staged == item) || drainingQueue.removeIf(staged -> staged == item);
         } finally {
             queueLock.unlock();
         }
@@ -301,14 +298,12 @@ class MemoryStager<T> {
                 drainFailed = false;
                 break;
             }
-            List<NQueue.PreIndexedItem<T>> batch = new ArrayList<>();
-            List<NQueue.MemoryBufferEntry<T>> entries = new ArrayList<>();
+            List<NQueue.PendingItem<T>> batch = new ArrayList<>();
             for (int i = 0; i < MEMORY_DRAIN_BATCH_SIZE; i++) {
-                NQueue.MemoryBufferEntry<T> ent = drainingQueue.poll();
+                NQueue.PendingItem<T> ent = drainingQueue.poll();
                 if (ent == null)
                     break;
-                batch.add(new NQueue.PreIndexedItem<>(ent.item, ent.index, ent.key, ent.headers, ent.payload));
-                entries.add(ent);
+                batch.add(ent);
             }
             if (batch.isEmpty())
                 break;
@@ -316,8 +311,8 @@ class MemoryStager<T> {
                 flushCallback.flush(batch);
                 drainFailed = false;
             } catch (IOException | RuntimeException | Error ex) {
-                for (int i = entries.size() - 1; i >= 0; i--)
-                    drainingQueue.addFirst(entries.get(i));
+                for (int i = batch.size() - 1; i >= 0; i--)
+                    drainingQueue.addFirst(batch.get(i));
                 if (!drainFailed) {
                     drainFailed = true;
                     LOGGER.log(Level.WARNING, "Could not write " + size() + " staged elements to disk; they remain in"
@@ -494,11 +489,11 @@ class MemoryStager<T> {
      * The draining queue holds older items than the staging buffer.
      */
     T peekFirst() {
-        NQueue.MemoryBufferEntry<T> from = drainingQueue.peekFirst();
+        NQueue.PendingItem<T> from = drainingQueue.peekFirst();
         if (from != null)
-            return from.item;
-        NQueue.MemoryBufferEntry<T> fromMem = memoryBuffer.peek();
-        return fromMem != null ? fromMem.item : null;
+            return from.item();
+        NQueue.PendingItem<T> fromMem = memoryBuffer.peek();
+        return fromMem != null ? fromMem.item() : null;
     }
 
     // ── Lifecycle ───────────────────────────────────────────────────────────

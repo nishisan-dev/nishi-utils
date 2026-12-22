@@ -170,6 +170,11 @@ public class NQueue<T> implements Closeable {
     private final ReentrantLock metaWriteLock = new ReentrantLock();
     private final Options options;
     private final AtomicLong approximateSize = new AtomicLong(0);
+    /**
+     * Index of the last record written or handed off. Only read and written under {@code lock}: a record gets
+     * its index when it is written, so that the log holds consecutive indexes in order even when a write
+     * fails and is repeated, or when staged and direct elements interleave.
+     */
     private final AtomicLong globalSequence;
 
     private long consumerOffset, producerOffset, recordCount, lastIndex;
@@ -194,7 +199,7 @@ public class NQueue<T> implements Closeable {
     private volatile boolean closed, shutdownRequested;
     /** Held for the whole of {@link #close()}, which releases {@code lock} while the compaction finishes. */
     private final ReentrantLock closeLock = new ReentrantLock();
-    private PreIndexedItem<T> handoffItem;
+    private HandoffItem<T> handoffItem;
 
     // ── Collaborators ────────────────────────────────────────────────────────
     private final boolean enableMemoryBuffer;
@@ -484,8 +489,7 @@ public class NQueue<T> implements Closeable {
                     if (key == null && options.allowShortCircuit && recordCount == 0 && handoffItem == null
                             && stager.isEmpty() && lock.hasWaiters(notEmpty)) {
                         long seq = globalSequence.incrementAndGet();
-                        PreIndexedItem<T> pItem = new PreIndexedItem<>(object, seq, null, NQueueHeaders.empty());
-                        handoffItem = pItem;
+                        handoffItem = new HandoffItem<>(object, seq);
                         notEmpty.signal();
                         statsUtils.notifyHitCounter(NQueueMetrics.OFFERED_EVENT);
                         return OFFSET_HANDOFF;
@@ -511,8 +515,7 @@ public class NQueue<T> implements Closeable {
                 if (key == null && options.allowShortCircuit && recordCount == 0 && handoffItem == null
                         && lock.hasWaiters(notEmpty)) {
                     long seq = globalSequence.incrementAndGet();
-                    PreIndexedItem<T> pItem = new PreIndexedItem<>(object, seq, null, NQueueHeaders.empty());
-                    handoffItem = pItem;
+                    handoffItem = new HandoffItem<>(object, seq);
                     notEmpty.signal();
                     statsUtils.notifyHitCounter(NQueueMetrics.OFFERED_EVENT);
                     return OFFSET_HANDOFF;
@@ -536,28 +539,14 @@ public class NQueue<T> implements Closeable {
             throws IOException {
         byte[] payload = toBytes(object);
         new NQueueRecordMetaData(0L, 0L, key, headers, payload.length, object.getClass().getCanonicalName());
-        long seq = globalSequence.incrementAndGet();
-        PreIndexedItem<T> pItem = new PreIndexedItem<>(object, seq, key, headers, payload);
-        long result;
-        try {
-            result = stager.offerToMemory(key, headers, pItem, revalidateIfFull);
-        } catch (IOException | RuntimeException e) {
-            globalSequence.compareAndSet(seq, seq - 1);
-            throw e;
-        }
+        PendingItem<T> pending = new PendingItem<>(object, key, headers, payload);
+        long result = stager.offerToMemory(pending, revalidateIfFull);
         if (result == MemoryStager.DIRECT_OFFER) {
             // Stager signalled: go straight to disk, after whatever is staged.
-            // Reuse the pre-indexed item so the already-allocated sequence is
-            // preserved, avoiding index gaps.
             lock.lock();
             try {
-                try {
-                    stager.drainSync();
-                } catch (IOException | RuntimeException e) {
-                    globalSequence.compareAndSet(seq, seq - 1);
-                    throw e;
-                }
-                return offerIndexedLocked(pItem);
+                stager.drainSync();
+                return offerBatchLocked(List.of(pending), true);
             } finally {
                 lock.unlock();
             }
@@ -1232,8 +1221,8 @@ public class NQueue<T> implements Closeable {
                 recordDeliveryIndex(idx);
                 byte[] payload = toBytes(handoffItem.item());
                 NQueueRecord rec = new NQueueRecord(
-                        new NQueueRecordMetaData(idx, System.currentTimeMillis(), handoffItem.key(),
-                                handoffItem.headers(), payload.length,
+                        new NQueueRecordMetaData(idx, System.currentTimeMillis(), null,
+                                NQueueHeaders.empty(), payload.length,
                                 handoffItem.item().getClass().getCanonicalName()),
                         payload);
                 handoffItem = null;
@@ -1253,22 +1242,7 @@ public class NQueue<T> implements Closeable {
     // ── Internal Write Path ──────────────────────────────────────────────────
 
     private long offerDirectLocked(byte[] key, NQueueHeaders headers, T object) throws IOException {
-        long seq = globalSequence.incrementAndGet();
-        return offerIndexedLocked(new PreIndexedItem<>(object, seq, key, headers));
-    }
-
-    /**
-     * Appends one element whose index was already allocated. If that fails, the index is given back unless
-     * another producer took the next one meanwhile: readers by index treat a missing index as the end.
-     */
-    private long offerIndexedLocked(PreIndexedItem<T> pItem) throws IOException {
-        try {
-            return offerBatchLocked(List.of(pItem), true);
-        } catch (IOException | RuntimeException e) {
-            if (lastIndex != pItem.index())
-                globalSequence.compareAndSet(pItem.index(), pItem.index() - 1);
-            throw e;
-        }
+        return offerBatchLocked(List.of(new PendingItem<>(object, key, headers, null)), true);
     }
 
     /**
@@ -1277,23 +1251,23 @@ public class NQueue<T> implements Closeable {
      * enqueued, and the batch may be offered again: it is written over what the failed attempt left.
      * Must be called while the queue lock is held.
      */
-    long offerBatchLocked(List<PreIndexedItem<T>> items, boolean fsync) throws IOException {
+    long offerBatchLocked(List<PendingItem<T>> items, boolean fsync) throws IOException {
         if (items.isEmpty())
             return -1;
         settlePendingStateLocked();
-        long firstStart = producerOffset, newLastIndex = lastIndex;
+        long firstStart = producerOffset, newLastIndex = globalSequence.get();
         tailDirty = true;
         recordAppender.begin(dataFile, firstStart);
-        for (PreIndexedItem<T> pItem : items) {
-            T obj = pItem.item();
-            byte[] payload = pItem.payload() != null ? pItem.payload() : toBytes(obj);
-            newLastIndex = pItem.index();
+        for (PendingItem<T> pending : items) {
+            T obj = pending.item();
+            byte[] payload = pending.payload() != null ? pending.payload() : toBytes(obj);
+            newLastIndex++;
 
             NQueueRecordMetaData meta = new NQueueRecordMetaData(
                     newLastIndex,
                     System.currentTimeMillis(),
-                    pItem.key(),
-                    pItem.headers(),
+                    pending.key(),
+                    pending.headers(),
                     payload.length,
                     obj.getClass().getCanonicalName());
             recordAppender.append(meta.toByteBuffer(), payload);
@@ -1303,6 +1277,7 @@ public class NQueue<T> implements Closeable {
             syncDataLocked();
         commitStateLocked(recordCount == 0 ? firstStart : consumerOffset, newProducerOffset,
                 recordCount + items.size(), newLastIndex);
+        globalSequence.set(newLastIndex);
         tailDirty = false;
         approximateSize.addAndGet(items.size());
         compactionEngine.maybeCompact(consumerOffset, producerOffset, recordCount, shutdownRequested);
@@ -1617,7 +1592,7 @@ public class NQueue<T> implements Closeable {
      * {@link MemoryStager},
      * or null when the memory buffer is disabled.
      */
-    java.util.concurrent.BlockingQueue<MemoryBufferEntry<T>> testGetMemoryBuffer() {
+    java.util.concurrent.BlockingQueue<PendingItem<T>> testGetMemoryBuffer() {
         return stager != null ? stager.memoryBuffer : null;
     }
 
@@ -1687,44 +1662,15 @@ public class NQueue<T> implements Closeable {
         IDLE, RUNNING
     }
 
-    /**
-     * Pre-indexed item combining an element with its sequence assignment.
-     * Package-private to be shared with {@link MemoryStager} and
-     * {@link CompactionEngine}. A {@code null} payload means that the element was not serialized yet.
-     */
-    static record PreIndexedItem<T>(T item, long index, byte[] key, NQueueHeaders headers, byte[] payload)
-            implements Serializable {
-        private static final long serialVersionUID = 1L;
-
-        PreIndexedItem(T item, long index, byte[] key, NQueueHeaders headers) {
-            this(item, index, key, headers, null);
-        }
+    /** Element passed straight from a producer to a waiting consumer, without being written. */
+    private record HandoffItem<T>(T item, long index) {
     }
 
     /**
-     * Wrapper for elements staged in the in-memory buffer.
-     * Package-private to be shared with {@link MemoryStager}.
+     * Element waiting to be written; it gets its index only then. A {@code null} payload means that it was
+     * not serialized yet. Package-private to be shared with {@link MemoryStager}.
      */
-    static class MemoryBufferEntry<T> {
-        final T item;
-        final long index;
-        final long timestamp;
-        final byte[] key;
-        final NQueueHeaders headers;
-        final byte[] payload;
-
-        MemoryBufferEntry(T item, long index, byte[] key, NQueueHeaders headers) {
-            this(item, index, key, headers, null);
-        }
-
-        MemoryBufferEntry(T item, long index, byte[] key, NQueueHeaders headers, byte[] payload) {
-            this.item = item;
-            this.index = index;
-            this.timestamp = System.nanoTime();
-            this.key = key;
-            this.headers = headers != null ? headers : NQueueHeaders.empty();
-            this.payload = payload;
-        }
+    record PendingItem<T>(T item, byte[] key, NQueueHeaders headers, byte[] payload) {
     }
 
     /**

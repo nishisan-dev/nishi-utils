@@ -634,9 +634,9 @@ class NQueueMemoryBufferTest {
 
             // Pass null for key and NQueueHeaders.empty() for headers
             Object emptyHeaders = dev.nishisan.utils.queue.NQueueHeaders.empty();
-            Constructor<?> constructor = getMemoryBufferEntryConstructor();
-            memoryBuffer.offer(constructor.newInstance(1, 1L, null, emptyHeaders));
-            memoryBuffer.offer(constructor.newInstance(2, 2L, null, emptyHeaders));
+            Constructor<?> constructor = getPendingItemConstructor();
+            memoryBuffer.offer(constructor.newInstance(1, null, emptyHeaders, null));
+            memoryBuffer.offer(constructor.newInstance(2, null, emptyHeaders, null));
 
             queue.testActivateMemoryMode(System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
             queue.testSetCompactionState(NQueue.CompactionState.RUNNING);
@@ -665,11 +665,10 @@ class NQueueMemoryBufferTest {
         }
     }
 
-    private static Constructor<?> getMemoryBufferEntryConstructor() throws Exception {
-        Class<?> entryClass = Class.forName("dev.nishisan.utils.queue.NQueue$MemoryBufferEntry");
+    private static Constructor<?> getPendingItemConstructor() throws Exception {
+        Class<?> entryClass = Class.forName("dev.nishisan.utils.queue.NQueue$PendingItem");
         Constructor<?> constructor = entryClass.getDeclaredConstructor(
-                Object.class, long.class, byte[].class,
-                Class.forName("dev.nishisan.utils.queue.NQueueHeaders"));
+                Object.class, byte[].class, NQueueHeaders.class, byte[].class);
         constructor.setAccessible(true);
         return constructor;
     }
