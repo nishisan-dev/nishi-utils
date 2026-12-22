@@ -133,6 +133,182 @@ class WriteDispatcherStalledNodeTest {
         dispatcher.refreshStalledNodes();
     }
 
+    // ------------------------------------------------------------------ critério
+
+    /** Um lote esperando e nenhum desfecho numa janela inteira: parado, e nem um instante antes. */
+    @Test
+    void semDesfechoPorUmaJanelaComUmLoteEsperandoONoFicaParado() {
+        newDispatcher(10 * BATCH);
+        cluster.down.add(A);
+        open("s", "g", A);
+        writeRange("s", 0, 2 * BATCH);
+        Await.untilTrue("envio falhou", AWAIT, () -> dispatcher.isInTransportBackoff(A));
+
+        dispatcher.refreshStalledNodes();
+        clock.advance(WINDOW_MS - 1L);
+        dispatcher.refreshStalledNodes();
+        assertFalse(dispatcher.nodeStalled(A), "janela incompleta");
+        clock.advance(1L);
+        dispatcher.refreshStalledNodes();
+        assertTrue(dispatcher.nodeStalled(A));
+    }
+
+    /** No limiar, um lote com desfecho a cada janela: não está parado em nenhuma delas, sem alternar. */
+    @Test
+    void noLimiarDeUmLotePorJanelaONoNuncaFicaParado() throws Exception {
+        int windows = 6;
+        newDispatcher(10 * BATCH);
+        List<CountDownLatch> gates = new ArrayList<>();
+        for (int call = 1; call <= windows + 1; call++) {
+            gates.add(cluster.hold(A, call));
+        }
+        open("s", "g", A);
+        writeRange("s", 0, BATCH);
+        cluster.awaitHeld(A, 1);
+        writeRange("s", BATCH, 9L * BATCH);
+        dispatcher.refreshStalledNodes();
+        for (int window = 1; window <= windows; window++) {
+            gates.get(window - 1).countDown();
+            // A chamada seguinte só sai depois de os desfechos desta serem contados.
+            cluster.awaitHeld(A, window + 1);
+            nextWindow();
+            assertFalse(dispatcher.nodeStalled(A), "janela " + window);
+        }
+    }
+
+    /** Abaixo do limiar, com meio lote de desfecho na janela: parado, e mais meio lote não o tira daí. */
+    @Test
+    void comMenosDeUmLotePorJanelaONoFicaParado() throws Exception {
+        newDispatcher(10 * BATCH);
+        CountDownLatch first = cluster.hold(A, 1);
+        CountDownLatch second = cluster.hold(A, 2);
+        cluster.hold(A, 3);
+        // Metade de cada um dos dois primeiros lotes fica sem desfecho.
+        cluster.forced.put("migrating", SeriesStatus.MIGRATING);
+        cluster.forced.put("migrating-too", SeriesStatus.MIGRATING);
+        for (String key : List.of("ok", "migrating", "migrating-too")) {
+            open(key, "g", A);
+        }
+        for (long ts = 0; ts < BATCH / 2; ts++) {
+            write("ok", ts);
+            write("migrating", ts);
+        }
+        cluster.awaitHeld(A, 1);
+        for (long ts = 0; ts < 2 * BATCH; ts++) {
+            write("ok", BATCH / 2 + ts);
+            write("migrating-too", ts);
+        }
+        dispatcher.refreshStalledNodes();
+
+        first.countDown();
+        cluster.awaitHeld(A, 2);
+        nextWindow();
+        assertTrue(dispatcher.nodeStalled(A), "meio lote com desfecho na janela");
+        second.countDown();
+        cluster.awaitHeld(A, 3);
+        dispatcher.refreshStalledNodes();
+        assertTrue(dispatcher.nodeStalled(A), "mais meio lote: ainda menos de um lote desde o começo da janela");
+    }
+
+    /** Parado, o nó sai do estado no primeiro lote com desfecho, sem esperar o fim da janela. */
+    @Test
+    void oPrimeiroLoteComDesfechoTiraONoDaParada() throws Exception {
+        newDispatcher(10 * BATCH);
+        CountDownLatch first = cluster.hold(A, 1);
+        cluster.hold(A, 2);
+        open("s", "g", A);
+        writeRange("s", 0, BATCH);
+        cluster.awaitHeld(A, 1);
+        writeRange("s", BATCH, 4L * BATCH);
+        dispatcher.refreshStalledNodes();
+        nextWindow();
+        assertTrue(dispatcher.nodeStalled(A));
+
+        first.countDown();
+        cluster.awaitHeld(A, 2);
+        clock.advance(1L);
+        dispatcher.refreshStalledNodes();
+        assertFalse(dispatcher.nodeStalled(A));
+    }
+
+    /**
+     * Um envio sem resposta com nada esperando atrás dele não torna o nó parado: não há o que uma varredura desvie. Mas
+     * um nó já parado continua assim com o último lote em voo, senão ele alternaria a cada nova tentativa.
+     */
+    @Test
+    void envioSemRespostaENadaEsperandoNaoMudaOEstadoDoNo() throws Exception {
+        newDispatcher(10 * BATCH);
+        cluster.hold(A, 1);
+        open("s", "g", A);
+        writeRange("s", 0, BATCH);
+        cluster.awaitHeld(A, 1);
+        dispatcher.refreshStalledNodes();
+        nextWindow();
+        assertFalse(dispatcher.nodeStalled(A), "só um envio em voo");
+
+        cluster.down.add(B);
+        open("t", "g", B);
+        writeRange("t", 0, BATCH);
+        Await.untilTrue("envio a B falhou", AWAIT, () -> dispatcher.isInTransportBackoff(B) && buffered(B) == BATCH);
+        dispatcher.refreshStalledNodes();
+        nextWindow();
+        assertTrue(dispatcher.nodeStalled(B));
+        int next = cluster.calls(B) + 1;
+        cluster.hold(B, next);
+        // A amostra nova dispara o envio: o backoff já passou.
+        write("t", BATCH);
+        cluster.awaitHeld(B, next);
+        nextWindow();
+        assertTrue(dispatcher.nodeStalled(B), "o último lote em voo, ainda sem desfecho");
+    }
+
+    /**
+     * B só tem na memória amostras de uma série pausada pelo spill de A: não há o que ele possa receber, então não está
+     * parado, por mais que elas esperem.
+     */
+    @Test
+    void soComSeriesPausadasPeloSpillONoNaoEstaParado() throws Exception {
+        newDispatcher(CAPACITY);
+        dispatcher.holdSpillDrain(true);
+        CountDownLatch first = cluster.hold(A, 1);
+        open("x", "g", A);
+        writeRange("x", 0, BATCH);
+        cluster.awaitHeld(A, 1);
+        writeRange("x", BATCH, 6L * BATCH);
+        cluster.owner.put("x", B);
+        first.countDown();
+        Await.untilTrue("x na memória de B", AWAIT, () -> dispatcher.bufferMetrics().containsKey(B)
+                && buffered(B) == BATCH + CAPACITY);
+        assertEquals(3L * BATCH, dispatcher.spilledPending("x"));
+
+        dispatcher.refreshStalledNodes();
+        for (int window = 1; window <= 3; window++) {
+            nextWindow();
+            assertFalse(dispatcher.nodeStalled(B), "janela " + window);
+        }
+        assertEquals(0, cluster.calls(B), "nada de x pode sair antes do spill dela");
+        dispatcher.holdSpillDrain(false);
+    }
+
+    /** Sem o tick, que para no começo do fechamento, os nós seguem reavaliados enquanto ele drena. */
+    @Test
+    void duranteOFechamentoAParadaContinuaSendoAvaliada() throws Exception {
+        newDispatcher(10 * BATCH);
+        cluster.down.add(A);
+        open("s", "g", A);
+        writeRange("s", 0, 3L * BATCH);
+        Await.untilTrue("envio falhou", AWAIT, () -> dispatcher.isInTransportBackoff(A));
+        assertFalse(dispatcher.nodeStalled(A));
+
+        clock.resume();
+        Thread closing = Thread.ofPlatform().start(() -> dispatcher.close(Duration.ofSeconds(60)));
+        Await.untilTrue("A parado durante o fechamento", AWAIT, () -> dispatcher.nodeStalled(A));
+        cluster.down.remove(A);
+        closing.join(AWAIT.toMillis());
+        assertFalse(closing.isAlive());
+        assertEquals(LongStream.range(0, 3L * BATCH).boxed().toList(), cluster.delivered("s", "g"));
+    }
+
     // ------------------------------------------------------------------ o que pede varredura
 
     /**

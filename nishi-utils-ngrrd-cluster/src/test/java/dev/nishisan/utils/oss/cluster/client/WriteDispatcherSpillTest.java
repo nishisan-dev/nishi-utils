@@ -47,6 +47,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -135,6 +138,13 @@ class WriteDispatcherSpillTest {
     private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, long maxBytesTotal,
             RecordingDisk probe, Function<String, Boolean> reopener,
             NgrrdClusterConfig.WriteFailureReporting reporting, Duration batchMaxDelay) {
+        return newDispatcher(capacity, batch, maxBytesPerNode, maxBytesTotal, probe, reopener, reporting,
+                batchMaxDelay, Clock.systemUTC());
+    }
+
+    private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, long maxBytesTotal,
+            RecordingDisk probe, Function<String, Boolean> reopener,
+            NgrrdClusterConfig.WriteFailureReporting reporting, Duration batchMaxDelay, Clock clock) {
         cluster = new FakeCluster();
         disk = probe;
         RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
@@ -143,7 +153,7 @@ class WriteDispatcherSpillTest {
                 maxBytesTotal, Duration.ofMinutes(15), probe);
         dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, batch, batchMaxDelay,
                 new BufferLimit.Samples(capacity), NgrrdClusterConfig.BufferFullPolicy.SPILL, Duration.ofSeconds(5),
-                reopener, (key, owner) -> { }, Clock.systemUTC(), null, null, reporting, 2, settings);
+                reopener, (key, owner) -> { }, clock, null, null, reporting, 2, settings);
         return dispatcher;
     }
 
@@ -1405,12 +1415,15 @@ class WriteDispatcherSpillTest {
 
     /**
      * F1, WAIT: B (dono novo de x) fica fora do ar com a memória cheia durante a varredura. As amostras de x que não
-     * cabem em B vão para a faixa dele em vez de prender a varredura, que termina; com B cheio, x sai das séries que
-     * pedem varredura (sem varredura a cada passo). Quando B volta, x volta ao fluxo normal e chega toda, em ordem.
+     * cabem em B vão para a faixa dele em vez de prender a varredura, que termina; com x fora da principal, não há
+     * outra, nem depois da pausa entre duas. Quando B volta, x volta ao fluxo normal e chega toda, em ordem.
      */
     @Test
+    @Timeout(120)
     void destinoForaDoArDuranteARotacaoNaoAPrendeEASerieVoltaQuandoEleLibera() throws Exception {
-        newDispatcher(10, 2);
+        LeapingClock clock = new LeapingClock();
+        newDispatcher(10, 2, 64 * MIB, 1L << 30, new RecordingDisk(), key -> true,
+                NgrrdClusterConfig.WriteFailureReporting.BARRIER, Duration.ofMillis(10), clock);
         cluster.down.add(A);
         cluster.down.add(B);
         open("x", "gx", A);
@@ -1431,8 +1444,17 @@ class WriteDispatcherSpillTest {
         Await.untilTrue("varredura concluída com B parado", AWAIT, () -> metrics(A).spillSweeps() >= 1);
         Await.untilTrue("B cheio", AWAIT, () -> metrics(B).bufferSamples() >= 10);
         long sweeps = metrics(A).spillSweeps();
-        sleepQuietly(1_000);
-        assertEquals(sweeps, metrics(A).spillSweeps(), "varredura a cada passo com o destino cheio");
+        // Cada rodada salta muito mais que a pausa entre duas varreduras, e a gravação da amostra nova de y mostra que
+        // a thread do spill fez uma passada depois do salto da rodada anterior.
+        NodeSpill spill = dispatcher.nodeSpill(A);
+        for (long ts = 48; ts < 56; ts += 2) {
+            long written = spill.blocksWritten();
+            clock.leap(Duration.ofMinutes(5));
+            write("y", ts);
+            write("y", ts + 1);
+            Await.untilTrue("y nova gravada", AWAIT, () -> spill.blocksWritten() > written);
+        }
+        assertEquals(sweeps, metrics(A).spillSweeps(), "varredura repetida com o destino cheio");
         assertTrue(dispatcher.spilledPending("x") > 0L, "o resto de x ficou no spill de A");
         assertTrue(cluster.delivered("x", "gx").isEmpty());
 
@@ -1441,8 +1463,8 @@ class WriteDispatcherSpillTest {
         assertInOrder(cluster.delivered("x", "gx"), 0, 39);
         assertEquals(0L, dispatcher.spilledPending("x"));
         cluster.forced.remove(A + "/y");
-        Await.untilTrue("y entregue", AWAIT, () -> cluster.delivered("y", "gy").size() == 48);
-        assertInOrder(cluster.delivered("y", "gy"), 0, 47);
+        Await.untilTrue("y entregue", AWAIT, () -> cluster.delivered("y", "gy").size() == 56);
+        assertInOrder(cluster.delivered("y", "gy"), 0, 55);
     }
 
     /**
@@ -1995,6 +2017,35 @@ class WriteDispatcherSpillTest {
             if (call == failAtCall) {
                 throw new IllegalStateException("defeito simulado no disco do spill");
             }
+        }
+    }
+
+    /** Relógio real que também salta. */
+    private static final class LeapingClock extends Clock {
+        private final AtomicLong leapMs = new AtomicLong();
+
+        void leap(Duration duration) {
+            leapMs.addAndGet(duration.toMillis());
+        }
+
+        @Override
+        public long millis() {
+            return System.currentTimeMillis() + leapMs.get();
+        }
+
+        @Override
+        public Instant instant() {
+            return Instant.ofEpochMilli(millis());
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
         }
     }
 
