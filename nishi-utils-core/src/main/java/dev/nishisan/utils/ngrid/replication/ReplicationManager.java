@@ -228,6 +228,19 @@ public class ReplicationManager
      * before the follower-ahead signal is handled. {@code null} in production. Package-visible for tests.
      */
     static volatile Runnable BEFORE_FOLLOWER_AHEAD_SIGNAL_FOR_TEST;
+    /**
+     * Test hook (8.16.0): runs in the final cutover of a snapshot install, under {@code snapshotLifecycleLock}, right
+     * after {@code completeSnapshotCutover} (the bootstrap gate already dropped) and before the chain is released, to
+     * interleave a leadership change deterministically with that window. {@code null} in production. Package-visible
+     * for tests.
+     */
+    static volatile Runnable AFTER_SNAPSHOT_CUTOVER_FOR_TEST;
+    /**
+     * Test hook (8.16.0): runs in the replication executor at the start of an abandonment deferred by
+     * {@code onLeaderChanged}, before the identity check, to delay it deterministically. {@code null} in production.
+     * Package-visible for tests.
+     */
+    static volatile Runnable BEFORE_DEFERRED_ABANDON_FOR_TEST;
     /** 8.16.0: hold reason of an idle batch with {@code leaderHighWatermark == 0} (logged once, in WARNING). */
     private static final String REASON_IDLE_LEADER = "idleLeader";
     /** 8.16.0: minimum spacing of two {@code NGRID_HANDBACK_BLOCKED} lines per leader. */
@@ -285,6 +298,14 @@ public class ReplicationManager
     /** C1: source and next expected chunk of the snapshot chain in flight, per topic. */
     private final Map<String, NodeId> syncChainSource = new ConcurrentHashMap<>();
     private final Map<String, Integer> syncChainNextChunk = new ConcurrentHashMap<>();
+    /**
+     * Snapshot chain lifecycle. Lock order (8.16.0): never waited for directly under the coordinator's
+     * {@code leaderComputationLock}, only tried there with {@code tryLock}; when that fails, the leadership listener
+     * ({@link #onLeaderChanged}) defers the work that needs it. This says nothing about indirect waits, through a
+     * third lock whose owner waits for this one.
+     * The bootstrap promotion reaches the coordinator only after releasing it; the handback cutover
+     * ({@code completeHandbackAsCandidate}) still does it under this lock.
+     */
     private final java.util.concurrent.locks.ReentrantLock snapshotLifecycleLock = new java.util.concurrent.locks.ReentrantLock();
     private final Map<String, SnapshotInstall> snapshotInstalls = new ConcurrentHashMap<>();
     // Physical map ownership is serialized by snapshotInstallLocks, independently of session fencing.
@@ -302,6 +323,12 @@ public class ReplicationManager
         volatile boolean checkpointing;
         volatile boolean started;
         volatile boolean failed;
+        /**
+         * Set, without any lock, by a leadership change that abandons this chain off the coordinator lock
+         * ({@link #abandonSyncChainsOffCoordinator}): from then on the install is never current again, even if the
+         * leader view flaps back to its source before the deferred abandonment runs.
+         */
+        volatile boolean invalidated;
         boolean bootstrapBeforeInstall;
         SnapshotInstall(NodeId source, long handbackAttempt, long watermark) {
             this.source = source;
@@ -1743,6 +1770,7 @@ public class ReplicationManager
                         // Full checkpoint runs on the replication executor, never a transport or
                         // heartbeat thread. Its completion is fenced by session and handback attempt.
                         handler.onSnapshotInstalled();
+                        boolean reevaluateLeadership = false;
                         snapshotLifecycleLock.lock();
                         try {
                             if (!isCurrentSnapshotInstall(topic, install)) {
@@ -1751,6 +1779,10 @@ public class ReplicationManager
                             }
                             boolean completedBootstrap = completeSnapshotCutover(topic, payload.sequence(),
                                     install.handbackAttempt != 0L);
+                            Runnable afterCutover = AFTER_SNAPSHOT_CUTOVER_FOR_TEST;
+                            if (afterCutover != null) {
+                                afterCutover.run();
+                            }
                             handler.onSnapshotCommitted();
                             physicalSnapshotInstalls.remove(topic, install);
                             finishSyncChain(topic);
@@ -1760,10 +1792,15 @@ public class ReplicationManager
                             }
                             failedSnapshotInstalls.remove(topic);
                             if (leaderSyncTopics.remove(topic) && leaderSyncTopics.isEmpty()) leaderSyncing.set(false);
-                            if (completedBootstrap) completeBootstrapPromotion(topic, payload.sequence());
+                            if (completedBootstrap) {
+                                reevaluateLeadership = completeBootstrapPromotion(topic, payload.sequence());
+                            }
                         } finally {
                             snapshotLifecycleLock.unlock();
                         }
+                        // Lock order (8.16.0): the coordinator is reached only after snapshotLifecycleLock is released,
+                        // after the chain was released (finishSyncChain) and the drain gate updated, as before.
+                        if (reevaluateLeadership) coordinator.reevaluateLeadership();
                     }
                 } catch (Throwable e) {
                     LOGGER.log(Level.SEVERE, "Failed to install snapshot chunk", e);
@@ -1794,7 +1831,7 @@ public class ReplicationManager
     }
 
     private boolean isCurrentSnapshotInstall(String topic, SnapshotInstall install) {
-        if (stopped || coordinator.isLeader() || snapshotInstalls.get(topic) != install
+        if (stopped || install.invalidated || coordinator.isLeader() || snapshotInstalls.get(topic) != install
             || !coordinator.leaderInfo().map(NodeInfo::nodeId).filter(install.source::equals).isPresent()) return false;
         return install.handbackAttempt == 0L
             || (handbackRole.get() == HandbackRole.CANDIDATE_INSTALLING
@@ -2434,6 +2471,70 @@ public class ReplicationManager
                 + " action=" + action + " reason=" + reason + " labelZeroAnswers=" + count);
     }
 
+    /**
+     * Abandons the sync chains a leadership change made stale without ever waiting for
+     * {@code snapshotLifecycleLock} (8.16.0). Called by {@link #onLeaderChanged}, which runs under the coordinator's
+     * {@code leaderComputationLock}: waiting for {@code snapshotLifecycleLock} there closes a cycle with the snapshot
+     * cutover, which holds that lock while it reaches the coordinator. Each install is invalidated at once (it is
+     * never current again). The chains are abandoned right here when the lock is free, as before; when it is busy, the
+     * replication executor abandons each one later, only if it is still the install of its topic, so a chain started
+     * in between survives.
+     *
+     * @param chains the topic of each stale chain and the install it had when the leadership changed
+     */
+    private void abandonSyncChainsOffCoordinator(Map<String, SnapshotInstall> chains) {
+        chains.values().forEach(install -> install.invalidated = true);
+        if (abandonSyncChainsIfLockFree(chains)) {
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                Runnable beforeAbandon = BEFORE_DEFERRED_ABANDON_FOR_TEST;
+                if (beforeAbandon != null) {
+                    beforeAbandon.run();
+                }
+                abandonSyncChainsIfCurrent(chains);
+            });
+        } catch (RejectedExecutionException e) {
+            // Closed pool: the pool only closes after stop(), which cleared the chains under snapshotLifecycleLock
+            // and fences every install (stopped).
+            LOGGER.log(Level.FINE, "Deferred abandonment of " + chains.keySet() + " skipped: replication stopped", e);
+        }
+    }
+
+    /**
+     * Abandons each chain that is still the install it was when the leadership changed ({@code null}: no chain was
+     * in flight then, and none was started since).
+     */
+    private void abandonSyncChainsIfCurrent(Map<String, SnapshotInstall> chains) {
+        snapshotLifecycleLock.lock();
+        try {
+            chains.forEach((topic, install) -> {
+                if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);
+            });
+        } finally {
+            snapshotLifecycleLock.unlock();
+        }
+    }
+
+    /**
+     * Abandons the chains on the calling thread if {@code snapshotLifecycleLock} is free, never waiting for it (safe
+     * under the coordinator's lock).
+     *
+     * @return whether the chains were handled here; {@code false} when the lock is busy
+     */
+    private boolean abandonSyncChainsIfLockFree(Map<String, SnapshotInstall> chains) {
+        if (!snapshotLifecycleLock.tryLock()) {
+            return false;
+        }
+        try {
+            abandonSyncChainsIfCurrent(chains);
+            return true;
+        } finally {
+            snapshotLifecycleLock.unlock();
+        }
+    }
+
     /** Invalidates first; rollback work is always dispatched off transport/heartbeat threads. */
     private void abandonSyncChain(String topic) {
         snapshotLifecycleLock.lock();
@@ -2580,7 +2681,14 @@ public class ReplicationManager
         return completedBootstrap && relayPendingBootstrap.isEmpty();
     }
 
-    private void completeBootstrapPromotion(String topic, long watermark) {
+    /**
+     * Ends the bootstrap of the last pending topic, under {@code snapshotLifecycleLock}.
+     *
+     * @return whether the caller must re-evaluate the leadership once it released {@code snapshotLifecycleLock}
+     *         (8.16.0: the coordinator takes its own lock, which its leadership listeners hold while they reach this
+     *         manager)
+     */
+    private boolean completeBootstrapPromotion(String topic, long watermark) {
         dualLeaderYielding = false;
         if (handbackRole.get() == HandbackRole.CANDIDATE_INSTALLING) {
             // 8.11.2: the cutover is only complete once EVERY topic the GRANT named is installed. The
@@ -2593,12 +2701,12 @@ public class ReplicationManager
             if (!missing.isEmpty()) {
                 LOGGER.info(() -> "Affinity handback: topic " + topic + " installed at " + watermark
                         + "; still waiting for " + missing + " before the cutover (8.11.2)");
-                return;
+                return false;
             }
             completeHandbackAsCandidate(watermark);
-        } else {
-            coordinator.reevaluateLeadership();
+            return false;
         }
+        return true;
     }
 
     private boolean requestSync(String topic) {
@@ -4348,9 +4456,15 @@ public class ReplicationManager
         NodeId localId = transport.local().nodeId();
         NodeId previousLeader = lastLeader.getAndSet(newLeader);
         if (!localId.equals(newLeader)) {
+            // Lock order (8.16.0): this listener runs under the coordinator's leaderComputationLock, and the snapshot
+            // cutover holds snapshotLifecycleLock while it reaches the coordinator. The chains are invalidated here and
+            // abandoned without waiting for that lock: right away if it is free, otherwise off this thread, each only
+            // if it is still the same install (a newer chain started in between is never torn down).
+            Map<String, SnapshotInstall> staleChains = new HashMap<>();
             for (var entry : snapshotInstalls.entrySet()) {
-                if (!entry.getValue().source.equals(newLeader)) abandonSyncChain(entry.getKey());
+                if (!entry.getValue().source.equals(newLeader)) staleChains.put(entry.getKey(), entry.getValue());
             }
+            if (!staleChains.isEmpty()) abandonSyncChainsOffCoordinator(staleChains);
             // Orchestrated affinity handback backstop (issue tems#9, D11): if we are the interim leader
             // demoting to the candidate via its higher-epoch heartbeat (the HANDBACK_COMPLETE was lost or
             // raced this leadership change), re-anchor to the frozen per-topic frontiers here too. The COMPLETE path
@@ -4385,11 +4499,29 @@ public class ReplicationManager
         }
         if (!snapshotInstalls.isEmpty() || !physicalSnapshotInstalls.isEmpty()) {
             leaderSyncing.set(true);
-            Map<String, SnapshotInstall> interrupted = new HashMap<>(snapshotInstalls);
+            Map<String, SnapshotInstall> chains = new HashMap<>(snapshotInstalls);
+            Map<String, SnapshotInstall> interrupted = new HashMap<>(chains);
             interrupted.putAll(physicalSnapshotInstalls);
-            interrupted.keySet().forEach(this::abandonSyncChain);
-            executor.submit(() -> {
+            // Same lock order as above: the chains are invalidated here and abandoned right away if
+            // snapshotLifecycleLock is free; otherwise in the promotion task, before the restoration and before it
+            // checks that no install is left. A topic with only a physical install maps to null: its chain state is
+            // cleared only while no chain was started for it.
+            Map<String, SnapshotInstall> abandoned = new HashMap<>();
+            for (String topic : interrupted.keySet()) {
+                SnapshotInstall chain = chains.get(topic);
+                if (chain != null) chain.invalidated = true;
+                abandoned.put(topic, chain);
+            }
+            Map<String, SnapshotInstall> deferred = abandonSyncChainsIfLockFree(abandoned) ? Map.of() : abandoned;
+            Runnable promotion = () -> {
                 try {
+                    if (!deferred.isEmpty()) {
+                        Runnable beforeAbandon = BEFORE_DEFERRED_ABANDON_FOR_TEST;
+                        if (beforeAbandon != null) {
+                            beforeAbandon.run();
+                        }
+                        abandonSyncChainsIfCurrent(deferred);
+                    }
                     for (var entry : interrupted.entrySet()) {
                         ReentrantLock lock = snapshotInstallLocks.computeIfAbsent(entry.getKey(), ignored -> new ReentrantLock());
                         lock.lock();
@@ -4402,7 +4534,14 @@ public class ReplicationManager
                 } catch (Exception e) {
                     LOGGER.log(Level.SEVERE, "Promotion cannot restore trusted map state", e);
                 }
-            });
+            };
+            try {
+                executor.submit(promotion);
+            } catch (RejectedExecutionException e) {
+                // Closed pool: the pool only closes after stop(), which cleared the chains under
+                // snapshotLifecycleLock and fences every install (stopped).
+                LOGGER.log(Level.FINE, "Promotion after an interrupted install skipped: replication stopped", e);
+            }
             return;
         }
         if (hasTransactionalSnapshotFailures()) {

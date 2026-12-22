@@ -203,6 +203,17 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
   leader" ao `CLIENT_REQUEST` de mapa em vez de descartá-lo em silêncio. O chamador repete o pedido, como já fazia,
   e não espera mais o timeout do transporte (~35 s), que atrasava a subida do cluster.
+- **Nó travado na promoção pós-bootstrap com troca de líder concorrente** (defeito anterior, presente desde a
+  8.11.1): quando o nó terminava por snapshot o bootstrap do último tópico pendente (por exemplo, no retorno depois
+  de uma queda) e uma troca de líder caía na janela final desse install, o lock do coordinator e o lock de ciclo de
+  vida do snapshot da replicação podiam se esperar para sempre. O nó parava de mandar e processar heartbeat, ficava
+  como líder sem servir escrita, e `NGridNode.close()` não retornava; só um `kill -9` saía, e o retorno sujo refazia
+  o bootstrap. Corrigido com duas barreiras independentes: na troca de líder, a cadeia de snapshot afetada é
+  invalidada na hora e abandonada sem esperar pelo lock do snapshot (ali mesmo se ele estiver livre; senão depois,
+  pelo executor da replicação, e só se ainda for a mesma, para não derrubar uma cadeia nova do mesmo tópico); e o
+  fim do bootstrap só chama o coordinator depois de soltar o lock do snapshot. Testes determinísticos travam a
+  intercalação dentro da janela: no fim do bootstrap, com promoção, troca de visão de líder e `close()`; no corte do
+  handback por afinidade, com promoção, troca de visão de líder e promoção seguida da parada do coordinator.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
@@ -232,6 +243,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   (`NGRRD_CUSTODY_COPY_RETAINED`, depois `_STALE`); a saída é conferir a cadeia e rodar `custody A --release <série>`
   antes de qualquer `reconcile --adopt`/`--purge-orphans`.
 - O perfil `PRODUCTION` exige `strictConsistency=true`, que hoje não altera a confirmação da escrita.
+- Os listeners de troca de líder do NGrid ainda são avisados sob o lock do coordinator. A correção do travamento na
+  promoção pós-bootstrap quebra o ciclo com a replicação, mas o corte do handback por afinidade ainda chama o
+  coordinator com o lock do snapshot preso: ali o ciclo só é evitado porque a troca de líder não espera por esse
+  lock (coberto por teste determinístico). E um listener lento ou que faça E/S segura o coordinator enquanto roda.
+  Avisar os listeners fora do lock fica para a 8.17.
 - Um `OPEN` que troca a definição abre a série e admite escritas com a definição nova antes do `fsync` do vínculo.
   Se esse `fsync` falhar (falha de I/O do journal de lifecycle, que entra em fail-closed e devolve `ERROR` ao
   cliente), a série segue servida com a definição nova e o journal fica com a anterior até o restart, que volta à

@@ -117,6 +117,17 @@ final class TopicHoldTestSupport {
                 new SyncResponsePayload(topic, label, data)));
     }
 
+    /**
+     * Espera o cutover do snapshot terminar. O desarme do bootstrap é o começo dele: a autorização do operador, a
+     * fronteira, o op-log e o cursor só mudam depois. A cadeia de sync só é liberada no fim, então as duas condições,
+     * nesta ordem, garantem que tudo já foi reancorado.
+     */
+    static void awaitSnapshotInstalled(ReplicationManager manager, String topic, long timeoutMs, String message)
+            throws InterruptedException {
+        awaitCondition(() -> !status(manager, topic).relayPendingBootstrap() && !status(manager, topic).syncing(),
+                timeoutMs, message);
+    }
+
     static void awaitCondition(BooleanSupplier condition, long timeoutMs, String message) throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {
