@@ -221,6 +221,22 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   quando a interrupção chegava durante a espera da confirmação. Com a correção acima, vale também para a thread que já
   chega interrompida, cuja escrita antes era recusada. `remove`, `clear` e `destroy` do mapa têm o mesmo
   comportamento. Documentado no Javadoc de `put`, `remove`, `clear`, `destroy` e `offer` e no guia do NGrid.
+- **O líder aplica as escritas na ordem do op-log:** cada tópico passa a ter uma fila e uma thread próprias
+  (`ngrid-apply-<tópico>`). Antes, o líder aplicava em quatro threads, sem ordem dentro do tópico, enquanto os seguidores
+  seguiam a ordem do op-log. Duas escritas próximas na mesma chave, ou duas ofertas à mesma fila, podiam deixar o líder
+  diferente dos seguidores para sempre, sem aviso. Quatro tópicos lentos também paravam os outros. A correção não conserta
+  nós que já divergiram: ver "Nós que já divergiram" no guia do NGrid.
+- **Erro de disco ao aplicar no líder para o tópico em vez de pular a escrita:** o líder repete a mesma operação, com
+  espera de até 1 s entre tentativas, até o disco voltar. Enquanto isso, escritas novas do tópico são recusadas com
+  `LeaderSyncingException`, antes do op-log; os outros tópicos seguem. Antes, quem chamou recebia erro, os seguidores
+  aplicavam a operação e o líder ficava sem ela. A mesma recusa vale quando 10.000 operações do tópico esperam
+  aplicação. O log marca a parada com `NGRID_APPLY_LANE_STALLED` (no máximo uma linha por minuto e por tópico) e a volta
+  com `NGRID_APPLY_LANE_RESUMED`. Um erro que não é de disco continua falhando só a operação, agora com
+  `NGRID_LEADER_APPLY_FAILED`.
+- **Escrita recusada pelo op-log não fica mais aplicada no líder:** a repetição periódica e a saída de um par podiam
+  aplicar e confirmar uma operação antes de ela estar no op-log.
+- **A parada do líder espera a aplicação do que já está no op-log**, por até 5 s. Se sobrar operação por aplicar, o
+  marcador de parada limpa não é gravado e o próximo start refaz os tópicos pelo líder.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é

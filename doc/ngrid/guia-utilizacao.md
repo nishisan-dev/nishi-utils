@@ -891,6 +891,12 @@ public class StatsUtilsExample {
   nesse caso, é aplicada e replicada normalmente. Repetir a chamada pode gravar de novo: numa fila, o item duplica;
   num mapa, a repetição pode sobrescrever um valor mais novo. Se a duplicata importa, leve um identificador próprio no
   item e descarte repetidos no consumo.
+- **Escrita que expira também tem resultado desconhecido.** O timeout (`operationTimeout`) encerra a espera, não a
+  escrita: ela já está no op-log e será aplicada no líder e nos seguidores, na vez dela.
+- **O líder aplica cada tópico em ordem, uma escrita por vez.** Uma aplicação lenta atrasa as seguintes do mesmo tópico, e
+  elas podem expirar esperando; os outros tópicos não são afetados.
+- **Leitura no líder depois de uma escrita não confirmada pode trazer o valor antigo.** Se a escrita expirou ou foi
+  interrompida, a aplicação dela pode ainda estar pendente, e a leitura não espera por ela.
 
 ### Tópico que recusa escritas por falha no op-log
 
@@ -928,6 +934,53 @@ parar de avançar.
    compare o líder com os seguidores antes de repeti-la. `NGRID_FOLLOWER_AHEAD_OF_LEADER` indica que um seguidor recebeu
    o que o líder não tem; nesse caso ele se reinstala sozinho. Se o tópico receber outra escrita antes disso, a diferença
    não é detectada.
+
+### Tópico parado por falha ao aplicar no líder
+
+O op-log aceitou a escrita, mas o líder não consegue gravá-la na fila ou no mapa local. Pular a escrita deixaria o líder
+sem um dado que os seguidores têm, então o líder repete a mesma operação até conseguir, com espera de até 1 s entre
+tentativas. Os outros tópicos não são afetados.
+
+**O que quem chama recebe.** Escritas novas do tópico são recusadas no líder com `LeaderSyncingException`, que traz a
+sequência parada e a causa. Elas não foram gravadas e podem ser repetidas. As que já estavam no op-log expiram com
+resultado desconhecido e são aplicadas quando o disco voltar. A mesma recusa aparece, sem erro de disco, quando 10.000
+operações do tópico esperam aplicação.
+
+**Como reconhecer.** O log do nó traz:
+
+- `NGRID_APPLY_LANE_STALLED topic= seq= role= reason= sinceMs= attempts= queued= refused= cause=` (SEVERE), no máximo uma
+  vez a cada 60 s por tópico. `reason` é `io-error` (repetindo por erro de disco), `slow-apply` (uma aplicação passou de
+  10 s) ou `queue-full`. `refused` conta as escritas recusadas até ali;
+- `NGRID_APPLY_LANE_RESUMED topic= queued= refused=` (INFO), quando o tópico volta a andar;
+- `NGRID_LEADER_APPLY_FAILED topic= seq=` (SEVERE), quando o erro não é de disco. Essa operação não é repetida: quem chamou
+  recebe o erro, os seguidores a aplicam se conseguirem, e o líder pode ficar diferente deles.
+
+**O que fazer.**
+
+1. Confira o espaço livre e a saúde do disco em que ficam os dados do tópico.
+2. Corrija a causa. Na maioria dos casos o tópico volta sozinho na tentativa seguinte.
+3. Se a causa traz `fail-stopped; restart required`, `ClosedChannelException` ou outro sinal de arquivo já fechado, a
+   repetição não vai funcionar: corrija o disco e reinicie o nó.
+4. Com outro nó no ar, o nó reiniciado refaz os tópicos por snapshot do líder. **Num cluster de um nó só, reiniciar com o
+   tópico parado perde o que estava no op-log e ainda não tinha sido aplicado**: não há de quem copiar. Quem fez essas
+   escritas recebeu timeout ou erro, nunca sucesso.
+
+### Nós que já divergiram
+
+Até a 8.15.0, o líder podia aplicar escritas próximas do mesmo tópico fora da ordem do op-log. O líder ficava com um valor
+e os seguidores com outro, e nada no log ou nas métricas mostra a diferença: as sequências são iguais nos dois. A 8.16.0
+evita novas divergências, mas não conserta as antigas. Uma chave só volta a ficar igual com uma escrita nova nela ou com a
+instalação de um snapshot no nó.
+
+1. Atualize todos os nós para a 8.16.0.
+2. Trate como suspeito todo nó que liderou desde a última vez em que instalou um snapshot.
+3. Com `affinityHandbackMode` ligado, reinicie o líder preferido por último. Ao voltar, ele instala o snapshot do líder
+   interino e fica igual a ele.
+4. Sem handback, com um líder saudável no ar e um nó por vez: pare o nó suspeito, guarde uma cópia do diretório de dados
+   do NGrid dele, apague o diretório e suba o nó de novo. Espere ele alcançar o líder antes de passar ao próximo.
+
+Os dois valores foram confirmados a quem escreveu. O procedimento deixa os nós iguais ao líder do momento; ele não diz qual
+valor era o pretendido.
 
 ### Persistência (fila)
 
