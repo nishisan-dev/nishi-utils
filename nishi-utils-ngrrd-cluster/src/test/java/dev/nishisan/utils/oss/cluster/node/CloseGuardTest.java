@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -81,6 +82,29 @@ class CloseGuardTest {
         ThreadGate.join(second);
         assertEquals(1, seen.get(), "voltou depois do primeiro fechamento e sem repetir");
         assertTrue(flag.get(), "flag de interrupção perdida");
+    }
+
+    @Test
+    void aFlagFicaDesligadaDuranteOFechamentoEVoltaEmQualquerSaida() throws Exception {
+        AtomicBoolean during = new AtomicBoolean(true);
+        AtomicBoolean afterStep = new AtomicBoolean(true);
+        AtomicBoolean after = new AtomicBoolean();
+        Thread closer = new Thread(() -> {
+            Thread.currentThread().interrupt();
+            assertThrows(AssertionError.class, () -> guard.run(() -> {
+                during.set(Thread.currentThread().isInterrupted());
+                Thread.currentThread().interrupt(); // como uma etapa que religa a flag
+                guard.holdInterrupt();
+                afterStep.set(Thread.currentThread().isInterrupted());
+                throw new AssertionError("falha");
+            }));
+            after.set(Thread.currentThread().isInterrupted());
+        }, "test-interrupted");
+        closer.start();
+        ThreadGate.join(closer);
+        assertFalse(during.get(), "o fechamento começou com a flag ligada");
+        assertFalse(afterStep.get(), "a etapa seguinte herdaria a flag");
+        assertTrue(after.get(), "flag perdida na saída com erro");
     }
 
     /** Quem fecha o nó de um callback que segura um lock de que o fechamento precisa não trava as duas threads para sempre. */

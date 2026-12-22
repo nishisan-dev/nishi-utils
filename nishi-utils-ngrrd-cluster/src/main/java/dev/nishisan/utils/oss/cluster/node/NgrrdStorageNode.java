@@ -815,7 +815,8 @@ public final class NgrrdStorageNode implements Closeable {
      * impedir o fechamento dos demais.
      *
      * <p>Idempotente. Chamado enquanto outra thread já fecha o nó, espera esse fechamento terminar; chamado de dentro do
-     * próprio fechamento, volta na hora (ver {@link CloseGuard}).</p>
+     * próprio fechamento, volta na hora. Uma interrupção da thread que chama não encurta o fechamento: é guardada e
+     * devolvida no fim (ver {@link CloseGuard}).</p>
      */
     @Override
     public void close() {
@@ -931,6 +932,7 @@ public final class NgrrdStorageNode implements Closeable {
     }
 
     private void safely(String what, Runnable action) {
+        closing.holdInterrupt(); // uma etapa que devolve a flag ligada não encurta as esperas nem fecha os canais das seguintes
         try {
             action.run();
         } catch (RuntimeException e) {

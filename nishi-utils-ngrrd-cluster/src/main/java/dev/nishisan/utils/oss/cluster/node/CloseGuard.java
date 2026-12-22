@@ -30,6 +30,9 @@ import java.util.logging.Logger;
  * <p>A espera tem limite, acima da soma dos prazos das etapas. Ele só importa para quem chama {@code close()} de um callback
  * que segura um lock de que o fechamento precisa, como o de troca de liderança do NGrid: sem limite, as duas threads
  * travariam uma na outra. Vencido o limite, a segunda chamada volta com aviso e sem fechar nada.</p>
+ *
+ * <p>A interrupção da thread que fecha é guardada, com aviso, e só devolvida no fim: ligada, ela encurtaria as esperas por
+ * quem grava em disco e fecharia os canais usados no checkpoint final.</p>
  */
 final class CloseGuard {
     private static final Logger LOGGER = Logger.getLogger(CloseGuard.class.getName());
@@ -40,6 +43,8 @@ final class CloseGuard {
     private final Duration concurrentWait;
     /** Só sob o lock. */
     private boolean finished;
+    /** Se a thread que fecha foi interrompida antes ou durante o fechamento. Só sob o lock. */
+    private boolean interrupted;
 
     CloseGuard() {
         this(CONCURRENT_WAIT);
@@ -64,28 +69,48 @@ final class CloseGuard {
         }
         try {
             if (!finished) {
+                holdInterrupt();
                 shutdown.run();
                 finished = true;
             }
         } finally {
+            boolean restore = interrupted;
+            interrupted = false;
             lock.unlock();
+            if (restore) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /**
+     * Guarda e limpa a interrupção pendente da thread que fecha, para a próxima etapa não herdá-la; {@link #run} a devolve
+     * na saída, qualquer que seja. Só de dentro do fechamento.
+     */
+    void holdInterrupt() {
+        if (Thread.interrupted()) {
+            if (!interrupted) {
+                LOGGER.warning("Thread do fechamento interrompida: o fechamento segue dentro dos próprios prazos e a "
+                        + "interrupção é devolvida no fim");
+            }
+            interrupted = true;
         }
     }
 
     /** Espera a vez até o limite. Uma interrupção não encurta a espera; a flag volta ligada na saída. */
     private boolean acquire() {
         long deadline = System.nanoTime() + concurrentWait.toNanos();
-        boolean interrupted = false;
+        boolean restore = false;
         try {
             while (true) {
                 try {
                     return lock.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
                 } catch (InterruptedException e) {
-                    interrupted = true;
+                    restore = true;
                 }
             }
         } finally {
-            if (interrupted) {
+            if (restore) {
                 Thread.currentThread().interrupt();
             }
         }

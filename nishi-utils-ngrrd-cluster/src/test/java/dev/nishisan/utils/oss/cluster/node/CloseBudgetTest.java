@@ -100,6 +100,23 @@ class CloseBudgetTest {
         assertTrue(spent.compareTo(Duration.ofMillis(300)) >= 0, "gastou " + spent);
     }
 
+    @Test
+    void interrupcaoNaoEncurtaAEsperaNemSePerde() throws Exception {
+        CloseBudget budget = new CloseBudget(Duration.ofMillis(500));
+        ExecutorService stuck = blocked();
+        Duration spent;
+        boolean flag;
+        Thread.currentThread().interrupt();
+        try {
+            spent = timed(() -> budget.await(stuck, Duration.ofSeconds(30), LOG, "preso"));
+        } finally {
+            flag = Thread.interrupted();
+        }
+        assertTrue(flag, "flag de interrupção perdida");
+        assertTrue(spent.compareTo(Duration.ofMillis(500)) >= 0, "a interrupção encurtou a espera: " + spent);
+        assertTrue(spent.compareTo(Duration.ofSeconds(20)) < 0, "o prazo deixou de limitar a espera: " + spent);
+    }
+
     /**
      * Os seis componentes com uma thread presa em disco: todos recebem o sinal antes de a primeira espera acabar, e o
      * fechamento gasta o prazo comum (10 s), não a soma dos limites (30 s).

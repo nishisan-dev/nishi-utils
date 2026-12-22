@@ -3,6 +3,7 @@ package dev.nishisan.utils.oss.cluster.node;
 import dev.nishisan.utils.oss.cluster.rebalance.ThreadGate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -16,6 +17,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -84,6 +86,40 @@ class NgrrdStorageNodeCloseTest {
         ThreadGate.join(first);
         ThreadGate.join(second);
         assertFalse(journal.isOpen());
+    }
+
+    @Test
+    void fecharComAThreadInterrompidaEsperaAGravacaoEDevolveAFlag() throws Exception {
+        holdDurableWriter();
+        AtomicBoolean flag = new AtomicBoolean();
+        Thread closer = start("test-interrupted-closer", () -> {
+            Thread.currentThread().interrupt();
+            node.close();
+            flag.set(Thread.currentThread().isInterrupted());
+        });
+
+        assertJournalStaysOpen("a interrupção encurtou a espera e o journal fechou com uma gravação em curso");
+        assertTrue(closer.isAlive());
+        gate.open();
+        ThreadGate.join(closer);
+        assertFalse(journal.isOpen());
+        assertTrue(flag.get(), "flag de interrupção perdida");
+    }
+
+    @Test
+    void interrupcaoDuranteOFechamentoNaoEncurtaAEspera() throws Exception {
+        holdDurableWriter();
+        AtomicBoolean flag = new AtomicBoolean();
+        Thread closer = ThreadGate.closing(() -> {
+            node.close();
+            flag.set(Thread.currentThread().isInterrupted());
+        });
+        closer.interrupt();
+
+        assertJournalStaysOpen("a interrupção encurtou a espera e o journal fechou com uma gravação em curso");
+        gate.open();
+        ThreadGate.join(closer);
+        assertTrue(flag.get(), "flag de interrupção perdida");
     }
 
     private static Object read(Object target, String name) throws ReflectiveOperationException {

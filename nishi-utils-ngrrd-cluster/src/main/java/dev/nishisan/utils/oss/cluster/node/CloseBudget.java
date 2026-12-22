@@ -37,7 +37,8 @@ public final class CloseBudget {
 
     /**
      * Espera {@code executor}, já encerrado com {@code shutdown()}, terminar o que está em curso. Vencido o prazo, deixa um
-     * WARNING e volta: as threads seguem sem interrupção. Prazo esgotado ainda confere se o executor já terminou.
+     * WARNING e volta: as threads seguem sem interrupção. Prazo esgotado ainda confere se o executor já terminou. Uma
+     * interrupção de quem espera não encurta a espera, que protege uma gravação em curso; a flag volta ligada na saída.
      *
      * @param limit teto deste componente
      * @param what  o que não parou, para o log
@@ -45,15 +46,30 @@ public final class CloseBudget {
     public void await(ExecutorService executor, Duration limit, Logger logger, String what) {
         long startedAt = System.nanoTime();
         long allowed = Math.min(limit.toNanos(), remainingNanos);
+        boolean interrupted = false;
         try {
-            if (!executor.awaitTermination(allowed, TimeUnit.NANOSECONDS)) {
+            boolean terminated;
+            while (true) {
+                try {
+                    terminated = executor.awaitTermination(allowed - (System.nanoTime() - startedAt),
+                            TimeUnit.NANOSECONDS);
+                    break;
+                } catch (InterruptedException e) {
+                    if (!interrupted) {
+                        logger.warning(what + ": espera do fechamento interrompida; segue até o prazo");
+                    }
+                    interrupted = true;
+                }
+            }
+            if (!terminated) {
                 logger.warning(what + ": não parou em " + TimeUnit.NANOSECONDS.toMillis(allowed)
                         + " ms de fechamento; segue sem interrupção: a etapa em curso termina e a próxima checagem a encerra");
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         } finally {
             remainingNanos = Math.max(0L, remainingNanos - (System.nanoTime() - startedAt));
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }
