@@ -18,6 +18,7 @@
 package dev.nishisan.utils.oss.cluster.node;
 
 import dev.nishisan.utils.oss.api.Durability;
+import dev.nishisan.utils.oss.cluster.rebalance.ThreadGate;
 import dev.nishisan.utils.oss.format.DefinitionHash;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -200,6 +201,32 @@ class BindingCommitterTest {
         // Depois do close, nada fica pendurado.
         CompletableFuture<Void> late = committer.submit("s", update("g", V2, 0), true);
         assertThrows(ExecutionException.class, () -> late.get(1, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void interrupcaoDuranteOCloseNaoFalhaOsPendentes() throws Exception {
+        active("s", "g");
+        var committer = committer(Duration.ofHours(1));
+        ThreadGate gate = new ThreadGate();
+        AtomicBoolean flag = new AtomicBoolean();
+        CompletableFuture<Void> pending = committer.submit("s", update("g", V1, 4), false);
+        committer.beforeCommitWindow = gate; // segura o último commit, com o pedido ainda pendente
+        Thread closer = ThreadGate.closing(() -> {
+            committer.close();
+            flag.set(Thread.currentThread().isInterrupted());
+        });
+        try {
+            gate.awaitHolder();
+            closer.interrupt();
+            closer.join(Duration.ofMillis(500)); // folga para um fechamento encurtado voltar; bem abaixo do limite de 30 s
+        } finally {
+            gate.open();
+        }
+        ThreadGate.join(closer);
+
+        pending.get(1, TimeUnit.SECONDS);
+        assertEquals(V1, journal.get("s").definition());
+        assertTrue(flag.get(), "flag de interrupção perdida");
     }
 
     @Test

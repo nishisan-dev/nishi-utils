@@ -491,20 +491,17 @@ public final class BindingCommitter implements AutoCloseable {
 
     /**
      * Para de aceitar pedidos, aplica os pendentes num último commit e encerra a thread. Chamado antes de fechar o
-     * journal. Idempotente.
+     * journal. Idempotente. Uma interrupção de quem fecha não encurta a espera pelo último commit, que faria os vínculos
+     * pendentes falharem; a flag volta ligada na saída.
      */
     @Override
     public void close() {
         if (closed) return;
         closed = true;
         requestWake();
-        try {
-            thread.join(TimeUnit.SECONDS.toMillis(CLOSE_JOIN_SECONDS));
-            if (thread.isAlive()) {
-                LOG.warning("NGRRD_BINDING_COMMITTER_STOP_TIMEOUT pedidos=" + pending.size());
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        boolean interrupted = awaitThread();
+        if (thread.isAlive()) {
+            LOG.warning("NGRRD_BINDING_COMMITTER_STOP_TIMEOUT pedidos=" + pending.size());
         }
         // Nada fica pendurado: o que sobrou (commit preso ou pedido tardio) falha.
         IllegalStateException failure = new IllegalStateException("binding committer closed");
@@ -512,5 +509,25 @@ public final class BindingCommitter implements AutoCloseable {
             if (pending.remove(key, value)) decrementPending(value.hash());
             value.waiters.forEach(waiter -> waiter.completeExceptionally(failure));
         });
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Espera a thread sair, até {@link #CLOSE_JOIN_SECONDS}, mesmo interrompida. Devolve se houve interrupção. */
+    private boolean awaitThread() {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CLOSE_JOIN_SECONDS);
+        boolean interrupted = false;
+        while (true) {
+            try {
+                thread.join(Duration.ofNanos(deadline - System.nanoTime())); // prazo vencido: volta na hora
+                return interrupted;
+            } catch (InterruptedException e) {
+                if (!interrupted) {
+                    LOG.warning("Espera pelo último commit de vínculos interrompida; segue até o prazo");
+                }
+                interrupted = true;
+            }
+        }
     }
 }
