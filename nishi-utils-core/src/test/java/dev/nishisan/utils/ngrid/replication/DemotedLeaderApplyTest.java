@@ -27,10 +27,12 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -159,7 +161,7 @@ class DemotedLeaderApplyTest {
     }
 
     @Test
-    void snapshotNaoInstalaSobreAplicacaoEmCurso() throws Exception {
+    void snapshotEsperaSoAAplicacaoEmCursoEEntaoInstala() throws Exception {
         try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, Duration.ofSeconds(60), TOPIC);
                 TopicHoldTestSupport.LogCapture log = TopicHoldTestSupport.LogCapture.attach()) {
             LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
@@ -167,32 +169,64 @@ class DemotedLeaderApplyTest {
             node.write(TOPIC, "n1");
             gate.awaitEntered();
             node.write(TOPIC, "n2");
+            node.write(TOPIC, "n3");
             node.demote();
 
             node.deliverNeedSnapshot(TOPIC);
             TopicHoldTestSupport.serveSyncRequest(node.transport, LeaderApplyTestNode.RIVAL, TOPIC, 1, 10L,
                     List.of("s1"));
             TopicHoldTestSupport.awaitCondition(() -> log.contains(Level.WARNING,
-                    "Snapshot of " + TOPIC + " not installed"), 20_000,
-                    "com a aplicação em curso, a instalação desiste antes de tocar no estado");
-            assertEquals(0L, node.frontier(TOPIC), "a tentativa não muda a fronteira");
+                    "Snapshot of " + TOPIC + " postponed"), 10_000,
+                    "com a aplicação em curso, a instalação espera sem tocar no estado");
+            assertEquals(0L, node.frontier(TOPIC), "a espera não muda a fronteira");
             assertEquals(List.of(), handler.applied);
 
             gate.release();
-            TopicHoldTestSupport.awaitCondition(() -> node.frontier(TOPIC) == 2L, 10_000,
-                    "a fila local segue como se a tentativa não tivesse existido");
-            assertEquals(List.of("n1", "n2"), handler.applied);
-
-            // O intervalo mínimo entre pedidos de snapshot é de 5 s: o aviso do líder é repetido até sair outro pedido.
-            TopicHoldTestSupport.awaitCondition(() -> {
-                node.deliverNeedSnapshot(TOPIC);
-                return TopicHoldTestSupport.syncRequests(node.transport, TOPIC) >= 2;
-            }, 20_000, "o snapshot deve ser pedido de novo");
-            TopicHoldTestSupport.serveSyncRequest(node.transport, LeaderApplyTestNode.RIVAL, TOPIC, 2, 10L,
-                    List.of("s1"));
-            TopicHoldTestSupport.awaitCondition(() -> node.frontier(TOPIC) == 10L, 10_000, "o snapshot instala");
+            TopicHoldTestSupport.awaitCondition(() -> node.frontier(TOPIC) == 10L, 10_000,
+                    "o snapshot instala assim que a aplicação em curso termina");
             assertEquals(List.of("s1"), handler.applied);
+            assertEquals(0, handler.attempts("n2") + handler.attempts("n3"),
+                    "a fila que estava atrás não adia o snapshot nem entra sobre ele");
+            assertEquals(1, TopicHoldTestSupport.syncRequests(node.transport, TOPIC), "bastou um pedido");
+            assertFalse(node.hasTrackedApplies());
             assertEquals(10L, node.manager.getRelayStreamCursor(TOPIC));
+        }
+    }
+
+    @Test
+    void instalacoesEmEsperaNaoSeguramAPromocao() throws Exception {
+        // Dez vezes as threads da replicação: se cada instalação segurasse uma delas por 5 s, seriam 50 s de espera.
+        String[] busy = IntStream.range(0, 40).mapToObj(index -> "map:busy-" + index).toArray(String[]::new);
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, Duration.ofSeconds(120), busy);
+                TopicHoldTestSupport.LogCapture log = TopicHoldTestSupport.LogCapture.attach()) {
+            List<LeaderApplyTestNode.Gate> gates = new ArrayList<>();
+            for (String topic : busy) {
+                gates.add(node.handler(topic).gate("n1"));
+                node.write(topic, "n1");
+            }
+            for (LeaderApplyTestNode.Gate gate : gates) {
+                gate.awaitEntered();
+            }
+            node.demote();
+            for (String topic : busy) {
+                node.deliverNeedSnapshot(topic);
+                TopicHoldTestSupport.serveSyncRequest(node.transport, LeaderApplyTestNode.RIVAL, topic, 1, 10L,
+                        List.of("s1"));
+            }
+            TopicHoldTestSupport.awaitCondition(() -> log.count(Level.WARNING, " postponed: ") == busy.length, 20_000,
+                    "todas as instalações devem ter a vez delas com as aplicações ainda presas");
+
+            node.promoteAgain();
+            TopicHoldTestSupport.awaitCondition(() -> !node.manager.isLeaderSyncing(), 20_000,
+                    "a promoção não pode esperar as aplicações presas");
+
+            // A instalação abandonada pela promoção devolve a pista: a fila local volta a andar.
+            gates.forEach(LeaderApplyTestNode.Gate::release);
+            for (String topic : busy) {
+                node.write(topic, "after").get(10, TimeUnit.SECONDS);
+                assertEquals(List.of("n1", "after"), node.handler(topic).applied);
+                assertEquals(2L, node.frontier(topic));
+            }
         }
     }
 

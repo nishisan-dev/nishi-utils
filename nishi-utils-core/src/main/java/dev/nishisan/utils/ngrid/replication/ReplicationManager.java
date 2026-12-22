@@ -164,6 +164,8 @@ public class ReplicationManager
     private static final long APPLY_LANE_DRAIN_TIMEOUT_MS = 5_000L;
     /** 8.16.0: how often the apply lanes are inspected for {@code NGRID_APPLY_LANE_STALLED}. */
     private static final long APPLY_LANE_REPORT_PERIOD_MS = 1_000L;
+    /** 8.16.0: how often a snapshot install asks again whether the apply lane of its topic is idle. */
+    private static final long APPLY_LANE_SUSPEND_POLL_MS = 50L;
     /** 8.16.0: minimum spacing of two {@code NGRID_APPLY_LANE_STALLED} lines of a topic. */
     private static final long APPLY_LANE_LOG_INTERVAL_MS = 60_000L;
     /** 8.16.0: a single apply running for longer than this is reported as a stalled lane, even with no error. */
@@ -344,6 +346,11 @@ public class ReplicationManager
          * op-log and not in its state, so only another install can make the topic whole again.
          */
         volatile boolean discardedLocalApplies;
+        /**
+         * 8.16.0: the apply lane this install suspended and has not resumed yet. It outlives one task while the first
+         * chunk is postponed. Guarded by the install lock of the topic.
+         */
+        TopicApplyLane suspendedLane;
         SnapshotInstall(NodeId source, long handbackAttempt, long watermark) {
             this.source = source;
             this.handbackAttempt = handbackAttempt;
@@ -1917,12 +1924,18 @@ public class ReplicationManager
         } finally {
             snapshotLifecycleLock.unlock();
         }
+        submitSnapshotChunk(payload, source, handler, install);
+    }
+
+    private void submitSnapshotChunk(SyncResponsePayload payload, NodeId source, ReplicationHandler handler,
+            SnapshotInstall install) {
+        String topic = payload.topic();
         try {
             executor.submit(() -> {
                 java.util.concurrent.locks.ReentrantLock lock = snapshotInstallLocks.computeIfAbsent(topic,
                     key -> new java.util.concurrent.locks.ReentrantLock());
                 lock.lock();
-                TopicApplyLane suspendedLane = null;
+                boolean postponed = false;
                 try {
                     snapshotLifecycleLock.lock();
                     try {
@@ -1954,22 +1967,20 @@ public class ReplicationManager
                     }
                     if (payload.chunkIndex() == 0) {
                         // 8.16.0: an operation this node accepted as leader must not be applied over the snapshot, nor
-                        // reported after the cutover. Nothing of the topic was touched yet: if the apply in progress
-                        // does not end in time, this attempt ends here and the topic stays as it was.
+                        // reported after the cutover. Nothing of the topic was touched yet. While an apply is still
+                        // running the chunk goes back to the queue instead of holding a thread of the executor, which
+                        // the promotion also needs.
                         TopicApplyLane lane = applyLane(topic);
-                        if (!lane.suspend(System.nanoTime()
-                                + TimeUnit.MILLISECONDS.toNanos(APPLY_LANE_DRAIN_TIMEOUT_MS))) {
-                            LOGGER.warning(() -> "Snapshot of " + topic + " not installed: a local write or apply is"
-                                    + " still running; the request will be repeated");
-                            snapshotLifecycleLock.lock();
-                            try {
-                                if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);
-                            } finally {
-                                snapshotLifecycleLock.unlock();
+                        boolean firstTry = install.suspendedLane == null;
+                        install.suspendedLane = lane;
+                        if (!lane.suspend()) {
+                            if (firstTry) {
+                                LOGGER.warning(() -> "Snapshot of " + topic + " postponed: a local write or apply is"
+                                        + " still running; it installs as soon as that ends");
                             }
+                            postponed = postponeSnapshotChunk(payload, source, handler, install);
                             return;
                         }
-                        suspendedLane = lane;
                         labelZeroStreakByTopic.remove(topic);
                         SnapshotInstall previous = physicalSnapshotInstalls.get(topic);
                         if (previous != null && previous != install) restoreSnapshotInstallation(topic, previous);
@@ -2082,8 +2093,9 @@ public class ReplicationManager
                     }
                 } finally {
                     install.checkpointing = false;
-                    if (suspendedLane != null) {
-                        suspendedLane.resume();
+                    if (!postponed && install.suspendedLane != null) {
+                        install.suspendedLane.resume();
+                        install.suspendedLane = null;
                     }
                     lock.unlock();
                 }
@@ -2096,6 +2108,27 @@ public class ReplicationManager
             } finally {
                 snapshotLifecycleLock.unlock();
             }
+        }
+    }
+
+    /**
+     * Schedules the first chunk of an install again, for an apply lane that is still busy (8.16.0). The lane stays
+     * suspended in between, so it starts nothing else and the wait is only for what was already running when the
+     * install arrived: a node that does not lead takes no new reservation, so later work cannot postpone the install.
+     *
+     * <p>The task runs again whatever happened to the install meanwhile. It installs, waits a little more or, when the
+     * install is no longer current (another leader, a promotion, a handback given up, the stop), resumes the lane.
+     *
+     * @return {@code false} when nothing can be scheduled any more because the node is closing
+     */
+    private boolean postponeSnapshotChunk(SyncResponsePayload payload, NodeId source, ReplicationHandler handler,
+            SnapshotInstall install) {
+        try {
+            timeoutScheduler.schedule(() -> submitSnapshotChunk(payload, source, handler, install),
+                    APPLY_LANE_SUSPEND_POLL_MS, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (RejectedExecutionException e) {
+            return false;
         }
     }
 

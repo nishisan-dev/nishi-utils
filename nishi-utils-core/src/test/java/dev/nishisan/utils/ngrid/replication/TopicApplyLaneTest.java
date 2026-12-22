@@ -54,7 +54,7 @@ class TopicApplyLaneTest {
         failing.release.countDown();
         assertTrue(failing.twoAttempts.await(10, TimeUnit.SECONDS));
 
-        assertTrue(lane.suspend(deadline(10_000)));
+        TopicHoldTestSupport.awaitCondition(lane::suspend, 10_000, "a pista fica ociosa entre duas tentativas");
         int attempts = failing.attempts.get();
         assertEquals(2, lane.discardPending());
         assertFalse(lane.hasPending());
@@ -72,27 +72,47 @@ class TopicApplyLaneTest {
     }
 
     @Test
-    void suspensaoEsperaATentativaEmCursoEDesisteNoPrazo() throws Exception {
+    void suspensaoSoDependeDaTentativaEmCursoENaoDaFila() throws Exception {
         RecordingOperation running = new RecordingOperation(1L);
         running.release = new CountDownLatch(1);
+        RecordingOperation behind = new RecordingOperation(2L);
         submit(running);
+        submit(behind);
         assertTrue(running.entered.await(10, TimeUnit.SECONDS));
 
-        assertFalse(lane.suspend(deadline(50)), "a tentativa em curso não pode ser atropelada");
-        assertThrows(IllegalStateException.class, lane::discardPending, "sem suspensão não há descarte");
+        assertFalse(lane.suspend(), "a tentativa em curso não pode ser atropelada");
+        assertThrows(IllegalStateException.class, lane::discardPending, "com uma tentativa em curso não há descarte");
         running.release.countDown();
 
-        assertTrue(running.ended.await(10, TimeUnit.SECONDS), "a pista segue depois da desistência");
+        TopicHoldTestSupport.awaitCondition(lane::suspend, 10_000, "a pista fica ociosa quando a tentativa termina");
         assertEquals(List.of("applied"), running.outcomes);
+        assertEquals(0, behind.attempts.get(), "a fila não passa na frente de quem pediu a suspensão");
+        assertEquals(1, lane.discardPending());
+        assertEquals(List.of("discarded"), behind.outcomes);
+    }
+
+    @Test
+    void pistaDerrubadaEnquantoSuspensaNaoAplicaNemFicaPresa() throws Exception {
+        assertTrue(lane.suspend());
+        RecordingOperation held = new RecordingOperation(1L);
+        submit(held);
+        awaitHeldBySuspension(1L);
+
+        lane.shutdownNow();
+
+        assertTrue(lane.awaitTermination(deadline(10_000)), "ninguém mais vai retomar a pista");
+        assertEquals(0, held.attempts.get());
+        assertEquals(List.of("discarded"), held.outcomes);
     }
 
     @Test
     void pistaSuspensaNaoComecaOperacaoNovaAteSerRetomada() throws Exception {
-        assertTrue(lane.suspend(deadline(10_000)));
+        assertTrue(lane.suspend());
         RecordingOperation waiting = new RecordingOperation(1L);
         submit(waiting);
         assertTrue(lane.hasPending());
-        assertFalse(waiting.entered.await(200, TimeUnit.MILLISECONDS));
+        awaitHeldBySuspension(1L);
+        assertEquals(0, waiting.attempts.get());
 
         lane.resume();
 
@@ -104,9 +124,11 @@ class TopicApplyLaneTest {
     void reservaContaComoPendenteAteSerUsadaOuDevolvida() throws Exception {
         TopicApplyLane.Reservation returned = lane.reserve();
         assertTrue(lane.hasPending());
-        assertFalse(lane.suspend(deadline(50)), "a suspensão espera a escrita que já reservou");
+        assertFalse(lane.suspend(), "a suspensão espera a escrita que já reservou");
         returned.close();
         returned.close();
+        assertTrue(lane.suspend());
+        lane.resume();
         assertFalse(lane.hasPending(), "devolver duas vezes não conta duas vezes");
 
         RecordingOperation operation = new RecordingOperation(1L);
@@ -125,7 +147,7 @@ class TopicApplyLaneTest {
         try (TopicApplyLane.Reservation reservation = lane.reserve()) {
             lane.close();
             assertEquals(TopicApplyLane.Admission.CLOSED, lane.reserve().admission());
-            assertFalse(lane.awaitDrained(deadline(50)), "o fechamento espera a reserva");
+            assertFalse(lane.awaitDrained(deadline(0)), "o fechamento espera a reserva");
             assertTrue(reservation.enqueue(operation));
         }
         assertTrue(lane.awaitDrained(deadline(10_000)));
@@ -165,6 +187,18 @@ class TopicApplyLaneTest {
             assertEquals(TopicApplyLane.Admission.ACCEPTED, reservation.admission());
             assertTrue(reservation.enqueue(operation));
         }
+    }
+
+    /**
+     * Espera a thread da pista pegar a operação e parar por causa da suspensão. A partir daí ela só anda se alguém a
+     * acordar, então a ausência de tentativas é um fato e não depende de quanto o teste espera.
+     */
+    private void awaitHeldBySuspension(long sequence) throws InterruptedException {
+        TopicHoldTestSupport.awaitCondition(() -> lane.status().runningSequence() == sequence
+                && Thread.getAllStackTraces().keySet().stream()
+                        .anyMatch(thread -> thread.getName().equals("ngrid-apply-map:catalog")
+                                && thread.getState() == Thread.State.WAITING), 10_000,
+                "a pista deve parar com a operação na mão");
     }
 
     private static long deadline(long millis) {

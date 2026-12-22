@@ -49,8 +49,8 @@ import java.util.logging.Logger;
  * other error fails the operation and the lane moves on.
  *
  * <p>A snapshot install replaces the local state, so what the lane still holds must neither run over the new state nor
- * be reported after it. The install {@link #suspend(long) suspends} the lane, which waits for the attempt in progress
- * and starts no other, then {@link #discardPending() discards} what is pending, and then resumes the lane.
+ * be reported after it. The install {@link #suspend() suspends} the lane, which starts no other attempt, comes back
+ * once the one in progress has ended, then {@link #discardPending() discards} what is pending, and resumes the lane.
  *
  * <p>Locking: the lane lock is a leaf. No callback of an {@link Operation} runs under it, and enqueuing never waits
  * for an apply. The lane thread holds no lock of its own while it applies.
@@ -280,31 +280,19 @@ final class TopicApplyLane {
     }
 
     /**
-     * Keeps the lane from starting another attempt and waits for the one in progress and for the reservations, up to
-     * {@code deadlineNanos} ({@link System#nanoTime()}). Nothing is dropped. The caller must {@link #resume()} a
-     * suspended lane.
+     * Keeps the lane from starting another attempt, and says whether it is idle. Never waits: on {@code false} an
+     * attempt or a reservation taken before is still in progress, and the caller asks again later. The lane stays
+     * suspended meanwhile, so the answer changes as soon as those end, however long the queue behind them. Nothing is
+     * dropped. The caller must {@link #resume()} the lane in every outcome.
      *
-     * @return whether the lane is suspended; on {@code false} it goes on as before
+     * @return whether nothing is being applied nor on its way with a reservation
      */
-    boolean suspend(long deadlineNanos) throws InterruptedException {
-        lock.lockInterruptibly();
-        boolean idle = false;
+    boolean suspend() {
+        lock.lock();
         try {
             suspended = true;
-            while (attempting || reserved > 0) {
-                long remaining = deadlineNanos - System.nanoTime();
-                if (remaining <= 0L) {
-                    return false;
-                }
-                changed.awaitNanos(remaining);
-            }
-            idle = true;
-            return true;
+            return !attempting && reserved == 0;
         } finally {
-            if (!idle) {
-                suspended = false;
-                changed.signalAll();
-            }
             lock.unlock();
         }
     }
@@ -458,6 +446,7 @@ final class TopicApplyLane {
             }
             delayMs = Math.min(delayMs * 2, MAX_RETRY_DELAY_MS);
         }
+        giveUp(operation); // a no-op when it was discarded, which is the usual way here
     }
 
     /**
@@ -465,15 +454,16 @@ final class TopicApplyLane {
      * {@link #finish()} ends the attempt, nobody can suspend the lane, so the operation cannot be discarded between
      * its apply and the callback that reports it.
      *
-     * @return {@code false} when the operation was discarded meanwhile
+     * @return {@code false} when the operation was discarded meanwhile, or the lane was shut down while suspended
      */
     private boolean beginAttempt() {
         lock.lock();
         try {
-            while (suspended) {
+            while (suspended && !forced) {
                 changed.awaitUninterruptibly();
             }
-            attempting = generation == runningGeneration;
+            // Shut down while suspended: whoever suspended the lane may still be replacing the state.
+            attempting = !suspended && generation == runningGeneration;
             return attempting;
         } finally {
             lock.unlock();
