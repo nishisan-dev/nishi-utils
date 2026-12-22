@@ -496,7 +496,11 @@ Se o `forget-node` continuar recusando, leia o motivo antes de repetir:
 
 Se o nó se perdeu de vez e ainda é dono de série `ACTIVE`, **nesta versão não há comando que o esqueça**. O `forget-node`
 recusa sempre, porque o catálogo ainda aponta para ele. A recusa por série `ACTIVE` já existia na 8.15.0; a 8.16.0 não a
-criou.
+criou. **Esta versão também não tem procedimento testado para esse caso**, se os dados do nó não puderem ser recuperados.
+
+> **Enquanto um nó do catálogo estiver fora do ar, a criação de séries para no cluster inteiro, e a exclusão também
+> falha**, mesmo com maioria. Todo pedido de série nova responde `PLACEMENT_UNAVAILABLE`, como já ocorre desde a 8.10.0.
+> Séries que já existem nos outros nós seguem atendidas.
 
 **O que não resolve:**
 
@@ -514,7 +518,7 @@ criou.
 | Ponto | Efeito |
 |---|---|
 | Maioria do cluster | Ele conta. Num cluster de 3, os outros 2 mantêm o líder. **Se mais um cair, não há líder**: param criação, exclusão, migração, comandos de administração que dependem do líder e `acquireWriterEpoch`. Séries já abertas nos nós vivos seguem atendidas. |
-| Série nova | **A criação para no cluster inteiro**, mesmo com maioria: o líder só cria depois de consultar todos os storages, e responde `PLACEMENT_UNAVAILABLE` (log `NGRRD_PLACEMENT_UNAVAILABLE`). |
+| Série nova | **A criação para no cluster inteiro** (acima): o líder só cria depois de consultar todos os storages. O log dele traz `NGRRD_PLACEMENT_UNAVAILABLE`. |
 | Exclusão | A de **qualquer** série falha com `ERROR`, não só as do nó. |
 | Séries do nó | Leitura indisponível. As escritas ficam no buffer do cliente, até o limite e a política dele. |
 | Placement e rebalanceamento | Não recebe série nova nem é destino. Se estiver `DRAINING`, cada ciclo tenta tirar séries dele e falha, com `WARNING` "abortada: falha ao iniciar migração na origem". `ngrrd_admin maintenance <nó>` para essas tentativas (nó 8.16.0). |
@@ -532,50 +536,9 @@ criou.
    o registrador sem o nó. Se ele já estava formado e ficou sem maioria, rode antes
    `writer-epoch-reset --expect <vivos>`. Isso vale **só para a época**: não tira o nó do catálogo nem da maioria do
    cluster, não libera séries e não faz o `forget-node` passar.
-4. **Desistir dos dados**, com o procedimento abaixo.
 
-#### Último recurso: subir o nó vazio e excluir as séries
-
-> **Os dados das séries desse nó se perdem para sempre.** Este caminho foi conferido só no código e **não foi
-> executado**. Ensaie num ambiente de teste antes de usar.
-
-Um nó vazio com o mesmo id responde às exclusões. Os riscos, antes dos passos:
-
-- **A exclusão apaga todas as cópias da série**, inclusive a que uma migração interrompida tenha deixado no destino, que
-  pode ser a única boa. Guarde antes uma cópia do volume do destino, com ele parado; num cluster de 3 isso deixa o
-  cluster sem líder até ele voltar.
-- **Escrita durante o procedimento recria a série vazia, sem erro.** O catálogo diz que o dono é o nó, e ele aceita criar.
-  Com a série recriada ali, o destino ainda pode apagar a cópia dele como órfã. Pare **todos** os clientes que escrevem ou
-  abrem séries com criação.
-- **O nó entra no cluster com o catálogo vazio, conta voto e pode vir a ser líder.** Só faça isso com todos os outros
-  storages no ar e o líder estável, e não reinicie nenhum até ele sincronizar.
-- **Não deixe o disco antigo voltar com esse id** depois disso.
-
-Passos, com `storage-4` como o nó perdido:
-
-1. Pare os clientes que escrevem. Confira `REACHABLE=true` e `CAT_LAG 0` em todos os outros storages.
-2. Rode `ngrrd_admin maintenance storage-4 --reason "nó perdido"`. É aceito com o nó fora do ar. Assim ele não recebe
-   séries e o rebalanceador não mexe nas dele. Um nó anterior à 8.16.0 não aceita a marca: use `drain`, e repita a
-   exclusão que responder `REFUSED_MIGRATING`.
-3. Suba o `storage-4` com o mesmo id, a mesma configuração e os diretórios vazios. Espere `REACHABLE=true`, `CAT_LAG 0` e
-   `Sync completed` de todos os mapas no log dele. Se ele aparecer em `EPOCA PENDENTE DE ADMIT`, **não** o admita.
-4. Pegue a lista de séries no log dele: o reconciliador local escreve `MISSING_SERIES série=<série>` para cada série que o
-   catálogo lhe atribui, a cada ciclo (10 min por padrão). A CLI não tem essa lista. Compare a quantidade com a da recusa
-   do `forget-node`.
-5. Exclua cada uma, com o corte **no futuro**, depois do fim da hora corrente:
-
-   ```bash
-   ngrrd_admin series-delete '<série>' --last-write-before $(( ($(date +%s) + 7200) * 1000 ))
-   ```
-
-   Sem `--last-write-before`, ou com a hora atual, a resposta é sempre `REFUSED_RECENT_WRITE`: o nó vazio não tem
-   histórico e assume que recebeu dados na hora corrente. As 2 h valem para o intervalo de recebimento padrão, de 1 h
-   (`ngrrd.series.receiptIntervalMillis`). O corte no futuro também desliga a proteção contra apagar série com escrita
-   recente: use-o só nas séries dessa lista.
-6. Espere outro ciclo do reconciliador sem `MISSING_SERIES`. Pare o `storage-4` e rode `ngrrd_admin forget-node storage-4`
-   (com a regra do registrador de época, acima).
-7. Só então religue os clientes. As séries excluídas renascem vazias, nos outros storages, quando forem abertas com
-   criação.
+Se os dados não puderem ser recuperados, não improvise um procedimento para tirar o nó: subir um nó vazio com o mesmo id,
+ou apagar arquivos do catálogo, pode destruir cópias boas que estejam em outros storages.
 
 ### Reativar um nó drenado
 

@@ -243,8 +243,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   "Migração parada em `MIGRATING`". O defeito já existia na 8.15. A recusa agora separa os motivos: a que vem só de
   migração de entrada não manda mais drenar.
 - **Nó perdido que ainda é dono de série `ACTIVE` continua sem saída por comando.** O `forget-node` recusa, como na 8.15.0,
-  e agora diz que repetir não resolve. Enquanto o nó está no catálogo, criar e excluir séries falha no cluster inteiro. O
-  guia de operação explica os efeitos e o que ainda dá para fazer em "Nó que não volta mais".
+  e agora diz que repetir não resolve. Enquanto um nó do catálogo está fora do ar, criar e excluir séries falha no cluster
+  inteiro; na criação já é assim desde a 8.10.0. Não há procedimento testado para retirar esse nó. O guia de operação
+  explica os efeitos e o que ainda dá para fazer em "Nó que não volta mais".
 - **Aviso na promoção a `DRAINED`:** um nó é promovido sem esperar por registros `MIGRATING` que o líder não conduz.
   Isso não mudou, mas o líder agora emite `NGRRD_NODE_DRAINED_MIGRATING` em `WARNING`, uma vez por promoção, com a
   quantidade e um exemplo: um nó nessa situação não pode ser desligado ainda. Um líder 8.15 não emite o aviso.
