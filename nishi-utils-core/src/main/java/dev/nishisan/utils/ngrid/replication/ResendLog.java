@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -106,6 +107,8 @@ final class ResendLog implements Closeable {
     static final String WRITES_REFUSED_MARKER = "NGRID_OPLOG_WRITES_REFUSED";
     /** INFO marker: the topic accepts appends again after {@link #WRITES_REFUSED_MARKER}. */
     static final String WRITES_RESUMED_MARKER = "NGRID_OPLOG_WRITES_RESUMED";
+    /** SEVERE marker: the log, as found on disk, has two different operations under one sequence. */
+    static final String SEQUENCE_REUSED_MARKER = "NGRID_OPLOG_SEQUENCE_REUSED";
     private static final long WRITES_REFUSED_LOG_INTERVAL_NANOS = 60_000_000_000L;
 
     /** Only for the log: the directory name is a sanitized, hashed form of it. */
@@ -158,6 +161,7 @@ final class ResendLog implements Closeable {
     private void open() {
         lock.lock();
         boolean opened = false;
+        SequenceAudit audit = new SequenceAudit();
         try {
             Files.createDirectories(dir);
             try (var stream = Files.newDirectoryStream(dir, SEGMENT_PREFIX + "*" + SEGMENT_SUFFIX)) {
@@ -166,7 +170,7 @@ final class ResendLog implements Closeable {
                 files.sort((a, b) -> Long.compare(segmentIdOf(a), segmentIdOf(b)));
                 for (Path file : files) {
                     long id = segmentIdOf(file);
-                    Segment segment = Segment.recover(file, fsync);
+                    Segment segment = Segment.recover(file, fsync, audit::inspect);
                     if (segment.count == 0) {
                         segment.close();
                         Files.deleteIfExists(file);
@@ -179,6 +183,7 @@ final class ResendLog implements Closeable {
             }
             active = segments.isEmpty() ? null : segments.get(segments.size() - 1);
             opened = true;
+            audit.report();
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to open resend log at " + dir, e);
         } finally {
@@ -187,6 +192,48 @@ final class ResendLog implements Closeable {
                 segments.forEach(Segment::close);
             }
             lock.unlock();
+        }
+    }
+
+    /**
+     * Looks, while the log opens, for a sequence given to two different operations. Up to 8.15.0 a leader that
+     * crashed could come back with its counter behind its own op-log and number new operations over the old ones. Only
+     * a record that does not go up in write order is looked into, and the same operation written twice (a relay entry
+     * applied again after a crash) is not reuse.
+     */
+    private final class SequenceAudit {
+        private long highest = Long.MIN_VALUE;
+        private long reusedSequence;
+        private Path reusedIn;
+
+        /** Called with each recovered record, in write order, before {@code segment} indexes it. */
+        void inspect(Segment segment, RelayEntry entry) {
+            if (entry.sequence() > highest) {
+                highest = entry.sequence();
+                return;
+            }
+            if (reusedIn != null) {
+                return;
+            }
+            byte[] earlier = segment.readFrame(entry.sequence());
+            for (int i = segments.size() - 1; earlier == null && i >= 0; i--) {
+                earlier = segments.get(i).readFrame(entry.sequence());
+            }
+            if (earlier != null && !RelayEntryCodec.decode(earlier).operationId().equals(entry.operationId())) {
+                reusedSequence = entry.sequence();
+                reusedIn = segment.file;
+            }
+        }
+
+        void report() {
+            if (reusedIn == null) {
+                return;
+            }
+            log(Level.SEVERE, SEQUENCE_REUSED_MARKER + " topic=" + topic + " seq=" + reusedSequence + " file="
+                    + reusedIn + ": from this sequence on, the op-log has different operations under the same numbers,"
+                    + " written before 8.16.0 by a leader that came back from a crash. A follower gets only one of"
+                    + " each pair, so the nodes may differ on this topic. Nothing is changed: the records leave with"
+                    + " the retention", null);
         }
     }
 
@@ -417,6 +464,20 @@ final class ResendLog implements Closeable {
         }
     }
 
+    /** Highest sequence still retained, or {@code -1} when empty. The active segment is never dropped by retention. */
+    long newestSequence() {
+        lock.lock();
+        try {
+            long max = -1L;
+            for (Segment segment : segments) {
+                max = Math.max(max, segment.maxSequence);
+            }
+            return max;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /**
      * Drops ALL segments and resets the log to empty, keeping it open for new appends (issue
      * tems#9, D8). Used when a snapshot install replaces the node's state: the local binlog still
@@ -539,10 +600,11 @@ final class ResendLog implements Closeable {
             }
         }
 
-        static Segment recover(Path file, boolean fsync) throws IOException {
+        /** @param onRecord called with each record found, in write order, before it is indexed */
+        static Segment recover(Path file, boolean fsync, BiConsumer<Segment, RelayEntry> onRecord) throws IOException {
             Segment segment = new Segment(file, new RandomAccessFile(file.toFile(), "rw"), fsync);
             try {
-                segment.scan();
+                segment.scan(onRecord);
                 return segment;
             } catch (IOException | RuntimeException e) {
                 segment.close();
@@ -551,7 +613,7 @@ final class ResendLog implements Closeable {
         }
 
         /** Rebuilds the index from the file and cuts a torn trailing record. */
-        private void scan() throws IOException {
+        private void scan(BiConsumer<Segment, RelayEntry> onRecord) throws IOException {
             long size = raf.length();
             long pos = 0;
             ByteBuffer lenBuf = ByteBuffer.allocate(LEN_PREFIX);
@@ -571,6 +633,7 @@ final class ResendLog implements Closeable {
                 byte[] frame = new byte[recordLen - TIMESTAMP_BYTES];
                 record.get(frame);
                 RelayEntry entry = RelayEntryCodec.decode(frame);
+                onRecord.accept(this, entry);
                 indexRecord(entry.sequence(), timestamp, pos, recordLen);
                 pos += LEN_PREFIX + recordLen;
             }
