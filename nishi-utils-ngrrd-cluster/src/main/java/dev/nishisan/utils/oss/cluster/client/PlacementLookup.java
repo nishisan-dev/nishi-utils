@@ -146,6 +146,17 @@ public interface PlacementLookup {
     void invalidate(String seriesKey);
 
     /**
+     * Como {@link #invalidate}, mas só se a entrada ainda for {@code seen}, lida antes por
+     * {@link #placementCached}: outra thread pode já ter posto no lugar a resposta do líder. O default
+     * confere e descarta em dois passos; {@link PlacementResolver} faz os dois sob o mesmo lock.
+     */
+    default void invalidateIfUnchanged(String seriesKey, SeriesPlacement seen) {
+        if (placementCached(seriesKey).filter(seen::equals).isPresent()) {
+            invalidate(seriesKey);
+        }
+    }
+
+    /**
      * Aponta a entrada do cache de rotas para {@code ownerNodeId} sem consultar
      * o líder — usado quando uma resposta {@code WRONG_OWNER} já traz o dono
      * correto.

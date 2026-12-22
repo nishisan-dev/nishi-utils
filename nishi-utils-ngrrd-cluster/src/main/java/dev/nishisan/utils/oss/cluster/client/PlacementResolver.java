@@ -182,6 +182,11 @@ public final class PlacementResolver implements PlacementLookup {
         cache.invalidate(seriesKey);
     }
 
+    @Override
+    public void invalidateIfUnchanged(String seriesKey, SeriesPlacement seen) {
+        cache.invalidateIfUnchanged(seriesKey, seen.ownerNodeId(), seen.generationId(), seen.updatedAtEpochMs());
+    }
+
     /**
      * Registra a dica de dono de um {@code WRONG_OWNER} (#177) sem deixá-la passar por mais fresca do que
      * é: ela leva o {@code updatedAtEpochMs} da entrada que contradiz, nunca o relógio do cliente. Uma dica

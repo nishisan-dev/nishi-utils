@@ -413,6 +413,26 @@ final class BoundedRouteCache implements RouteCache {
     }
 
     /**
+     * Descarta a entrada {@code ACTIVE} da série só se ela ainda tem este dono, esta geração e este carimbo: quem a leu
+     * e a viu falhar não pode levar junto a que outra thread gravou depois.
+     */
+    void invalidateIfUnchanged(String seriesKey, String ownerNodeId, String generationId, long updatedAtEpochMs) {
+        Stripe stripe = stripe(seriesKey);
+        stripe.lock.lock();
+        try {
+            RouteEntry current = stripe.entries.get(seriesKey);
+            if (current != null && current.state() == RouteEntry.State.ACTIVE
+                    && Objects.equals(current.ownerNodeId(), ownerNodeId)
+                    && Objects.equals(current.generationId(), generationId)
+                    && current.updatedAtEpochMs() == updatedAtEpochMs) {
+                stripe.remove(seriesKey);
+            }
+        } finally {
+            stripe.lock.unlock();
+        }
+    }
+
+    /**
      * {@inheritDoc}
      *
      * <p>A entrada criada aqui não tem carimbo de placement ({@code updatedAtEpochMs = 0}) nem definição: quem escreve

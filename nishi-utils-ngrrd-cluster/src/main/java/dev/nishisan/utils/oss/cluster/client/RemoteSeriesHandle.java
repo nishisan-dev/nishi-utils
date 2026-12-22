@@ -82,7 +82,8 @@ import java.util.logging.Logger;
  *
  * <p>Na reabertura e na abertura somente leitura, o dono pode vir do cache de rotas do cliente, que não tem réplica do
  * catálogo (8.17) e pode estar velho de horas. Se esse dono não responde, ou diz que a geração foi apagada a um handle
- * ainda sem geração, o líder é consultado antes de a abertura insistir ou falhar.</p>
+ * ainda sem geração, o líder é consultado antes de a abertura insistir ou falhar. Uma geração diferente no cache nunca
+ * encerra o handle: quem diz que a geração dele acabou é o líder, ou o dono ao recusar essa mesma geração.</p>
  *
  * <p>Antes de todo {@code OPEN} de handle somente leitura, o dono precisa anunciar
  * {@code open.createIfMissing} ({@link NodeCapabilities}); e um {@code OK} precisa trazer a confirmação
@@ -358,14 +359,21 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         SeriesPlacement relocated = null;
         for (;;) {
             boolean writable = state.get().writable();
+            boolean fromLeader = relocated != null;
             // O que vem do cache pode ter horas: se o dono não responder, é preciso perguntar ao líder.
-            boolean fromCache = relocated == null && (!writable || generation != null)
+            boolean fromCache = !fromLeader && (!writable || generation != null)
                     && resolver.placementCached(seriesKey).isPresent();
-            SeriesPlacement placement = relocated != null ? relocated : resolvePlacement(writable, retry.remaining());
+            SeriesPlacement placement = fromLeader ? relocated : resolvePlacement(writable, retry.remaining());
             relocated = null;
             CachedOwnerCheck cachedOwner = fromCache ? new CachedOwnerCheck(placement, retry) : null;
-            if (generation != null && !generation.equals(placement.generationId()))
-                throw terminal(SeriesStatus.SERIES_DELETED, "series generation changed: " + seriesKey);
+            if (generation != null && !generation.equals(placement.generationId())) {
+                if (fromLeader) {
+                    throw terminal(SeriesStatus.SERIES_DELETED, "series generation changed: " + seriesKey);
+                }
+                // Só o líder diz que a geração do handle acabou. A resposta dele volta aqui como relocated.
+                relocated = confirmGenerationAtLeader(placement, retry);
+                continue;
+            }
             String candidateOwner = placement.ownerNodeId();
             if (!writable) {
                 if (cachedOwner != null && !cachedOwner.advertises(StorageCapabilities.OPEN_CREATE_IF_MISSING)) {
@@ -709,6 +717,46 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         } catch (SeriesNotFoundException absent) {
             if (writable && generation != null) throw terminal(SeriesStatus.SERIES_DELETED, "series removed: " + seriesKey);
             throw absent;
+        }
+    }
+
+    /**
+     * Placement da série no líder, depois de o cache de rotas mostrar outra geração que não a do handle: a entrada pode
+     * ser mais velha que ele. Ela sai do cache antes da pergunta, para a próxima abertura não partir dela.
+     *
+     * <p>Uma falha da consulta deixa a geração desconhecida, e nunca encerra o handle: a pergunta se repete com espera
+     * até o prazo da operação, e a falha sobe como veio. Numa tentativa única de reabertura não há repetição; também não
+     * se repete {@code UNSUPPORTED_BY_NODE} (líder sem a consulta) nem {@code CLOSED}.</p>
+     *
+     * @throws NgrrdClusterException {@code SERIES_DELETED}, com o handle gravável já terminal, se o líder confirma a
+     *         ausência da série
+     * @throws SeriesNotFoundException se o líder confirma a ausência e o handle é somente leitura
+     */
+    private SeriesPlacement confirmGenerationAtLeader(SeriesPlacement stale, OperationRetry retry) {
+        resolver.invalidateIfUnchanged(seriesKey, stale);
+        for (int attempt = 1;; attempt++) {
+            Duration remaining = retry.remaining();
+            try {
+                return resolver.resolveExistingAtLeader(seriesKey,
+                        remaining.compareTo(requestTimeout) < 0 ? remaining : requestTimeout);
+            } catch (SeriesNotFoundException absent) {
+                if (state.get().writable()) {
+                    throw terminal(SeriesStatus.SERIES_DELETED, "series removed: " + seriesKey);
+                }
+                throw absent;
+            } catch (NgrrdClusterException e) {
+                long remainingMs = retry.deadline.remainingMs(null);
+                if (remainingMs <= 0 && retry.deadline.extended()) {
+                    throw retry.deadline.maintenanceTimeout(e);
+                }
+                if (retry.deadline.singleAttempt() || remainingMs <= 0 || e.code() == ErrorCode.CLOSED
+                        || e.code() == ErrorCode.UNSUPPORTED_BY_NODE) {
+                    throw e;
+                }
+                LOGGER.log(Level.FINE, e, () -> "Falha ao confirmar no líder a geração de " + seriesKey + " (cache: "
+                        + stale.generationId() + ", handle: " + generation + "); repetindo dentro do prazo");
+                sleepQuietly(Duration.ofMillis(Math.min(remainingMs, retryPolicy.backoffFor(attempt).toMillis())));
+            }
         }
     }
 
