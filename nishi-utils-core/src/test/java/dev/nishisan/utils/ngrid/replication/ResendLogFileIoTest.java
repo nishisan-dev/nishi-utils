@@ -282,10 +282,7 @@ class ResendLogFileIoTest {
             appendExpecting(log, expected, 1L, 40);
             Object segment = activeSegment(log);
             FailingFile file = new FailingFile(onlySegment(tempDir));
-            RandomAccessFile original = (RandomAccessFile) segmentField("raf").get(segment);
-            file.seek(original.getFilePointer());
-            segmentField("raf").set(segment, file);
-            original.close();
+            replaceFile(segment, file);
             appendExpecting(log, expected, 2L, 40);
             if (readBeforeFailure) {
                 assertNotNull(log.get(1L));
@@ -304,6 +301,67 @@ class ResendLogFileIoTest {
             assertFileHoldsExactly(onlySegment(tempDir), expected);
             assertContent(log, expected);
             assertEquals(-1L, pointerAfterFailure, "a gravação que falhou deixa o ponteiro desconhecido");
+        }
+        assertReopenedContent(tempDir, 1_000, expected);
+    }
+
+    /**
+     * O registro recusado some do arquivo na hora: um restart logo depois não o encontra, e um registro
+     * mais curto gravado no lugar dele não deixa resto atrás de si.
+     */
+    @Test
+    @DisplayName("Gravação que falha no meio não deixa sobra, nem atrás de um registro mais curto")
+    void gravacaoQueFalhaNoMeioNaoDeixaSobra() throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (ResendLog log = open(tempDir, 1_000, false)) {
+            appendExpecting(log, expected, 1L, 40);
+            FailingFile file = new FailingFile(onlySegment(tempDir));
+            replaceFile(activeSegment(log), file);
+
+            file.failNextWrite = true;
+            assertFalse(log.append(2L, TIMESTAMP, frame(2L, 400)));
+            long sizeAfterFailure = Files.size(onlySegment(tempDir));
+            long bytesAfterFailure = log.totalBytes();
+
+            appendExpecting(log, expected, 2L, 0);
+            assertFileHoldsExactly(onlySegment(tempDir), expected);
+            assertEquals(bytesAfterFailure, sizeAfterFailure, "a gravação que falhou deixou sobra no arquivo");
+        }
+        assertReopenedContent(tempDir, 1_000, expected);
+    }
+
+    /**
+     * Falham a gravação e o corte. Aceitar outra gravação enterraria a sobra num segmento que ninguém
+     * mais corta, no mesmo segmento ou no seguinte, se ele já tiver idade para rolar.
+     */
+    @ParameterizedTest(name = "segmento com idade para rolar={0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("Enquanto a sobra não puder ser cortada, a gravação é recusada")
+    void gravacaoERecusadaEnquantoASobraNaoForCortada(boolean dueToRoll) throws Exception {
+        TreeMap<Long, byte[]> expected = new TreeMap<>();
+        try (ResendLog log = new ResendLog(tempDir, 1_000, Duration.ofHours(1), 0L, Duration.ZERO,
+                1_000_000L, 0, false)) {
+            appendExpecting(log, expected, 1L, 40);
+            Object segment = activeSegment(log);
+            FailingFile file = new FailingFile(onlySegment(tempDir));
+            replaceFile(segment, file);
+
+            file.failNextWrite = true;
+            file.failTruncate = true;
+            assertFalse(log.append(2L, TIMESTAMP, frame(2L, 400)));
+            if (dueToRoll) {
+                segmentField("firstAppendMillis").setLong(segment, 0L);
+            }
+            assertFalse(log.append(2L, TIMESTAMP, frame(2L, 0)), "gravação aceita com a sobra no arquivo");
+            assertEquals(1, log.segmentCount());
+            assertContent(log, expected);
+
+            file.failTruncate = false;
+            appendExpecting(log, expected, 2L, 0);
+            appendExpecting(log, expected, 3L, 40);
+            assertEquals(dueToRoll ? 2 : 1, log.segmentCount());
+            assertDirectoryHoldsExactly(tempDir, expected);
+            assertContent(log, expected);
         }
         assertReopenedContent(tempDir, 1_000, expected);
     }
@@ -481,10 +539,11 @@ class ResendLogFileIoTest {
         assertReopenedContent(tempDir, 5, expected);
     }
 
-    /** Arquivo de segmento cuja próxima gravação, quando pedido, grava metade dos bytes e falha. */
+    /** Arquivo de segmento que, quando pedido, grava só metade da próxima gravação ou recusa o corte. */
     private static final class FailingFile extends RandomAccessFile {
 
         private boolean failNextWrite;
+        private boolean failTruncate;
 
         FailingFile(Path file) throws IOException {
             super(file.toFile(), "rw");
@@ -499,6 +558,22 @@ class ResendLogFileIoTest {
             }
             super.write(bytes);
         }
+
+        @Override
+        public void setLength(long newLength) throws IOException {
+            if (failTruncate) {
+                throw new IOException("falha simulada no corte");
+            }
+            super.setLength(newLength);
+        }
+    }
+
+    /** Troca o arquivo do segmento por {@code file}, com o ponteiro onde estava. */
+    private static void replaceFile(Object segment, RandomAccessFile file) throws Exception {
+        RandomAccessFile original = (RandomAccessFile) segmentField("raf").get(segment);
+        file.seek(original.getFilePointer());
+        segmentField("raf").set(segment, file);
+        original.close();
     }
 
     private static Object activeSegment(ResendLog log) throws ReflectiveOperationException {

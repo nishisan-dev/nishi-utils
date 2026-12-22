@@ -83,6 +83,11 @@ import java.util.logging.Logger;
  * lock and a read must never displace the next append. Reads always seek. An append reuses the
  * pointer, saving a system call, only when it is known to be at the append position: right after
  * another append that succeeded. Every read, failed write and truncation makes it unknown.
+ *
+ * <p>Failed appends: a record whose write or {@code fsync} fails is refused, and the file is cut back
+ * to where the record started, so a restart can neither bring the refused record back nor find its
+ * remains behind a shorter one. If the cut fails too, it is retried before the next append (and before
+ * the segment rolls), which is refused for as long as the cut does not succeed.
  */
 final class ResendLog implements Closeable {
 
@@ -187,6 +192,10 @@ final class ResendLog implements Closeable {
 
     private boolean appendLocked(long sequence, long timestamp, byte[] frame) {
         try {
+            if (active != null) {
+                // Before the roll check: a segment that is no longer active is never cut again.
+                active.dropRefusedTail();
+            }
             if (active == null || active.count >= segmentMaxEntries
                     || active.shouldRollByAge(segmentMaxAgeMillis)
                     || active.shouldRollBySize(segmentMaxBytes)) {
@@ -412,7 +421,10 @@ final class ResendLog implements Closeable {
         private int count;
         /** Where the file pointer is, or {@link #UNKNOWN} unless the last access was a whole append. */
         private long filePointer = UNKNOWN;
+        /** End of the last accepted record; nothing past it belongs to the log. */
         private long writePosition;
+        /** Whether the file may hold bytes of a refused record past {@link #writePosition}. */
+        private boolean refusedTail;
         private long minSequence = Long.MAX_VALUE;
         private long maxSequence = Long.MIN_VALUE;
         private long maxTimestamp;
@@ -490,14 +502,38 @@ final class ResendLog implements Closeable {
             buf.putLong(timestamp);
             buf.put(frame);
             long startOffset = writePosition;
-            write(buf.array(), startOffset);
-            // Advances only over a whole record: after a write that failed halfway, the next append
-            // starts at the same offset instead of leaving a partial record before a valid one.
+            refusedTail = true; // until the record is whole and, with fsync, durable
+            try {
+                write(buf.array(), startOffset);
+                if (fsync) {
+                    raf.getFD().sync();
+                }
+            } catch (IOException e) {
+                try {
+                    dropRefusedTail();
+                } catch (IOException cutFailure) {
+                    e.addSuppressed(cutFailure); // still marked: retried before the next append
+                }
+                throw e;
+            }
+            refusedTail = false;
             writePosition = startOffset + buf.capacity();
+            indexRecord(sequence, timestamp, startOffset, recordLen);
+        }
+
+        /**
+         * Cuts what a refused append left past {@link #writePosition}; does nothing if there is none.
+         * With fsync on, the cut only counts once it is durable, as the record it removes would have.
+         */
+        void dropRefusedTail() throws IOException {
+            if (!refusedTail) {
+                return;
+            }
+            truncateFile(writePosition);
             if (fsync) {
                 raf.getFD().sync();
             }
-            indexRecord(sequence, timestamp, startOffset, recordLen);
+            refusedTail = false;
         }
 
         /** Inserts (sequence, offset, length) keeping {@link #sequences} sorted ascending. */
