@@ -1252,7 +1252,9 @@ ngrrd:
   só gera RPC. Use `flushMode onShutdown`: o `CLOSE` remoto de cada série, no desalojamento do cache
   ou no shutdown do coordinator, já faz checkpoint + close no nó. O commit no modo janela das marcas
   ([seção 5.2](ngrrd-cluster.md#52-marcas-de-escrita-8120)) não depende do flush remoto.
-- **Janela de perda.** Uma escrita confirmada pelo dono fica durável no próximo ciclo local,
+- **Janela de perda.** Com durabilidade `FSYNC`, uma escrita confirmada pelo dono fica durável no próximo ciclo
+  local. Com `OS_CACHE`, o ciclo **não** faz `fsync` e não torna a escrita durável: ver
+  [o que se perde numa queda](#queda-com-fsync-e-com-os_cache-o-que-se-perde). O próximo ciclo sai,
   tipicamente em até ~1,8 × `interval`: a pausa entre ciclos mais a fração `spreadFraction` do intervalo
   (80% por padrão, desde a 8.15.0 configurável) que o ciclo leva para espalhar os disparos. Uma série ocupada no disparo (`skippedBusy`), um checkpoint que
   falhou ou um ciclo com overrun fica para o ciclo seguinte, e aí a janela passa de ~2,8 × `interval`.
@@ -1260,7 +1262,70 @@ ngrrd:
   aceitável num crash abrupto do nó.
 - **Falha no checkpoint do `CLOSE`.** O nó só loga a falha (`WARNING`, `closeQuietly`) e responde
   `OK`, e o cliente não recebe o erro. Se a aplicação precisa da confirmação, peça `CHECKPOINT`
-  antes do `CLOSE`.
+  antes do `CLOSE`. Essa confirmação só vale como `fsync` em série `FSYNC`.
+
+### Queda com `FSYNC` e com `OS_CACHE`: o que se perde
+
+A durabilidade de uma série vem do `durability` pedido no `open` do cliente e, sem ele, de
+`ngrrd.defaultDurability` no nó (padrão `FSYNC`). No cluster, o `spec.storage.durability` do YAML da
+definição não é consultado.
+
+Com `OS_CACHE`, o checkpoint local e o `CHECKPOINT`/`FLUSH` remotos gravam no cache de páginas do
+sistema operacional e **não** chamam `fsync`. Continuam fazendo `fsync`: o fechamento do handle
+(`CLOSE`, ociosidade, despejo LRU, shutdown do nó) e a imagem instalada no destino de uma migração.
+
+Uma amostra confirmada passa por duas camadas antes de chegar ao disco:
+
+1. **Memória do processo** (inclui a fila do writer e o ponto em consolidação). A série vai para o cache
+   do sistema quando uma amostra cruza o passo do arquivo mais fino ou quando passa o checkpoint. O teto é
+   o menor entre esse passo e ~1,8 × `interval`.
+2. **Cache do sistema.** Sem `fsync`, o kernel começa a gravar a página suja entre ~30 e 35 s depois
+   (`dirty_expire_centisecs` 3000 mais `dirty_writeback_centisecs` 500, padrões do Linux). A passada de
+   gravação ainda leva o tempo `T` para descer os dados sujos.
+
+A tabela vale para os dois `writeMode` do volume, com checkpoint local ligado. `passo` é o do arquivo
+mais fino (em geral o passo-base) e o valor é a idade máxima da amostra que pode se perder:
+
+| Queda | `FSYNC` | `OS_CACHE` |
+|---|---|---|
+| (a) Só do processo | menor(`passo`, 1,8 × `interval`) | menor(`passo`, 1,8 × `interval`) |
+| (b) Da máquina | menor(`passo` + 35 s + `T`, 1,8 × `interval`) | menor(`passo`, 1,8 × `interval`) + 35 s + `T` |
+
+Na queda só do processo, o cache do sistema sobrevive. Na queda da máquina com `FSYNC`, o checkpoint
+seguinte força o que o kernel ainda não gravou, e por isso o total não passa de 1,8 × `interval`. Com
+`OS_CACHE` não há esse limite: ele depende de `T`.
+
+O `writeMode` não muda a camada do processo nem o momento em que o kernel começa a gravar. Muda `T`, que
+tende a ser maior em `mmap` (o padrão), porque uma escrita via mmap pode sujar uma faixa bem maior que os
+bytes escritos ([blob volume §10.1](ngrrd-blob-volume.md#101-modo-de-escrita-writemode-8130)). **`T`
+não tem limite conhecido sem medição** no disco e na carga do nó.
+
+Exemplo com `interval` de 300 s (o padrão), em que 1,8 × 300 = 540 s:
+
+| `passo` | (a) processo, os dois modos | (b) máquina, `FSYNC` | (b) máquina, `OS_CACHE` |
+|---|---|---|---|
+| 60 s | menor(60, 540) = 60 s | menor(60 + 35 + `T`, 540) = 95 s + `T`, até 540 s | menor(60, 540) + 35 = 95 s + `T` |
+| 300 s | menor(300, 540) = 300 s | menor(300 + 35 + `T`, 540) = 335 s + `T`, até 540 s | menor(300, 540) + 35 = 335 s + `T` |
+| 900 s | menor(900, 540) = 540 s | menor(900 + 35 + `T`, 540) = 540 s | menor(900, 540) + 35 = 575 s + `T` |
+
+São tetos. Com uma única amostra por passo, cada amostra já cruza o passo e vai para o cache do sistema
+ao ser aplicada; o teto do processo é atingido quando chegam amostras mais frequentes que o passo.
+
+Os valores supõem:
+
+- valores padrão do kernel para a gravação de páginas sujas;
+- disco respondendo até o momento da queda;
+- série não pulada (`skippedBusy` ou falha) e ciclo sem atraso, senão o termo 1,8 × `interval` passa a
+  ~2,8 × `interval`.
+
+Sem `fsync` também não há ordem garantida entre as páginas: depois de uma queda da máquina, a série em
+`OS_CACHE` pode ficar com parte das escritas recentes e sem outras anteriores a elas.
+
+**Como conferir.** Em `ngrrd-admin metrics <nó>`, `localCheckpoint.checkpointed` crescendo com
+`localCheckpoint.forceMsMax` em 0 é o sinal de checkpoint sem `fsync`. É um indício, não prova: o valor é
+em milissegundos truncados (um `fsync` abaixo de 1 ms também aparece como 0) e cobre só os últimos 60 a
+120 s (cai a 0 na pausa entre ciclos). Leia durante um ciclo e confirme pela configuração
+(`ngrrd.defaultDurability` e o `durability` usado pelos clientes).
 
 ### Ordem de deploy
 
@@ -1306,7 +1371,8 @@ enxergar fill, `NOT_OPEN`, exclusões e latência. Referência técnica em
   (padrão `2`) estende o TTL de uma série para `max(handleIdleTtl, 2 × baseStepSec)`. Séries de passo
   longo (ex.: 900 s com TTL de 15 min) deixam de ser fechadas e reabertas a cada passo e **deixam de ganhar
   o checkpoint incidental do fechamento por ociosidade**. Se a durabilidade delas dependia disso, ligue o
-  checkpoint local. `0` restaura o TTL global.
+  checkpoint local. Em `OS_CACHE` isso não basta, porque o checkpoint local não faz `fsync` e o fechamento faz
+  ([o que se perde numa queda](#queda-com-fsync-e-com-os_cache-o-que-se-perde)). `0` restaura o TTL global.
 - **Crescimento de shard sem *probing*.** A série sempre vai para o shard calculado pelo hash; o shard
   cresce em passos de `segmentBytes`. Nada muda em disco. O tempo de cada crescimento é medido
   (`volume.shardGrow*`).
@@ -1432,8 +1498,9 @@ Resumo operacional (protocolo completo na [seção 5.3](ngrrd-cluster.md#53-libe
   confirme o offset se `allReleased()`.
 - O `timeout` do `release` precisa ser **menor** que o prazo do grupo para o callback.
 - O padrão não faz checkpoint (ACK do dono, sem fsync) nem manda `CLOSE`. Com `checkpoint: true` a
-  garantia é fsync no dono, ao custo de uma RPC por série. O `ngrrd.checkpoint` limita a janela de
-  perda do padrão **só se estiver ligado no nó** (vem desligado).
+  garantia é fsync no dono, ao custo de uma RPC por série (só em série `FSYNC`: em `OS_CACHE` o checkpoint
+  não faz `fsync`). O `ngrrd.checkpoint` limita a janela de perda do padrão **só se estiver ligado no nó** (vem
+  desligado); em `OS_CACHE`, ver [o que se perde numa queda](#queda-com-fsync-e-com-os_cache-o-que-se-perde).
 - Marcas criadas depois do início do release não colhem as falhas da série liberada; só uma marca aberta
   antes pode tê-las colhido, e então elas não aparecem no `ReleaseResult`. Se outro handle gravável do
   mesmo cliente segura a rota da série, o release só drena (não a aposenta nem fecha o handle alheio).
