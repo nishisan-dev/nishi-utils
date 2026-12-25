@@ -1804,6 +1804,9 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   - As amostras de uma faixa esperam em memória até completar um lote (`batchMaxSamples`, no máximo 1.024 amostras). São
     até 32 lotes por nó, 16 mil amostras com o padrão, que contam em `spillSamples` e não no teto do disco. Com o
     destino de volta, elas saem sem esperar o lote.
+  - Se um destino some e não volta, as amostras dele ficam no spill sem prazo, até a série trocar de dono (seguem para
+    ele), trocar de geração (são descartadas) ou o cliente fechar (contam como falha). Até lá, ocupam o teto; com o
+    spill cheio, as escritas das séries que dependem dele bloqueiam.
   - Mudar amostras de faixa pode ocupar mais disco do que elas ocupavam. Se um lote não cabe no teto do nó, as amostras
     ficam na faixa principal, na ordem, e as séries de nós no ar continuam saindo de trás delas, mais devagar.
   - Os blocos que a varredura regrava entram na média de `spillBytesPerSample` e costumam ser menores. Com as médias
@@ -1821,8 +1824,9 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   `teto do nó / 1024`, no máximo 16 MiB: são no máximo 32 MiB por nó. Com 30 nós de teto igual à metade do total, cerca
   de 3% do total; com teto por nó igual ao total, que a configuração aceita, cerca de 6%. Num disco sem folga, desconte
   essa margem do `maxBytesTotal`. O total é conferido só na admissão: ele não conta esse resto, nem o que as amostras já
-  admitidas ocupam a mais ao mudar de faixa. Nos testes, com 8 e com 30 spills e o total cheio, a soma chegou no máximo
-  a 0,96 do total, inclusive com teto por nó igual ao total.
+  admitidas ocupam a mais ao mudar de faixa. Esse crescimento também não entra nos ~3% e ~6% acima: só o teto de cada nó
+  o limita. Nos testes que forçam a mudança de tudo de faixa, com lote 10, o total cheio e 8 e 30 spills, a soma chegou
+  no máximo a 0,96 do total, inclusive com teto por nó igual ao total, em que o limite calculado com 30 spills é 1,06.
 
 - **O spill não sobrevive ao reinício do cliente.** Ele guarda amostras só enquanto o processo vive:
 
