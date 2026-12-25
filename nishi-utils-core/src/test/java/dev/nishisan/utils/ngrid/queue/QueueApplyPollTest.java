@@ -64,26 +64,6 @@ class QueueApplyPollTest {
         service.close();
     }
 
-    /**
-     * O líder descartou "a" e "b" por vencimento, sem replicar, e entregou "c". O seguidor atrasado aplica essa
-     * única remoção quando tudo já venceu nele: tira um registro só, e "d", que ninguém consumiu, continua lá.
-     */
-    @Test
-    void seguidorAtrasadoRemoveUmRegistroPorPoll() throws Exception {
-        QueueClusterService<String> follower = service(expiring());
-        apply(follower, offer("a"));
-        apply(follower, offer("b"));
-        Thread.sleep(TTL.toMillis() + 200);
-        apply(follower, offer("c"));
-        apply(follower, offer("d"));
-        apply(follower, QueueReplicationCommand.poll("c"));
-        assertEquals(3, follower.queue().getRecordCount());
-        // Promovido, ele descarta os vencidos ao ler e entrega "c" de novo: repetido, nunca perdido.
-        assertEquals(Optional.of("c"), follower.peek());
-        assertEquals(2, follower.queue().getRecordCount());
-        follower.close();
-    }
-
     private static NQueue.Options expiring() {
         return NQueue.Options.defaults().withExpireAfterWrite(TTL);
     }

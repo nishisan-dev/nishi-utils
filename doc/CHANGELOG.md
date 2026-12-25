@@ -251,8 +251,9 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
 - **Consumidor parado depois da compactação:** o líder guarda a posição no arquivo de onde cada consumidor continua. A
   compactação desloca os registros, e a posição antiga podia cair no meio de um deles: todo `poll` daquele consumidor
   passava a lançar. Agora a posição é descartada quando o arquivo muda, e o registro é procurado pelo índice.
-- **POLL replicado:** não bloqueia mais a fila quando a encontra vazia, e remove só o primeiro registro. Com
-  `expireAfterWrite`, um seguidor atrasado podia remover também um item que ninguém consumiu.
+- **POLL replicado:** não bloqueia mais a fila quando a encontra vazia. Com `expireAfterWrite`, o seguidor só descarta
+  os vencidos que estão antes do item que o líder entregou. Antes descartava tudo o que tivesse vencido nele, e um
+  seguidor atrasado podia remover também um item que ninguém consumiu.
 - **Como recuperar uma fila atingida em versão anterior:** ver "Recuperacao depois de uma falha" em
   [`nqueue-readme.md`](nqueue-readme.md).
 - **Queda de energia:** só `withFsync(true)` dá garantia, inclusive na troca do arquivo pela compactação. Sem fsync, a

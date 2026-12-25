@@ -33,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -153,6 +154,13 @@ public class NQueue<T> implements Closeable {
      */
     public static final long OFFSET_HANDOFF = -2;
     private static final long SIDE_FAILURE_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+    /**
+     * How many records that did not expire {@link #removeDelivered} looks at. They only come before the delivered
+     * one when it expires here later than in the other copy, by a delay or a clock difference, so they are few.
+     */
+    private static final int MAX_UNEXPIRED_SEARCHED = 1024;
+    /** Average of records read per removal when {@link #removeDelivered} keeps not finding the delivered one. */
+    private static final int READS_PER_REMOVAL = 8;
 
     private final StatsUtils statsUtils = new StatsUtils();
     private final Path dataPath, metaPath, tempDataPath;
@@ -185,6 +193,10 @@ public class NQueue<T> implements Closeable {
     private final AtomicLong globalSequence;
 
     private long consumerOffset, producerOffset, recordCount, lastIndex;
+    /** Calls of {@link #removeDelivered} that will not search, after one that searched in vain; guarded by {@code lock}. */
+    private long removalsUntilNextSearch;
+    /** Content of the last {@link #removeDelivered} that succeeded, or {@code null}; guarded by {@code lock}. */
+    private byte[] lastDelivered;
     /**
      * Set while {@code queue.meta} may differ from the state in memory: a write that failed can still have
      * reached the disk. Guarded by {@code lock}; see {@link #settlePendingStateLocked()}.
@@ -1119,6 +1131,8 @@ public class NQueue<T> implements Closeable {
         this.producerOffset = 0;
         this.recordCount = 0;
         this.lastIndex = 0;
+        this.removalsUntilNextSearch = 0;
+        this.lastDelivered = null;
         this.globalSequence.set(0);
         this.approximateSize.set(0);
         this.lastDeliveredIndex = -1;
@@ -1257,53 +1271,87 @@ public class NQueue<T> implements Closeable {
      *                     consumed and the next call returns the same one
      */
     public Optional<NQueueRecord> pollRecord() throws IOException {
-        return pollRecord(true);
-    }
-
-    /**
-     * {@link #pollRecord()} without the expiration sweep: removes the head, expired or not.
-     *
-     * <p><b>Internal:</b> used by the NGrid replication, where each replicated poll removes exactly one record;
-     * no compatibility guarantee.
-     *
-     * @return the removed record, or empty if the queue is empty
-     * @throws IOException as in {@link #pollRecord()}
-     */
-    public Optional<NQueueRecord> pollRecordIgnoringExpiration() throws IOException {
-        return pollRecord(false);
-    }
-
-    private Optional<NQueueRecord> pollRecord(boolean discardExpired) throws IOException {
         lock.lock();
         try {
             if (recordCount == 0 && handoffItem == null && enableMemoryBuffer) {
                 stager.drainSync();
             }
 
-            if (discardExpired)
-                skipExpiredRecordsLocked();
+            skipExpiredRecordsLocked();
 
-            if (handoffItem != null) {
-                long idx = handoffItem.index();
-                recordDeliveryIndex(idx);
-                byte[] payload = toBytes(handoffItem.item());
-                NQueueRecord rec = new NQueueRecord(
-                        new NQueueRecordMetaData(idx, clock.getAsLong(), null,
-                                NQueueHeaders.empty(), payload.length,
-                                handoffItem.item().getClass().getCanonicalName()),
-                        payload);
-                handoffItem = null;
-                return Optional.of(rec);
-            }
-
-            if (recordCount == 0)
-                return Optional.empty();
-
-            return consumeNextRecordLocked();
+            return takeHeadLocked();
         } finally {
             notifyMetric(NQueueMetrics.POLL_EVENT);
             lock.unlock();
         }
+    }
+
+    /**
+     * Repeats here a poll that delivered {@code delivered} from another copy of this queue: removes the head,
+     * expired or not, and the expired records that the other copy had discarded before it.
+     *
+     * <p>Discarding is not replicated, so this copy still holds what the other one discarded. An expired record
+     * in front of {@code delivered} is safe to drop: both copies hold the same records in the same order, and a
+     * poll only delivers a record once everything before it is gone. Expiration alone proves nothing, because
+     * this copy may be late or have its clock ahead, and the record may still be deliverable there. Hence:
+     * <ul>
+     * <li>nothing is discarded unless {@code delivered} is found, by its serialized content. The first record
+     * with that content is taken: if there are equal ones, too much is kept rather than too little;</li>
+     * <li>a record that did not expire here is never discarded, whatever is behind it. If there is one before
+     * {@code delivered}, both are kept until they expire, and only the expired ones before them are dropped;</li>
+     * <li>nothing is discarded when {@code delivered} repeats the previous call. Two consumers polling at the same
+     * time could deliver one element twice, and the other copy then removed two records in a row, whatever the
+     * second one was. The repetition has no record of its own to be found here, only an equal one that may
+     * still be delivered;</li>
+     * <li>otherwise exactly the head is removed. That includes content whose serialization is not the same in
+     * both copies, for which expired records accumulate until a later poll finds its own.</li>
+     * </ul>
+     * Everything is removed by a single write of the metadata, so a call that fails removed nothing and can be
+     * repeated.
+     *
+     * <p><b>Internal:</b> used by the NGrid replication; no compatibility guarantee.
+     *
+     * @param delivered the element the other copy delivered, or {@code null} to remove exactly the head
+     * @return {@code false} if the queue is empty
+     * @throws IOException as in {@link #pollRecord()}
+     */
+    public boolean removeDelivered(T delivered) throws IOException {
+        byte[] content = delivered == null || options.expireAfterWriteNanos <= 0 ? null : toBytes(delivered);
+        lock.lock();
+        try {
+            if (recordCount == 0 && handoffItem == null && enableMemoryBuffer) {
+                stager.drainSync();
+            }
+            boolean repeated = content != null && Arrays.equals(content, lastDelivered);
+            boolean removed = content != null && !repeated && handoffItem == null
+                    && discardExpiredBeforeLocked(content) || takeHeadLocked().isPresent();
+            lastDelivered = content;
+            return removed;
+        } finally {
+            notifyMetric(NQueueMetrics.POLL_EVENT);
+            lock.unlock();
+        }
+    }
+
+    /** Takes the element handed off, or else the head record; empty if there is none. */
+    private Optional<NQueueRecord> takeHeadLocked() throws IOException {
+        if (handoffItem != null) {
+            long idx = handoffItem.index();
+            recordDeliveryIndex(idx);
+            byte[] payload = toBytes(handoffItem.item());
+            NQueueRecord rec = new NQueueRecord(
+                    new NQueueRecordMetaData(idx, clock.getAsLong(), null,
+                            NQueueHeaders.empty(), payload.length,
+                            handoffItem.item().getClass().getCanonicalName()),
+                    payload);
+            handoffItem = null;
+            return Optional.of(rec);
+        }
+
+        if (recordCount == 0)
+            return Optional.empty();
+
+        return consumeNextRecordLocked();
     }
 
     // ── Internal Write Path ──────────────────────────────────────────────────
@@ -1433,15 +1481,72 @@ public class NQueue<T> implements Closeable {
         }
 
         if (discarded > 0) {
-            settlePendingStateLocked();
-            long remaining = recordCount - discarded;
-            commitStateLocked(remaining == 0 ? producerOffset : cursor, producerOffset, remaining, lastIndex);
-            approximateSize.addAndGet(-discarded);
-            for (long i = 0; i < discarded; i++)
-                notifyMetric(NQueueMetrics.EXPIRED_EVENT);
-            compactIfNeededLocked();
+            removePrefixLocked(discarded, discarded, cursor);
         }
         return discarded;
+    }
+
+    /**
+     * Looks for {@code delivered} behind an expired head and drops the expired records before it, and itself if
+     * only expired ones are before it; see {@link #removeDelivered}.
+     *
+     * @return {@code false} if nothing was removed: the head is not expired, or already is {@code delivered}, or
+     *         {@code delivered} was not found
+     * @throws IOException if reading or writing fails; nothing was removed
+     */
+    private boolean discardExpiredBeforeLocked(byte[] delivered) throws IOException {
+        if (removalsUntilNextSearch > 0) {
+            removalsUntilNextSearch--;
+            return false;
+        }
+        long expireMillis = TimeUnit.NANOSECONDS.toMillis(options.expireAfterWriteNanos);
+        long now = clock.getAsLong();
+        long scanned = 0, expired = 0, cursor = consumerOffset, expiredEnd = consumerOffset;
+
+        while (scanned < recordCount && scanned - expired < MAX_UNEXPIRED_SEARCHED) {
+            NQueueReadResult next;
+            try {
+                next = recordReader.readRecord(dataFile, cursor, producerOffset);
+            } catch (RecordReader.CorruptRecordException e) {
+                break; // it only matters when it gets to the head
+            }
+            if (next == null)
+                break;
+            NQueueRecordMetaData meta = next.getRecord().meta();
+            if (Arrays.equals(next.getRecord().payload(), delivered)) {
+                if (expired == 0)
+                    return false;
+                if (scanned == expired) {
+                    removePrefixLocked(expired + 1, expired, next.getNextOffset());
+                    recordDeliveryIndex(meta.getIndex());
+                } else {
+                    removePrefixLocked(expired, expired, expiredEnd);
+                }
+                return true;
+            }
+            cursor = next.getNextOffset();
+            if (scanned == expired && now - meta.getTimestamp() > expireMillis) {
+                expired++;
+                expiredEnd = cursor;
+            } else if (expired == 0) {
+                return false;
+            }
+            scanned++;
+        }
+        // Content that never matches must not make every removal read all that accumulated because of it.
+        removalsUntilNextSearch = scanned / READS_PER_REMOVAL;
+        return false;
+    }
+
+    /** Removes the first {@code count} records, which end at {@code end}. Nothing changes if it throws. */
+    private void removePrefixLocked(long count, long expired, long end) throws IOException {
+        settlePendingStateLocked();
+        long remaining = recordCount - count;
+        commitStateLocked(remaining == 0 ? producerOffset : end, producerOffset, remaining, lastIndex);
+        approximateSize.addAndGet(-count);
+        for (long i = 0; i < expired; i++)
+            notifyMetric(NQueueMetrics.EXPIRED_EVENT);
+        compactIfNeededLocked();
     }
 
     /** Starts a compaction if one is due. Runs after the operation took effect; see {@link #sideFailure}. */

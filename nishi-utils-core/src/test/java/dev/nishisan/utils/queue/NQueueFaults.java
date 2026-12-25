@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 
@@ -64,6 +65,15 @@ public final class NQueueFaults {
     /** Faz as {@code times} próximas leituras de dados falharem. */
     public static void failDataReads(NQueue<?> queue, int times) {
         queue.testSetIoHook(fail(QueueIoProbe.Step.DATA_READ, false, times));
+    }
+
+    /** Conta as leituras de dados, sem falhar nenhuma. */
+    public static void countDataReads(NQueue<?> queue, AtomicLong reads) {
+        queue.testSetIoHook((step, completed) -> {
+            if (step == QueueIoProbe.Step.DATA_READ && completed) {
+                reads.incrementAndGet();
+            }
+        });
     }
 
     /** Segura a próxima compactação antes de ela copiar, sem o lock da fila, até {@code release} abrir. */
