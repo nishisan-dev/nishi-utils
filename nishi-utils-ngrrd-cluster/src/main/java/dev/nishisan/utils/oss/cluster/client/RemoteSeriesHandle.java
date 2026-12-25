@@ -346,6 +346,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                     SeriesStatusResponse.class, retry.deadline, true);
             if (reply.moved() != null) {
                 moved = reply.moved();
+                retry.confirmedBy(moved.ownerNodeId());
                 continue;
             }
             SeriesStatusResponse response = reply.response();
@@ -793,6 +794,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                     ReadResponse.class, retry.deadline, true);
             if (reply.moved() != null) {
                 owner = reply.moved().ownerNodeId();
+                retry.confirmedBy(reply.moved().ownerNodeId());
                 continue;
             }
             ReadResponse response = reply.response();
@@ -825,6 +827,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                     ReadPresetResponse.class, retry.deadline, true);
             if (reply.moved() != null) {
                 owner = reply.moved().ownerNodeId();
+                retry.confirmedBy(reply.moved().ownerNodeId());
                 continue;
             }
             ReadPresetResponse response = reply.response();
@@ -972,6 +975,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                     new SeriesCommandRequest(seriesKey, generation), SeriesStatusResponse.class, retry.deadline, true);
             if (reply.moved() != null) {
                 owner = reply.moved().ownerNodeId();
+                retry.confirmedBy(reply.moved().ownerNodeId());
                 continue;
             }
             SeriesStatusResponse response = reply.response();
@@ -1013,7 +1017,10 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         private SeriesStatus lastStatus;
         /** Nós que responderam {@code WRONG_OWNER} com dono informado nesta operação, na ordem. */
         private final Set<String> redirectedBy = new LinkedHashSet<>();
-        /** Dono confirmado pelo líder nesta operação; uma dica divergente dele é contraditória. */
+        /**
+         * Dono {@code ACTIVE} informado pelo líder nesta operação; uma dica divergente dele é contraditória, e ele vale
+         * se a consulta de desempate falhar.
+         */
         private String confirmedOwner;
         /** {@code WRONG_OWNER} com dono informado recebidos nesta operação. */
         private int redirects;
@@ -1036,6 +1043,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         private OperationRetry(String operation, OperationDeadline deadline) {
             this.operation = operation;
             this.deadline = deadline;
+        }
+
+        /** O líder respondeu: {@code leaderOwner} é o dono, ou {@code null} se ele não informou um dono ativo. */
+        private void confirmedBy(String leaderOwner) {
+            confirmedOwner = leaderOwner;
+            redirectedBy.clear();
         }
 
         /** Tempo restante, conferindo a manutenção do dono atual do handle. */
@@ -1241,8 +1254,9 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
      * Desempata no líder uma dica de dono contraditória, com prazo {@code min(restante, requestTimeout)}:
      * encontrado, o dono do líder passa a ser o alvo e o dono confirmado da operação; ausente, um handle
      * gravável já vinculado termina com {@code SERIES_DELETED} e um somente leitura se fecha com
-     * {@code NOT_PLACED}; falha ao
-     * consultar segue a dica recebida (a pausa exponencial e o prazo da operação seguem valendo).
+     * {@code NOT_PLACED}. Se a consulta falha, vale o dono que o líder já confirmou nesta operação, porque a dica de um
+     * nó com a réplica atrasada não vence a palavra dele; sem nenhum, segue a dica recebida. A pausa exponencial e o
+     * prazo da operação seguem valendo.
      */
     private void confirmOwnerAtLeader(String target, String hint, OperationRetry retry) {
         Duration remaining = retry.remaining();
@@ -1262,20 +1276,22 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             owner = resolvePlacement(true, retry.remaining()).ownerNodeId();
             return;
         } catch (NgrrdClusterException e) {
-            // Sem autoridade, segue a dica: ficar em `target` prenderia a operação num nó que talvez não seja
-            // o dono (ex.: o dono real com réplica atrasada apontou para cá). A pausa exponencial e o prazo da
+            // Sem dono confirmado nem autoridade, segue a dica: ficar em `target` prenderia a operação num nó que talvez
+            // não seja o dono (ex.: o dono real com réplica atrasada apontou para cá). A pausa exponencial e o prazo da
             // operação continuam valendo, e a próxima contradição consulta o líder de novo.
+            String fallback = retry.confirmedOwner != null ? retry.confirmedOwner : hint;
             LOGGER.log(Level.FINE, e, () -> "Falha ao confirmar no líder o dono de " + seriesKey + " (dicas "
-                    + retry.redirectedBy + " → " + hint + "); seguindo a dica");
-            resolver.noteOwner(seriesKey, hint);
-            owner = hint;
+                    + retry.redirectedBy + " → " + hint + "); seguindo em " + fallback);
+            resolver.noteOwner(seriesKey, fallback);
+            owner = fallback;
             return;
         }
         LOGGER.log(Level.FINE, () -> "Dicas de dono contraditórias para " + seriesKey + " (" + retry.redirectedBy
                 + " → " + hint + "); o líder confirmou " + confirmed.ownerNodeId());
         owner = confirmed.ownerNodeId();
-        retry.confirmedOwner = confirmed.ownerNodeId();
-        retry.redirectedBy.clear();
+        // Só um dono ACTIVE fica confirmado: a origem de uma migração deixa de ser o dono na virada, e com o líder fora a
+        // operação não pode ficar presa nela contra a dica que ela mesma dá.
+        retry.confirmedBy(confirmed.state() == PlacementState.ACTIVE ? confirmed.ownerNodeId() : null);
         if (generation == null) {
             return;
         }

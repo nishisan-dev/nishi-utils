@@ -41,7 +41,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -74,6 +77,10 @@ class RemoteSeriesUnreachableOwnerTest {
     /** Resposta do líder; {@code null} = ausente. */
     private SeriesPlacement atLeader = placement(B, PlacementState.ACTIVE);
     private RuntimeException leaderFailure;
+    /** Quantas consultas o líder responde antes de sair do ar. */
+    private int leaderAnswers = Integer.MAX_VALUE;
+    /** Dicas de {@code WRONG_OWNER} que cada nó ainda vai dar às leituras, na ordem; sem nenhuma, ele responde. */
+    private final Map<String, Deque<String>> hints = new HashMap<>();
     /** Quanto o relógio anda em cada consulta ao líder. */
     private long leaderDelayMs;
     private NodeCapabilities capabilities = CapabilityFixtures.advertisingAll();
@@ -93,6 +100,61 @@ class RemoteSeriesUnreachableOwnerTest {
         assertEquals(List.of(A, B, B), callsTo(Commands.READ_PRESET), "a segunda leitura já vai ao dono novo");
         assertEquals(List.of(Duration.ofMillis(RPC_TIMEOUT_MS)), leaderBudgets);
         assertEquals(List.of("leader " + B), reachability.events, "o dispatcher é avisado para levar as escritas");
+    }
+
+    /** B, com a réplica atrasada, aponta A de volta; o líder, que acabou de dizer B, já não responde. */
+    @Test
+    void donoVindoDoLiderVenceADicaComOLiderFora() {
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+        leaderAnswers = 1;
+        hints.put(B, new ArrayDeque<>(List.of(A)));
+
+        handle.readPreset("day");
+
+        assertEquals(List.of(A, B, B), callsTo(Commands.READ_PRESET));
+        assertEquals(2, leaderBudgets.size(), "a dica contraditória é conferida no líder");
+        assertEquals(B, replicaOwner, "a dica não fica anotada");
+    }
+
+    /** O mesmo com o dono confirmado no desempate de dicas (#177), e não por falta de resposta. */
+    @Test
+    void donoConfirmadoNoDesempateVenceADicaSeguinteComOLiderFora() {
+        RemoteSeriesHandle handle = openHandle(true);
+        leaderAnswers = 1;
+        hints.put(A, new ArrayDeque<>(List.of(B)));
+        hints.put(B, new ArrayDeque<>(List.of(A, A)));
+
+        handle.readPreset("day");
+
+        assertEquals(List.of(A, B, B, B), callsTo(Commands.READ_PRESET));
+        assertEquals(2, leaderBudgets.size());
+    }
+
+    @Test
+    void semDonoConfirmadoADicaValeComOLiderFora() {
+        RemoteSeriesHandle handle = openHandle(true);
+        leaderAnswers = 0;
+        hints.put(A, new ArrayDeque<>(List.of(B)));
+        hints.put(B, new ArrayDeque<>(List.of(A)));
+
+        handle.readPreset("day");
+
+        assertEquals(List.of(A, B, A), callsTo(Commands.READ_PRESET));
+    }
+
+    /** A origem da migração responde B depois da virada: ela não conta como dono confirmado contra a própria dica. */
+    @Test
+    void origemEmMigracaoNaoPrendeAOperacaoComOLiderFora() {
+        RemoteSeriesHandle handle = openHandle(true);
+        atLeader = placement(A, PlacementState.MIGRATING);
+        leaderAnswers = 1;
+        hints.put(A, new ArrayDeque<>(List.of(B, B)));
+        hints.put(B, new ArrayDeque<>(List.of(A)));
+
+        handle.readPreset("day");
+
+        assertEquals(List.of(A, B, A, B), callsTo(Commands.READ_PRESET));
     }
 
     /** Leitura de 10 s: 1 s da tentativa em A e 3 s da consulta ao líder deixam 6 s para a conferência da cerca. */
@@ -369,6 +431,10 @@ class RemoteSeriesUnreachableOwnerTest {
                         new IOException("sem conexão"));
             }
             if (type == ReadPresetResponse.class) {
+                Deque<String> pending = hints.get(target.value());
+                if (pending != null && !pending.isEmpty()) {
+                    return type.cast(new ReadPresetResponse(SeriesStatus.WRONG_OWNER, pending.remove(), Map.of(), null));
+                }
                 return type.cast(new ReadPresetResponse(SeriesStatus.OK, target.value(), Map.of(), null));
             }
             Long epoch = body instanceof OpenRequest open ? open.writerEpoch() : null;
@@ -404,6 +470,9 @@ class RemoteSeriesUnreachableOwnerTest {
             clock.advance(leaderDelayMs);
             if (leaderFailure != null) {
                 throw leaderFailure;
+            }
+            if (leaderBudgets.size() > leaderAnswers) {
+                throw new NgrrdClusterException(ErrorCode.NO_LEADER, "líder fora do ar");
             }
             if (atLeader == null) {
                 throw new SeriesNotFoundException(seriesKey, SeriesNotFoundException.Reason.NOT_PLACED);
