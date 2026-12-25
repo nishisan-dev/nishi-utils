@@ -168,7 +168,8 @@ public final class DistributedQueue<T>
      *
      * <p>Delivery is best effort. On a follower, the call is sent to the leader and repeated, up to three times,
      * when the answer is lost: the element may end up in the queue more than once, so consumers have to
-     * tolerate repeated elements. After an exception, the element may or may not be in the queue.
+     * tolerate repeated elements. After an exception the outcome is unknown: the element may be in the queue, or
+     * still enter it after a timeout, and offering it again may duplicate it.
      *
      * <p>The write is confirmed by the leader and replicated asynchronously: a confirmed element may be lost
      * if the leader goes down before a follower receives it.

@@ -97,7 +97,7 @@ estar declarada nasce em **DELETE_ON_CONSUME**, como as do legado (`queueDirecto
 `TIME_BASED`.
 
 - **TIME_BASED**: poll por offset (log mode) associado ao `NodeId` do consumidor.
-- **DELETE_ON_CONSUME (legado e filas nao declaradas)**: poll destrutivo replicado para todos os nos. So funciona no lider: chamado num follower, e sempre recusado com `IllegalStateException`.
+- **DELETE_ON_CONSUME (legado e filas nao declaradas)**: poll destrutivo replicado para todos os nos. So funciona no lider: chamado num follower, e sempre recusado com `IllegalStateException`, sem consumir item. Quem consome de qualquer no declara a retencao `TIME_BASED`.
 
 A entrega e **best effort**; os casos em que um item pode se repetir ou ser pulado estao em "Garantia de entrega" no
 [guia de utilizacao](guia-utilizacao.md).

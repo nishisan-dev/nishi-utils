@@ -261,6 +261,10 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   um `close()` antes disso o perdia. Agora o `poll` devolve o item, com o sinal de interrupção mantido.
 - **Fechamento:** o `close()` espera a compactação mesmo se for interrompido. Se ela passa de 10 s, é cancelada antes
   de trocar o arquivo. Antes, ela podia trocar o arquivo depois do fechamento, sob uma fila já reaberta.
+- **`offer()` durante o `close()`:** ou confirma, e o item fica gravado, ou lança `ClosedChannelException`, e o item não
+  entra. Antes, podia confirmar um item que ninguém gravava.
+- **Limite, igual na 8.15.0:** com `withFsync(true)` e produtores que não param de chamar `offer()`, o `close()` pode não
+  voltar. Nos testes, passou de 20 s com quatro produtores. Pare os produtores antes de fechar.
 - **Compactação:** uma cópia incompleta aborta a compactação, em vez de entrar no lugar do arquivo. Uma falha depois da
   troca não faz mais a fila gravar no arquivo antigo.
 - **Numeração dos registros:** o índice é dado na gravação. Antes, com o buffer em memória e vários produtores, podia
@@ -330,7 +334,11 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   mudança de comportamento). A documentação dizia que esse modo era só de `queueDirectory(...)`. Para ter `TIME_BASED`,
   declare a fila ou peça a retenção nas opções dela, com `withRetentionPolicy(...)` e `withRetentionTime(...)`.
 - **`poll()` de fila `DELETE_ON_CONSUME` num seguidor é sempre recusado** (correção de documentação, sem mudança de
-  comportamento). A documentação dizia que ele era encaminhado ao líder.
+  comportamento). A documentação dizia que ele era encaminhado ao líder. A chamada lança `IllegalStateException`
+  ("Logical consumers require TIME_BASED retention") e não consome item. Para consumir de qualquer nó, declare a
+  retenção `TIME_BASED`.
+- **`offer()` distribuído com prazo estourado tem resultado desconhecido** (limite, sem mudança de comportamento). O item
+  pode ter entrado na fila, e repetir a chamada pode duplicá-lo.
 
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the

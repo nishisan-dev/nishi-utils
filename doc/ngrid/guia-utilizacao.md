@@ -486,7 +486,7 @@ Node->>C: close()
 
 ### Observações importantes
 
-- Se você chamar em um **follower**, a operação será encaminhada ao **líder** via `CLIENT_REQUEST/CLIENT_RESPONSE`. A exceção é o `poll()` de uma fila `DELETE_ON_CONSUME`: chamado num follower, ele é **sempre recusado** com `IllegalStateException`, sem remover nada. Chame-o no líder.
+- Se você chamar em um **follower**, a operação será encaminhada ao **líder** via `CLIENT_REQUEST/CLIENT_RESPONSE`. A exceção é o `poll()` de uma fila `DELETE_ON_CONSUME`: chamado num follower, ele é **sempre recusado** com `IllegalStateException`, sem remover nada. Chame-o no líder ou, para consumir de qualquer nó, declare a retenção `TIME_BASED`.
 - No backend, o NGrid usa `QueueClusterService` + `ReplicationManager` e persiste em `NQueue` local (um diretório por nó).
 - **Consumo Persistente**: Ao chamar `poll()`, o sistema identifica automaticamente o `NodeId` do nó que fez a requisição. Se a fila estiver configurada em modo `RetentionPolicy.TIME_BASED`, o cluster gerenciará um offset persistente para este consumidor. Isso garante que, se o nó cair e voltar, continuará lendo a partir da última mensagem não consumida por ele.
 - **Subscribe/Notify (reduz storm)**: filas fazem subscribe automático no líder. Use `pollWhenAvailable(...)` para esperar notificação antes de buscar dados.
@@ -494,7 +494,7 @@ Node->>C: close()
 ### Modos de consumo (Queue vs Log)
 
 No NGrid moderno, a fila declarada na configuracao (`dataDirectory` + `queues`) e **TIME_BASED** (log/stream).
-A fila obtida por `getQueue(...)` ou `queue(...)` sem estar declarada nasce em **DELETE_ON_CONSUME**, como as do legado (`queueDirectory`). Para ter `TIME_BASED`, declare a fila ou peca a retencao nas opcoes dela, com `withRetentionPolicy(...)` e `withRetentionTime(...)`. O YAML do NGrid nao expoe o `DELETE_ON_CONSUME`.
+A fila obtida sem estar declarada nasce em **DELETE_ON_CONSUME**, como as do legado (`queueDirectory`). Isso vale para `getQueue("x", tipo)`, para `getQueue("x", DistributedQueueConfig, tipo)` sem opções ou com `NQueue.Options.defaults()` e para a fila padrão de `node.queue(tipo)` num nó sem fila declarada. Para ter `TIME_BASED`, declare a fila ou peca a retencao nas opcoes dela, com `withRetentionPolicy(...)` e `withRetentionTime(...)`. O YAML do NGrid nao expoe o `DELETE_ON_CONSUME`.
 
 - **TIME_BASED (log/stream)**: o item permanece por tempo e cada consumidor avanca seu **offset** individual.
 - **DELETE_ON_CONSUME (legado e filas nao declaradas)**: o item e removido no commit. Todos os consumidores avancam o mesmo ponteiro global.
@@ -568,7 +568,7 @@ A fila distribuída entrega em regime de **best effort**. Sem confirmação do c
 | Chamada | O que pode acontecer |
 |---|---|
 | `offer()` num follower | Se a resposta do líder se perde, a chamada é repetida (até três vezes), e o item pode entrar **duplicado**. |
-| `offer()` que lança | O item pode ter entrado ou não. Repetir pode duplicar. |
+| `offer()` que lança | O resultado é desconhecido, em especial com o prazo estourado: a gravação pode terminar depois, e o item entrar na fila. Repetir pode duplicar. |
 | `poll()` em fila `DELETE_ON_CONSUME` | Só funciona no líder. Se lança por prazo estourado, o líder guarda o item e o entrega no `poll()` seguinte. Se o líder muda ou o processo cai antes disso, o item pode ter sido removido sem chegar à aplicação: **no máximo 1 por chamada**. |
 | `openConsumer(...).poll()`, ou `poll()` em fila `TIME_BASED`, num follower | Se a resposta do líder se perde (prazo ou conexão), o cursor já avançou e o item é **pulado: no máximo 1 por chamada**. Ele continua na fila até a retenção vencer. |
 | `openConsumer(...).poll()` que lança no líder | O líder guarda o item e o entrega no `poll()` seguinte do mesmo consumidor. Esse registro vive na memória do líder: se o líder muda antes, vale o cursor que ficou gravado, e o item pode ser pulado. |
