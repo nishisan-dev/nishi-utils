@@ -34,6 +34,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
@@ -293,6 +294,34 @@ class LeaderApplyReentrancyTest {
         }
     }
 
+    /** Quem esperava um pouco e seguia adiante recebe a recusa antes do prazo, e não um {@code TimeoutException}. */
+    @Test
+    void esperaComPrazoCurtoRecebeARecusaENaoOTimeout() throws Exception {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, LONG, TOPIC)) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            AtomicReference<Exception> seen = new AtomicReference<>();
+            AtomicLong waitedMs = new AtomicLong();
+            handler.during("outer", () -> {
+                CompletableFuture<ReplicationResult> inner = node.write(TOPIC, "inner");
+                long start = System.nanoTime();
+                try {
+                    inner.get(1, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    seen.set(e);
+                }
+                waitedMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                return null;
+            });
+
+            node.write(TOPIC, "outer").get(5, TimeUnit.SECONDS);
+
+            assertInstanceOf(IllegalStateException.class, seen.get());
+            assertTrue(waitedMs.get() < 500L, () -> "a recusa não espera o prazo: " + waitedMs.get() + " ms");
+            node.write(TOPIC, "after").get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("outer", "inner", "after"), handler.applied, "o handler tratou a recusa: nada falha");
+        }
+    }
+
     /** Quem só pergunta não bloqueia, então nada é recusado. */
     @Test
     void perguntarSemEsperarContinuaPermitido() throws Exception {
@@ -383,14 +412,16 @@ class LeaderApplyReentrancyTest {
      */
     @Test
     void esperaIndiretaVaiAteOPrazoEOTopicoAndaDepois() throws Exception {
-        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, SHORT, TOPIC)) {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, SHORT, TOPIC);
+                TopicHoldTestSupport.LogCapture log = TopicHoldTestSupport.LogCapture.attach(TopicApplyLane.class)) {
             LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
-            handler.during("combined", () -> CompletableFuture.allOf(node.write(TOPIC, "inner1")).get());
+            handler.during("allOf", () -> CompletableFuture.allOf(node.write(TOPIC, "in-allOf")).get());
+            handler.during("anyOf", () -> CompletableFuture.anyOf(node.write(TOPIC, "in-anyOf")).get());
             handler.during("helper", () -> {
                 AtomicReference<Exception> error = new AtomicReference<>();
                 Thread helper = new Thread(() -> {
                     try {
-                        node.write(TOPIC, "inner2").get();
+                        node.write(TOPIC, "in-helper").get();
                     } catch (Exception e) {
                         error.set(e);
                     }
@@ -403,14 +434,19 @@ class LeaderApplyReentrancyTest {
                 return null;
             });
 
-            for (String value : List.of("combined", "helper")) {
+            for (String value : List.of("allOf", "anyOf", "helper")) {
+                long start = System.nanoTime();
                 CompletableFuture<ReplicationResult> outer = node.write(TOPIC, value);
                 ExecutionException failure = assertThrows(ExecutionException.class,
                         () -> outer.get(30, TimeUnit.SECONDS));
+                long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
                 assertTrue(hasCause(failure, TimeoutException.class), () -> "deve falhar pelo prazo: " + failure);
+                assertTrue(waitedMs >= SHORT.toMillis() - 100, () -> value + " não esperou o prazo: " + waitedMs + " ms");
                 node.write(TOPIC, "after-" + value).get(10, TimeUnit.SECONDS);
             }
-            assertEquals(List.of("inner1", "after-combined", "inner2", "after-helper"), valuesButOuters(handler));
+            assertEquals(List.of("in-allOf", "after-allOf", "in-anyOf", "after-anyOf", "in-helper", "after-helper"),
+                    handler.applied.stream().filter(value -> value.contains("-")).toList(), "o tópico anda depois");
+            assertEquals(0, log.countAny("NGRID_APPLY_REENTRANT_WAIT"), "essas esperas não são detectadas");
         }
     }
 
@@ -481,9 +517,5 @@ class LeaderApplyReentrancyTest {
             }
         }
         return false;
-    }
-
-    private static List<String> valuesButOuters(LeaderApplyTestNode.GatedHandler handler) {
-        return handler.applied.stream().filter(value -> !value.equals("combined") && !value.equals("helper")).toList();
     }
 }
