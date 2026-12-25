@@ -204,7 +204,9 @@ public final class DistributedQueue<T>
      *       and hands it to the next poll. If another node becomes the leader before that, or the process
      *       ends, that element may have been removed without reaching the application: at most one per
      *       call;</li>
-     *   <li>several consumers polling at the same time may receive the same element, and lose another one.</li>
+     *   <li>several consumers may poll at the same time: they are served one at a time, in order of arrival.
+     *       The wait counts towards the operation timeout, and a call whose time runs out before its turn
+     *       fails without removing anything.</li>
      * </ul>
      *
      * @return the next element, or empty if the queue is empty

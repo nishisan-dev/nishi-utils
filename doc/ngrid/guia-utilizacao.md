@@ -582,7 +582,7 @@ Limites que valem para todas as chamadas:
 - **Replicação assíncrona.** Uma escrita confirmada, inclusive a do cursor, pode se perder na queda do líder.
 - **Retenção.** Um consumidor atrasado além da retenção é avançado para o item mais antigo disponível.
 - **Cursor e snapshot.** O cursor guarda o número do registro na fila do líder, e cada nó numera os registros da própria fila. Um nó reinstalado por snapshot recomeça a numeração. Se ele vira líder, um consumidor com o cursor maior que o fim da fila dele recebe vazio até a fila alcançar aquele número, e o que chegar até lá é pulado. Com o cursor dentro da fila, ele pode pular ou repetir itens na troca, sem nenhum sinal.
-- **Vários consumidores.** Use um consumidor por vez para cada par `groupId`/`consumerId`. Numa fila `DELETE_ON_CONSUME`, vários `poll()` simultâneos no líder podem receber o mesmo item e perder outro.
+- **Vários consumidores.** Use um consumidor por vez para cada par `groupId`/`consumerId`. Numa fila `DELETE_ON_CONSUME`, os `poll()` simultâneos no líder são atendidos um por vez, na ordem de chegada, e a espera conta no prazo da operação: se ele acaba antes da vez, o `poll()` lança e nada foi removido. Até a 8.15.0, eles podiam entregar o mesmo item duas vezes e tirar outro da fila sem entregar: nessas versões, use um só consumidor por fila. <!-- PENDENTE: frase sobre quem é afetado, a cargo da coordenação. -->
 
 Quando o líder muda, só relê itens o consumidor cujo cursor nenhum nó lembra. Quem continua no mesmo nó envia o cursor que tem ali, e o novo líder parte dele.
 

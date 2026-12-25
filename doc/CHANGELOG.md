@@ -251,6 +251,12 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
 - **Consumidor parado depois da compactação:** o líder guarda a posição no arquivo de onde cada consumidor continua. A
   compactação desloca os registros, e a posição antiga podia cair no meio de um deles: todo `poll` daquele consumidor
   passava a lançar. Agora a posição é descartada quando o arquivo muda, e o registro é procurado pelo índice.
+- **`poll()` destrutivo com mais de um consumidor:** numa fila `DELETE_ON_CONSUME`, dois `poll()` ao mesmo tempo no líder
+  podiam entregar o mesmo item e tirar da fila o seguinte, sem entregá-lo a ninguém. Agora eles são atendidos um por
+  vez em cada fila. `offer` e as outras filas não esperam. A espera pela vez conta no prazo da operação: se ele acaba
+  antes, o `poll` lança `IllegalStateException`, e nada foi removido. Até atualizar, um só consumidor por fila evita o
+  defeito.
+  <!-- PENDENTE: frase sobre quem é afetado (versões e configurações), a cargo da coordenação. -->
 - **POLL replicado:** não bloqueia mais a fila quando a encontra vazia. Com `expireAfterWrite`, o seguidor só descarta
   os vencidos que estão antes do item que o líder entregou. Antes descartava tudo o que tivesse vencido nele, e um
   seguidor atrasado podia remover também um item que ninguém consumiu.
@@ -306,7 +312,6 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   snapshot recomeça a numeração da própria fila. Se esse nó vira líder, um consumidor com o cursor maior que o fim da
   fila recebe vazio até ela alcançar aquele número, e os itens que chegarem até lá são pulados. Com o cursor dentro da
   fila, ele pode pular ou repetir itens na troca, sem nenhum sinal.
-- Fila distribuída `DELETE_ON_CONSUME`: vários `poll()` simultâneos no líder podem receber o mesmo item e perder outro.
 - Replicação assíncrona do NGrid: escrita confirmada pode se perder numa queda abrupta do líder; é a raiz das
   ressalvas do `FENCED` e da regressão do catálogo forte. Séries sem marca de custódia seguem expostas a ela.
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.

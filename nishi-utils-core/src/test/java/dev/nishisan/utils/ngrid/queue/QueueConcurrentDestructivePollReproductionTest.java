@@ -18,7 +18,6 @@ package dev.nishisan.utils.ngrid.queue;
 
 import dev.nishisan.utils.queue.NQueue;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -37,11 +36,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Reproduz a corrida entre consumidores destrutivos do líder, sem interrupção: dois leem o mesmo primeiro item e
- * replicam duas remoções. A corrida ainda não tem correção, então este teste fica fora da suíte. Para rodar:
- * {@code -Dnqueue.reproduce.pollRace=true}.
+ * A corrida entre consumidores destrutivos do líder, sem interrupção: dois liam o mesmo primeiro item e replicavam
+ * duas remoções, e a segunda levava o item seguinte.
  */
-@EnabledIfSystemProperty(named = "nqueue.reproduce.pollRace", matches = "true")
 @Timeout(value = 180, unit = TimeUnit.SECONDS)
 class QueueConcurrentDestructivePollReproductionTest {
 

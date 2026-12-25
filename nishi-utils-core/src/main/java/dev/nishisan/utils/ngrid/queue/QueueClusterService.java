@@ -74,14 +74,23 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             new java.util.concurrent.ConcurrentHashMap<>();
     /**
      * Removals replicated by the destructive polls of this node whose outcome is not known yet, by command
-     * instance. Each one belongs to the poll that is waiting for it or to {@link #unresolvedPolls}, and leaves
-     * the map with its owner.
+     * instance. Each one belongs to the poll that is waiting for it or is the {@link #unresolvedPoll}, and
+     * leaves the map with its owner.
      */
     private final java.util.concurrent.ConcurrentMap<QueueReplicationCommand, Removal<T>> removals =
             new java.util.concurrent.ConcurrentHashMap<>();
-    /** Removals whose poll failed without knowing their outcome. Lives only on the leader. */
-    private final java.util.concurrent.ConcurrentLinkedDeque<Removal<T>> unresolvedPolls =
-            new java.util.concurrent.ConcurrentLinkedDeque<>();
+    /**
+     * The turn of a destructive poll, from reading the head until it is known whether the head was removed:
+     * another poll reading in between would deliver the same item, and its removal would take the next one.
+     * Only destructive polls take it, and always before any other lock. It is held while waiting for the
+     * replication, so nothing that the replication, a leadership change, a snapshot or {@link #close()} does
+     * may ever need it. Fair, or a consumer that polls in a loop would leave the others without a turn until
+     * their time runs out.
+     */
+    private final ReentrantLock pollTurn = new ReentrantLock(true);
+    /** The removal whose poll failed without knowing its outcome, or {@code null}. Lives only on the leader. */
+    private final java.util.concurrent.atomic.AtomicReference<Removal<T>> unresolvedPoll =
+            new java.util.concurrent.atomic.AtomicReference<>();
     private static final long OUTCOME_CHECK_MILLIS = 50;
     /** How long after its first failure a removal may still be on its way to the next attempt or to its end. */
     private static final long FAILING_REMOVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
@@ -235,51 +244,92 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     }
 
     /**
-     * Removes the head of the queue. An interrupt does not end the wait for the removal: the item is returned
-     * and the interrupt status restored. If the poll fails with the removal still under way, the item is kept
-     * for the next one, which delivers it once the removal is known to have happened.
+     * Removes the head of the queue, one poll at a time. An interrupt ends neither the wait for the turn nor the
+     * wait for the removal: the item is returned and the interrupt status restored. If the poll fails with the
+     * removal still under way, the item is kept for the next one, which delivers it once the removal is known to
+     * have happened.
+     *
+     * @throws IllegalStateException if the operation timeout ran out before the turn came, or this node stopped
+     *                               leading meanwhile (nothing was removed); or if the removal failed or was not
+     *                               confirmed in time
      */
     private Optional<T> pollDestructive() {
+        int forgotten = forgottenPolls.get();
+        long deadline = System.nanoTime() + replicationManager.operationTimeout().toNanos();
         boolean interrupted = Thread.interrupted();
         try {
-            while (true) {
-                Optional<T> earlier = takeUnresolved();
-                // The replication does I/O on this thread, and must not find the status that the wait restored.
-                interrupted |= Thread.interrupted();
-                if (earlier.isPresent()) {
-                    return earlier;
-                }
-                int forgotten = forgottenPolls.get();
-                Removal<T> removal;
-                clientLock.lock();
-                operationLock.lock();
-                try {
-                    java.util.List<Removal<T>> failing = new java.util.ArrayList<>(unresolvedPolls);
-                    if (!failing.stream().allMatch(Removal::isFailing)) {
-                        continue; // another poll failed, or an earlier removal ended, since takeUnresolved()
+            interrupted |= awaitPollTurn(deadline);
+            try {
+                while (true) {
+                    Optional<T> earlier = takeUnresolved(deadline);
+                    // The replication does I/O on this thread, and must not find the status that the wait restored.
+                    interrupted |= Thread.interrupted();
+                    if (earlier.isPresent()) {
+                        return earlier;
                     }
-                    Optional<T> head = queue.peek();
-                    if (head.isEmpty()) {
-                        return head;
+                    Removal<T> removal;
+                    clientLock.lock();
+                    operationLock.lock();
+                    try {
+                        if (forgotten != forgottenPolls.get()) {
+                            throw new IllegalStateException("Queue " + queueName + " was closed, replaced or led by"
+                                    + " another node while this poll waited; nothing was removed");
+                        }
+                        Removal<T> failing = unresolvedPoll.get();
+                        if (failing != null && !failing.isFailing()) {
+                            continue; // its outcome became known since takeUnresolved()
+                        }
+                        Optional<T> head = queue.peek();
+                        if (head.isEmpty()) {
+                            return head;
+                        }
+                        removal = startRemoval(head.get());
+                        // The one that was failing is over: either a failed application is never repeated, or the
+                        // replication refuses every other write while it repeats one. And it was not applied since
+                        // the check above, because that takes operationLock.
+                        if (failing != null) {
+                            giveUp(failing);
+                        }
+                    } catch (IOException e) {
+                        throw new IllegalStateException("Failed to read from queue", e);
+                    } finally {
+                        // Both are released before the wait: applying the removal takes operationLock.
+                        operationLock.unlock();
+                        clientLock.unlock();
                     }
-                    removal = startRemoval(head.get());
-                    // The ones that were failing are over: either a failed application is never repeated, or the
-                    // replication refuses every other write while it repeats one. And none was applied since the
-                    // check above, because that takes operationLock.
-                    failing.forEach(this::giveUp);
-                } catch (IOException e) {
-                    throw new IllegalStateException("Failed to read from queue", e);
-                } finally {
-                    // Both are released before the wait: applying the removal takes operationLock.
-                    operationLock.unlock();
-                    clientLock.unlock();
+                    return awaitRemoval(removal, forgotten);
                 }
-                return awaitRemoval(removal, forgotten);
+            } finally {
+                pollTurn.unlock();
             }
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    /**
+     * Waits for the polls that arrived earlier and takes {@link #pollTurn}.
+     *
+     * @return whether the thread was interrupted meanwhile; the status is left cleared
+     */
+    private boolean awaitPollTurn(long deadline) {
+        boolean interrupted = false;
+        while (true) {
+            try {
+                if (pollTurn.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                    return interrupted;
+                }
+            } catch (InterruptedException e) {
+                interrupted = true;
+                continue;
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("Timed out waiting for the earlier polls of queue " + queueName
+                    + "; nothing was removed");
         }
     }
 
@@ -310,7 +360,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             // Read once: the removal may be applied at any moment, and then the item belongs to this call.
             Boolean removed = removal.outcome.getNow(null);
             if (removed == null) {
-                unresolvedPolls.add(removal);
+                unresolvedPoll.set(removal);
                 if (forgotten != forgottenPolls.get()) {
                     giveUp(removal); // another node led meanwhile, or the state was replaced
                 }
@@ -323,18 +373,17 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
 
     /**
      * The item of an earlier poll that failed without knowing whether it had removed it, if it did. Until that
-     * is known, no new poll starts another removal, so there is at most one of these per thread that was
-     * polling when the replication stalled. One whose application keeps failing is left where it is: only the
-     * attempt to replicate another removal tells whether it is still being repeated.
+     * is known, no new poll starts another removal, so there is at most one of these. One whose application
+     * keeps failing is left where it is: only the attempt to replicate another removal tells whether it is
+     * still being repeated.
      *
      * @throws IllegalStateException if it is still not known; nothing was removed by this call
      */
-    private Optional<T> takeUnresolved() {
-        for (Removal<T> earlier : unresolvedPolls) {
-            // Of the threads waiting for the same one, a single one takes the item.
-            if (awaitOutcome(earlier) && unresolvedPolls.remove(earlier) && earlier.outcome.join()) {
-                return Optional.of(earlier.item);
-            }
+    private Optional<T> takeUnresolved(long deadline) {
+        Removal<T> earlier = unresolvedPoll.get();
+        if (earlier != null && awaitOutcome(earlier, deadline) && unresolvedPoll.compareAndSet(earlier, null)
+                && earlier.outcome.join()) {
+            return Optional.of(earlier.item);
         }
         return Optional.empty();
     }
@@ -345,8 +394,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
      *
      * @return {@code false} if there is no point in waiting, because its application keeps failing
      */
-    private boolean awaitOutcome(Removal<T> removal) {
-        long start = System.nanoTime();
+    private boolean awaitOutcome(Removal<T> removal, long deadline) {
         boolean interrupted = false;
         try {
             while (!removal.outcome.isDone()) {
@@ -356,7 +404,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
                 try {
                     removal.outcome.get(OUTCOME_CHECK_MILLIS, TimeUnit.MILLISECONDS);
                 } catch (TimeoutException e) {
-                    if (System.nanoTime() - start >= replicationManager.operationTimeout().toNanos()) {
+                    if (System.nanoTime() - deadline >= 0) {
                         throw new IllegalStateException("Replication operation timed out", e);
                     }
                 } catch (InterruptedException e) {
@@ -379,7 +427,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     }
 
     private void giveUp(Removal<T> removal) {
-        unresolvedPolls.remove(removal);
+        unresolvedPoll.compareAndSet(removal, null);
         resolve(removal, false);
     }
 
@@ -494,7 +542,10 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     private void forgetUndelivered() {
         forgottenPolls.incrementAndGet();
         undelivered.clear();
-        unresolvedPolls.forEach(this::giveUp);
+        Removal<T> unresolved = unresolvedPoll.get();
+        if (unresolved != null) {
+            giveUp(unresolved);
+        }
     }
 
     public Optional<T> peek(QueueConsumerCursor cursor) {
@@ -783,7 +834,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         if (pollsOnEmptyQueue == 1 || now - lastEmptyQueueWarning >= EMPTY_QUEUE_WARNING_INTERVAL_NANOS) {
             lastEmptyQueueWarning = now;
             LOGGER.log(Level.WARNING, "Queue {0}: replicated POLL found the queue empty and was skipped ({1} so far)."
-                    + " Consumers polling at the same time may have taken the same item", new Object[] { queueName,
+                    + " A leader of an earlier version removes twice when consumers poll at the same time", new Object[] { queueName,
                     pollsOnEmptyQueue });
         }
     }
