@@ -43,12 +43,12 @@ public interface ReplicationHandler {
      * another write, which is accepted and applied in its turn, but since 8.16.0 it must not wait, directly or
      * indirectly, for the result of a write of the same topic: that write is applied only after this method returns.
      * Waiting on the calling thread for the future that {@link ReplicationManager#replicate(String, Object)} returned
-     * fails at once with an {@link IllegalStateException}. So does {@code get(timeout, unit)}, however short the timeout:
-     * it does not wait for it to end with a {@link java.util.concurrent.TimeoutException}. Waiting for a write of another topic is allowed, as long as
-     * the topics do not end up waiting for each other. A wait through another thread or through
-     * {@link java.util.concurrent.CompletableFuture#allOf} and {@code anyOf}, and a cycle between topics, are not
-     * detected: they hold the topic until the operation times out, and an apply that takes too long is logged as
-     * {@code NGRID_APPLY_LANE_STALLED reason=slow-apply}.
+     * fails at once with an {@link IllegalStateException}. So does {@code get(timeout, unit)}, however short the
+     * timeout: it does not wait for it to end with a {@link java.util.concurrent.TimeoutException}. Waiting for a write
+     * of another topic is allowed, as long as the topics do not end up waiting for each other. A wait through another
+     * thread or through {@link java.util.concurrent.CompletableFuture#allOf} and {@code anyOf}, and a cycle between
+     * topics, are not detected: they hold the topic until the operation times out, and an apply that takes too long is
+     * logged as {@code NGRID_APPLY_LANE_STALLED reason=slow-apply}.
      *
      * <p>What this method throws on the leader fails the operation for whoever wrote it, but not for the followers: the
      * op-log has the operation and they apply it. The leader is left without it, and logs

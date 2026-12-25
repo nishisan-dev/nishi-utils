@@ -441,7 +441,8 @@ class LeaderApplyReentrancyTest {
                         () -> outer.get(30, TimeUnit.SECONDS));
                 long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
                 assertTrue(hasCause(failure, TimeoutException.class), () -> "deve falhar pelo prazo: " + failure);
-                assertTrue(waitedMs >= SHORT.toMillis() - 100, () -> value + " não esperou o prazo: " + waitedMs + " ms");
+                assertTrue(waitedMs >= SHORT.toMillis() - 100,
+                        () -> value + " não esperou o prazo: " + waitedMs + " ms");
                 node.write(TOPIC, "after-" + value).get(10, TimeUnit.SECONDS);
             }
             assertEquals(List.of("in-allOf", "after-allOf", "in-anyOf", "after-anyOf", "in-helper", "after-helper"),
