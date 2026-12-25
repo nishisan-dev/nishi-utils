@@ -450,6 +450,11 @@ Quando habilitado, durante o `start()`:
 
 - **`start()`**: sobe transporte TCP, coordenação (heartbeat + eleição), replicação (op-log do líder + timeout), e por fim as fachadas `DistributedQueue`/`DistributedMap`.
 - **`close()`**: encerra as fachadas e serviços, para o replicador, coordenação, scheduler e transporte (best-effort; se houver erro de IO, propaga o primeiro).
+- **`close()` com o disco de uma fila falhando**: numa fila com `withMemoryBuffer(true)`, os itens que só estavam em
+  memória não são gravados, e o `close()` lança `IOException` com a quantidade. Os outros recursos são fechados mesmo
+  assim. Ao voltar, o nó busca o estado da fila com o líder e não pode liderar até terminar. Isso pode passar de 12 s, e
+  o cluster segue com outro líder. Com um só nó, não há de onde buscar, e esses itens ficam perdidos. Até a 8.15.0, o nó
+  voltava sem os itens, e eles sumiam do cluster quando ele liderava.
 - **Boas práticas**:
   - Sempre use `try-with-resources` com `NGridNode`.
   - Evite reusar o mesmo `nodeId` em dois processos ao mesmo tempo.
