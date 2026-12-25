@@ -330,10 +330,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
 
         @Override
-        public void leaderWithoutOwner(String seriesKey, String generation, String sourceNodeId, long ask) {
+        public void leaderWithoutOwner(String seriesKey, String generation, long ask) {
             SeriesRoute route = routes.get(seriesKey);
             if (route != null) {
-                noteWithoutOwner(route, generation, sourceNodeId, ask);
+                noteWithoutOwner(route, generation, ask);
             }
         }
 
@@ -3246,6 +3246,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 recordRetry(SeriesStatus.MIGRATING);
                 logRetryRateLimited(seriesKey, SeriesStatus.MIGRATING, "aguardando fim da migração",
                         buf.maintenance);
+                if (owner.equals(currentRoute.confirmedOwner)) {
+                    // Deixa de ser o dono na virada: a dica que ele der depois não contradiz o líder.
+                    currentRoute.confirmedOwner = null;
+                }
                 outcome.settled = true;
                 requeueFrontAt(owner, writes);
                 deferSeries(buf, seriesKey, -1);
@@ -3695,11 +3699,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /** {@link #noteWithoutOwnerLocked} numa rota da geração {@code generation}. */
-    private void noteWithoutOwner(SeriesRoute route, String generation, String source, long ask) {
+    private void noteWithoutOwner(SeriesRoute route, String generation, long ask) {
         route.lock.lock();
         try {
             if (isCurrent(route) && Objects.equals(route.generation, generation)) {
-                noteWithoutOwnerLocked(route, source, ask);
+                noteWithoutOwnerLocked(route, ask);
             }
         } finally {
             route.lock.unlock();
@@ -3707,19 +3711,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * O líder respondeu, na consulta {@code ask}, sem um dono {@code ACTIVE}: a série está migrando de {@code source},
-     * ou ele não a conhece ({@code null}). Não move nada, mas é a palavra mais nova dele: cancela um movimento anotado
-     * por uma consulta anterior, e um dono confirmado antes que não seja {@code source} deixa de valer. Sob
-     * {@code route.lock}.
+     * O líder respondeu, na consulta {@code ask}, sem um dono {@code ACTIVE}: a série está migrando, ou ele não a
+     * conhece. Não move nada, mas é a palavra mais nova dele: cancela um movimento anotado por uma consulta anterior, e
+     * o dono confirmado antes deixa de valer. Também a origem da migração, que deixa de ser o dono na virada: fixá-la
+     * faria a dica do dono novo, dada por ela, parecer contraditória. Sob {@code route.lock}.
      */
-    private static void noteWithoutOwnerLocked(SeriesRoute route, String source, long ask) {
+    private static void noteWithoutOwnerLocked(SeriesRoute route, long ask) {
         if (ask < route.leaderAsk) {
             return;
         }
         route.leaderAsk = ask;
-        if (source == null || !source.equals(route.confirmedOwner)) {
-            route.confirmedOwner = null;
-        }
+        route.confirmedOwner = null;
     }
 
     /**
@@ -4138,13 +4140,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 // descartar aqui perderia as amostras. Quem decide é o nó, quando voltar.
                 absent++;
                 absentExample = route.key;
-                noteWithoutOwner(route, route.generation, null, ask);
+                noteWithoutOwner(route, route.generation, ask);
                 noteSameOwner(route);
                 continue;
             }
             String owner = placement.ownerNodeId();
             if (placement.state() != PlacementState.ACTIVE) {
-                noteWithoutOwner(route, route.generation, owner, ask);
+                noteWithoutOwner(route, route.generation, ask);
                 continue;
             }
             // Contra o dono atual da rota, que pode já não ser o nó da página.
@@ -4382,7 +4384,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 } else if (ask < route.leaderAsk) {
                     delayMs = deferSeries(currentBuf, seriesKey, backoffMs);
                 } else if (placement == null) {
-                    noteWithoutOwnerLocked(route, null, ask);
+                    noteWithoutOwnerLocked(route, ask);
                     placementLookup.invalidate(seriesKey);
                     reopenBuf = currentBuf;
                 } else if (placement.state() == PlacementState.ACTIVE) {
@@ -4401,7 +4403,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 } else {
                     // MIGRATING: a origem responde MIGRATING até o fim da cópia (backoff de MIGRATING por série).
                     String source = placement.ownerNodeId();
-                    noteWithoutOwnerLocked(route, source, ask);
+                    noteWithoutOwnerLocked(route, ask);
                     if (source.equals(current)) {
                         delayMs = deferSeries(currentBuf, seriesKey, -1);
                         flushOwner = source;

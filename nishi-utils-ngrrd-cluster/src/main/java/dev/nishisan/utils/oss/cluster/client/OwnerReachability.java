@@ -49,7 +49,7 @@ interface OwnerReachability {
         }
 
         @Override
-        public void leaderWithoutOwner(String seriesKey, String generation, String sourceNodeId, long ask) {
+        public void leaderWithoutOwner(String seriesKey, String generation, long ask) {
         }
 
         @Override
@@ -83,11 +83,11 @@ interface OwnerReachability {
     void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask, Duration maxWait);
 
     /**
-     * O líder respondeu, na consulta {@code ask}, que a série não tem dono {@code ACTIVE}: está migrando de
-     * {@code sourceNodeId}, ou ele não a conhece ({@code null}). Não move nada, mas cancela um movimento anotado por uma
-     * consulta anterior. Nunca chamar sob lock.
+     * O líder respondeu, na consulta {@code ask}, que a série não tem dono {@code ACTIVE}: está migrando, ou ele não a
+     * conhece. Não move nada, mas cancela um movimento anotado e um dono confirmado por uma consulta anterior. Nunca
+     * chamar sob lock.
      */
-    void leaderWithoutOwner(String seriesKey, String generation, String sourceNodeId, long ask);
+    void leaderWithoutOwner(String seriesKey, String generation, long ask);
 
     /**
      * {@code ownerNodeId} aceitou o {@code OPEN} da geração {@code generation}, com o placement resolvido depois de

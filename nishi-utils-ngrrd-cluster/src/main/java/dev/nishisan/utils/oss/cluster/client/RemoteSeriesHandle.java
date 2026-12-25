@@ -995,6 +995,9 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 retry.pause(command, target, status, ownerNodeId);
                 if (status == SeriesStatus.WRONG_OWNER) {
                     noteWrongOwner(target, ownerNodeId, retry);
+                } else if (status == SeriesStatus.MIGRATING && target.equals(retry.confirmedOwner)) {
+                    // Deixa de ser o dono na virada: a dica que ele der depois não contradiz o líder.
+                    retry.confirmedOwner = null;
                 } else if (status == SeriesStatus.NOT_OPEN) {
                     // Unlike the dispatcher's boolean callback, preserve failures and the caller's budget.
                     markingSeriesNotFound(() -> {
@@ -1185,7 +1188,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         } catch (SeriesNotFoundException absent) {
             // Um líder recém-eleito e atrasado pode não a conhecer; quem decide é o dono.
             if (generation != null) {
-                reachability.leaderWithoutOwner(seriesKey, generation, null, ask);
+                reachability.leaderWithoutOwner(seriesKey, generation, ask);
             }
             return null;
         } catch (RuntimeException e) {
@@ -1199,7 +1202,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         String confirmed = placement.ownerNodeId();
         if (placement.state() != PlacementState.ACTIVE) {
             if (generation != null) {
-                reachability.leaderWithoutOwner(seriesKey, generation, confirmed, ask);
+                reachability.leaderWithoutOwner(seriesKey, generation, ask);
             }
             return null;
         }
@@ -1299,7 +1302,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             reachability.leaderConfirmed(seriesKey, generation, confirmed.ownerNodeId(), ask,
                     Duration.ofMillis(Math.max(0L, retry.deadline.remainingMs(null))));
         } else {
-            reachability.leaderWithoutOwner(seriesKey, generation, confirmed.ownerNodeId(), ask);
+            reachability.leaderWithoutOwner(seriesKey, generation, ask);
         }
     }
 

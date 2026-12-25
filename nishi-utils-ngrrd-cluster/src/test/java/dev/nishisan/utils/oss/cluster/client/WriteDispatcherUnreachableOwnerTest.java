@@ -402,7 +402,7 @@ class WriteDispatcherUnreachableOwnerTest {
             leader.rule = key -> migrating ? placement(A, PlacementState.MIGRATING) : null;
             awaitMoreLookups(2);
         } else {
-            reachability.leaderWithoutOwner(X, GENERATION, migrating ? A : null, reachability.nextAsk());
+            reachability.leaderWithoutOwner(X, GENERATION, reachability.nextAsk());
         }
 
         int callsBefore = nodes.calls(A);
@@ -592,6 +592,37 @@ class WriteDispatcherUnreachableOwnerTest {
         awaitDelivered(A, X, 1, 3);
         assertTrue(nodes.delivered(B, X).isEmpty());
         assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    /**
+     * O líder confirma A, a série migra e vira para B, e o líder cai: a dica de B dada por A, que foi a origem, vale.
+     * A migração aparece na resposta do líder a uma segunda consulta ou na resposta do próprio nó.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void origemQueMigrouNaoPrendeASerieComOLiderFora(boolean migratingByNode) {
+        newDispatcher();
+        nodes.hint.put(A, A);
+        nodes.script(A, X, SeriesStatus.WRONG_OWNER,
+                migratingByNode ? SeriesStatus.MIGRATING : SeriesStatus.WRONG_OWNER, SeriesStatus.WRONG_OWNER);
+        AtomicInteger answers = new AtomicInteger();
+        leader.rule = key -> {
+            int answer = answers.incrementAndGet();
+            if (answer > (migratingByNode ? 1 : 2)) {
+                throw new NgrrdClusterException(ErrorCode.NO_LEADER, "sem líder");
+            }
+            if (migratingByNode || answer == 2) {
+                // A próxima resposta de A já é a de depois da virada.
+                nodes.hint.put(A, B);
+            }
+            return placement(A, answer == 1 ? PlacementState.ACTIVE : PlacementState.MIGRATING);
+        };
+        open(X);
+        write(X, 1, 3);
+
+        Await.untilTrue("entregue", AWAIT, () -> dispatcher.samplesSent() == 3L);
+        assertEquals(range(1, 3), nodes.delivered(B, X));
+        assertTrue(nodes.delivered(A, X).isEmpty(), "com A fixado, a dica dele seria tomada por contraditória");
     }
 
     // ------------------------------------------------------------------ reabertura em curso (M2)

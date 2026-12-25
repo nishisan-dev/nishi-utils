@@ -65,6 +65,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RemoteSeriesUnreachableOwnerTest {
 
     private static final long RPC_TIMEOUT_MS = 1_000L;
+    /** Em {@link #hints}: o nó responde {@code MIGRATING}. */
+    private static final String MIGRATING = "migrating";
 
     private final TestClock clock = new TestClock();
     private final List<String> calls = new ArrayList<>();
@@ -79,7 +81,10 @@ class RemoteSeriesUnreachableOwnerTest {
     private RuntimeException leaderFailure;
     /** Quantas consultas o líder responde antes de sair do ar. */
     private int leaderAnswers = Integer.MAX_VALUE;
-    /** Dicas de {@code WRONG_OWNER} que cada nó ainda vai dar às leituras, na ordem; sem nenhuma, ele responde. */
+    /**
+     * Dicas de {@code WRONG_OWNER} que cada nó ainda vai dar às leituras, na ordem, ou {@link #MIGRATING} no lugar de
+     * uma; sem nenhuma, ele responde.
+     */
     private final Map<String, Deque<String>> hints = new HashMap<>();
     /** Quanto o relógio anda em cada consulta ao líder. */
     private long leaderDelayMs;
@@ -155,6 +160,20 @@ class RemoteSeriesUnreachableOwnerTest {
         handle.read("day");
 
         assertEquals(List.of(A, B, A, B), callsTo(Commands.READ_PRESET));
+    }
+
+    /** O líder confirmou B, que depois respondeu {@code MIGRATING}: na virada, a dica que B dá vale com o líder fora. */
+    @Test
+    void donoConfirmadoQueRespondeMigrandoDeixaDeValerContraADicaDele() {
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+        leaderAnswers = 1;
+        hints.put(B, new ArrayDeque<>(List.of(MIGRATING, "storage-c")));
+
+        handle.read("day");
+
+        assertEquals(List.of(A, B, B, "storage-c"), callsTo(Commands.READ_PRESET));
+        assertEquals(1, leaderBudgets.size());
     }
 
     /** Leitura de 10 s: 1 s da tentativa em A e 3 s da consulta ao líder deixam 6 s para a conferência da cerca. */
@@ -279,11 +298,11 @@ class RemoteSeriesUnreachableOwnerTest {
         down.add(A);
         atLeader = null;
         assertThrows(NgrrdClusterException.class, () -> handle.read("day"));
-        assertEquals(Set.of("without null"), Set.copyOf(reachability.events), "o dispatcher sabe da resposta");
+        assertEquals(Set.of("without owner"), Set.copyOf(reachability.events), "o dispatcher sabe da resposta");
         reachability.events.clear();
         atLeader = placement(A, PlacementState.MIGRATING);
         assertThrows(NgrrdClusterException.class, () -> handle.read("day"));
-        assertEquals(Set.of("without " + A), Set.copyOf(reachability.events));
+        assertEquals(Set.of("without owner"), Set.copyOf(reachability.events));
         assertFalse(callsTo(Commands.READ_PRESET).contains(B));
 
         down.clear();
@@ -433,7 +452,10 @@ class RemoteSeriesUnreachableOwnerTest {
             if (type == ReadPresetResponse.class) {
                 Deque<String> pending = hints.get(target.value());
                 if (pending != null && !pending.isEmpty()) {
-                    return type.cast(new ReadPresetResponse(SeriesStatus.WRONG_OWNER, pending.remove(), Map.of(), null));
+                    String hint = pending.remove();
+                    SeriesStatus status = hint.equals(MIGRATING) ? SeriesStatus.MIGRATING : SeriesStatus.WRONG_OWNER;
+                    return type.cast(new ReadPresetResponse(status, hint.equals(MIGRATING) ? null : hint, Map.of(),
+                            null));
                 }
                 return type.cast(new ReadPresetResponse(SeriesStatus.OK, target.value(), Map.of(), null));
             }
@@ -539,8 +561,8 @@ class RemoteSeriesUnreachableOwnerTest {
         }
 
         @Override
-        public void leaderWithoutOwner(String seriesKey, String generation, String sourceNodeId, long ask) {
-            events.add("without " + sourceNodeId);
+        public void leaderWithoutOwner(String seriesKey, String generation, long ask) {
+            events.add("without owner");
         }
 
         @Override
