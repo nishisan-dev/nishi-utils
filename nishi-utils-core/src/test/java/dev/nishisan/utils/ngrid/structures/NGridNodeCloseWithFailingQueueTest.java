@@ -93,10 +93,7 @@ class NGridNodeCloseWithFailingQueueTest {
         for (NQueue<Serializable> storage : storages) {
             assertThrows(ClosedChannelException.class, storage::sync, "toda fila precisa estar fechada");
         }
-        try (ServerSocket socket = new ServerSocket()) {
-            socket.setReuseAddress(true);
-            socket.bind(new InetSocketAddress("127.0.0.1", port)); // o transporte soltou a porta
-        }
+        awaitPortReleased(port);
 
         NGridNode restarted = newNode(freeLocalPort());
         restarted.start();
@@ -207,6 +204,23 @@ class NGridNodeCloseWithFailingQueueTest {
             Thread.sleep(20);
         }
         fail("a retomada não terminou a tempo");
+    }
+
+    /** O sistema só libera a porta quando a thread que aceita conexões sai do {@code accept}, pouco depois do close. */
+    private static void awaitPortReleased(int port) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        IOException last = null;
+        while (System.nanoTime() < deadline) {
+            try (ServerSocket socket = new ServerSocket()) {
+                socket.setReuseAddress(true);
+                socket.bind(new InetSocketAddress("127.0.0.1", port));
+                return;
+            } catch (IOException e) {
+                last = e;
+            }
+            Thread.sleep(20);
+        }
+        fail("o transporte não soltou a porta", last);
     }
 
     private static int freeLocalPort() throws IOException {
