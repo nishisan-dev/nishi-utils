@@ -457,7 +457,6 @@ class DrainedNodeShutdownClusterTest {
                 + blockedWriter.isRunning() + " maior espera de uma escrita aceita ms=" + blockedWriter.longestWriteMs
                 + " métricas " + blocking.metrics());
         long blockedArrivedMs = awaitValue(block.stuckSeries, FIRST_INDEX, OBSERVATION);
-        int acceptedByBlock = blockedWriter.accepted.get();
         report("BLOCK", "close do cliente com escritor bloqueado " + bounded(blocking::close));
         blockedWriter.join();
         report("BLOCK", "escritor bloqueado terminou com " + blockedWriter.failure + " métricas " + blocking.metrics());
@@ -490,9 +489,10 @@ class DrainedNodeShutdownClusterTest {
         report("MARKS", "marca com amostra presa depois do close " + bounded(() -> stuckMark.completion().join()));
         logs.print("buffer");
 
+        // Em BLOCK só a chegada da amostra é asserção: o número de aceitas não distingue nada, porque cada retentativa
+        // ao nó desligado também libera vagas por um instante e o escritor anda mesmo sem nenhuma entrega.
         assertAll(
                 () -> assertTrue(blockedArrivedMs >= 0, "BLOCK: a primeira amostra deveria chegar ao dono novo"),
-                () -> assertTrue(acceptedByBlock > 20, "BLOCK: o escritor deveria andar: " + acceptedByBlock),
                 () -> assertTrue(writeAfterFull.succeeded(), "FAIL: o buffer deveria esvaziar: " + writeAfterFull),
                 () -> assertTrue(foundInFail.containsAll(expectedInFail),
                         "FAIL: aceitas " + expectedInFail + ", no dono novo " + foundInFail),
