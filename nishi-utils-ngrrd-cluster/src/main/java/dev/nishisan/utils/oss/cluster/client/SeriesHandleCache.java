@@ -22,10 +22,14 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.rpc.CoordinationLocks;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -67,10 +71,46 @@ import java.util.function.Supplier;
  * muda dentro de {@code compute}, então quem chega depois sempre recebe o mesmo lock de quem ainda espera por ele. Sem
  * isso, o dono soltava o lock e o tirava do mapa; quem já esperava entrava com o lock antigo, e quem chegava em seguida
  * criava um novo — os dois rodavam juntos.</p>
+ *
+ * <p><strong>Teto e ociosidade (8.17, §4.4).</strong> Com {@code client.handles.maxOpen} ou
+ * {@code client.handles.idleTtl} ligados, a entrada de um handle ocioso pode passar a uma referência fraca
+ * ({@link IdleHandleTracker}). O cache não perde um handle vivo: {@link #get} devolve o mesmo objeto enquanto alguém o
+ * guardar, e o {@code open} seguinte o reaproveita sem RPC. A entrada de um handle que a aplicação largou sem fechar sai
+ * depois que o coletor o recolhe, sem {@code CLOSE} ao nó, que tem a própria ociosidade. Sem as duas chaves, toda
+ * entrada é forte e nenhuma operação registra uso.</p>
  */
 final class SeriesHandleCache {
 
-    private final ConcurrentMap<String, RemoteSeriesHandle> handles = new ConcurrentHashMap<>();
+    /** Entrada do cache: alcança o handle, ou {@code null} se o coletor já o recolheu. */
+    interface Entry {
+        RemoteSeriesHandle handle();
+    }
+
+    /** Entrada sem teto nem ociosidade: segura o handle até ele sair do cache. */
+    private record PinnedEntry(RemoteSeriesHandle handle) implements Entry { }
+
+    private final ConcurrentMap<String, Entry> handles = new ConcurrentHashMap<>();
+    /** Teto e ociosidade; {@code null} com as duas chaves desligadas. */
+    private final IdleHandleTracker tracker;
+    private final LongAdder collectedHandles = new LongAdder();
+
+    /** Cache sem teto nem ociosidade. */
+    SeriesHandleCache() {
+        this(0, Duration.ZERO, key -> false, System::nanoTime);
+    }
+
+    /**
+     * @param maxOpen       {@code client.handles.maxOpen}; {@code 0} = sem teto
+     * @param idleTtl       {@code client.handles.idleTtl}; zero = desligado
+     * @param pendingWrites se a rota de escrita da série pode ter amostra sem desfecho
+     *                      ({@link WriteDispatcher#mayHavePendingWrites}); não pode bloquear
+     * @param nanoClock     relógio monotônico, como {@link System#nanoTime()}
+     */
+    SeriesHandleCache(int maxOpen, Duration idleTtl, Predicate<String> pendingWrites, LongSupplier nanoClock) {
+        this.tracker = maxOpen > 0 || !idleTtl.isZero()
+                ? new IdleHandleTracker(maxOpen, idleTtl, pendingWrites, nanoClock) : null;
+    }
+
     void fail(String key, String generation, dev.nishisan.utils.oss.cluster.api.NgrrdClusterException failure) {
         fail(key, generation, failure, 0L);
     }
@@ -81,7 +121,7 @@ final class SeriesHandleCache {
      * fica aberto).
      */
     void fail(String key, String generation, NgrrdClusterException failure, long fencedEpoch) {
-        RemoteSeriesHandle handle = handles.get(key);
+        RemoteSeriesHandle handle = get(key);
         if (handle != null) handle.failGeneration(generation, failure, fencedEpoch);
     }
 
@@ -118,14 +158,14 @@ final class SeriesHandleCache {
             // Um leitor nunca sobe o epoch do gravável (a vista somente leitura não cerca o escritor).
             throw new IllegalArgumentException("WriterOptions exige handle gravável (createIfMissing=true)");
         }
-        NgrrdHandle reusable = reusable(handles.get(seriesKey), createIfMissing, writerEpoch);
+        NgrrdHandle reusable = reusable(get(seriesKey), createIfMissing, writerEpoch);
         if (reusable != null) {
             return reusable;
         }
         return withOpenLock(seriesKey, () -> {
             RemoteSeriesHandle opened = null;
             for (;;) {
-                RemoteSeriesHandle current = handles.get(seriesKey);
+                RemoteSeriesHandle current = get(seriesKey);
                 NgrrdHandle existing = reusable(current, createIfMissing, writerEpoch);
                 if (existing != null) {
                     if (opened != null) {
@@ -205,6 +245,7 @@ final class SeriesHandleCache {
                 return null;
             }
         }
+        current.noteUse();
         return current.isWritable() && !createIfMissing ? new ReadOnlyHandleView(current) : current;
     }
 
@@ -213,31 +254,111 @@ final class SeriesHandleCache {
         return current != null && current.isOpen() && (current.isWritable() || !createIfMissing);
     }
 
-    /** Publica {@code opened} no lugar de {@code current} só se o principal ainda for {@code current}. */
+    /**
+     * Publica {@code opened} no lugar de {@code current} só se o principal ainda for {@code current}. Uma entrada cujo
+     * handle o coletor já recolheu vale como ausente.
+     */
     private boolean publish(String seriesKey, RemoteSeriesHandle current, RemoteSeriesHandle opened) {
-        if (current == null) {
-            return handles.putIfAbsent(seriesKey, opened) == null;
+        removeCollected();
+        Entry existing = handles.get(seriesKey);
+        if (existing != null && existing.handle() != current) {
+            return false;
         }
-        return handles.replace(seriesKey, current, opened);
+        Entry entry = tracker == null ? new PinnedEntry(opened) : tracker.track(seriesKey, opened);
+        boolean published = existing == null ? handles.putIfAbsent(seriesKey, entry) == null
+                : handles.replace(seriesKey, existing, entry);
+        if (!published) {
+            discard(entry);
+            return false;
+        }
+        if (existing != null) {
+            discard(existing);
+            if (current == null) {
+                collectedHandles.increment();
+            }
+        }
+        if (entry instanceof IdleHandleTracker.TrackedHandle tracked) {
+            tracker.published(tracked);
+        }
+        return true;
     }
 
     /** Remove {@code handle} de {@code seriesKey} só se ainda for ele o registrado (nunca um handle mais novo). */
     void remove(String seriesKey, RemoteSeriesHandle handle) {
-        handles.remove(seriesKey, handle);
+        Entry entry = handles.get(seriesKey);
+        if (entry != null && entry.handle() == handle && handles.remove(seriesKey, entry)) {
+            discard(entry);
+        }
     }
 
-    /** Handle principal registrado para {@code seriesKey}, aberto ou não; {@code null} se não houver. */
+    private static void discard(Entry entry) {
+        if (entry instanceof IdleHandleTracker.TrackedHandle tracked) {
+            tracked.discard();
+        }
+    }
+
+    /**
+     * Handle principal registrado para {@code seriesKey}, aberto ou não; {@code null} se não houver. Não conta como uso:
+     * a entrada fraca continua fraca.
+     */
     RemoteSeriesHandle get(String seriesKey) {
+        Entry entry = handles.get(seriesKey);
+        return entry == null ? null : entry.handle();
+    }
+
+    /** Entrada de {@code seriesKey}, ou {@code null} — visível para testes. */
+    Entry entry(String seriesKey) {
         return handles.get(seriesKey);
     }
 
-    /** Quantidade de handles principais registrados. */
+    /** Quantidade de handles principais registrados, com referência forte ou fraca. */
     int size() {
+        removeCollected();
         return handles.size();
     }
 
-    /** Cópia dos handles principais registrados neste instante. */
+    /** Handles registrados só com referência fraca ({@code handles.weak}). */
+    int weakHandles() {
+        return tracker == null ? 0 : Math.max(0, size() - tracker.strongHandles());
+    }
+
+    /** Candidatos na fila do teto e da ociosidade — visível para testes. */
+    int idleCandidates() {
+        return tracker == null ? 0 : tracker.candidates();
+    }
+
+    /** Handles que o coletor recolheu sem {@code close}, desde a criação do cache ({@code handles.collected}). */
+    long collectedHandles() {
+        removeCollected();
+        return collectedHandles.sum();
+    }
+
+    /**
+     * Aplica o teto e a ociosidade e tira as entradas de handles recolhidos. Chamada a cada volta do tick do dispatcher;
+     * não faz nada com as duas chaves desligadas.
+     */
+    void sweep() {
+        if (tracker != null) {
+            removeCollected();
+            tracker.sweep();
+        }
+    }
+
+    private void removeCollected() {
+        if (tracker == null) {
+            return;
+        }
+        for (var entry = tracker.nextCollected(); entry != null; entry = tracker.nextCollected()) {
+            // Condicional à entrada: a chave já pode ter um handle mais novo.
+            if (handles.remove(entry.seriesKey(), entry)) {
+                collectedHandles.increment();
+            }
+            entry.discard();
+        }
+    }
+
+    /** Cópia dos handles principais registrados neste instante, inclusive os que só têm referência fraca. */
     List<RemoteSeriesHandle> snapshot() {
-        return List.copyOf(handles.values());
+        return handles.values().stream().map(Entry::handle).filter(Objects::nonNull).toList();
     }
 }

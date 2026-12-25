@@ -178,8 +178,10 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 WriteDispatcher.RouteLimits.DEFAULT_SWEEP_INTERVAL));
         dispatcher.seriesSucceededListener(maintenance::endDeferredEpisode);
         dispatcher.routeRemovedListener(maintenance::endDeferredEpisode);
-        dispatcher.maintenanceSweep(() -> maintenance.sweep(Clock.systemUTC().millis(),
-                (key, holder) -> handles.get(key) == holder));
+        dispatcher.maintenanceSweep(() -> {
+            handles.sweep();
+            maintenance.sweep(Clock.systemUTC().millis(), (key, holder) -> handles.get(key) == holder);
+        });
         this.releaser = new SeriesReleaser(handles, dispatcher, resolver, config.closeTimeout(), () -> closed);
     }
 
@@ -266,7 +268,6 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         SeriesVerifier verifier = new SeriesVerifier(catalogLookupClient, rpc, capabilities,
                 cfg.requestTimeout(), cfg.retryTimeout(), cfg.catalogLookupBatchSize());
 
-        SeriesHandleCache handles = new SeriesHandleCache();
         RetryPolicy opRetry = new RetryPolicy(cfg.retryTimeout(), cfg.retryBackoffMin(), cfg.retryBackoffMax());
         // Referência publicada com segurança (AtomicReference = volatile) para a thread do
         // tickLoop do WriteDispatcher, que só a lê ~METRICS_TICK_INTERVAL ticks depois de criada
@@ -289,6 +290,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
                         ? WriteDispatcher.SpillSettings.of(cfg) : null);
         dispatcher.routeCache(routeCache);
+        SeriesHandleCache handles = new SeriesHandleCache(cfg.handlesMaxOpen(), cfg.handlesIdleTtl(),
+                dispatcher::mayHavePendingWrites, System::nanoTime);
         resolver.liveRoutes(dispatcher::routeGeneration, dispatcher::noteGenerationDeleted);
         // 8.16 (T9): manutenção lida da réplica local de ngrrd.nodes, com cache de 1 s por nó.
         ClientMaintenance maintenance = new ClientMaintenance(
@@ -1102,6 +1105,11 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     /** Resolução de placement deste cliente — visível para testes. */
     PlacementResolver resolver() {
         return resolver;
+    }
+
+    /** Handles deste cliente — visível para testes. */
+    SeriesHandleCache handles() {
+        return handles;
     }
 
     /** Escrita deste cliente — visível para testes. */

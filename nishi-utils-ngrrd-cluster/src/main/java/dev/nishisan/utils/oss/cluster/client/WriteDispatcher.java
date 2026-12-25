@@ -3015,6 +3015,25 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
+    /**
+     * Como {@link #hasPendingWrites}, sem esperar o lock da rota: rota travada por outra thread está em uso e conta como
+     * pendente. Só leitura, para o teto do cache de handles ({@link IdleHandleTracker}).
+     */
+    boolean mayHavePendingWrites(String seriesKey) {
+        SeriesRoute route = routes.get(seriesKey);
+        if (route == null) {
+            return false;
+        }
+        if (!route.lock.tryLock()) {
+            return true;
+        }
+        try {
+            return route.submitted > route.completed;
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
     /** Holders da rota de {@code seriesKey} ({@code 0} sem rota) — visível para testes. */
     int routeHolders(String seriesKey) {
         SeriesRoute route = routes.get(seriesKey);

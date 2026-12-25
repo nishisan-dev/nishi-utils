@@ -175,6 +175,13 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     private final ClientMaintenance maintenance;
     /** Contador do cliente de OPENs por hash reenviados com o YAML ({@code definitions.resent}, 8.17). */
     private final LongAdder definitionsResent;
+    /**
+     * Entrada deste handle no cache do cliente, que registra o uso dele para o teto e a ociosidade (8.17, §4.4);
+     * {@code null} com as duas chaves desligadas, ou antes da publicação. Sem {@code volatile}: é gravada antes de o
+     * handle entrar no mapa do cache, e uma reabertura pelo dispatcher que ainda não a veja tem escrita pendente, que já
+     * segura a entrada.
+     */
+    private IdleHandleTracker.TrackedHandle usage;
 
     /**
      * Dono atual e dono confirmado, num único valor imutável: a decisão de aceitar uma confirmação ("ainda é o dono do
@@ -633,7 +640,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         if (epoch <= writerEpoch() || state.get().closed()) {
             return;
         }
-        open(new OperationRetry(Commands.OPEN, true), epoch, OpenMode.RAISE);
+        IdleHandleTracker.TrackedHandle inUse = beginUse();
+        try {
+            open(new OperationRetry(Commands.OPEN, true), epoch, OpenMode.RAISE);
+        } finally {
+            endUse(inUse);
+        }
     }
 
     /**
@@ -828,6 +840,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         // portão do dono (sonda, até requestTimeout) ou é adiada sem RPC, com as escritas retidas.
         OperationRetry retry = new OperationRetry(Commands.OPEN,
                 maintenance.extendableReopen(clock, retryPolicy.timeout(), requestTimeout));
+        IdleHandleTracker.TrackedHandle inUse = beginUse();
         try {
             open(retry);
             retry.deadline.finishAttempt(true, retryPolicy);
@@ -856,6 +869,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
             LOGGER.log(level, "Falha ao reabrir a série " + seriesKey, e);
             return false;
         } finally {
+            endUse(inUse);
             retry.deadline.releaseReopenSlot();
             retry.deadline.finishAttempt(false, retryPolicy);
         }
@@ -976,6 +990,34 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     }
     String generationId() { return generation; }
 
+    /** Liga o registro de uso do handle à entrada dele no cache ({@link IdleHandleTracker#track}). */
+    void trackUsage(IdleHandleTracker.TrackedHandle entry) {
+        this.usage = entry;
+    }
+
+    /** O handle foi devolvido por um {@code open}: conta como uso, e uma entrada fraca volta a forte. */
+    void noteUse() {
+        endUse(beginUse());
+    }
+
+    /**
+     * Começo de uma operação do handle. Devolve o que {@link #endUse} precisa receber: a entrada lida aqui, e não a do
+     * campo, que pode mudar no meio.
+     */
+    private IdleHandleTracker.TrackedHandle beginUse() {
+        IdleHandleTracker.TrackedHandle entry = usage;
+        if (entry != null) {
+            entry.enter(this);
+        }
+        return entry;
+    }
+
+    private static void endUse(IdleHandleTracker.TrackedHandle entry) {
+        if (entry != null) {
+            entry.exit();
+        }
+    }
+
     /** Se o handle ainda pode ser reaproveitado por um {@code open} futuro da mesma chave. */
     boolean isOpen() {
         return !state.get().closed();
@@ -1018,11 +1060,17 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     public void write(String dsName, Sample sample) {
         ensureWritable();
         long seenEpoch = writerEpoch();
+        IdleHandleTracker.TrackedHandle inUse = beginUse();
         try {
             // A admissão confere, sob o lock da rota, que o handle segue aberto, a geração e a recusa da época dele.
             dispatcher.enqueue(owner(),
                     new SeriesWrite(seriesKey, dsName, sample.tsEpochMs(), sample.value(), generation), this);
-        } catch (NgrrdClusterException e) { markFenced(e, fencedEpochOf(e, seenEpoch)); throw e; }
+        } catch (NgrrdClusterException e) {
+            markFenced(e, fencedEpochOf(e, seenEpoch));
+            throw e;
+        } finally {
+            endUse(inUse);
+        }
     }
 
     /**
@@ -1043,9 +1091,19 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     @Override
     public void flush() {
         ensureWritable();
-        OperationRetry retry = new OperationRetry(Commands.FLUSH, true);
-        awaitWrites(retry);
-        executeSeriesCommand(Commands.FLUSH, retry);
+        awaitWritesThen(Commands.FLUSH);
+    }
+
+    /** Espera as escritas admitidas e executa {@code command} no dono, com um prazo só. */
+    private void awaitWritesThen(String command) {
+        IdleHandleTracker.TrackedHandle inUse = beginUse();
+        try {
+            OperationRetry retry = new OperationRetry(command, true);
+            awaitWrites(retry);
+            executeSeriesCommand(command, retry);
+        } finally {
+            endUse(inUse);
+        }
     }
 
     /**
@@ -1065,9 +1123,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     @Override
     public void checkpoint() {
         ensureWritable();
-        OperationRetry retry = new OperationRetry(Commands.CHECKPOINT, true);
-        awaitWrites(retry);
-        executeSeriesCommand(Commands.CHECKPOINT, retry);
+        awaitWritesThen(Commands.CHECKPOINT);
     }
 
     @Override
@@ -1082,18 +1138,24 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
 
     private SeriesResult read(String dsName, ViewQuery query, Long endExclusiveEpochMs) {
         ensureOpen();
-        ReadRequest request = ReadRequest.of(seriesKey, dsName, query, endExclusiveEpochMs).withGeneration(generation);
-        OperationRetry retry = new OperationRetry(Commands.READ, false);
-        for (;;) {
-            retry.remaining();
-            String target = owner();
-            ReadResponse response = callWithTransportRetry(NodeId.of(target), Commands.READ, request,
-                    ReadResponse.class, retry.deadline);
-            if (response.status() == SeriesStatus.OK) {
-                return response.result();
+        IdleHandleTracker.TrackedHandle inUse = beginUse();
+        try {
+            ReadRequest request =
+                    ReadRequest.of(seriesKey, dsName, query, endExclusiveEpochMs).withGeneration(generation);
+            OperationRetry retry = new OperationRetry(Commands.READ, false);
+            for (;;) {
+                retry.remaining();
+                String target = owner();
+                ReadResponse response = callWithTransportRetry(NodeId.of(target), Commands.READ, request,
+                        ReadResponse.class, retry.deadline);
+                if (response.status() == SeriesStatus.OK) {
+                    return response.result();
+                }
+                handleRetryableStatus(Commands.READ, target, response.status(), response.ownerNodeId(),
+                        response.message(), retry);
             }
-            handleRetryableStatus(Commands.READ, target, response.status(), response.ownerNodeId(),
-                    response.message(), retry);
+        } finally {
+            endUse(inUse);
         }
     }
 
@@ -1109,18 +1171,23 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
 
     private Map<String, SeriesResult> readPreset(String presetName, Long endExclusiveEpochMs) {
         ensureOpen();
-        ReadPresetRequest request = new ReadPresetRequest(seriesKey, presetName, endExclusiveEpochMs, generation);
-        OperationRetry retry = new OperationRetry(Commands.READ_PRESET, false);
-        for (;;) {
-            retry.remaining();
-            String target = owner();
-            ReadPresetResponse response = callWithTransportRetry(NodeId.of(target), Commands.READ_PRESET, request,
-                    ReadPresetResponse.class, retry.deadline);
-            if (response.status() == SeriesStatus.OK) {
-                return response.results();
+        IdleHandleTracker.TrackedHandle inUse = beginUse();
+        try {
+            ReadPresetRequest request = new ReadPresetRequest(seriesKey, presetName, endExclusiveEpochMs, generation);
+            OperationRetry retry = new OperationRetry(Commands.READ_PRESET, false);
+            for (;;) {
+                retry.remaining();
+                String target = owner();
+                ReadPresetResponse response = callWithTransportRetry(NodeId.of(target), Commands.READ_PRESET, request,
+                        ReadPresetResponse.class, retry.deadline);
+                if (response.status() == SeriesStatus.OK) {
+                    return response.results();
+                }
+                handleRetryableStatus(Commands.READ_PRESET, target, response.status(), response.ownerNodeId(),
+                        response.message(), retry);
             }
-            handleRetryableStatus(Commands.READ_PRESET, target, response.status(), response.ownerNodeId(),
-                    response.message(), retry);
+        } finally {
+            endUse(inUse);
         }
     }
 

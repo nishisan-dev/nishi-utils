@@ -47,6 +47,12 @@ Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`), em desenvolvimento. Espe
   `ngrrd.fencing.unfencedWrites`. Um escritor de época cercada continua recusado no cliente.
 - **Exclusão de série.** A geração apagada fica marcada no cache antes de o handle ser encerrado, inclusive quando o
   handle aberto está numa geração diferente da do cache. Antes, a saída da rota de escrita podia devolvê-la ao cache.
+- **Teto e ociosidade do cache de handles** (`client.handles.maxOpen` e `client.handles.idleTtl`, desligados por
+  padrão). Acima do teto, ou sem uso pela ociosidade, o cache passa a guardar o handle por referência fraca. Quem ainda
+  guarda o handle não percebe: ele segue aberto, o `open` seguinte devolve o mesmo objeto sem RPC e o uso o devolve à
+  referência forte. O handle que a aplicação largou sem fechar pode então ser recolhido pelo coletor de lixo; o nó não
+  recebe `CLOSE` e fecha a série pela própria ociosidade. Um handle com operação ou amostra pendente não entra nessa
+  regra. Sem as duas chaves, nada muda.
 - **O `dataDir` do cliente vindo da 8.16 não é limpo.** O estado antigo do catálogo continua no disco, e o cliente segue
   anunciando a posição antiga do tópico `map:ngrrd.catalog`. A seção 5 do guia diz como liberar o disco: esvaziar o
   spill, usar um `dataDir` novo ou apagar à mão os nomes listados. Para voltar um cliente à 8.16, use um diretório limpo.
