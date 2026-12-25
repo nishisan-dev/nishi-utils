@@ -233,7 +233,8 @@ class NQueueCompactionSwapTest {
             queue.offer("item-x");
             queue.sync();
             assertEquals(plus(REMAINING, "item-x"), NQueueFaults.drain(queue));
-            assertEquals(1, Collections.frequency(steps, "DIRECTORY_SYNC"), "só a tentativa da abertura");
+            // Uma cópia: esvaziar a fila pode disparar outra compactação, que ainda anota os passos dela.
+            assertEquals(1, Collections.frequency(List.copyOf(steps), "DIRECTORY_SYNC"), "só a tentativa da abertura");
         }
     }
 
