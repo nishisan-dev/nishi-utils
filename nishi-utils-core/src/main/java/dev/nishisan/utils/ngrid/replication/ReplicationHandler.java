@@ -43,7 +43,8 @@ public interface ReplicationHandler {
      * another write, which is accepted and applied in its turn, but since 8.16.0 it must not wait, directly or
      * indirectly, for the result of a write of the same topic: that write is applied only after this method returns.
      * Waiting on the calling thread for the future that {@link ReplicationManager#replicate(String, Object)} returned
-     * fails at once with an {@link IllegalStateException}. Waiting for a write of another topic is allowed, as long as
+     * fails at once with an {@link IllegalStateException}. So does {@code get(timeout, unit)}, however short the timeout:
+     * it does not wait for it to end with a {@link java.util.concurrent.TimeoutException}. Waiting for a write of another topic is allowed, as long as
      * the topics do not end up waiting for each other. A wait through another thread or through
      * {@link java.util.concurrent.CompletableFuture#allOf} and {@code anyOf}, and a cycle between topics, are not
      * detected: they hold the topic until the operation times out, and an apply that takes too long is logged as

@@ -1224,8 +1224,8 @@ public class ReplicationManager
      * <p>A {@link ReplicationHandler#apply} may call this method, but it must not wait, directly or indirectly, for the
      * result of a write of its own topic, which is applied only after that {@code apply} returns (8.16.0). The same
      * goes for a dependent stage of the returned future, which may run on the thread that applies the topic. On that
-     * thread, {@code get} and {@code join} on an unfinished write of the topic, or on a future derived from it by its
-     * own methods, throw {@link IllegalStateException}. A result already known is returned as usual, and so is one of
+     * thread, {@code get}, with or without a timeout, and {@code join} on an unfinished write of the topic, or on a
+     * future derived from it by its own methods, throw {@link IllegalStateException}. A result already known is returned as usual, and so is one of
      * another topic, as long as the topics do not wait for each other. Waits through another thread or through
      * {@link CompletableFuture#allOf} and {@link CompletableFuture#anyOf}, and cycles between topics, are not detected
      * and last until the operation times out.

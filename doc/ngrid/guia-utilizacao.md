@@ -1006,6 +1006,8 @@ falhava pelo prazo da operação quando não sobrava. A partir da 8.16.0:
 - `get()` ou `join()`, no `apply`, sobre uma escrita do mesmo tópico ainda não aplicada lança `IllegalStateException` na
   hora. Vale também para os futuros derivados dela (`thenApply`, `orTimeout`) e para as continuações, que podem rodar na
   thread que aplica o tópico. Um resultado já pronto volta normalmente;
+- `get` com prazo também, por mais curto que seja. Quem esperava um pouco e tratava `TimeoutException` passa a receber
+  `IllegalStateException`, e precisa tratar essa exceção ou deixar de esperar;
 - se a exceção sai do `apply`, a escrita de fora falha para quem a fez, com `NGRID_LEADER_APPLY_FAILED` no log. Os
   seguidores a aplicam, e o líder fica sem ela. A escrita de dentro já tinha sido aceita e é aplicada em todos;
 - a espera por outra thread, por `CompletableFuture.allOf` ou `anyOf`, e o ciclo entre tópicos não são detectados. O
