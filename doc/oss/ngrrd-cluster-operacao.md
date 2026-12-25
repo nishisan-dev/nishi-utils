@@ -302,7 +302,10 @@ Durante essa janela:
   final do storage ou o `close()` do cliente. Desde a 8.16.0, com o nó sem responder, elas seguem
   para o dono que o líder informar ([detalhes](#dono-inalcançável-no-cliente)).
 - O buffer padrão comporta 100.000 amostras **por nó de destino**. Quando enche, a política
-  `BLOCK` bloqueia o produtor; `FAIL` lança `BUFFER_FULL`. O buffer é em memória.
+  `BLOCK` bloqueia o produtor; `FAIL` lança `BUFFER_FULL`. O buffer é em memória. Com o nó sem
+  responder, a memória dele pode passar da capacidade em até um lote (`batchMaxSamples`, ou a própria
+  capacidade, se for menor), e as escritas de séries redirecionadas de outro nó entram além disso:
+  dimensione a memória do cliente com essa folga.
 - O limite de memória permanece por destino e inclui as séries em espera. Se esse limite
   encher, a política de backpressure ainda se aplica. Falhas de transporte suspendem o
   destino; `MIGRATING` e reabertura suspendem apenas a série afetada. Acompanhe amostras

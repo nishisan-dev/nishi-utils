@@ -263,7 +263,12 @@ public record NgrrdClusterConfig(
         };
     }
 
-    /** Política aplicada quando o buffer de escrita de um nó atinge a capacidade configurada. */
+    /**
+     * Política aplicada quando o buffer de escrita de um nó atinge a capacidade configurada. A capacidade vale na
+     * admissão: com o nó sem responder, a memória pode passar dela em até um lote ({@code batchMaxSamples}, ou a
+     * própria capacidade, se for menor), porque o lote que falhou volta para o buffer depois de as vagas dele terem sido
+     * ocupadas. As escritas de séries redirecionadas de outro nó também entram sem contar com a capacidade.
+     */
     public enum BufferFullPolicy {
         /** Bloqueia o chamador de {@code write} até que o flush libere espaço. */
         BLOCK,

@@ -168,6 +168,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `NGRRD_CLIENT_OWNER_UNREACHABLE_END` e `NGRRD_CLIENT_OWNER_MOVED` (INFO) e `NGRRD_CLIENT_OWNER_ABSENT` (WARN).
   Detalhes em [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#dono-inalcançável-no-cliente).
 
+#### Memória do buffer com o nó fora do ar
+- Com o nó sem responder e a capacidade do buffer (`client.maxBufferedPerNode`) menor que o lote (`batchMaxSamples`), a
+  memória passava da capacidade em até um lote inteiro: 510 amostras com capacidade 10 e lote 500. O lote enviado a um
+  nó em falha agora não passa da capacidade, e o teto fica em capacidade + min(lote, capacidade): 20 nesse exemplo.
+- Com a capacidade igual ou maior que o lote, caso da configuração padrão, o comportamento não muda; o excesso de até
+  um lote, que já existia, passa a estar documentado. As escritas de séries redirecionadas entram além disso. Com o nó
+  respondendo, o lote continua o mesmo.
+
 #### Persistência de definição de série
 - Vínculo de definição e época do escritor persistidos no journal; repositório local de definições com coleta de
   lixo (`definitions/`). O nó reabre as séries sozinho depois de um restart, confirmando o dono no líder. A
