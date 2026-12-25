@@ -94,8 +94,8 @@ class RemoteSeriesUnreachableOwnerTest {
         RemoteSeriesHandle handle = openHandle(true);
         down.add(A);
 
-        handle.readPreset("day");
-        handle.readPreset("day");
+        handle.read("day");
+        handle.read("day");
 
         assertEquals(List.of(A, B, B), callsTo(Commands.READ_PRESET), "a segunda leitura já vai ao dono novo");
         assertEquals(List.of(Duration.ofMillis(RPC_TIMEOUT_MS)), leaderBudgets);
@@ -110,7 +110,7 @@ class RemoteSeriesUnreachableOwnerTest {
         leaderAnswers = 1;
         hints.put(B, new ArrayDeque<>(List.of(A)));
 
-        handle.readPreset("day");
+        handle.read("day");
 
         assertEquals(List.of(A, B, B), callsTo(Commands.READ_PRESET));
         assertEquals(2, leaderBudgets.size(), "a dica contraditória é conferida no líder");
@@ -125,7 +125,7 @@ class RemoteSeriesUnreachableOwnerTest {
         hints.put(A, new ArrayDeque<>(List.of(B)));
         hints.put(B, new ArrayDeque<>(List.of(A, A)));
 
-        handle.readPreset("day");
+        handle.read("day");
 
         assertEquals(List.of(A, B, B, B), callsTo(Commands.READ_PRESET));
         assertEquals(2, leaderBudgets.size());
@@ -138,7 +138,7 @@ class RemoteSeriesUnreachableOwnerTest {
         hints.put(A, new ArrayDeque<>(List.of(B)));
         hints.put(B, new ArrayDeque<>(List.of(A)));
 
-        handle.readPreset("day");
+        handle.read("day");
 
         assertEquals(List.of(A, B, A), callsTo(Commands.READ_PRESET));
     }
@@ -152,7 +152,7 @@ class RemoteSeriesUnreachableOwnerTest {
         hints.put(A, new ArrayDeque<>(List.of(B, B)));
         hints.put(B, new ArrayDeque<>(List.of(A)));
 
-        handle.readPreset("day");
+        handle.read("day");
 
         assertEquals(List.of(A, B, A, B), callsTo(Commands.READ_PRESET));
     }
@@ -164,7 +164,7 @@ class RemoteSeriesUnreachableOwnerTest {
         down.add(A);
         leaderDelayMs = 3_000L;
 
-        handle.readPreset("day");
+        handle.read("day");
 
         assertEquals(List.of(Duration.ofSeconds(6)), reachability.budgets);
     }
@@ -175,7 +175,7 @@ class RemoteSeriesUnreachableOwnerTest {
         down.add(A);
         reachability.unreachable.add(A);
 
-        handle.readPreset("day");
+        handle.read("day");
 
         assertEquals(List.of(B), callsTo(Commands.READ_PRESET));
         assertEquals(1, leaderBudgets.size());
@@ -187,7 +187,7 @@ class RemoteSeriesUnreachableOwnerTest {
         reachability.unreachable.add(A);
         atLeader = placement(A, PlacementState.ACTIVE);
 
-        handle.readPreset("day");
+        handle.read("day");
 
         assertEquals(List.of(A), callsTo(Commands.READ_PRESET));
         assertEquals(List.of("leader " + A), reachability.events, "o dono atual também cancela um movimento anotado");
@@ -201,7 +201,7 @@ class RemoteSeriesUnreachableOwnerTest {
         atLeader = placement(A, PlacementState.ACTIVE);
         leaderDelayMs = 500L;
 
-        handle.readPreset("day");
+        handle.read("day");
 
         assertEquals(List.of(Duration.ofSeconds(2)), reachability.budgets);
         assertEquals(List.of(A), callsTo(Commands.READ_PRESET));
@@ -213,12 +213,12 @@ class RemoteSeriesUnreachableOwnerTest {
         reachability.unreachable.add(A);
         reachability.claimDenied = true;
 
-        handle.readPreset("day");
+        handle.read("day");
         assertEquals(List.of(A), callsTo(Commands.READ_PRESET));
         assertTrue(leaderBudgets.isEmpty(), "outro handle acabou de consultar");
 
         down.add(A);
-        handle.readPreset("day");
+        handle.read("day");
         assertEquals(List.of(A, A, B), callsTo(Commands.READ_PRESET), "a falha da própria chamada ainda consulta");
         assertEquals(1, leaderBudgets.size());
     }
@@ -228,7 +228,7 @@ class RemoteSeriesUnreachableOwnerTest {
         RemoteSeriesHandle handle = openHandle(false);
         down.add(A);
 
-        handle.readPreset("day");
+        handle.read("day");
 
         assertEquals(List.of(A, B), callsTo(Commands.READ_PRESET));
     }
@@ -249,7 +249,7 @@ class RemoteSeriesUnreachableOwnerTest {
         down.add(A);
         downCode = ErrorCode.REMOTE_ERROR;
 
-        handle.readPreset("day");
+        handle.read("day");
 
         List<String> reads = callsTo(Commands.READ_PRESET);
         assertEquals(B, reads.get(reads.size() - 1));
@@ -264,7 +264,7 @@ class RemoteSeriesUnreachableOwnerTest {
         down.add(A);
         leaderFailure = new NgrrdClusterException(ErrorCode.NO_LEADER, "sem líder");
 
-        assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+        assertThrows(NgrrdClusterException.class, () -> handle.read("day"));
 
         assertFalse(callsTo(Commands.READ_PRESET).contains(B));
         assertTrue(leaderBudgets.size() >= 2, "repete a consulta: " + leaderBudgets.size());
@@ -278,16 +278,16 @@ class RemoteSeriesUnreachableOwnerTest {
         RemoteSeriesHandle handle = openHandle(true);
         down.add(A);
         atLeader = null;
-        assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+        assertThrows(NgrrdClusterException.class, () -> handle.read("day"));
         assertEquals(Set.of("without null"), Set.copyOf(reachability.events), "o dispatcher sabe da resposta");
         reachability.events.clear();
         atLeader = placement(A, PlacementState.MIGRATING);
-        assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+        assertThrows(NgrrdClusterException.class, () -> handle.read("day"));
         assertEquals(Set.of("without " + A), Set.copyOf(reachability.events));
         assertFalse(callsTo(Commands.READ_PRESET).contains(B));
 
         down.clear();
-        handle.readPreset("day");
+        handle.read("day");
         List<String> reads = callsTo(Commands.READ_PRESET);
         assertEquals(A, reads.get(reads.size() - 1));
     }
@@ -302,7 +302,7 @@ class RemoteSeriesUnreachableOwnerTest {
         assertEquals(List.of(A, B), callsTo(Commands.OPEN), "a réplica local ainda aponta A");
         // Antes do primeiro OPEN aceito não há geração: só o OPEN avisa.
         assertEquals(List.of("opened " + B), reachability.events);
-        handle.readPreset("day");
+        handle.read("day");
         assertEquals(List.of(B), callsTo(Commands.READ_PRESET));
     }
 
@@ -354,7 +354,7 @@ class RemoteSeriesUnreachableOwnerTest {
 
         assertEquals(List.of(A), callsTo(Commands.OPEN), "nenhum OPEN com época em B");
         assertFalse(handle.isOpen(), "a recusa da cerca é terminal");
-        NgrrdClusterException refused = assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+        NgrrdClusterException refused = assertThrows(NgrrdClusterException.class, () -> handle.read("day"));
         assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, refused.code());
     }
 

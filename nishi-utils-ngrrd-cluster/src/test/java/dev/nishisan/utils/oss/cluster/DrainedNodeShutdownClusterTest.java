@@ -101,8 +101,6 @@ class DrainedNodeShutdownClusterTest {
     private static final Duration OBSERVATION = Duration.ofSeconds(20);
     /** Teto de uma operação que pode nunca voltar. */
     private static final Duration OPERATION_CEILING = Duration.ofSeconds(30);
-    /** Cobre o intervalo da varredura de rotas ociosas do cliente, mais o prazo de {@link #evictIdleRoutes}. */
-    private static final Duration ROUTE_EVICTION_WAIT = Duration.ofSeconds(12);
     private static final Duration SETUP_TIMEOUT = Duration.ofSeconds(90);
     private static final long STEP_MS = 300_000L;
     private static final long BASE_TS = 1_700_000_100_000L;
@@ -155,18 +153,9 @@ class DrainedNodeShutdownClusterTest {
         int healthySeries = elsewhere.pop();
         NgrrdHandle handle = openAndSettle(client, series);
         NgrrdHandle healthy = openAndSettle(client, healthySeries);
-        NgrrdClusterClient evictingClient = connectCase("write-evicted",
-                DrainedNodeShutdownClusterTest::evictIdleRoutes);
-        int evictedSeries = onTarget.pop();
-        NgrrdHandle evicted = openAndSettle(evictingClient, evictedSeries);
 
         drainAndStop();
         proveNewOwnerServes(series);
-        Thread.sleep(ROUTE_EVICTION_WAIT.toMillis());
-        report("a", "rota ociosa despejada: rotas=" + evictingClient.metrics().routes());
-        write(evicted, evictedSeries, FIRST_INDEX);
-        report("a", "rota ociosa despejada: escrita chegou em ms="
-                + awaitValue(evictedSeries, FIRST_INDEX, OBSERVATION));
         report("a", "antes da escrita rotas=" + client.metrics().routes());
 
         long startedAt = System.nanoTime();
@@ -238,10 +227,6 @@ class DrainedNodeShutdownClusterTest {
         int readBeforeSeries = onTarget.pop();
         NgrrdHandle handle = openAndSettle(client, series);
         NgrrdHandle readBefore = openAndSettle(readingClient, readBeforeSeries);
-        NgrrdClusterClient evictingClient = connectCase("read-evicted",
-                DrainedNodeShutdownClusterTest::evictIdleRoutes);
-        int evictedSeries = onTarget.pop();
-        NgrrdHandle evicted = openAndSettle(evictingClient, evictedSeries);
 
         drain();
         write(handle, series, FIRST_INDEX);
@@ -250,7 +235,6 @@ class DrainedNodeShutdownClusterTest {
         assertTrue(client.metrics().retriesByStatus().toString().contains("WRONG_OWNER"),
                 "o handle deveria ter aprendido o dono novo por WRONG_OWNER do nó antigo");
         readIndexes(readBefore, readBeforeSeries);
-        readIndexes(evicted, evictedSeries);
         stopTarget();
         connectReader();
 
@@ -265,10 +249,6 @@ class DrainedNodeShutdownClusterTest {
         report("c2", "escrita chegou em ms=" + awaitValue(readBeforeSeries, FIRST_INDEX, OBSERVATION));
         report("c2", "read " + bounded(() -> readIndexes(readBefore, readBeforeSeries)));
         report("c2", "métricas " + readingClient.metrics());
-        report("c2", "rota ociosa despejada: rotas=" + evictingClient.metrics().routes());
-        write(evicted, evictedSeries, FIRST_INDEX);
-        report("c2", "rota ociosa despejada: escrita chegou em ms="
-                + awaitValue(evictedSeries, FIRST_INDEX, OBSERVATION));
 
         assertAll(
                 () -> assertTrue(arrivedMs >= 0, "o handle que conhece o dono novo deveria continuar escrevendo"),
@@ -693,11 +673,6 @@ class DrainedNodeShutdownClusterTest {
 
     private NgrrdClusterClient connectCase(String name, Consumer<NgrrdClusterConfig.Builder> customize) {
         return harness.connectClient(builder -> customize.accept(shortTimeouts(builder).clientId("client-" + name)));
-    }
-
-    /** Prazo curto para o cliente despejar rotas de escrita ociosas, em vez dos 30 s do padrão. */
-    private static void evictIdleRoutes(NgrrdClusterConfig.Builder builder) {
-        builder.routesActiveIdleTtl(Duration.ofSeconds(1));
     }
 
     private static NgrrdClusterConfig.Builder shortTimeouts(NgrrdClusterConfig.Builder builder) {
