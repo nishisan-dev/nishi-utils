@@ -43,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -118,7 +119,7 @@ final class UnreachableOwnerFixture {
         final Map<String, ErrorCode> down = new ConcurrentHashMap<>();
         /** Status de uso único por {@code nó/série}, consumidos um por recebimento. */
         final Map<String, Deque<SeriesStatus>> scripted = new ConcurrentHashMap<>();
-        /** Dono informado por um nó num {@code WRONG_OWNER}. */
+        /** Dono informado por um nó num {@code WRONG_OWNER}; ausente = resposta sem dono. */
         final Map<String, String> hint = new ConcurrentHashMap<>();
         /** Geração da série em {@code nó/série}: escrita de outra recebe {@code SERIES_DELETED}. Ausente = qualquer uma. */
         final Map<String, String> generations = new ConcurrentHashMap<>();
@@ -185,7 +186,7 @@ final class UnreachableOwnerFixture {
                         return;
                     }
                     status.put(key, next);
-                    if (next == SeriesStatus.WRONG_OWNER) {
+                    if (next == SeriesStatus.WRONG_OWNER && hint.containsKey(node)) {
                         owners.put(key, hint.get(node));
                     }
                 });
@@ -211,6 +212,9 @@ final class UnreachableOwnerFixture {
         final Set<String> asked = ConcurrentHashMap.newKeySet();
         final AtomicInteger lookups = new AtomicInteger();
         final AtomicInteger largestPage = new AtomicInteger();
+        /** Falha única da próxima {@code invalidate} e da próxima {@code noteOwner}; {@code null} = nenhuma. */
+        final AtomicReference<RuntimeException> invalidateFailure = new AtomicReference<>();
+        final AtomicReference<RuntimeException> noteOwnerFailure = new AtomicReference<>();
         private volatile Gate gate;
 
         /** Segura a próxima consulta; a regra só é lida depois de a trava abrir. */
@@ -274,10 +278,19 @@ final class UnreachableOwnerFixture {
 
         @Override
         public void invalidate(String seriesKey) {
+            throwOnce(invalidateFailure);
         }
 
         @Override
         public void noteOwner(String seriesKey, String ownerNodeId) {
+            throwOnce(noteOwnerFailure);
+        }
+
+        private static void throwOnce(AtomicReference<RuntimeException> failure) {
+            RuntimeException next = failure.getAndSet(null);
+            if (next != null) {
+                throw next;
+            }
         }
     }
 }

@@ -2851,11 +2851,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * resposta, são descartados e vale o que o nó respondeu.
      */
     private void sendBatch(String owner, NodeBuffer buf, List<Pending> taken) {
-        List<String> succeeded = List.of();
+        BatchOutcome outcome = new BatchOutcome();
         boolean landed = false;
         boolean answered = false;
+        // Séries do lote ainda sem desfecho local: as que sobram numa saída inesperada voltam à frente do buffer.
+        Map<String, List<Pending>> bySeries = new LinkedHashMap<>();
+        int started = 0;
         try {
-            Map<String, List<Pending>> bySeries = new LinkedHashMap<>();
             for (Pending pending : taken) {
                 bySeries.computeIfAbsent(pending.write().seriesKey(), ignored -> new ArrayList<>()).add(pending);
             }
@@ -2899,17 +2901,66 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 buf.maintenance = maintenanceView.maintenance(owner).isPresent();
             }
 
-            succeeded = new ArrayList<>(bySeries.size());
+            Error error = null;
             for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
-                applyStatus(owner, buf, entry.getKey(), entry.getValue(), response, succeeded);
+                started++;
+                outcome.settled = false;
+                try {
+                    applyStatus(owner, buf, entry.getKey(), entry.getValue(), response, outcome);
+                } catch (RuntimeException | Error e) {
+                    // Uma série não pode levar junto as outras: a resposta do nó vale para cada uma.
+                    if (!outcome.settled) {
+                        returnUnsettled(entry.getKey(), entry.getValue());
+                    }
+                    LOGGER.log(Level.WARNING, "Falha ao aplicar a resposta de " + owner + " a " + entry.getKey(), e);
+                    if (error == null && e instanceof Error first) {
+                        error = first;
+                    }
+                }
+            }
+            if (error != null) {
+                throw error;
             }
         } finally {
             if (!landed) {
-                List<PendingMove> moves = landBatch(buf, List.of(), succeeded);
+                List<Pending> unstarted = started == bySeries.size() ? List.of()
+                        : bySeries.values().stream().skip(started).flatMap(List::stream).toList();
+                List<PendingMove> moves = landBatch(buf, unstarted, outcome.succeeded);
                 if (!answered) {
                     applyPendingMoves(owner, moves);
                 }
             }
+        }
+    }
+
+    /** O que {@link #sendBatch} acompanha enquanto aplica a resposta, série a série. Só a thread do envio usa. */
+    private static final class BatchOutcome {
+        /** Séries do lote que receberam {@code OK}. */
+        private final List<String> succeeded = new ArrayList<>();
+        /**
+         * As amostras da série em aplicação já têm destino: um desfecho contado na rota, ou a volta a um buffer. Ligado
+         * logo antes do passo que o decide; uma falha depois disso não pode devolvê-las de novo.
+         */
+        private boolean settled;
+    }
+
+    /**
+     * A aplicação da resposta falhou antes de as amostras da série terem destino: voltam à frente do buffer do dono
+     * atual, com o backoff por série. Numa rota que já saiu do mapa, o desfecho delas foi contado na saída.
+     */
+    private void returnUnsettled(String seriesKey, List<Pending> writes) {
+        SeriesRoute route = routes.get(seriesKey);
+        if (route == null) {
+            return;
+        }
+        route.lock.lock();
+        try {
+            if (isCurrent(route) && Objects.equals(route.generation, writes.get(0).write().generationId())) {
+                requeueFrontAt(route.owner, writes);
+                deferSeries(buffers.get(route.owner), seriesKey, -1);
+            }
+        } finally {
+            route.lock.unlock();
         }
     }
 
@@ -3063,11 +3114,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /**
      * Aplica à rota da série o status dela na resposta do lote. Com {@code OK}, acrescenta a série a
-     * {@code succeeded}: quem chama zera as tentativas de reenvio dela em {@code buf}, uma vez por lote
-     * ({@link #landBatch}).
+     * {@code outcome.succeeded}: quem chama zera as tentativas de reenvio dela em {@code buf}, uma vez por lote
+     * ({@link #landBatch}). Em toda saída por exceção, {@code outcome.settled} diz se as amostras já têm destino; os
+     * avisos e logs, que podem lançar, vêm depois dele.
      */
     private void applyStatus(String owner, NodeBuffer buf, String seriesKey, List<Pending> writes,
-            WriteBatchResponse response, List<String> succeeded) {
+            WriteBatchResponse response, BatchOutcome outcome) {
         SeriesRoute currentRoute = routes.get(seriesKey);
         if (currentRoute == null) return;
         // Fase 2 da remoção e aviso de série terminal: só depois de soltar o route.lock (ordem bin → route.lock;
@@ -3075,6 +3127,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         boolean retire = false;
         NgrrdClusterException terminal = null;
         boolean unfencedWarning = false;
+        String errorLog = null;
         long terminalEpoch = 0L;
         long epoch = writes.get(0).epoch();
         currentRoute.lock.lock();
@@ -3087,10 +3140,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         switch (status) {
             case OK -> {
-                succeeded.add(seriesKey);
+                outcome.settled = true;
+                outcome.succeeded.add(seriesKey);
                 samplesSentCount.add(writes.size());
-                seriesSucceededListener.accept(seriesKey);
-                retire = completeWrites(currentRoute, writes.size(), null, SeriesStatus.OK);
+                try {
+                    notifySucceeded(seriesKey);
+                } finally {
+                    retire = completeWrites(currentRoute, writes.size(), null, SeriesStatus.OK);
+                }
                 if (epoch > 0) {
                     // D40: o OK só confirma a cerca com o eco do lote; sem ele, o dono ignorou o epoch.
                     boolean honored = Boolean.TRUE.equals(response.writerEpochsHonored());
@@ -3111,6 +3168,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 // epoch maior já a limpou e as amostras são do epoch anterior).
                 String message = response.errorBySeries().getOrDefault(seriesKey,
                         "FENCED série=" + seriesKey + " epoch=" + epoch);
+                outcome.settled = true;
                 samplesFailedCount.add(writes.size());
                 fencedCount.add(writes.size());
                 if (epoch >= currentRoute.writerEpoch) {
@@ -3125,7 +3183,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 String newOwner = response.ownerBySeries().get(seriesKey);
                 if (newOwner != null) {
                     currentRoute.lock.unlock();
-                    try { followOwnerHint(owner, buf, seriesKey, writes, newOwner, currentRoute); }
+                    try { followOwnerHint(owner, buf, seriesKey, writes, newOwner, currentRoute, outcome); }
                     finally { currentRoute.lock.lock(); }
                 } else {
                     // "Não sei de quem é" (resposta sem ownerBySeries) NÃO é o mesmo que "sei que não é
@@ -3136,24 +3194,28 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     logRetryRateLimited(seriesKey, SeriesStatus.WRONG_OWNER,
                             "dono desconhecido — invalidando placement e reabrindo");
                     placementLookup.invalidate(seriesKey);
+                    outcome.settled = true;
                     reopenAsync(owner, buf, currentRoute, writes);
                 }
             }
             case NOT_OPEN -> {
                 recordRetry(SeriesStatus.NOT_OPEN);
                 logRetryRateLimited(seriesKey, SeriesStatus.NOT_OPEN, "reabrindo via reopener", buf.maintenance);
+                outcome.settled = true;
                 reopenAsync(owner, buf, currentRoute, writes);
             }
             case MIGRATING -> {
                 recordRetry(SeriesStatus.MIGRATING);
                 logRetryRateLimited(seriesKey, SeriesStatus.MIGRATING, "aguardando fim da migração",
                         buf.maintenance);
+                outcome.settled = true;
                 requeueFrontAt(owner, writes);
                 deferSeries(buf, seriesKey, -1);
             }
             case SERIES_DELETED, QUARANTINED -> {
                 ErrorCode code = status == SeriesStatus.SERIES_DELETED ? ErrorCode.SERIES_DELETED : ErrorCode.QUARANTINED;
                 String message = response.errorBySeries().getOrDefault(seriesKey, status + ": " + seriesKey);
+                outcome.settled = true;
                 currentRoute.failureCode = code;
                 if (marksMode) currentRoute.failureMessage = message;
                 samplesFailedCount.add(writes.size());
@@ -3162,33 +3224,50 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             case ERROR -> {
                 recordRetry(SeriesStatus.ERROR);
+                outcome.settled = true;
                 samplesFailedCount.add(writes.size());
                 retire = completeWrites(currentRoute, writes.size(), "WRITE_BATCH falhou para " + seriesKey + ": "
                         + response.errorBySeries().get(seriesKey), SeriesStatus.ERROR);
-                LOGGER.warning("WRITE_BATCH respondeu ERROR para " + seriesKey + ": "
-                        + response.errorBySeries().get(seriesKey));
+                errorLog = "WRITE_BATCH respondeu ERROR para " + seriesKey + ": "
+                        + response.errorBySeries().get(seriesKey);
             }
             default -> {
                 recordRetry(status);
+                outcome.settled = true;
                 samplesFailedCount.add(writes.size());
                 retire = completeWrites(currentRoute, writes.size(), "WRITE_BATCH respondeu " + status + " para " + seriesKey,
                         status);
-                LOGGER.warning("WRITE_BATCH respondeu status inesperado " + status + " para " + seriesKey);
+                errorLog = "WRITE_BATCH respondeu status inesperado " + status + " para " + seriesKey;
             }
         }
         } finally { currentRoute.lock.unlock(); }
-        if (unfencedWarning) {
-            warnUnfenced(owner, seriesKey, epoch, "WRITE_BATCH");
-        }
-        if (terminal != null) {
-            if (terminalEpoch > 0 || terminal.code() == ErrorCode.FENCED) {
-                notifyFenceTerminal(currentRoute, writes.get(0).write(), terminal, terminalEpoch);
-            } else {
-                terminalListener.terminal(writes.get(0).write(), terminal, 0L);
+        try {
+            if (errorLog != null) {
+                LOGGER.warning(errorLog);
+            }
+            if (unfencedWarning) {
+                warnUnfenced(owner, seriesKey, epoch, "WRITE_BATCH");
+            }
+            if (terminal != null) {
+                if (terminalEpoch > 0 || terminal.code() == ErrorCode.FENCED) {
+                    notifyFenceTerminal(currentRoute, writes.get(0).write(), terminal, terminalEpoch);
+                } else {
+                    terminalListener.terminal(writes.get(0).write(), terminal, 0L);
+                }
+            }
+        } finally {
+            if (retire) {
+                tryRemove(currentRoute);
             }
         }
-        if (retire) {
-            tryRemove(currentRoute);
+    }
+
+    /** Avisa o {@code OK} da série; uma falha de quem escuta não muda o desfecho. */
+    private void notifySucceeded(String seriesKey) {
+        try {
+            seriesSucceededListener.accept(seriesKey);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.WARNING, "Falha ao avisar a confirmação de " + seriesKey, e);
         }
     }
 
@@ -3202,7 +3281,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * Isso também encerra o laço quente de um nó que aponta a si mesmo.</p>
      */
     private void followOwnerHint(String owner, NodeBuffer buf, String seriesKey, List<Pending> writes,
-            String newOwner, SeriesRoute route) {
+            String newOwner, SeriesRoute route, BatchOutcome outcome) {
         boolean contradictory;
         boolean lookup = false;
         long delayMs;
@@ -3220,6 +3299,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             route.redirectedBy.add(owner);
             route.lastHint = newOwner;
             visited = String.valueOf(route.redirectedBy);
+            outcome.settled = true;
             if (contradictory) {
                 buf.lock.lock();
                 try {
@@ -3253,11 +3333,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         if (contradictory) {
             redirectCyclesCount.increment();
-            logRetryRateLimited(seriesKey, SeriesStatus.WRONG_OWNER, "dicas de dono contraditórias ("
-                    + visited + " → " + newOwner + "); consultando o líder");
+            // Antes do log: a série está pausada até a resposta, e só a consulta a solta.
             if (lookup) {
                 scheduleOwnerLookup(seriesKey);
             }
+            logRetryRateLimited(seriesKey, SeriesStatus.WRONG_OWNER, "dicas de dono contraditórias ("
+                    + visited + " → " + newOwner + "); consultando o líder");
             return;
         }
         if (refused != null) {
