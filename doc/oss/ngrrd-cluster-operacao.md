@@ -1719,8 +1719,8 @@ o cliente 8.16 pergunta ao líder (`ngrrd.catalog.lookup`) quando o nó deixa de
   orçamento é descartado e conta em `samplesFailed`, inclusive um lote que só volta depois.
 - **Leituras, `checkpoint`, `flush` e `open`** fazem a mesma pergunta quando a própria chamada falha (no máximo uma a
   cada 2 s por operação) e seguem no dono novo. Com o nó já dado como inalcançável, a pergunta sai antes da tentativa,
-  com até um quarto do prazo, mas só uma vez a cada 2 s por nó, somadas todas as séries do cliente; as outras operações
-  tentam o nó primeiro. O **`close()`** pergunta sem atraso, dentro do `closeTimeout`, e pula o `CLOSE` remoto do nó
+  com até um quarto do prazo, uma vez a cada 2 s por handle e até 8 ao mesmo tempo por nó. As outras operações tentam o
+  nó com até três quartos do prazo e deixam o resto para a pergunta, se ele não responder. O **`close()`** pergunta sem atraso, dentro do `closeTimeout`, e pula o `CLOSE` remoto do nó
   parado. Abrir um handle somente leitura não muda o destino das escritas.
 
 ### Manutenção de nó

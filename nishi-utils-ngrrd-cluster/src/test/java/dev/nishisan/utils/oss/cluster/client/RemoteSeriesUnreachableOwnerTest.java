@@ -68,6 +68,7 @@ class RemoteSeriesUnreachableOwnerTest {
     /** Em {@link #hints}: o nó responde {@code MIGRATING}. */
     private static final String MIGRATING = "migrating";
 
+    private Duration retryTimeout = Duration.ofSeconds(10);
     private final TestClock clock = new TestClock();
     private final List<String> calls = new ArrayList<>();
     private final List<Duration> leaderBudgets = new ArrayList<>();
@@ -234,12 +235,48 @@ class RemoteSeriesUnreachableOwnerTest {
 
         handle.read("day");
         assertEquals(List.of(A), callsTo(Commands.READ_PRESET));
-        assertTrue(leaderBudgets.isEmpty(), "outro handle acabou de consultar");
+        assertTrue(leaderBudgets.isEmpty(), "outros handles ocupam as vagas");
 
         down.add(A);
         handle.read("day");
         assertEquals(List.of(A, A, B), callsTo(Commands.READ_PRESET), "a falha da própria chamada ainda consulta");
         assertEquals(1, leaderBudgets.size());
+    }
+
+    /** {@code retryTimeout} de 800 ms e {@code requestTimeout} de 1 s: a tentativa em A não pode gastar o prazo todo. */
+    @Test
+    void semAVezEComPrazoCurtoALeituraAchaODonoNovoNaMesmaOperacao() {
+        retryTimeout = Duration.ofMillis(800);
+        RemoteSeriesHandle handle = openHandle(true);
+        reachability.unreachable.add(A);
+        reachability.claimDenied = true;
+        down.add(A);
+
+        handle.read("day");
+
+        assertEquals(List.of(A, B), callsTo(Commands.READ_PRESET));
+        assertEquals(List.of(Duration.ofMillis(200)), leaderBudgets, "600 ms em A deixam 200 ms para a pergunta");
+    }
+
+    /** O handle pergunta antes da tentativa uma vez a cada 2 s, e devolve a vaga também quando o líder falha. */
+    @Test
+    void consultaPreviaDoHandleTemIntervaloEDevolveAVaga() {
+        RemoteSeriesHandle handle = openHandle(true);
+        reachability.unreachable.add(A);
+        atLeader = placement(A, PlacementState.ACTIVE);
+
+        handle.read("day");
+        handle.read("day");
+        clock.advance(1_999L);
+        handle.read("day");
+        assertEquals(1, leaderBudgets.size(), "dentro do intervalo do handle");
+        clock.advance(1L);
+        leaderFailure = new NgrrdClusterException(ErrorCode.NO_LEADER, "sem líder");
+        handle.read("day");
+
+        assertEquals(2, leaderBudgets.size());
+        assertEquals(0, reachability.claimsHeld);
+        assertEquals(List.of(A, A, A, A), callsTo(Commands.READ_PRESET));
     }
 
     @Test
@@ -421,7 +458,7 @@ class RemoteSeriesUnreachableOwnerTest {
     private RemoteSeriesHandle newHandle(boolean writable) {
         RemoteSeriesHandle handle = new RemoteSeriesHandle("series", "yaml", "hash", Map.of(),
                 Ngrrd.OpenOptions.defaults().withCreateIfMissing(writable), new Lookup(), new Rpc(), new Buffer(),
-                new RetryPolicy(Duration.ofSeconds(10), Duration.ofMillis(5), Duration.ofMillis(10)),
+                new RetryPolicy(retryTimeout, Duration.ofMillis(5), Duration.ofMillis(10)),
                 Duration.ofMillis(RPC_TIMEOUT_MS), Duration.ofSeconds(5), clock, (key, closed) -> { },
                 capabilities, () -> false);
         handle.reachability(reachability);
@@ -541,8 +578,10 @@ class RemoteSeriesUnreachableOwnerTest {
         final List<String> events = new ArrayList<>();
         /** Prazo restante recebido em cada {@link #leaderConfirmed}. */
         final List<Duration> budgets = new ArrayList<>();
-        /** A vez da consulta prévia é de outro handle. */
+        /** Nenhuma vaga para a consulta prévia: outros handles as ocupam. */
         private boolean claimDenied;
+        /** Vagas dadas e ainda não devolvidas. */
+        private int claimsHeld;
         private long asks;
 
         @Override
@@ -552,7 +591,14 @@ class RemoteSeriesUnreachableOwnerTest {
 
         @Override
         public boolean claimAsk(String nodeId) {
-            return !claimDenied && unreachable(nodeId);
+            boolean claimed = !claimDenied && unreachable(nodeId);
+            claimsHeld += claimed ? 1 : 0;
+            return claimed;
+        }
+
+        @Override
+        public void releaseAsk(String nodeId) {
+            claimsHeld--;
         }
 
         @Override

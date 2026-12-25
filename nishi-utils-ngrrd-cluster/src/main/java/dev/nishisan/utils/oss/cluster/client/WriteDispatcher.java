@@ -70,6 +70,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -175,6 +176,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     static final int MAX_REDIRECT_HOPS = 4;
     /** Teto de cada consulta ao líder para desempatar dicas contraditórias (limitado também por {@code retryPolicy.timeout()}). */
     static final Duration OWNER_LOOKUP_MAX_WAIT = Duration.ofSeconds(5);
+    /** Consultas prévias simultâneas dos handles sobre um nó inalcançável. */
+    static final int MAX_PRIOR_ASKS = 8;
     /** Sem release em curso numa rota ({@code SeriesRoute.releaseBoundary}). */
     private static final long NO_RELEASE = -1L;
     /** Holder das rotas abertas sem holder explícito ({@link #beginGeneration(String, String, String)}): nunca sai. */
@@ -279,8 +282,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      *
      * @param failingForMs     falha contínua mínima, com duas falhas seguidas, para o nó ser dado como inalcançável
      * @param firstDelayMaxMs  teto do atraso aleatório da primeira rodada (espalha clientes que viram o nó cair juntos)
-     * @param minGapMs         intervalo entre rodadas, o menor intervalo entre duas perguntas da mesma série e entre duas
-     *                         consultas prévias dos handles sobre o mesmo nó
+     * @param minGapMs         intervalo entre rodadas e o menor intervalo entre duas perguntas da mesma série
      * @param maxGapMs         teto do intervalo de uma série cujo dono segue o mesmo (dobra a cada resposta, ±20%)
      * @param maintenanceGapMs intervalo entre rodadas, depois da primeira, com o nó em manutenção
      */
@@ -309,13 +311,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         @Override
         public boolean claimAsk(String nodeId) {
             NodeBuffer buf = buffers.get(nodeId);
-            if (buf == null || !buf.unreachable) {
-                return false;
-            }
-            long now = clock.millis();
-            long last = buf.lastHandleAskMs.get();
-            return (last == Long.MIN_VALUE || now - last >= ownerRoundTiming.minGapMs())
-                    && buf.lastHandleAskMs.compareAndSet(last, now);
+            return buf != null && buf.unreachable && buf.priorAsks.tryAcquire();
+        }
+
+        @Override
+        public void releaseAsk(String nodeId) {
+            // Um buffer nunca sai do mapa: é o mesmo que deu a vaga.
+            buffers.get(nodeId).priorAsks.release();
         }
 
         @Override
@@ -5903,8 +5905,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         /** Rodadas terminadas neste episódio (zera no início do fechamento, para a próxima sair na hora). */
         private volatile int ownerRounds;
         private volatile long lastRoundEndMs;
-        /** Última consulta prévia de um handle sobre este nó ({@link OwnerReachability#claimAsk}). */
-        private final AtomicLong lastHandleAskMs = new AtomicLong(Long.MIN_VALUE);
+        /** Vagas das consultas prévias dos handles sobre este nó ({@link OwnerReachability#claimAsk}). */
+        private final Semaphore priorAsks = new Semaphore(MAX_PRIOR_ASKS);
         /** Nó em manutenção na última consulta à {@link NodeMaintenanceView}: congela taxa e teto do spill. */
         private volatile boolean maintenance;
         /**

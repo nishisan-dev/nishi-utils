@@ -48,6 +48,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -153,12 +154,17 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
 
     private volatile String owner;
 
-    /** Menor intervalo entre duas consultas ao líder da mesma chamada a um nó que não responde. */
+    /**
+     * Menor intervalo entre duas consultas ao líder da mesma chamada a um nó que não responde, e entre duas consultas
+     * prévias do handle.
+     */
     private static final long OWNER_ASK_GAP_MS = 2_000L;
     /** Falha contínua mínima, com duas falhas seguidas, para uma chamada consultar o líder sobre o dono. */
     private static final long OWNER_FAILING_FOR_MS = 1_000L;
     /** Fração do prazo restante (uma em tantas) que a consulta ao líder antes da primeira tentativa pode gastar. */
     private static final long PRIOR_ASK_SHARE = 4L;
+    /** Última consulta prévia deste handle ({@link #claimPriorAsk}). */
+    private final AtomicLong lastPriorAskMs = new AtomicLong(Long.MIN_VALUE);
     /** Donos inalcançáveis vistos pelo envio de escritas, e o aviso de volta dos donos descobertos aqui. */
     private volatile OwnerReachability reachability = OwnerReachability.NONE;
 
@@ -1094,11 +1100,13 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
      * {@code TIMEOUT} de manutenção.
      *
      * <p>Com {@code followOwner}, um nó que não responde faz a chamada perguntar o dono ao líder: antes da primeira
-     * tentativa, se o envio de escritas já o deu como inalcançável, com até um quarto do prazo restante e no máximo uma
-     * vez a cada 2 s por nó, somados todos os handles ({@link OwnerReachability#claimAsk}); senão, no estouro de prazo
-     * de uma tentativa ou depois de duas falhas com {@value #OWNER_FAILING_FOR_MS} ms de falha contínua, e de novo a
-     * cada {@value #OWNER_ASK_GAP_MS} ms. Outro dono encerra a chamada com {@link Reply#moved()}; sem resposta do líder,
-     * ou com o mesmo dono, a retentativa segue até o prazo. A tentativa única de reabertura nunca pergunta.</p>
+     * tentativa, se o envio de escritas já o deu como inalcançável, com até um quarto do prazo restante, se
+     * {@link #claimPriorAsk} der a vez; senão, no estouro de prazo de uma tentativa ou depois de duas falhas com
+     * {@value #OWNER_FAILING_FOR_MS} ms de falha contínua, e de novo a cada {@value #OWNER_ASK_GAP_MS} ms. Sem a vez, a
+     * tentativa num nó inalcançável gasta no máximo três quartos do prazo restante, e o resto fica para a pergunta que a
+     * segue: a operação acha o dono novo mesmo com {@code retryTimeout} menor que {@code requestTimeout}. Outro dono
+     * encerra a chamada com {@link Reply#moved()}; sem resposta do líder, ou com o mesmo dono, a retentativa segue até o
+     * prazo. A tentativa única de reabertura nunca pergunta.</p>
      */
     private <R> Reply<R> callWithTransportRetry(NodeId target, String command, Object body, Class<R> responseType,
             OperationDeadline deadline, boolean followOwner) {
@@ -1115,19 +1123,28 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 }
                 throw new NgrrdClusterException(ErrorCode.TIMEOUT, "prazo esgotado em " + command + " de " + seriesKey);
             }
-            if (followOwner && attempt == 0 && !ownerAsked && !deadline.singleAttempt()
-                    && reachability.claimAsk(target.value())) {
+            boolean unanswered = followOwner && !ownerAsked && !deadline.singleAttempt()
+                    && reachability.unreachable(target.value());
+            if (unanswered && attempt == 0 && claimPriorAsk(target.value())) {
                 ownerAsked = true;
                 ownerAskedAt = clock.millis();
-                // Só uma parte do prazo: com o líder lento, ainda sobra tempo de tentar o próprio nó.
-                SeriesPlacement moved = askMovedOwner(target.value(), remainingMs / PRIOR_ASK_SHARE);
+                SeriesPlacement moved;
+                try {
+                    // Só uma parte do prazo: com o líder lento, ainda sobra tempo de tentar o próprio nó.
+                    moved = askMovedOwner(target.value(), remainingMs / PRIOR_ASK_SHARE);
+                } finally {
+                    reachability.releaseAsk(target.value());
+                }
                 if (moved != null) {
                     return new Reply<>(null, moved);
                 }
                 // A consulta gastou parte do prazo: confere de novo antes da tentativa.
                 continue;
             }
-            Duration attemptTimeout = Duration.ofMillis(Math.max(1L, Math.min(requestTimeout.toMillis(), remainingMs)));
+            // Sem ter perguntado, a tentativa num nó que não responde deixa ao líder a mesma parte do prazo.
+            long attemptCeilingMs = unanswered ? remainingMs - remainingMs / PRIOR_ASK_SHARE : remainingMs;
+            Duration attemptTimeout = Duration.ofMillis(
+                    Math.max(1L, Math.min(requestTimeout.toMillis(), attemptCeilingMs)));
             try {
                 return new Reply<>(rpc.call(target, command, body, responseType, attemptTimeout), null);
             } catch (NgrrdClusterException e) {
@@ -1167,6 +1184,25 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 TransportRetry.awaitConnectionOrBackoff(rpc, target, clampedBackoff);
             }
         }
+    }
+
+    /**
+     * A vez da consulta prévia sobre {@code node}, que está inalcançável: uma por handle a cada
+     * {@value #OWNER_ASK_GAP_MS} ms, e o teto de consultas simultâneas por nó ({@link OwnerReachability#claimAsk}). Com
+     * {@code true}, quem chamou devolve a vez com {@link OwnerReachability#releaseAsk}.
+     */
+    private boolean claimPriorAsk(String node) {
+        long now = clock.millis();
+        long last = lastPriorAskMs.get();
+        if ((last != Long.MIN_VALUE && now - last < OWNER_ASK_GAP_MS) || !reachability.claimAsk(node)) {
+            return false;
+        }
+        if (!lastPriorAskMs.compareAndSet(last, now)) {
+            // Outra operação do mesmo handle acabou de perguntar.
+            reachability.releaseAsk(node);
+            return false;
+        }
+        return true;
     }
 
     /**

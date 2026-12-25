@@ -39,6 +39,10 @@ interface OwnerReachability {
         }
 
         @Override
+        public void releaseAsk(String nodeId) {
+        }
+
+        @Override
         public long nextAsk() {
             return 0L;
         }
@@ -61,11 +65,15 @@ interface OwnerReachability {
     boolean unreachable(String nodeId);
 
     /**
-     * Pede a vez de consultar o líder <strong>antes</strong> de tentar {@code nodeId}, que está inalcançável: uma
-     * consulta a cada 2 s por nó, somados todos os handles do cliente. {@code false} se o nó não está inalcançável ou a
-     * vez é de outro: quem perguntou tenta o nó. Não bloqueia.
+     * Pede uma vaga para consultar o líder <strong>antes</strong> de tentar {@code nodeId}, que está inalcançável. O
+     * número de consultas prévias simultâneas por nó é limitado, somados todos os handles do cliente. {@code false} se o
+     * nó não está inalcançável ou não há vaga: quem perguntou tenta o nó. Com {@code true}, a vaga volta com
+     * {@link #releaseAsk}. Não bloqueia.
      */
     boolean claimAsk(String nodeId);
+
+    /** Devolve a vaga dada por {@link #claimAsk}, no fim da consulta. */
+    void releaseAsk(String nodeId);
 
     /**
      * Número de ordem de uma consulta de dono, tirado <strong>antes</strong> de ela sair: a resposta de uma consulta

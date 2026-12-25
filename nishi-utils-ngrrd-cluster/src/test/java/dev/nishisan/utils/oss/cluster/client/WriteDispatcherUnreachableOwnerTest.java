@@ -1214,7 +1214,7 @@ class WriteDispatcherUnreachableOwnerTest {
         assertEquals(2, fencing.budgets.size(), "a segunda foi memorizada");
     }
 
-    /** Uma consulta prévia por nó a cada intervalo, somados todos os handles do cliente. */
+    /** Um número limitado de consultas prévias ao mesmo tempo por nó, somados todos os handles do cliente. */
     @Test
     void consultaPreviaDosHandlesELimitadaPorNo() {
         newDispatcher();
@@ -1226,12 +1226,14 @@ class WriteDispatcherUnreachableOwnerTest {
         write(X, 1, 3);
         Await.untilTrue("A inalcançável", AWAIT, () -> reachability.unreachable(A));
 
-        dispatcher.ownerRoundTimingForTest(new OwnerRoundTiming(0L, 0L, 600_000L, 600_000L, 600_000L));
-        assertTrue(reachability.claimAsk(A));
-        assertFalse(reachability.claimAsk(A), "a vez já foi dada, seja qual for o handle");
+        for (int i = 0; i < 8; i++) {
+            assertTrue(reachability.claimAsk(A), "consulta simultânea " + i);
+        }
+        assertFalse(reachability.claimAsk(A), "sem vaga, seja qual for o handle");
         assertFalse(reachability.claimAsk(B), "B responde");
-        dispatcher.ownerRoundTimingForTest(new OwnerRoundTiming(0L, 0L, 0L, 200L, 300L));
-        assertTrue(reachability.claimAsk(A), "passado o intervalo");
+        reachability.releaseAsk(A);
+        assertTrue(reachability.claimAsk(A), "a vaga devolvida vale na hora");
+        assertFalse(reachability.claimAsk(A));
     }
 
     @Test
