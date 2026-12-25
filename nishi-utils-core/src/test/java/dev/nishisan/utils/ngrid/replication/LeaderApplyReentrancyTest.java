@@ -416,7 +416,9 @@ class LeaderApplyReentrancyTest {
                 TopicHoldTestSupport.LogCapture log = TopicHoldTestSupport.LogCapture.attach(TopicApplyLane.class)) {
             LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
             handler.during("allOf", () -> CompletableFuture.allOf(node.write(TOPIC, "in-allOf")).get());
-            handler.during("anyOf", () -> CompletableFuture.anyOf(node.write(TOPIC, "in-anyOf")).get());
+            // Com um futuro só, anyOf devolve uma cópia dele, e a espera seria recusada na hora.
+            handler.during("anyOf", () -> CompletableFuture.anyOf(node.write(TOPIC, "in-anyOf"),
+                    new CompletableFuture<>()).get());
             handler.during("helper", () -> {
                 AtomicReference<Exception> error = new AtomicReference<>();
                 Thread helper = new Thread(() -> {
