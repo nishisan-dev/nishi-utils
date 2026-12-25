@@ -106,6 +106,7 @@ class NGridNodeCloseWithFailingQueueTest {
             for (String name : names) {
                 assertEquals(1L, storage(restarted, name).size(), "itens da fila " + name);
             }
+            awaitBootstrapReleased(restarted);
         } finally {
             restarted.close();
         }
@@ -146,6 +147,23 @@ class NGridNodeCloseWithFailingQueueTest {
             Thread.sleep(50);
         }
         fail("o nó não assumiu a liderança a tempo");
+    }
+
+    /**
+     * Espera a retomada após o encerramento sem marcador terminar. O nó recém-eleito só dispensa a busca do
+     * estado na volta seguinte da aplicação de cada tópico (até 100 ms); fechado antes disso, ele não marca o
+     * encerramento como limpo, de propósito, e o teste mediria essa janela em vez do fechamento das filas.
+     */
+    private static void awaitBootstrapReleased(NGridNode node) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (System.nanoTime() < deadline) {
+            if (node.replicationManager().getTopicReplicationStatuses().values().stream()
+                    .noneMatch(status -> status.relayPendingBootstrap())) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        fail("a retomada não terminou a tempo");
     }
 
     private static int freeLocalPort() throws IOException {
