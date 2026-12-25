@@ -1759,7 +1759,7 @@ public class ReplicationManager
         public void failed(Throwable error) {
             LOGGER.log(Level.SEVERE, "NGRID_LEADER_APPLY_FAILED topic=" + operation.topic + " seq="
                     + operation.sequence + ": reported as failed, and the topic moves on; the op-log and the followers"
-                    + " have the operation",
+                    + " have the operation. " + error,
                     error);
             failOperation(operation, error);
             inFlight.remove(operation.sequence);

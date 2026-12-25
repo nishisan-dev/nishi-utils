@@ -49,7 +49,8 @@ import java.util.logging.Logger;
  *
  * <p>A storage failure does not skip the operation: the op-log has it and the followers apply it. The lane repeats the
  * same operation, in its turn and with no limit of attempts, and refuses new operations until it goes through. Any
- * other error fails the operation and the lane moves on.
+ * other error fails the operation and the lane moves on. So does a storage failure of an attempt that had already
+ * written to another topic: that write is in the op-log, and every further attempt would add one more copy of it.
  *
  * <p>An apply cannot wait for a later write of the same topic, which runs only after it returns: see
  * {@link ApplyResultFuture}.
@@ -93,12 +94,31 @@ final class TopicApplyLane {
     record Stall(long sequence, Throwable cause, int attempts, long sinceNanos, boolean permanent) {
     }
 
-    /** An apply waited for a write of its own topic. A type of its own only so the lane recognizes it when wrapped. */
-    private static final class ReentrantWaitException extends IllegalStateException {
+    /**
+     * An error the lane itself gives to a write. A type of its own only so that an apply that sees it, whatever it is
+     * wrapped in, is not taken for one whose storage failed: the outcome is final and repeating would not change it.
+     */
+    private static final class LaneException extends IllegalStateException {
         private static final long serialVersionUID = 1L;
 
-        private ReentrantWaitException(String message) {
-            super(message);
+        private LaneException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /**
+     * What an attempt wrote to other topics.
+     *
+     * @param topic    topic of the first write
+     * @param sequence its position in that topic
+     * @param more     how many writes followed it
+     */
+    private record WritesElsewhere(String topic, long sequence, int more) {
+
+        @Override
+        public String toString() {
+            return "sequence " + sequence + " of topic " + topic
+                    + (more == 0 ? "" : " and " + more + " more write" + (more == 1 ? "" : "s"));
         }
     }
 
@@ -183,6 +203,14 @@ final class TopicApplyLane {
     private Stall lastStall;
     /** Whether the handler is running. Only the lane thread reads and writes it. */
     private boolean applying;
+    /**
+     * What the latest attempt of {@link #running} wrote to other topics, or {@code null}. Once set, the operation is
+     * not attempted again. Like {@link #attemptError}, it is written by the lane thread and published by the lane lock,
+     * so it holds for a thread that takes over the lane.
+     */
+    private WritesElsewhere writtenElsewhere;
+    /** What the latest attempt of {@link #running} threw, or {@code null}. */
+    private Throwable attemptError;
     /** When the lane took {@link #running}. */
     private long runningSinceNanos;
     private long refused;
@@ -220,6 +248,7 @@ final class TopicApplyLane {
          *         operation will not run
          */
         boolean enqueue(Operation operation) {
+            recordForWriter(operation.sequence());
             lock.lock();
             try {
                 if (!held) {
@@ -233,6 +262,16 @@ final class TopicApplyLane {
                 return true;
             } finally {
                 lock.unlock();
+            }
+        }
+
+        /** Tells the apply that made this write, if one of another topic did, that it must not be repeated. */
+        private void recordForWriter(long sequence) {
+            if (isWrittenByAnotherLane()) {
+                TopicApplyLane writer = CURRENT.get();
+                WritesElsewhere before = writer.writtenElsewhere;
+                writer.writtenElsewhere = before == null ? new WritesElsewhere(topic, sequence, 0)
+                        : new WritesElsewhere(before.topic(), before.sequence(), before.more() + 1);
             }
         }
 
@@ -340,10 +379,10 @@ final class TopicApplyLane {
      * handler that does it once does it on every write, and each apply it makes fail is logged on its own.
      */
     IllegalStateException reentrantWait() {
-        IllegalStateException refusal = new ReentrantWaitException("The apply of topic " + topic
+        IllegalStateException refusal = new LaneException("The apply of topic " + topic
                 + " cannot wait for the result of another write of the same topic: writes are applied one at a time and"
                 + " in order, so that one is applied only after the current apply returns. The write was accepted and"
-                + " will be applied in its turn");
+                + " will be applied in its turn", null);
         long sequence;
         lock.lock();
         try {
@@ -566,16 +605,19 @@ final class TopicApplyLane {
     private void process(Operation operation) {
         long delayMs = FIRST_RETRY_DELAY_MS;
         while (beginAttempt()) {
-            Throwable error = tryApply(operation);
+            // A turn cut short after the attempt wrote elsewhere comes back here only to be reported.
+            Throwable error = writtenElsewhere == null ? tryApply(operation) : attemptError;
             if (error == null) {
                 endStall();
                 complete(operation);
                 return;
             }
-            if (!isStorageFailure(error)) {
+            boolean storageFailure = isStorageFailure(error);
+            if (!storageFailure || writtenElsewhere != null) {
+                Throwable failure = storageFailure ? notRepeated(operation, error) : error;
                 settled = true;
                 endStall();
-                operation.failed(error);
+                operation.failed(failure);
                 return;
             }
             if (!awaitRetry(operation, error, delayMs)) {
@@ -585,6 +627,12 @@ final class TopicApplyLane {
             delayMs = Math.min(delayMs * 2, MAX_RETRY_DELAY_MS);
         }
         giveUp(operation); // a no-op when it was discarded
+    }
+
+    private LaneException notRepeated(Operation operation, Throwable error) {
+        return new LaneException("Sequence " + operation.sequence() + " of topic " + topic + " failed on the leader"
+                + " only: its apply had already written " + writtenElsewhere + " when the storage failed, so it is not"
+                + " repeated. The op-log and the followers have it", error);
     }
 
     /**
@@ -609,6 +657,7 @@ final class TopicApplyLane {
     }
 
     private Throwable tryApply(Operation operation) {
+        attemptError = null;
         applying = true;
         try {
             operation.apply();
@@ -616,6 +665,7 @@ final class TopicApplyLane {
             return null;
         } catch (Throwable error) {
             // Throwable (not Exception): an Error must neither kill the lane thread nor skip the cleanup.
+            attemptError = error;
             return error;
         } finally {
             applying = false;
@@ -703,7 +753,8 @@ final class TopicApplyLane {
     /**
      * Whether the error came from reading or writing storage, so repeating the same operation can succeed. An
      * unreadable payload is also reported through an {@link IOException}, but repeating it never succeeds. Neither does
-     * an apply that waits for a write of its own topic, whatever the handler wraps that error in.
+     * an apply that waits for a write of its own topic, or for one that failed and is not repeated, whatever the
+     * handler wraps that error in.
      *
      * <p>A write refused inside the apply is not a storage failure of the apply either, although the refusal carries
      * the error that stopped its topic as cause. When that topic is this one, the operation being repeated is the one
@@ -715,7 +766,7 @@ final class TopicApplyLane {
         for (Throwable cause = error; cause != null && depth < 32; cause = cause.getCause(), depth++) {
             if (cause instanceof JacksonException || cause instanceof ObjectStreamException
                     || cause instanceof CharacterCodingException || cause instanceof UTFDataFormatException
-                    || cause instanceof ReentrantWaitException || cause instanceof LeaderSyncingException) {
+                    || cause instanceof LaneException || cause instanceof LeaderSyncingException) {
                 return false;
             }
             storage |= cause instanceof IOException;
@@ -779,6 +830,8 @@ final class TopicApplyLane {
             // A handler may leave the interrupt flag set; it must not leak into the next operation.
             Thread.interrupted();
             settled = false;
+            writtenElsewhere = null;
+            attemptError = null;
             running = queued.pollFirst();
             runningSinceNanos = System.nanoTime();
             runningGeneration = generation;

@@ -956,8 +956,9 @@ operações do tópico esperam aplicação.
 - `NGRID_APPLY_LANE_THREAD_DIED topic= unfinishedSeq=` (SEVERE) e `NGRID_APPLY_LANE_THREAD_RESTARTED topic=` (WARNING),
   quando a thread que aplica o tópico morre por um erro da JVM, como falta de memória, e outra assume em cerca de 1 s. A
   operação em curso não é pulada. Investigue a causa, que vem no log;
-- `NGRID_LEADER_APPLY_FAILED topic= seq=` (SEVERE), quando o erro não é de disco. Essa operação não é repetida: quem chamou
-  recebe o erro, os seguidores a aplicam se conseguirem, e o líder pode ficar diferente deles;
+- `NGRID_LEADER_APPLY_FAILED topic= seq=` (SEVERE), quando o erro não é de disco, ou é de disco mas o `apply` já tinha
+  escrito em outro tópico. Essa operação não é repetida: quem chamou recebe o erro, os seguidores a aplicam se
+  conseguirem, e o líder pode ficar diferente deles;
 - `NGRID_APPLY_REENTRANT_WAIT topic= seq=` (SEVERE), uma vez por tópico, quando o handler espera, dentro do `apply`, uma
   escrita do próprio tópico. Ver "Escrever dentro do `apply`" abaixo.
 
@@ -1019,9 +1020,20 @@ falhava pelo prazo da operação quando não sobrava. A partir da 8.16.0:
 **Como corrigir.** Não espere: deixe a escrita de dentro seguir e trate o resultado numa continuação que não bloqueie,
 ou faça a segunda escrita fora do `apply`, depois que a primeira terminar.
 
-**Com erro de disco.** Se o `apply` falha por disco, o líder o repete. Uma escrita que ele já tinha feito não é
-desfeita, e a que ele tenta fazer durante a repetição é recusada com `LeaderSyncingException`, porque o tópico está
-parado. Se essa recusa sai do `apply`, a operação falha como acima e o tópico volta a andar.
+**Com erro de disco.** Uma escrita feita no `apply` não é desfeita quando ele falha. O que o líder faz depende do
+destino:
+
+- **em outro tópico:** a tentativa que já escreveu em outro tópico não é repetida, porque cada repetição faria mais uma
+  cópia lá. A operação falha só no líder, como na 8.15.0, e o tópico anda. Quem escreveu recebe `IllegalStateException`,
+  com o tópico e a sequência do que já foi escrito e o erro de disco como causa, e o log traz o mesmo texto em
+  `NGRID_LEADER_APPLY_FAILED`. Os seguidores aplicam a operação;
+- **no próprio tópico:** o líder repete a operação, mas a escrita que ela tenta fazer na repetição é recusada com
+  `LeaderSyncingException`, porque o tópico está parado. Se essa recusa sai do `apply`, a operação falha só no líder;
+- **sem escrita aceita:** a operação é repetida até o disco voltar. Uma escrita recusada não conta.
+
+Prefira tocar o disco antes de escrever em outro tópico: aí a falha acontece sem nada escrito, e a operação é repetida
+em vez de perdida no líder. Com o disco ruim por muito tempo, um handler que escreve primeiro perde no líder uma
+operação atrás da outra, porque o tópico não para.
 
 **Escrever em outro tópico que está parado.** A escrita é aceita, espera na fila daquele tópico e é aplicada, na ordem,
 quando o disco dele voltar. Quem escreveu não para. Isso vale para o que é feito dentro do `apply`, inclusive na

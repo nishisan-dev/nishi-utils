@@ -52,11 +52,13 @@ public interface ReplicationHandler {
      * reason=slow-apply}.
      *
      * <p>What this method throws on the leader fails the operation for whoever wrote it, but not for the followers: the
-     * op-log has the operation and they apply it. The leader is left without it, and logs
-     * {@code NGRID_LEADER_APPLY_FAILED} with the topic and the sequence. A storage failure (an {@link
-     * java.io.IOException}, wrapped or not) is the exception: the leader repeats the operation until it goes through.
-     * This method may therefore run more than once for the same operation, and a write it starts is repeated or, while
-     * the topic is stopped, refused.
+     * op-log has the operation and they apply it. The leader is left without it, and logs {@code
+     * NGRID_LEADER_APPLY_FAILED} with the topic and the sequence. A storage failure (an {@link java.io.IOException},
+     * wrapped or not) is the exception: the leader repeats the operation until it goes through, so this method may run
+     * more than once for it. A write it makes to its own topic while being repeated is refused. An attempt that already
+     * wrote to another topic is not repeated, since each attempt would write there again: the operation fails on the
+     * leader. The leader only sees the writes this method makes on the calling thread; those made by another thread are
+     * repeated with it.
      *
      * @param operationId the operation identifier
      * @param payload     the operation payload
