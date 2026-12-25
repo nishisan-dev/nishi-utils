@@ -81,9 +81,10 @@ import java.util.logging.Logger;
  * desempatada no líder, dentro do mesmo prazo da operação (#177).</p>
  *
  * <p>Na reabertura e na abertura somente leitura, o dono pode vir do cache de rotas do cliente, que não tem réplica do
- * catálogo (8.17) e pode estar velho de horas. Se esse dono não responde, ou diz que a geração foi apagada a um handle
- * ainda sem geração, o líder é consultado antes de a abertura insistir ou falhar. Uma geração diferente no cache nunca
- * encerra o handle: quem diz que a geração dele acabou é o líder, ou o dono ao recusar essa mesma geração.</p>
+ * catálogo (8.17) e pode estar velho de horas. Se esse dono não responde, ou diz que a geração foi apagada ou está em
+ * quarentena, o líder é consultado antes de a abertura insistir ou falhar. Nem uma geração diferente no cache nem a
+ * recusa de um dono que só o cache indica encerram o handle: quem diz que a geração dele acabou é o líder, ou o dono
+ * que o líder confirmou nesta operação.</p>
  *
  * <p>Antes de todo {@code OPEN} de handle somente leitura, o dono precisa anunciar
  * {@code open.createIfMissing} ({@link NodeCapabilities}); e um {@code OK} precisa trazer a confirmação
@@ -522,14 +523,15 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
             if (response.status() == SeriesStatus.FENCED) {
                 throw fenced(response, epoch, mode);
             }
-            if (response.status() == SeriesStatus.SERIES_DELETED && generation == null && cachedOwner != null) {
-                // Handle novo sobre uma entrada velha do cache: a geração apagada é a dela, e outro cliente pode ter
-                // recriado a série. A próxima volta usa o que o líder disser, e uma recusa nela é definitiva.
+            boolean ownerUnconfirmed = cachedOwner != null && !cachedOwner.confirmed
+                    && !candidateOwner.equals(retry.confirmedOwner);
+            if (response.status() == SeriesStatus.SERIES_DELETED && ownerUnconfirmed) {
+                // O nó pode ser um dono antigo: a série segue viva em outro, ou outro cliente a recriou. A próxima volta
+                // usa o que o líder disser, e uma recusa nela é definitiva.
                 relocated = confirmPlacementAtLeader(placement, retry);
                 continue;
             }
-            if (response.status() == SeriesStatus.QUARANTINED && cachedOwner != null && !cachedOwner.confirmed
-                    && !candidateOwner.equals(retry.confirmedOwner)) {
+            if (response.status() == SeriesStatus.QUARANTINED && ownerUnconfirmed) {
                 // A quarentena é da cópia deste nó, e a série pode já estar em outro. Só vale se o líder o confirmar.
                 SeriesPlacement atLeader = confirmPlacementAtLeader(placement, retry);
                 if (!sameOwnerAndGeneration(atLeader, placement)) {
