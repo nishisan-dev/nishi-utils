@@ -166,17 +166,20 @@ class WriteDispatcherApplyFailureTest {
         assertEquals(0L, dispatcher.samplesFailed());
     }
 
-    /** A falha vem antes de qualquer série ser aplicada: o lote inteiro volta, em ordem. */
-    @Test
-    void falhaAntesDaPrimeiraSerieDevolveOLoteInteiro() throws Exception {
+    /** A falha vem depois da resposta e antes da primeira série: X, que o nó gravou, não volta ao buffer. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void falhaAntesDaPrimeiraSerieNaoRepeteOQueONoGravou(boolean asError) throws Exception {
         AtomicBoolean failed = new AtomicBoolean();
         dispatcher.maintenanceView(nodeId -> {
             if (failed.compareAndSet(false, true)) {
+                if (asError) {
+                    throw new Error("simulado");
+                }
                 throw new IllegalStateException("simulado");
             }
             return Optional.empty();
         });
-        nodes.script(A, X, SeriesStatus.MIGRATING);
         nodes.script(A, Y, SeriesStatus.MIGRATING);
         sendTogether();
 

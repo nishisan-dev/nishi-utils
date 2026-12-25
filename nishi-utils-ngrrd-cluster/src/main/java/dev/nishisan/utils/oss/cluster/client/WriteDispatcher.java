@@ -2916,15 +2916,22 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             answered = true;
             batchesSentCount.increment();
             buf.resetBackoffAttempts();
-            if (buf.maintenanceHeld.compareAndSet(true, false)) {
-                LOGGER.info("NGRRD_CLIENT_NODE_MAINTENANCE_END nó=" + owner);
-            }
-            if (response.statusBySeries().values().stream().anyMatch(status -> status != SeriesStatus.OK)) {
-                // Antes dos logs de retry, fora dos locks: com o dono em manutenção eles vão para FINE.
-                buf.maintenance = maintenanceView.maintenance(owner).isPresent();
-            }
-
             Error error = null;
+            try {
+                if (buf.maintenanceHeld.compareAndSet(true, false)) {
+                    LOGGER.info("NGRRD_CLIENT_NODE_MAINTENANCE_END nó=" + owner);
+                }
+                if (response.statusBySeries().values().stream().anyMatch(status -> status != SeriesStatus.OK)) {
+                    // Antes dos logs de retry, fora dos locks: com o dono em manutenção eles vão para FINE.
+                    buf.maintenance = maintenanceView.maintenance(owner).isPresent();
+                }
+            } catch (RuntimeException | Error e) {
+                // Só afeta logs: o nó já respondeu, e devolver o lote agora repetiria o que ele gravou.
+                LOGGER.log(Level.WARNING, "Falha ao conferir a manutenção de " + owner, e);
+                if (e instanceof Error first) {
+                    error = first;
+                }
+            }
             for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
                 started++;
                 outcome.settled = false;
