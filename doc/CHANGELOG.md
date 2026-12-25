@@ -9,6 +9,21 @@
 Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`), em desenvolvimento. Especificação em
 `planning/2026-12-11-spec-8.17.0.md`.
 
+### Mudanças incompatíveis
+- **Saem duas assinaturas públicas do pacote `dev.nishisan.utils.oss.cluster.client`:**
+  `NodeCapabilities.from(CatalogService)` e o construtor
+  `PlacementResolver(CatalogService, ClusterRpc, RetryPolicy, Clock, CatalogLookupClient)`. As duas liam a réplica do
+  catálogo, que o cliente não tem mais. No lugar delas, use o `NgrrdClusterClient`, que conversa com o líder e com o
+  dono e confere antes as capacidades de que cada chamada depende:
+  - `open` resolve o dono e abre a série nele. Confere no dono a abertura sem criação (`createIfMissing=false`) e a
+    cerca por escritor (`WriterOptions`), quando pedidas;
+  - `find` devolve o dono e o estado da série segundo o líder, e `exists` só diz se ela existe. Os dois conferem no
+    líder a consulta ao catálogo;
+  - `verify` busca os donos no líder e confirma em cada um se a série está lá. Um dono sem a consulta em lote deixa as
+    séries dele como `UNVERIFIED`.
+
+  Quem já usa só o `NgrrdClusterClient` não é afetado pela retirada.
+
 ### nishi-utils-ngrrd-cluster
 - **O cliente não replica mais o catálogo de séries.** O nó dele registra só `ngrrd.nodes`; `ngrrd.catalog` e
   `ngrrd.geometries` ficam nos storage nodes. O dono de uma série vem de um cache de rotas com teto
@@ -28,10 +43,6 @@ Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`), em desenvolvimento. Espe
 - **O `dataDir` do cliente vindo da 8.16 não é limpo.** O estado antigo do catálogo continua no disco, e o cliente segue
   anunciando a posição antiga do tópico `map:ngrrd.catalog`. A seção 5 do guia diz como liberar o disco: esvaziar o
   spill, usar um `dataDir` novo ou apagar à mão os nomes listados. Para voltar um cliente à 8.16, use um diretório limpo.
-- **Saem duas assinaturas públicas de classes internas do cliente:** `NodeCapabilities.from(CatalogService)` e o
-  construtor `PlacementResolver(CatalogService, ClusterRpc, RetryPolicy, Clock, CatalogLookupClient)`, do pacote
-  `dev.nishisan.utils.oss.cluster.client`. Elas liam a réplica do catálogo, que o cliente não tem mais. Quem usa o
-  `NgrrdClusterClient` não é afetado.
 
 ### Documentação
 - O guia do cluster passa a dizer que amostras do spill de uma execução anterior não são entregues, e que o `dataDir`
