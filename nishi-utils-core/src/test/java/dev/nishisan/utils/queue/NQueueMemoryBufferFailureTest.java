@@ -72,7 +72,7 @@ class NQueueMemoryBufferFailureTest {
             NQueueFaults.stageInMemory(queue);
             queue.offer("a");
             assertThrows(IOException.class, () -> queue.offer(new Broken(null)));
-            assertThrows(IllegalStateException.class,
+            assertThrows(IOException.class,
                     () -> queue.offer(new Broken(new IllegalStateException("falha não verificada"))));
             assertThrows(NullPointerException.class, () -> queue.offer(anonymous()));
             queue.offer("b");

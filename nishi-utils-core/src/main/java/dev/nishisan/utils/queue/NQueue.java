@@ -27,6 +27,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.ObjectStreamException;
 import java.io.Serializable;
 import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
@@ -525,6 +526,9 @@ public class NQueue<T> implements Closeable {
      * @return logical offset of the appended record, or {@link #OFFSET_HANDOFF}
      *         when handed off directly to a waiting consumer
      * @throws ClosedChannelException if the queue is closed
+     * @throws ObjectStreamException if the element cannot be serialized, with whatever its serialization threw
+     *                     as cause (an {@link Error} is not wrapped); the element was not enqueued and
+     *                     left nothing behind, and offering it again only helps once it has changed
      * @throws IOException if the enqueue cannot be acknowledged due to storage
      *                     errors; the element was not enqueued and may be offered again
      */
@@ -589,7 +593,7 @@ public class NQueue<T> implements Closeable {
      */
     private long offerViaStager(byte[] key, NQueueHeaders headers, T object, boolean revalidateIfFull)
             throws IOException {
-        byte[] payload = toBytes(object);
+        byte[] payload = serializeOffered(object);
         new NQueueRecordMetaData(0L, 0L, key, headers, payload.length, object.getClass().getCanonicalName());
         PendingItem<T> pending = new PendingItem<>(object, key, headers, payload);
         long result = stager.offerToMemory(pending, revalidateIfFull);
@@ -1356,8 +1360,9 @@ public class NQueue<T> implements Closeable {
 
     // ── Internal Write Path ──────────────────────────────────────────────────
 
+    /** Serializes before anything of the write path is touched: an element that fails leaves nothing to undo. */
     private long offerDirectLocked(byte[] key, NQueueHeaders headers, T object) throws IOException {
-        return offerBatchLocked(List.of(new PendingItem<>(object, key, headers, null)), true);
+        return offerBatchLocked(List.of(new PendingItem<>(object, key, headers, serializeOffered(object))), true);
     }
 
     /**
@@ -1376,8 +1381,7 @@ public class NQueue<T> implements Closeable {
         tailDirty = true;
         recordAppender.begin(dataFile, firstStart);
         for (PendingItem<T> pending : items) {
-            T obj = pending.item();
-            byte[] payload = pending.payload() != null ? pending.payload() : toBytes(obj);
+            byte[] payload = pending.payload();
             newLastIndex++;
 
             NQueueRecordMetaData meta = new NQueueRecordMetaData(
@@ -1386,7 +1390,7 @@ public class NQueue<T> implements Closeable {
                     pending.key(),
                     pending.headers(),
                     payload.length,
-                    obj.getClass().getCanonicalName());
+                    pending.item().getClass().getCanonicalName());
             recordAppender.append(meta.toByteBuffer(), payload);
         }
         long newProducerOffset = recordAppender.finish();
@@ -1752,6 +1756,31 @@ public class NQueue<T> implements Closeable {
 
     // ── Serialization Helpers ─────────────────────────────────────────────────
 
+    /**
+     * Serializes an element being offered. Whatever unchecked exception it throws, as a collection changed by
+     * another thread does, reaches the producer as the {@link IOException} that {@code offer} declares.
+     */
+    private byte[] serializeOffered(T object) throws IOException {
+        try {
+            return toBytes(object);
+        } catch (RuntimeException e) {
+            throw new SerializationFailedException("Could not serialize an element of class "
+                    + object.getClass().getName() + " offered to queue " + dataPath.getParent().getFileName(), e);
+        }
+    }
+
+    /**
+     * An {@link ObjectStreamException}, like {@link java.io.NotSerializableException}, and not a plain
+     * {@link IOException}: whoever retries storage failures can tell that this one comes from the element.
+     */
+    private static final class SerializationFailedException extends ObjectStreamException {
+        private static final long serialVersionUID = 1L;
+
+        private SerializationFailedException(String message, RuntimeException cause) {
+            super(message, cause);
+        }
+    }
+
     private byte[] toBytes(T obj) throws IOException {
         try (ByteArrayOutputStream bos = new ByteArrayOutputStream();
                 ObjectOutputStream oos = new ObjectOutputStream(new BufferedOutputStream(bos))) {
@@ -1912,8 +1941,8 @@ public class NQueue<T> implements Closeable {
     }
 
     /**
-     * Element waiting to be written; it gets its index only then. A {@code null} payload means that it was
-     * not serialized yet. Package-private to be shared with {@link MemoryStager}.
+     * Element waiting to be written; it gets its index only then. The payload is what {@code item} was when it
+     * was offered. Package-private to be shared with {@link MemoryStager}.
      */
     record PendingItem<T>(T item, byte[] key, NQueueHeaders headers, byte[] payload) {
     }

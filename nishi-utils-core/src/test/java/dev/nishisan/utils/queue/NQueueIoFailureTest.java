@@ -339,7 +339,7 @@ class NQueueIoFailureTest {
     }
 
     private static NQueue.PendingItem<String> pending(String item) {
-        return new NQueue.PendingItem<>(item, null, NQueueHeaders.empty(), null);
+        return new NQueue.PendingItem<>(item, null, NQueueHeaders.empty(), NQueueFaults.serialize(item));
     }
 
     private NQueue<String> filled(NQueue.Options options, String... items) throws IOException {

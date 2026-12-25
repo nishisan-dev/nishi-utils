@@ -154,6 +154,14 @@ Caracteristicas e limites:
 - **At-most-once:** ao retornar um item em `poll`, a fila avanca o cursor e persiste essa posicao. O item nao sera entregue novamente apos restart. Excecao: se o processo cai no instante em que a compactacao troca o arquivo, itens ja consumidos podem voltar; nenhum se perde.
 - **Peek nao consome:** `peek()` e `peekRecord()` apenas inspecionam o proximo item.
 - **Confianca na serializacao:** objetos devem ser `Serializable` e compataveis entre execucoes.
+- **Item que nao serializa:** `offer` lanca `IOException`, com ou sem buffer de memoria, e so esse item e recusado. Uma
+  `RuntimeException` da serializacao (por exemplo, `ConcurrentModificationException` de uma colecao alterada por outra
+  thread) vem como causa. A excecao e uma `ObjectStreamException`, o que a separa de uma falha de disco: repetir so
+  adianta depois de corrigir o objeto. Um `Error` sobe como esta.
+- **Objeto mutavel:** o que e gravado e o estado do objeto durante o `offer`. Altera-lo depois que o `offer` voltou nao
+  muda o registro, mesmo que ele ainda esteja no buffer; altera-lo durante o `offer` pode recusar o item ou gravar um
+  estado intermediario. As excecoes sao a entrega direta (`withShortCircuit`), que passa ao consumidor o proprio objeto,
+  sem copia, e o `peek()` de um item ainda no buffer, que devolve o proprio objeto.
 
 ### Interrupcao de thread
 
@@ -197,7 +205,7 @@ Os itens dos `poll` que falharam nao voltam se o `close()` ja compactou o arquiv
 
 ## Short-circuit (handoff direto)
 
-Quando ativado (padrao), se a fila estiver vazia e houver consumidor aguardando em `poll`, um `offer` pode entregar diretamente para o consumidor sem gravar em disco. Isso reduz latencia, mas evita persistencia daquele item. O indice do item entregue assim nao e gravado: fica um buraco na numeracao, e o numero volta a ser usado depois de reabrir a fila.
+Quando ativado (padrao), se a fila estiver vazia e houver consumidor aguardando em `poll`, um `offer` pode entregar diretamente para o consumidor sem gravar em disco. Isso reduz latencia, mas evita persistencia daquele item. O consumidor recebe o proprio objeto oferecido, sem serializar nem copiar: nao o altere depois. O indice do item entregue assim nao e gravado: fica um buraco na numeracao, e o numero volta a ser usado depois de reabrir a fila.
 
 Para forcar persistencia antes da entrega:
 
@@ -214,6 +222,8 @@ Quando `withMemoryBuffer(true)`:
 - Ajuda durante compaction ou alta contencao.
 - O tamanho e controlado por `withMemoryBufferSize(int)`.
 - Quando o buffer esta cheio, produtores podem bloquear ate haver espaco.
+- O item e serializado dentro do `offer`, na thread do produtor e fora do lock da fila. Ate a 8.15.0, isso acontecia
+  depois, na gravacao em lote.
 - Quando os itens em memoria nao podem ser gravados, `offer` lanca `IOException` em vez de aceitar mais um.
 - Cada item em espera ocupa o objeto e os bytes serializados. Conte cerca do dobro de memoria por item em relacao a
   8.15.0; o tamanho do buffer continua em numero de itens.

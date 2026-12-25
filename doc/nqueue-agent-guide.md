@@ -107,6 +107,7 @@ Don't:
 
 - não assumir semântica exatamente-once (do ponto de vista da app);
 - não compartilhar o mesmo diretório de fila entre processos diferentes sem desenho explícito;
+- não alterar o objeto enquanto o `offer` dele está em andamento: ele pode ser recusado com `IOException` ou gravado pela metade; com `withShortCircuit(true)`, não alterar nem depois, porque o consumidor pode ter recebido o próprio objeto;
 - não ativar `withFsync(false)` em caminhos críticos sem aceite de risco;
 - não esperar que `expireAfterWrite` afete itens no `MemoryBuffer` ou em handoff (só o segmento durável expira), nem que `size()`/`getRecordCount()` disparem a varredura de expirados — chame `flushExpired()` para forçar.
 

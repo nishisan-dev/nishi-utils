@@ -54,6 +54,7 @@ Nenhuma assinatura, formato de arquivo ou formato de fio muda. O comportamento m
 | `poll()` distribuído, avulso ou de grupo, interrompido durante a espera | lançava ou devolvia vazio, e o item sumia ou era pulado | devolve o item, com o sinal de interrupção refeito | confira o sinal depois de tratar o item, e não só no `catch` |
 | `poll` que falhou por E/S ou por prazo | o item sumia | o `poll` seguinte traz o **mesmo** item (na fila distribuída, enquanto o líder não muda) | pode repetir a chamada; não conte a falha como item consumido |
 | `offer` da `NQueue` com `withMemoryBuffer(true)` e o disco falhando | confirmava, e o item podia nunca ser gravado | lança `IOException`, e o item não entra | trate a exceção no produtor e repita |
+| **`offer` da `NQueue` com um item que não serializa** (por exemplo, uma coleção alterada por outra thread, que lança `ConcurrentModificationException`) | sem buffer, a `RuntimeException` subia crua; com `withMemoryBuffer(true)`, o `offer` confirmava, e a falha se perdia com até 256 itens do lote | nos dois modos, o `offer` lança `IOException` com a original como causa; só esse item é recusado | troque o `catch` da `RuntimeException` por `IOException`; `ObjectStreamException` separa o item ruim da falha de disco, e repetir sem corrigir o objeto não adianta |
 | `NQueue.close()` com itens que não puderam ser gravados | ignorava | fecha os arquivos e lança `IOException` com a quantidade | trate a exceção: esses itens não estão no disco |
 | `get` do `NMap` em modo `SEGMENT` com erro de disco | devolvia vazio | lança `UncheckedIOException` | não confunda com chave ausente |
 
@@ -230,6 +231,16 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   gravação falha ao sincronizar e o processo cai antes da operação seguinte, o disco pode ter ficado com o estado novo.
 - **Buffer em memória:** o item é serializado antes de ser confirmado. Um lote que falha volta inteiro para o buffer e
   é tentado de novo, na mesma ordem.
+- **Quando o item é serializado:** com o buffer, dentro do `offer()`, na thread do produtor, e não mais na gravação em
+  lote. O que é gravado é o estado do objeto naquela hora: alterá-lo depois que o `offer` voltou não muda o registro.
+  Antes mudava, enquanto o item esperava em memória. A entrega direta a um consumidor em espera (`withShortCircuit`,
+  ligada por padrão) continua passando o próprio objeto, sem serializar nem copiar.
+- **Item que não serializa:** o `offer` lança `IOException`, com ou sem buffer. Uma `RuntimeException` da serialização
+  vem como causa, e a mensagem traz o nome da fila e a classe do item. `NotSerializableException` e as outras
+  `IOException` sobem como estão, e um `Error` não é embrulhado. Nada do item fica na fila, e os outros não são
+  afetados. Antes, com o buffer, a falha só aparecia depois da confirmação, na gravação em lote. Com uma
+  `RuntimeException`, os itens confirmados do mesmo lote se perdiam sem aviso. Com uma `IOException`, como a
+  `NotSerializableException`, o lote voltava para o buffer e era tentado sem parar, e nada mais saía do buffer.
 - **Fechamento:** o `close()` espera a compactação mesmo se for interrompido. Se ela passa de 10 s, é cancelada antes
   de trocar o arquivo. Antes, ela podia trocar o arquivo depois do fechamento, sob uma fila já reaberta.
 - **Compactação:** uma cópia incompleta aborta a compactação, em vez de entrar no lugar do arquivo. Uma falha depois da

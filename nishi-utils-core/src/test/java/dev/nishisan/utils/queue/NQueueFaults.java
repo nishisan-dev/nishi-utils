@@ -16,7 +16,9 @@
  */
 package dev.nishisan.utils.queue;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectOutputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -125,6 +127,17 @@ public final class NQueueFaults {
                 }
             });
         }
+    }
+
+    /** Os bytes com que a fila grava {@code element}. */
+    static byte[] serialize(Object element) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(element);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return bytes.toByteArray();
     }
 
     static <T> List<T> drain(NQueue<T> queue) throws IOException {

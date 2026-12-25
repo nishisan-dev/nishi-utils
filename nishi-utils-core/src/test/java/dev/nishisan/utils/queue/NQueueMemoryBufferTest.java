@@ -635,8 +635,8 @@ class NQueueMemoryBufferTest {
             // Pass null for key and NQueueHeaders.empty() for headers
             Object emptyHeaders = dev.nishisan.utils.queue.NQueueHeaders.empty();
             Constructor<?> constructor = getPendingItemConstructor();
-            memoryBuffer.offer(constructor.newInstance(1, null, emptyHeaders, null));
-            memoryBuffer.offer(constructor.newInstance(2, null, emptyHeaders, null));
+            memoryBuffer.offer(constructor.newInstance(1, null, emptyHeaders, NQueueFaults.serialize(1)));
+            memoryBuffer.offer(constructor.newInstance(2, null, emptyHeaders, NQueueFaults.serialize(2)));
 
             queue.testActivateMemoryMode(System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
             queue.testSetCompactionState(NQueue.CompactionState.RUNNING);
