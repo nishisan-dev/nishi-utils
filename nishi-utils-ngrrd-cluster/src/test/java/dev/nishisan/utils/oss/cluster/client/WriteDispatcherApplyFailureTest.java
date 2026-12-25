@@ -62,11 +62,16 @@ class WriteDispatcherApplyFailureTest {
     private final FakeNodes nodes = new FakeNodes();
     private final FakeLeader leader = new FakeLeader();
     private WriteDispatcher dispatcher;
+    /** Thread do envio mais recente. */
+    private volatile Thread sender;
 
     @BeforeEach
     void setUp() {
         RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
-        rpc.respondByTarget(nodes::respond);
+        rpc.respondByTarget((target, command, body) -> {
+            sender = Thread.currentThread();
+            return nodes.respond(target, command, body);
+        });
         dispatcher = new WriteDispatcher(rpc, leader,
                 new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(40)), 100,
                 Duration.ofMillis(10), new BufferLimit.Samples(1_000), BufferFullPolicy.BLOCK, Duration.ofSeconds(20),
@@ -166,17 +171,17 @@ class WriteDispatcherApplyFailureTest {
         assertEquals(0L, dispatcher.samplesFailed());
     }
 
-    /** A falha vem depois da resposta e antes da primeira série: X, que o nó gravou, não volta ao buffer. */
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void falhaAntesDaPrimeiraSerieNaoRepeteOQueONoGravou(boolean asError) throws Exception {
+    /**
+     * A falha vem depois da resposta e antes da primeira série: X, que o nó gravou, não volta ao buffer. Um
+     * {@link Error}, porque o dispatcher já isola as exceções da visão de manutenção; e só na thread do envio, porque o
+     * tick também a consulta e morreria com ele.
+     */
+    @Test
+    void falhaAntesDaPrimeiraSerieNaoRepeteOQueONoGravou() throws Exception {
         AtomicBoolean failed = new AtomicBoolean();
         dispatcher.maintenanceView(nodeId -> {
-            if (failed.compareAndSet(false, true)) {
-                if (asError) {
-                    throw new Error("simulado");
-                }
-                throw new IllegalStateException("simulado");
+            if (Thread.currentThread() == sender && failed.compareAndSet(false, true)) {
+                throw new Error("simulado");
             }
             return Optional.empty();
         });
