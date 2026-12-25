@@ -96,7 +96,8 @@ Streaming local com replay por tempo:
 
 Do:
 
-- fechar com `try-with-resources`;
+- fechar com `try-with-resources`, com os produtores já parados: com `withFsync(true)` e produtores ativos, o `close()` pode não voltar;
+- tratar `ClosedChannelException` de `offer` durante o `close()`: o item não foi confirmado;
 - garantir que o tipo de payload é `Serializable`;
 - versionar explicitamente as coordenadas da dependência;
 - criar teste de integração com restart real para fluxos críticos;
@@ -110,6 +111,16 @@ Don't:
 - não alterar o objeto enquanto o `offer` dele está em andamento: ele pode ser recusado com `IOException` ou gravado pela metade; com `withShortCircuit(true)`, não alterar nem depois, porque o consumidor pode ter recebido o próprio objeto;
 - não ativar `withFsync(false)` em caminhos críticos sem aceite de risco;
 - não esperar que `expireAfterWrite` afete itens no `MemoryBuffer` ou em handoff (só o segmento durável expira), nem que `size()`/`getRecordCount()` disparem a varredura de expirados — chame `flushExpired()` para forçar.
+
+## Cuidados na 8.15.0 e anteriores
+
+A fila podia perder itens já confirmados, sem erro. Até atualizar:
+
+- parar os produtores e esperar que terminem antes do `close()`;
+- entregar ao `offer` uma cópia que nenhuma outra thread altera;
+- não reabrir logo depois do `close()` uma fila com vários GB por consumir.
+
+As situações estão no [CHANGELOG](CHANGELOG.md), na seção da NQueue da 8.16.0.
 
 ## Checklist de validação em projeto consumidor
 

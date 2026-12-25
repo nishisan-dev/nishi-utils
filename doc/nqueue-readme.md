@@ -182,6 +182,22 @@ Caracteristicas e limites:
 - **Ouvinte de estatistica que lanca** e compactacao que nao pode ser disparada nao afetam a operacao, que ja foi
   concluida: sai um `WARNING`, no maximo um por minuto.
 
+### Fechamento
+
+- **Pare os produtores antes do `close()`.** Com `withFsync(true)` e produtores que nao param de chamar `offer`, o
+  `close()` pode nao voltar. Isso ja acontecia na 8.15.0.
+- `offer` chamado durante o `close()` ou confirma, e o item fica gravado, ou lanca `ClosedChannelException`, e o item nao
+  entra.
+- Depois que o `close()` volta, a fila pode ser reaberta na hora, com qualquer tamanho.
+
+**Ate a 8.15.0**, o fechamento podia perder itens ja confirmados, sem erro. Enquanto usar uma dessas versoes:
+
+1. pare os produtores e espere que terminem antes de chamar `close()`;
+2. entregue ao `offer` uma copia do objeto que nenhuma outra thread altera: com o buffer de memoria, uma excecao na
+   serializacao perdia o lote inteiro, de ate 256 itens confirmados;
+3. nao reabra logo depois do `close()` uma fila com varios GB por consumir: a compactacao podia continuar depois do
+   fechamento e trocar o arquivo sob a fila ja reaberta.
+
 ### Queda de energia
 
 - Com `withFsync(true)` (padrao), o que foi confirmado sobrevive a queda da maquina, exceto os itens ainda no buffer de

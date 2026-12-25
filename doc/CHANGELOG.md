@@ -226,6 +226,21 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   as outras leituras não perdiam item, mas também deixavam a fila sem funcionar.
 - **Versões afetadas:** todas até a 8.15.0. Reproduzido na 8.15.0; as demais, por leitura do código. Atinge a `NQueue`
   avulsa, a fila distribuída e o relay dos seguidores do NGrid, que é uma `NQueue`.
+- **Outras quatro perdas presentes na 8.15.0**, medidas nela e corrigidas aqui. Nenhuma depende de interrupção nem de
+  queda do processo:
+  1. **Fechar e reabrir com produtores ativos** (`withMemoryBuffer(true)`): itens já confirmados ficavam para trás no
+     `close()`, sem erro para o produtor nem para quem fechou.
+  2. **Item alterado durante a serialização** (`withMemoryBuffer(true)`): a exceção derrubava os itens confirmados do
+     mesmo lote, até 256, também sem erro. Ver "Item que não serializa".
+  3. **Fechar e reabrir logo uma fila com vários GB por consumir:** o `close()` voltava depois de 10 s com a
+     compactação ainda em curso, e ela trocava o arquivo sob a fila já reaberta. Perdiam-se os itens gravados depois da
+     reabertura, e o log podia ficar ilegível no meio. Na máquina de teste, isso começou entre 4 e 5 GB; o limite
+     depende do disco.
+  4. **Falha ao gravar o arquivo de controle (`queue.meta`) no `poll`:** o item da chamada se perdia.
+- **Enquanto a aplicação estiver na 8.15:**
+  - pare os produtores e espere que terminem antes de chamar `close()`;
+  - entregue ao `offer()` uma cópia do objeto que nenhuma outra thread altera;
+  - não reabra logo depois do `close()` uma fila com vários GB por consumir.
 - **A correção.** A interrupção não afeta mais a E/S: a operação conclui, e o sinal é preservado. O estado em memória
   só muda depois de gravado, então uma exceção quer dizer que nada aconteceu, e repetir é seguro. Exceção: se uma
   gravação falha ao sincronizar e o processo cai antes da operação seguinte, o disco pode ter ficado com o estado novo.
@@ -270,8 +285,12 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   vez em cada fila. `offer` e as outras filas não esperam. A espera pela vez conta no prazo da operação: se ele acaba
   antes, o `poll` lança `IllegalStateException`, e nada foi removido.
   - **Quem é afetado:** filas distribuídas em `DELETE_ON_CONSUME`, quando duas ou mais threads chamam `poll()` ao mesmo
-    tempo no nó líder. São as criadas com `queueDirectory(...)` e também as obtidas por `getQueue(...)` ou `queue(...)`
-    sem terem sido declaradas na configuração, salvo se as opções pedirem `TIME_BASED`.
+    tempo no nó líder. Nascem nesse modo:
+    - `getQueue("x", DistributedQueueConfig, tipo)` sem opções ou com `NQueue.Options.defaults()`, se a fila não foi
+      declarada na configuração;
+    - `getQueue("x", tipo)` de uma fila não declarada;
+    - a fila padrão, obtida por `node.queue(tipo)`, num nó sem fila declarada;
+    - a fila de `queueDirectory(...)`.
   - **Até atualizar:** um só consumidor por fila evita o defeito.
 - **`poll()` em fila `TIME_BASED` com produtores ao mesmo tempo:** no líder, o `poll` segurava a fila inteira enquanto
   gravava o cursor. Os `offer` e os outros consumidores esperavam por ele, e a gravação esperava pelos `offer`: o prazo
