@@ -139,7 +139,7 @@ public class QuickStartNGrid {
 | :--- | :--- | :--- | :--- |
 | `name` | `String` | Obrigatório | Nome lógico da fila. |
 | `replicationFactor` | `int` | `NGridConfig.replicationFactor` | Fator de replicação específico da fila (override do default da grid). |
-| `queueOptions` | `NQueue.Options` | `NGridConfig.queueOptions` | Opções da NQueue usadas pela fila (short-circuit é forçado para false). |
+| `queueOptions` | `NQueue.Options` | `NGridConfig.queueOptions` | Opções da NQueue usadas pela fila (short-circuit é forçado para false). Se a fila não foi declarada na configuração e as opções não pedem `TIME_BASED`, ela nasce em `DELETE_ON_CONSUME`. |
 
 ---
 
@@ -402,13 +402,20 @@ import dev.nishisan.utils.ngrid.structures.DistributedQueueConfig;
 import dev.nishisan.utils.ngrid.structures.NGridNode;
 import dev.nishisan.utils.queue.NQueue;
 
+import java.time.Duration;
+
 public class DistributedQueueNamedExample {
   public static void main(String[] args) {
     NGridNode node = null; // suponha start() chamado
 
     DistributedQueueConfig fastQueue = DistributedQueueConfig.builder("fast")
         .replicationFactor(2)
-        .queueOptions(NQueue.Options.defaults().withFsync(false).withMemoryBuffer(true))
+        .queueOptions(NQueue.Options.defaults()
+            // sem isto, a fila que não foi declarada na configuração nasce em DELETE_ON_CONSUME
+            .withRetentionPolicy(NQueue.Options.RetentionPolicy.TIME_BASED)
+            .withRetentionTime(Duration.ofDays(7))
+            .withFsync(false)
+            .withMemoryBuffer(true))
         .build();
 
     DistributedQueue<String> queue = node.getQueue("fast", fastQueue, String.class);

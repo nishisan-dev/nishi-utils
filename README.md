@@ -498,7 +498,7 @@ consumer.seek(offset); // só avança: posição menor que a já gravada é igno
 - A escrita é confirmada depois de aplicada no op-log durável do líder; os seguidores replicam de forma assíncrona, puxando o stream (`RELAY_STREAM`). Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor recebê-la, e um líder novo pode assumir atrasado. `replicationQuorum` não muda essa confirmação.
 - **Catch-up de filas e mapas** usa snapshot em chunks quando há atraso relevante.
 - Offsets de consumo: consumer lógico (`openConsumer`) persiste por `groupId:consumerId`; path legado persiste por `NodeId`. Se o retention expirar, o consumidor pode ser avançado para o item mais antigo disponível.
-- `queueDirectory` (legado) mantém semântica destrutiva, e nela o `poll()` só funciona no líder; no NGrid moderno o padrão é `TIME_BASED`.
+- `queueDirectory` (legado) mantém semântica destrutiva, e nela o `poll()` só funciona no líder; no NGrid moderno, a fila declarada na configuração é `TIME_BASED`, e a obtida por `getQueue(...)` ou `queue(...)` sem estar declarada nasce em `DELETE_ON_CONSUME`, salvo se as opções dela pedirem `TIME_BASED`.
 - A entrega da fila distribuída é **best effort**: um item pode chegar repetido e, em alguns casos de falha, pode ser pulado. Os casos estão em "Garantia de entrega" no [guia de utilização](doc/ngrid/guia-utilizacao.md).
 - **Serialização de POJOs (3.6.2+)**: POJOs sem anotações Jackson são transportados com tipo preservado via `MapReplicationCodec`. Não é necessário implementar `Serializable`.
 

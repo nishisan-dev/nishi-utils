@@ -254,9 +254,11 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
 - **`poll()` destrutivo com mais de um consumidor:** numa fila `DELETE_ON_CONSUME`, dois `poll()` ao mesmo tempo no líder
   podiam entregar o mesmo item e tirar da fila o seguinte, sem entregá-lo a ninguém. Agora eles são atendidos um por
   vez em cada fila. `offer` e as outras filas não esperam. A espera pela vez conta no prazo da operação: se ele acaba
-  antes, o `poll` lança `IllegalStateException`, e nada foi removido. Até atualizar, um só consumidor por fila evita o
-  defeito.
-  <!-- PENDENTE: frase sobre quem é afetado (versões e configurações), a cargo da coordenação. -->
+  antes, o `poll` lança `IllegalStateException`, e nada foi removido.
+  - **Quem é afetado:** filas distribuídas em `DELETE_ON_CONSUME`, quando duas ou mais threads chamam `poll()` ao mesmo
+    tempo no nó líder. São as criadas com `queueDirectory(...)` e também as obtidas por `getQueue(...)` ou `queue(...)`
+    sem terem sido declaradas na configuração, salvo se as opções pedirem `TIME_BASED`.
+  - **Até atualizar:** um só consumidor por fila evita o defeito.
 - **`poll()` em fila `TIME_BASED` com produtores ao mesmo tempo:** no líder, o `poll` segurava a fila inteira enquanto
   gravava o cursor. Os `offer` e os outros consumidores esperavam por ele, e a gravação esperava pelos `offer`: o prazo
   estourava, e o item era pulado. Agora só as chamadas do mesmo `groupId`/`consumerId` esperam umas pelas outras, e
@@ -291,6 +293,9 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
 - **`seek()` para trás não tem efeito depois que o consumidor já leu** (correção de documentação, sem mudança de
   comportamento). A documentação mostrava `seek(0L)` como forma de reler a fila. Para reler, abra um `consumerId` ainda
   não usado: ver "Reler a fila" no guia de utilização.
+- **Fila obtida sem estar declarada na configuração nasce em `DELETE_ON_CONSUME`** (correção de documentação, sem
+  mudança de comportamento). A documentação dizia que esse modo era só de `queueDirectory(...)`. Para ter `TIME_BASED`,
+  declare a fila ou peça a retenção nas opções dela, com `withRetentionPolicy(...)` e `withRetentionTime(...)`.
 - **`poll()` de fila `DELETE_ON_CONSUME` num seguidor é sempre recusado** (correção de documentação, sem mudança de
   comportamento). A documentação dizia que ele era encaminhado ao líder.
 

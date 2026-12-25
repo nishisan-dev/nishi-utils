@@ -92,10 +92,12 @@ F1->>F1: offer(value) na NQueue local
 
 ### `poll()`
 
-No NGrid moderno, o padrao e **TIME_BASED**; **DELETE_ON_CONSUME** fica restrito ao legado.
+No NGrid moderno, a fila declarada na configuracao e **TIME_BASED**. A obtida por `getQueue(...)` ou `queue(...)` sem
+estar declarada nasce em **DELETE_ON_CONSUME**, como as do legado (`queueDirectory`), salvo se as opcoes dela pedirem
+`TIME_BASED`.
 
 - **TIME_BASED**: poll por offset (log mode) associado ao `NodeId` do consumidor.
-- **DELETE_ON_CONSUME (legado)**: poll destrutivo replicado para todos os nos. So funciona no lider: chamado num follower, e sempre recusado com `IllegalStateException`.
+- **DELETE_ON_CONSUME (legado e filas nao declaradas)**: poll destrutivo replicado para todos os nos. So funciona no lider: chamado num follower, e sempre recusado com `IllegalStateException`.
 
 A entrega e **best effort**; os casos em que um item pode se repetir ou ser pulado estao em "Garantia de entrega" no
 [guia de utilizacao](guia-utilizacao.md).

@@ -154,7 +154,7 @@ queue:
     fsync: true
 ```
 
-> Nota: Em configuracoes legadas com `queueDirectory`, o comportamento historico e destrutivo (DELETE_ON_CONSUME).
+> Nota: Em configuracoes legadas com `queueDirectory`, o comportamento historico e destrutivo (DELETE_ON_CONSUME). Com qualquer configuracao, a fila obtida no codigo por `getQueue(...)` ou `queue(...)` sem estar declarada tambem nasce em DELETE_ON_CONSUME, salvo se as opcoes dela pedirem `TIME_BASED`.
 
 ## Variaveis de Ambiente
 

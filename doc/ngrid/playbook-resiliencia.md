@@ -267,7 +267,7 @@ mvn test -Dtest=LeaderReelectionIntegrationTest
 
 2. **RetentionPolicy não configurada como TIME_BASED**
    - O offset-based consumption só funciona se `RetentionPolicy == TIME_BASED`.
-   - Se a fila usa `DELETE_ON_CONSUME` (padrão), o `consumerId` é ignorado e poll é destrutivo.
+   - Se a fila usa `DELETE_ON_CONSUME` (a de `queueDirectory` e a obtida sem estar declarada na configuração), o `consumerId` é ignorado e poll é destrutivo.
    - Após snapshot install, todos os itens são restaurados e reconsumeidos.
    - **Diagnóstico:** Log adicionado em `QueueClusterService.poll()`:
      ```

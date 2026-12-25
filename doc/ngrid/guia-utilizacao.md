@@ -493,11 +493,11 @@ Node->>C: close()
 
 ### Modos de consumo (Queue vs Log)
 
-No NGrid moderno (configurado via `dataDirectory` + `queues`), o modo padrao e **TIME_BASED** (log/stream).
-O modo **DELETE_ON_CONSUME** fica restrito ao legado (`queueDirectory`) e nao e exposto no YAML do NGrid.
+No NGrid moderno, a fila declarada na configuracao (`dataDirectory` + `queues`) e **TIME_BASED** (log/stream).
+A fila obtida por `getQueue(...)` ou `queue(...)` sem estar declarada nasce em **DELETE_ON_CONSUME**, como as do legado (`queueDirectory`). Para ter `TIME_BASED`, declare a fila ou peca a retencao nas opcoes dela, com `withRetentionPolicy(...)` e `withRetentionTime(...)`. O YAML do NGrid nao expoe o `DELETE_ON_CONSUME`.
 
 - **TIME_BASED (log/stream)**: o item permanece por tempo e cada consumidor avanca seu **offset** individual.
-- **DELETE_ON_CONSUME (legado)**: o item e removido no commit. Todos os consumidores avancam o mesmo ponteiro global.
+- **DELETE_ON_CONSUME (legado e filas nao declaradas)**: o item e removido no commit. Todos os consumidores avancam o mesmo ponteiro global.
 
 ### Consumer Lógico (`openConsumer`)
 
@@ -584,7 +584,7 @@ Limites que valem para todas as chamadas:
 - **Replicação assíncrona.** Uma escrita confirmada, inclusive a do cursor, pode se perder na queda do líder.
 - **Retenção.** Um consumidor atrasado além da retenção é avançado para o item mais antigo disponível.
 - **Cursor e snapshot.** O cursor guarda o número do registro na fila do líder, e cada nó numera os registros da própria fila. Um nó reinstalado por snapshot recomeça a numeração. Se ele vira líder, um consumidor com o cursor maior que o fim da fila dele recebe vazio até a fila alcançar aquele número, e o que chegar até lá é pulado. Com o cursor dentro da fila, ele pode pular ou repetir itens na troca, sem nenhum sinal.
-- **Vários consumidores.** Consumidores com o mesmo par `groupId`/`consumerId`, em qualquer nó, dividem os itens: cada item vai para um deles. O líder atende as chamadas do par uma por vez, na ordem de chegada. Se o prazo da operação acaba antes da vez, a chamada lança sem ler nem mudar nada. Usar o mesmo par em mais consumidores não aumenta a vazão de leitura, e a ordem de tratamento entre eles não é garantida. As chamadas de outros pares e os `offer()` não esperam. Até a 8.15.0, com produtores ao mesmo tempo, um `poll()` podia estourar o prazo e pular o item. Numa fila `DELETE_ON_CONSUME`, os `poll()` simultâneos no líder são atendidos um por vez, na ordem de chegada, e a espera conta no prazo da operação: se ele acaba antes da vez, o `poll()` lança e nada foi removido. Até a 8.15.0, eles podiam entregar o mesmo item duas vezes e tirar outro da fila sem entregar: nessas versões, use um só consumidor por fila. <!-- PENDENTE: frase sobre quem é afetado, a cargo da coordenação. -->
+- **Vários consumidores.** Consumidores com o mesmo par `groupId`/`consumerId`, em qualquer nó, dividem os itens: cada item vai para um deles. O líder atende as chamadas do par uma por vez, na ordem de chegada. Se o prazo da operação acaba antes da vez, a chamada lança sem ler nem mudar nada. Usar o mesmo par em mais consumidores não aumenta a vazão de leitura, e a ordem de tratamento entre eles não é garantida. As chamadas de outros pares e os `offer()` não esperam. Até a 8.15.0, com produtores ao mesmo tempo, um `poll()` podia estourar o prazo e pular o item. Numa fila `DELETE_ON_CONSUME`, os `poll()` simultâneos no líder são atendidos um por vez, na ordem de chegada, e a espera conta no prazo da operação: se ele acaba antes da vez, o `poll()` lança e nada foi removido. Até a 8.15.0, eles podiam entregar o mesmo item duas vezes e tirar outro da fila sem entregar: nessas versões, use um só consumidor por fila. Quais filas são `DELETE_ON_CONSUME`: ver "Modos de consumo (Queue vs Log)".
 
 Quando o líder muda, só relê itens o consumidor cujo cursor nenhum nó lembra. Quem continua no mesmo nó envia o cursor que tem ali, e o novo líder parte dele.
 
