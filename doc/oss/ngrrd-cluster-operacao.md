@@ -1801,6 +1801,11 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
     Com o nó no ar, só a partir de um oitavo das amostras da faixa; abaixo disso, saem quando chega a vez delas.
   - Se um destino no ar não tem espaço, a varredura espera por ele por um tempo limitado: ao todo, 1 s ou a duração da
     varredura anterior da faixa, o que for maior. O que ele não recebeu fica para a próxima.
+  - As amostras de uma faixa esperam em memória até completar um lote (`batchMaxSamples`, no máximo 1.024 amostras). São
+    até 32 lotes por nó, 16 mil amostras com o padrão, que contam em `spillSamples` e não no teto do disco. Com o
+    destino de volta, elas saem sem esperar o lote.
+  - Mudar amostras de faixa pode ocupar mais disco do que elas ocupavam. Se um lote não cabe no teto do nó, as amostras
+    ficam na faixa principal, na ordem, e as séries de nós no ar continuam saindo de trás delas, mais devagar.
   - Os blocos que a varredura regrava entram na média de `spillBytesPerSample` e costumam ser menores. Com as médias
     descongeladas (nó no ar), a cobertura pode cair e o teto `auto` subir enquanto há varreduras.
 
@@ -1812,12 +1817,12 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   +186 a +640 B, sem o disco real passar do total; a medição não foi repetida depois da troca. A
   serialização da admissão contra o total fica para a próxima versão.
 
-  A varredura também pode levar a soma acima do `maxBytesTotal`, porque regravar não passa pela admissão nem espera
-  espaço: com o disco cheio, esperar prenderia as amostras que ela solta. No pior caso calculado, com a soma já no
-  limite da admissão e dezenas de spills varrendo juntos, o excesso é de cerca de 4% do total, mais dois pedaços
-  (`teto do nó / 512`) por spill: até uns 7% ao todo com 30 spills de teto igual à metade do total. Com esse teto, são
-  necessários mais de 14 spills varrendo ao mesmo tempo para passar do total. É cálculo, não medição. Num disco sem
-  folga, desconte essa margem do `maxBytesTotal`.
+  A soma dos spills pode passar do `maxBytesTotal` em até dois pedaços por nó em spill. Um pedaço tem
+  `teto do nó / 1024`, no máximo 16 MiB: são no máximo 32 MiB por nó. Com 30 nós de teto igual à metade do total, cerca
+  de 3% do total; com teto por nó igual ao total, que a configuração aceita, cerca de 6%. Num disco sem folga, desconte
+  essa margem do `maxBytesTotal`. O total é conferido só na admissão: ele não conta esse resto, nem o que as amostras já
+  admitidas ocupam a mais ao mudar de faixa. Nos testes, com 8 e com 30 spills e o total cheio, a soma chegou no máximo
+  a 0,96 do total, inclusive com teto por nó igual ao total.
 
 - **O spill não sobrevive ao reinício do cliente.** Ele guarda amostras só enquanto o processo vive:
 

@@ -226,8 +226,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
 - Falha intermitente de um teste de entrega com `closeOnNode` (issue #218), anterior à 8.16 e sem causa conhecida.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
-- Uma varredura do spill pode levar a soma dos spills acima do `client.spill.maxBytesTotal`: cerca de 4% no pior caso
-  calculado, com dezenas de spills varrendo juntos, mais dois pedaços por spill. Não foi medido.
+- O `client.spill.maxBytesTotal` vale só na admissão: a soma dos spills pode passar dele em até dois pedaços por nó em
+  spill, no máximo 32 MiB por nó. O teto de cada nó (`client.spill.maxBytesPerNode`) vale o tempo todo.
 - Com mais de 32 destinos ao mesmo tempo no spill de um nó, alguns dividem uma faixa e podem esperar um pelo outro. A
   ordem de cada série não muda.
 - A admissão no spill pela soma dos spills (`client.spill.maxBytesTotal`) lê o uso dos outros spills sem
