@@ -1040,7 +1040,9 @@ quando o disco dele voltar. Quem escreveu não para. Isso vale para o que é fei
 continuação de um futuro que já estava pronto. A continuação que roda depois, quando a escrita termina, conta como
 escrita de fora e é recusada, mesmo que rode na thread do tópico. Cuidados:
 
-- não espere o resultado: o `apply` ficaria preso até o prazo da operação e falharia só no líder;
+- não espere o resultado. Se o outro tópico demora mais que o prazo da operação para voltar, o `apply` fica preso até o
+  prazo e a operação falha só no líder, com `TimeoutException`. Com prazo de 4 s, levou cerca de 5 s. Na 8.15.0 ela
+  falhava na hora, com o erro de disco do outro tópico. O log diz qual tópico está parado, e por qual erro;
 - o limite de 10.000 operações continua valendo. Com a fila do outro tópico cheia, a escrita é recusada e, se a recusa
   sai do `apply`, a operação falha só no líder, com `NGRID_LEADER_APPLY_FAILED`. Os seguidores a aplicam.
 

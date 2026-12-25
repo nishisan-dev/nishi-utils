@@ -110,7 +110,8 @@ class LeaderApplyCrossTopicWriteTest {
     @ParameterizedTest
     @ValueSource(strings = {"get", "join"})
     void esperarEscritaEmTopicoParadoTerminaNoPrazoDaOperacao(String wait) throws Exception {
-        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, SHORT, TOPIC, STALLED)) {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, SHORT, TOPIC, STALLED);
+                TopicHoldTestSupport.LogCapture log = TopicHoldTestSupport.LogCapture.attach()) {
             stall(node);
             node.handler(TOPIC).during("t1", () -> {
                 CompletableFuture<ReplicationResult> inner = node.write(STALLED, "from-t1");
@@ -124,6 +125,8 @@ class LeaderApplyCrossTopicWriteTest {
             long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
             assertInstanceOf(TimeoutException.class, failure.getCause());
+            assertTrue(log.contains(Level.SEVERE, "topic " + STALLED + " is stopped by a storage failure at sequence 1:"
+                    + " java.io.IOException: disco fora"), "o log da operação diz por que a espera não terminou");
             // O prazo da operação, mais a varredura que o aplica.
             assertTrue(elapsedMs < SHORT.toMillis() * 3, () -> "o tópico ficou parado " + elapsedMs + " ms");
             assertEquals(List.of("after"), node.handler(TOPIC).applied, "o tópico anda com o outro ainda parado");

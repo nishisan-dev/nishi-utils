@@ -1588,6 +1588,14 @@ public class ReplicationManager
         return reservation;
     }
 
+    /** What to add to the timeout of a write whose topic a storage failure stopped; empty when none did. */
+    private String describeStall(String topic) {
+        TopicApplyLane lane = applyLanes.get(topic);
+        TopicApplyLane.Stall stall = lane == null ? null : lane.status().stall();
+        return stall == null ? "" : "; topic " + topic + " is stopped by a storage failure at sequence "
+                + stall.sequence() + ": " + stall.cause();
+    }
+
     private TopicApplyLane applyLane(String topic) {
         return applyLanes.computeIfAbsent(topic, TopicApplyLane::new);
     }
@@ -4716,9 +4724,10 @@ public class ReplicationManager
                 }
                 if (operation.isExpired(now, timeout)) {
                     TimeoutException ex = new TimeoutException(String.format(
-                            "Replication operation timed out operationId=%s timeout=%s",
+                            "Replication operation timed out operationId=%s timeout=%s%s",
                             operation.operationId,
-                            timeout));
+                            timeout,
+                            describeStall(operation.topic)));
                     toFail.add(new Failure(operation, ex));
                 }
             }
