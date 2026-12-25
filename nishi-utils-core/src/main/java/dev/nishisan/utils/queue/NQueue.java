@@ -699,6 +699,15 @@ public class NQueue<T> implements Closeable {
                         break;
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                    if (handoffItem != null) {
+                        // Handed off to this thread as it was interrupted: nobody else was told about it, and
+                        // it exists only in memory.
+                        long idx = handoffItem.index();
+                        recordDeliveryIndex(idx);
+                        T item = handoffItem.item();
+                        handoffItem = null;
+                        return Optional.of(item);
+                    }
                     if (enableMemoryBuffer)
                         stager.checkAndDrain(() -> recordCount);
                     return Optional.empty();

@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -28,8 +29,11 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 
@@ -78,10 +82,13 @@ public final class NQueueFaults {
         });
     }
 
-    /** Segura a próxima compactação antes de ela copiar, sem o lock da fila, até {@code release} abrir. */
+    /**
+     * Segura a próxima compactação antes de ela copiar, sem o lock da fila, até {@code release} abrir. A cópia do
+     * final, feita com o lock, passa: presa, ela pararia também quem fosse abrir {@code release}.
+     */
     public static void holdCompaction(NQueue<?> queue, CountDownLatch release) {
         queue.testSetIoHook((step, completed) -> {
-            if (step == QueueIoProbe.Step.COMPACTION_COPY && !completed) {
+            if (step == QueueIoProbe.Step.COMPACTION_COPY && !completed && !holdsLock(queue)) {
                 try {
                     release.await();
                 } catch (InterruptedException e) {
@@ -89,6 +96,37 @@ public final class NQueueFaults {
                 }
             }
         });
+    }
+
+    /**
+     * Faz a próxima compactação demorar mais do que o {@code close()} espera: a cópia só anda depois de ele desistir
+     * e cancelá-la.
+     *
+     * @return se a compactação chegou a ser cancelada
+     */
+    public static AtomicBoolean outlastClose(NQueue<?> queue) {
+        AtomicBoolean cancelled = new AtomicBoolean();
+        queue.testSetIoHook((step, completed) -> {
+            if (step == QueueIoProbe.Step.COMPACTION_COPY && !completed && !holdsLock(queue)) {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(40);
+                while (!queue.testIsCompactionCancelled() && System.nanoTime() < deadline) {
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20));
+                }
+                cancelled.set(queue.testIsCompactionCancelled());
+            }
+        });
+        return cancelled;
+    }
+
+    /** Se a thread corrente está com o lock da fila. */
+    static boolean holdsLock(NQueue<?> queue) {
+        try {
+            Field lock = NQueue.class.getDeclaredField("lock");
+            lock.setAccessible(true);
+            return ((ReentrantLock) lock.get(queue)).isHeldByCurrentThread();
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     /** Troca o relógio que carimba os registros e decide vencimento e retenção. */

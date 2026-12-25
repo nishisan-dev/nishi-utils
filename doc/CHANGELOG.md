@@ -241,6 +241,9 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   afetados. Antes, com o buffer, a falha só aparecia depois da confirmação, na gravação em lote. Com uma
   `RuntimeException`, os itens confirmados do mesmo lote se perdiam sem aviso. Com uma `IOException`, como a
   `NotSerializableException`, o lote voltava para o buffer e era tentado sem parar, e nada mais saía do buffer.
+- **Entrega direta e interrupção:** com `withShortCircuit`, um consumidor interrompido na hora em que recebia o item em
+  `poll(timeout, unit)` voltava vazio. O item, já confirmado ao produtor, ficava só em memória até o `poll` seguinte, e
+  um `close()` antes disso o perdia. Agora o `poll` devolve o item, com o sinal de interrupção mantido.
 - **Fechamento:** o `close()` espera a compactação mesmo se for interrompido. Se ela passa de 10 s, é cancelada antes
   de trocar o arquivo. Antes, ela podia trocar o arquivo depois do fechamento, sob uma fila já reaberta.
 - **Compactação:** uma cópia incompleta aborta a compactação, em vez de entrar no lugar do arquivo. Uma falha depois da
