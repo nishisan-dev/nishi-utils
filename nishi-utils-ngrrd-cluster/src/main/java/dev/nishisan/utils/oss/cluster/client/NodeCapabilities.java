@@ -159,10 +159,23 @@ public final class NodeCapabilities {
                     throw new NgrrdClusterException(ErrorCode.TIMEOUT, "não foi possível ler no líder o status de "
                             + nodeId + " para conferir " + capability + " dentro do prazo", evaluation.lastFailure());
                 }
-                throw new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, "status de " + nodeId
+                throw new StatusUnavailableException("status de " + nodeId
                         + " indisponível (nenhum status publicado dentro do prazo); não foi possível confirmar "
                         + capability);
             }
+        }
+    }
+
+    /**
+     * Nenhum status do nó apareceu dentro do prazo da conferência. Tem o mesmo {@link ErrorCode#UNSUPPORTED_BY_NODE} da
+     * recusa confirmada, mas é transitória (nó que acabou de subir ou de virar líder): quem ainda tem prazo pode
+     * conferir de novo.
+     */
+    static final class StatusUnavailableException extends NgrrdClusterException {
+        private static final long serialVersionUID = 1L;
+
+        private StatusUnavailableException(String message) {
+            super(ErrorCode.UNSUPPORTED_BY_NODE, message);
         }
     }
 

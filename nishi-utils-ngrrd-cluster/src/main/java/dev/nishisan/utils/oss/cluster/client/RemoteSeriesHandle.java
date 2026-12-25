@@ -746,8 +746,9 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
      * entrada pode ter horas. Ela sai do cache antes da pergunta, para a próxima abertura não partir dela.
      *
      * <p>Uma falha da consulta não confirma nada, e nunca encerra o handle: a pergunta se repete com espera até o prazo
-     * da operação, e a falha sobe como veio. Numa tentativa única de reabertura não há repetição; também não se repete
-     * {@code UNSUPPORTED_BY_NODE} (líder sem a consulta) nem {@code CLOSED}.</p>
+     * da operação, e a falha sobe como veio. O status do líder ainda não publicado é uma dessas falhas; já o líder que
+     * não anuncia a consulta termina na hora ({@link #leaderLacksLookup}). Numa tentativa única de reabertura não há
+     * repetição, nem depois de {@code CLOSED}.</p>
      *
      * @throws NgrrdClusterException {@code SERIES_DELETED}, com o handle gravável já terminal, se o líder confirma a
      *         ausência da série
@@ -766,12 +767,21 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 }
                 throw absent;
             } catch (NgrrdClusterException e) {
-                if (e.code() == ErrorCode.UNSUPPORTED_BY_NODE && retry.deadline.remainingMs(null) > 0) {
+                if (leaderLacksLookup(e) && retry.deadline.remainingMs(null) > 0) {
                     throw e;
                 }
                 pauseBeforeAskingAgain(e, attempt, stale, retry);
             }
         }
+    }
+
+    /**
+     * O líder não anuncia a consulta de placement (versão anterior): perguntar de novo não muda a resposta. Status do
+     * líder indisponível, com o mesmo código, é transitório e não conta.
+     */
+    private static boolean leaderLacksLookup(NgrrdClusterException failure) {
+        return failure.code() == ErrorCode.UNSUPPORTED_BY_NODE
+                && !(failure instanceof NodeCapabilities.StatusUnavailableException);
     }
 
     private static boolean sameOwnerAndGeneration(SeriesPlacement one, SeriesPlacement other) {
