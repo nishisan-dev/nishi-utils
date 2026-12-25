@@ -20,11 +20,9 @@ package dev.nishisan.utils.queue;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 
 /**
  * Long-lived file of an {@link NQueue} ({@code data.log} or {@code queue.meta}), read and written at
@@ -43,12 +41,6 @@ final class QueueFile implements Closeable {
     /** Read and write; each write returns with its contents already on disk. */
     static final String READ_WRITE_DURABLE = "rwd";
     static final String READ_ONLY = "r";
-
-    /**
-     * Bound of directory sync attempts. Each retry needs a new interrupt to land inside the previous
-     * attempt, so reaching it means the caller is being interrupted continuously.
-     */
-    private static final int MAX_DIRECTORY_SYNC_ATTEMPTS = 64;
 
     private final RandomAccessFile file;
     private volatile boolean closed;
@@ -117,33 +109,6 @@ final class QueueFile implements Closeable {
     private void ensureOpen() throws ClosedChannelException {
         if (closed) {
             throw new ClosedChannelException();
-        }
-    }
-
-    /**
-     * Syncs a directory, so a rename inside it survives a power loss. Only a channel can open a
-     * directory, and an interrupt closes a channel that is blocked in I/O, so the interrupt status is
-     * cleared during the sync and restored at the end. An interrupt that lands inside an attempt closes
-     * that channel, and the sync is redone.
-     */
-    static void syncDirectory(Path directory) throws IOException {
-        boolean interrupted = false;
-        try {
-            for (int attempt = 1;; attempt++) {
-                interrupted |= Thread.interrupted();
-                try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
-                    channel.force(true);
-                    return;
-                } catch (ClosedByInterruptException e) {
-                    if (attempt == MAX_DIRECTORY_SYNC_ATTEMPTS) {
-                        throw e;
-                    }
-                }
-            }
-        } finally {
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
         }
     }
 }

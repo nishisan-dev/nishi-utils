@@ -201,9 +201,8 @@ Caracteristicas e limites:
 ### Queda de energia
 
 - Com `withFsync(true)` (padrao), o que foi confirmado sobrevive a queda da maquina, exceto os itens ainda no buffer de
-  memoria. A troca do arquivo na compactacao depende de sincronizar o diretorio. Se o sistema de arquivos recusar isso
-  na abertura da fila, sai um `WARNING`, e uma queda da maquina logo depois de uma compactacao pode trazer o log anterior
-  de volta com o cursor novo: itens consumidos voltam, e itens confirmados podem se perder.
+  memoria. Ha uma excecao, igual na 8.15.0: uma queda da maquina logo depois de uma compactacao pode trazer o log
+  anterior de volta com o cursor novo. Itens consumidos voltam, e itens confirmados podem se perder.
 - Sem fsync nao ha garantia: a queda da maquina pode perder itens confirmados. A queda so do processo nao e afetada.
 
 ### Recuperacao depois de uma falha

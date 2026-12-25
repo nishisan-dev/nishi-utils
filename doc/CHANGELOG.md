@@ -273,9 +273,6 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
 - **Falha depois da gravação:** um ouvinte de estatística que lança ou uma compactação que não pode ser disparada não
   chega mais a quem chamou. Antes, o `offer` lançava com o item gravado e o `poll` lançava com o item consumido. Agora
   sai um `WARNING`, no máximo um por minuto.
-- **Diretório que não pode ser sincronizado:** a abertura sincroniza o diretório da fila uma vez. Se o sistema de
-  arquivos recusa, sai um `WARNING` e a fila funciona sem a garantia da troca do arquivo contra queda de energia, como
-  na 8.15.0.
 - **Nó do NGrid que fecha com o disco de uma fila falhando:** os itens já confirmados que só estavam no buffer em
   memória (`withMemoryBuffer(true)`) não chegam ao disco. O nó marcava o encerramento como limpo mesmo assim. Ao voltar,
   confiava na posição que já contava esses itens, e, quando liderava, eles sumiam do cluster. Agora o encerramento não é
@@ -319,9 +316,10 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   seguidor atrasado podia remover também um item que ninguém consumiu.
 - **Como recuperar uma fila atingida em versão anterior:** ver "Recuperacao depois de uma falha" em
   [`nqueue-readme.md`](nqueue-readme.md).
-- **Queda de energia:** só `withFsync(true)` dá garantia, inclusive na troca do arquivo pela compactação. Sem fsync, a
-  queda da máquina pode perder itens confirmados. A queda só do processo não é afetada, em nenhum dos modos, exceto
-  pelos itens que ainda estão no buffer em memória.
+- **Queda de energia:** só `withFsync(true)` dá garantia, com uma exceção, igual na 8.15.0: a queda da máquina logo
+  depois de uma compactação pode trazer o log anterior de volta com o cursor novo. Itens consumidos voltam, e itens
+  confirmados podem se perder. Sem fsync, a queda da máquina pode perder itens confirmados. A queda só do processo não
+  é afetada, em nenhum dos modos, exceto pelos itens que ainda estão no buffer em memória.
 - **Limite conhecido:** se o erro de disco atinge só a fila do líder, e não o op-log, um `offer` recusado pode existir
   nos seguidores.
 

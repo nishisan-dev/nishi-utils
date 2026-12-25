@@ -45,9 +45,7 @@ final class QueueIoProbe {
         /** Syncing {@code data.log.compacting}. */
         COMPACTION_SYNC,
         /** Renaming {@code data.log.compacting} over {@code data.log}; completes once the queue adopted the file. */
-        DATA_SWAP,
-        /** Syncing the queue directory. */
-        DIRECTORY_SYNC
+        DATA_SWAP
     }
 
     @FunctionalInterface

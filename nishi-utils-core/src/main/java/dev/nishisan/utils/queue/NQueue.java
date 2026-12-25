@@ -205,14 +205,6 @@ public class NQueue<T> implements Closeable {
     private boolean metaDirty;
     /** Set while {@code data.log} may hold bytes of a failed append past {@code producerOffset}; guarded by {@code lock}. */
     private boolean tailDirty;
-    /**
-     * Set from a file swap until the queue directory is synced. Metadata of the new file must not become
-     * durable before the swap does: after a power loss, the old and longer {@code data.log} would be
-     * opened with offsets that do not belong to it. Guarded by {@code lock}; see {@link #writeMetaLocked}.
-     */
-    private boolean directoryDirty;
-    /** Whether the file system accepted the directory sync made when opening; see {@link #tryDirectorySync}. */
-    private final boolean directorySyncSupported;
     /** When the last failure outside an operation was logged, and how many were not since; guarded by {@code lock}. */
     private long lastSideFailureLogNanos, unloggedSideFailures;
     /** Bumped whenever byte offsets are invalidated (compaction, truncation); guarded by {@code lock}. */
@@ -238,7 +230,7 @@ public class NQueue<T> implements Closeable {
      * restoring the persisted state and applying the chosen options.
      */
     private NQueue(Path queueDir, QueueFile dataFile, QueueFile metaFile, QueueState state, Options options,
-            QueueIoProbe ioProbe, boolean directorySyncSupported) {
+            QueueIoProbe ioProbe) {
 
         this.dataPath = queueDir.resolve(DATA_FILE);
         this.metaPath = queueDir.resolve(META_FILE);
@@ -246,7 +238,6 @@ public class NQueue<T> implements Closeable {
         this.dataFile = dataFile;
         this.metaFile = metaFile;
         this.ioProbe = ioProbe;
-        this.directorySyncSupported = directorySyncSupported;
         this.recordReader = new RecordReader(ioProbe);
         this.recordAppender = new RecordAppender(ioProbe);
 
@@ -328,7 +319,6 @@ public class NQueue<T> implements Closeable {
             recordCount = result.newRecordCount();
             approximateSize.set(recordCount);
             metaDirty = true;
-            directoryDirty = true;
             tailDirty = false;
             try {
                 previousFile.close();
@@ -432,16 +422,12 @@ public class NQueue<T> implements Closeable {
         Path metaPath = qDir.resolve(META_FILE);
         QueueFile dataFile = QueueFile.open(qDir.resolve(DATA_FILE), QueueFile.READ_WRITE);
         try {
-            // Before the recovery: a log swapped right before a crash becomes durable here, ahead of the
-            // metadata rebuilt from it.
-            boolean directorySyncSupported = tryDirectorySync(qDir, ioProbe);
-            QueueState state = loadOrRebuildState(dataFile, metaPath, options, ioProbe, directorySyncSupported);
+            QueueState state = loadOrRebuildState(dataFile, metaPath, options, ioProbe);
             if (dataFile.length() > state.producerOffset) {
                 dataFile.truncate(state.producerOffset);
                 dataFile.sync();
             }
-            return new NQueue<>(qDir, dataFile, openMetaFile(metaPath, options), state, options, ioProbe,
-                    directorySyncSupported);
+            return new NQueue<>(qDir, dataFile, openMetaFile(metaPath, options), state, options, ioProbe);
         } catch (IOException | RuntimeException e) {
             try {
                 dataFile.close();
@@ -450,29 +436,6 @@ public class NQueue<T> implements Closeable {
             }
             throw e;
         }
-    }
-
-    /**
-     * Syncs the queue directory once, to find out whether the file system accepts it. Some refuse to sync a
-     * directory, and requiring it there would make every operation fail for good after the first compaction.
-     * Only a refusal here turns the sync off: once the directory accepted one, a later failure is a disk
-     * failure and reaches the caller.
-     */
-    private static boolean tryDirectorySync(Path queueDir, QueueIoProbe ioProbe) {
-        try {
-            syncDirectory(queueDir, ioProbe);
-            return true;
-        } catch (IOException e) {
-            LOGGER.log(Level.WARNING, "The file system refused to sync the directory " + queueDir + "; the queue works"
-                    + " without it, and a power loss right after a compaction may bring the previous log back", e);
-            return false;
-        }
-    }
-
-    private static void syncDirectory(Path queueDir, QueueIoProbe ioProbe) throws IOException {
-        ioProbe.before(QueueIoProbe.Step.DIRECTORY_SYNC);
-        QueueFile.syncDirectory(queueDir);
-        ioProbe.after(QueueIoProbe.Step.DIRECTORY_SYNC);
     }
 
     /** With fsync on, each write of the metadata returns already durable: a single sync per operation. */
@@ -985,10 +948,7 @@ public class NQueue<T> implements Closeable {
         try {
             settlePendingStateLocked();
             syncDataLocked();
-            if (directoryDirty)
-                syncDirectoryLocked();
-            // Still under the queue lock: a compaction in between would have its new offsets made durable
-            // here before the file swap they belong to.
+            // Still under the queue lock: a close() in between would make this fail with half of it done.
             metaWriteLock.lock();
             try {
                 ioProbe.before(QueueIoProbe.Step.META_SYNC);
@@ -1155,7 +1115,6 @@ public class NQueue<T> implements Closeable {
         this.shutdownRequested = false;
         this.metaDirty = true;
         this.tailDirty = false;
-        this.directoryDirty = false;
 
         // Reinitialize MemoryStager (fresh buffer, no stale entries)
         if (enableMemoryBuffer) {
@@ -1620,10 +1579,9 @@ public class NQueue<T> implements Closeable {
     /**
      * Brings the disk back in line with the state in memory after a failure. Runs before every operation
      * that writes: a metadata write that failed may have reached the disk, and appending over the records it
-     * points to, or crashing later, would make the queue reopen in a state it never had. A directory sync
-     * that failed after a file swap is redone here too, before the metadata.
+     * points to, or crashing later, would make the queue reopen in a state it never had.
      *
-     * @throws IOException if the directory or the metadata still cannot be written; nothing changed in memory
+     * @throws IOException if the metadata still cannot be written; nothing changed in memory
      */
     private void settlePendingStateLocked() throws IOException {
         if (metaDirty)
@@ -1641,17 +1599,12 @@ public class NQueue<T> implements Closeable {
         }
     }
 
-    /**
-     * The only place that writes {@code queue.meta} while the queue is open. With fsync on, a pending
-     * directory sync comes first, and the metadata is not written if it fails.
-     */
+    /** The only place that writes {@code queue.meta} while the queue is open. */
     private void writeMetaLocked(long newConsumerOffset, long newProducerOffset, long newRecordCount,
             long newLastIndex) throws IOException {
         metaWriteLock.lock();
         try {
             metaDirty = true;
-            if (directoryDirty && options.withFsync)
-                syncDirectoryLocked();
             ioProbe.before(QueueIoProbe.Step.META_WRITE);
             NQueueQueueMeta.update(metaFile, newConsumerOffset, newProducerOffset, newRecordCount, newLastIndex);
             ioProbe.after(QueueIoProbe.Step.META_WRITE);
@@ -1661,19 +1614,13 @@ public class NQueue<T> implements Closeable {
         }
     }
 
-    private void syncDirectoryLocked() throws IOException {
-        if (directorySyncSupported)
-            syncDirectory(dataPath.getParent(), ioProbe);
-        directoryDirty = false;
-    }
-
     // ── Recovery ─────────────────────────────────────────────────────────────
 
     private static QueueState loadOrRebuildState(QueueFile dataFile, Path metaPath, Options options,
-            QueueIoProbe ioProbe, boolean directorySyncSupported) throws IOException {
+            QueueIoProbe ioProbe) throws IOException {
         if (options.resetOnRestart) {
             QueueState s = rebuildStateFromLog(dataFile, ioProbe);
-            replaceMeta(metaPath, s, ioProbe, directorySyncSupported);
+            NQueueQueueMeta.write(metaPath, s.consumerOffset, s.producerOffset, s.recordCount, s.lastIndex);
             return s;
         }
         long previousLastIndex = -1;
@@ -1699,19 +1646,8 @@ public class NQueue<T> implements Closeable {
             // power loss without fsync, gives again the numbers of the records it lost.
             s = new QueueState(s.consumerOffset, s.producerOffset, 0, previousLastIndex);
         }
-        replaceMeta(metaPath, s, ioProbe, directorySyncSupported);
-        return s;
-    }
-
-    /**
-     * Replaces {@code queue.meta} with rebuilt metadata, already durable on return like the log it was rebuilt
-     * from, whatever the fsync option: the queue goes on writing to the new file in place.
-     */
-    private static void replaceMeta(Path metaPath, QueueState s, QueueIoProbe ioProbe, boolean directorySyncSupported)
-            throws IOException {
         NQueueQueueMeta.write(metaPath, s.consumerOffset, s.producerOffset, s.recordCount, s.lastIndex);
-        if (directorySyncSupported)
-            syncDirectory(metaPath.getParent(), ioProbe);
+        return s;
     }
 
     /**

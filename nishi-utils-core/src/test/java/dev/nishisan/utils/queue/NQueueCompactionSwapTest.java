@@ -21,7 +21,6 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -38,7 +37,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -61,20 +59,19 @@ class NQueueCompactionSwapTest {
     // ── Ordem ─────────────────────────────────────────────────────────────
 
     @Test
-    void comFsyncSincronizaOCompactadoODiretorioESoEntaoGravaOMeta() throws Exception {
+    void comFsyncSincronizaOCompactadoAntesDaTroca() throws Exception {
         try (NQueue<String> queue = filled(true)) {
             queue.testSetIoHook(onCompaction(record(null)));
             compact(queue);
             queue.testSetIoHook(null);
-            assertEquals(List.of("COMPACTION_COPY", "COMPACTION_SYNC", "DATA_SWAP", "DIRECTORY_SYNC", "META_WRITE"),
-                    steps);
+            assertEquals(List.of("COMPACTION_COPY", "COMPACTION_SYNC", "DATA_SWAP", "META_WRITE"), steps);
             assertEquals(REMAINING, NQueueFaults.drain(queue));
         }
     }
 
-    /** Sem fsync, a compactação não sincroniza nada; sync() faz isso na ordem segura. */
+    /** Sem fsync, a compactação não sincroniza nada; sync() faz isso, com os dados antes do meta. */
     @Test
-    void semFsyncOSyncSincronizaOsDadosEODiretorioAntesDoMeta() throws Exception {
+    void semFsyncOSyncSincronizaOsDadosAntesDoMeta() throws Exception {
         try (NQueue<String> queue = filled(false)) {
             queue.testSetIoHook(onCompaction(record(null)));
             compact(queue);
@@ -82,10 +79,7 @@ class NQueueCompactionSwapTest {
             steps.clear();
             queue.testSetIoHook(record(null));
             queue.sync();
-            assertEquals(List.of("DATA_SYNC", "DIRECTORY_SYNC", "META_SYNC"), steps);
-            steps.clear();
-            queue.sync();
-            assertEquals(List.of("DATA_SYNC", "META_SYNC"), steps, "o diretório só é sincronizado uma vez por troca");
+            assertEquals(List.of("DATA_SYNC", "META_SYNC"), steps);
             queue.testSetIoHook(null);
         }
     }
@@ -161,8 +155,7 @@ class NQueueCompactionSwapTest {
     // ── Falha depois da troca ─────────────────────────────────────────────
 
     @ParameterizedTest
-    @CsvSource({ "DATA_SWAP,true", "DIRECTORY_SYNC,false", "DIRECTORY_SYNC,true", "META_WRITE,false",
-            "META_WRITE,true" })
+    @CsvSource({ "DATA_SWAP,true", "META_WRITE,false", "META_WRITE,true" })
     void falhaDepoisDaTrocaNaoPerdeItens(QueueIoProbe.Step step, boolean completed) throws Exception {
         try (NQueue<String> queue = filled(true)) {
             queue.testSetIoHook(onCompaction(NQueueFaults.fail(step, completed, 1)));
@@ -175,95 +168,11 @@ class NQueueCompactionSwapTest {
         assertEquals(plus(REMAINING, "item-x"), NQueueFaults.reopenAndDrain(tempDir, NAME));
     }
 
-    enum Operation {
-        OFFER {
-            @Override
-            void run(NQueue<String> queue) throws IOException {
-                queue.offer("item-x");
-            }
-        },
-        POLL {
-            @Override
-            void run(NQueue<String> queue) throws IOException {
-                queue.poll();
-            }
-        },
-        SYNC {
-            @Override
-            void run(NQueue<String> queue) throws IOException {
-                queue.sync();
-            }
-        },
-        CLOSE {
-            @Override
-            void run(NQueue<String> queue) throws IOException {
-                queue.close();
-            }
-        };
-
-        abstract void run(NQueue<String> queue) throws IOException;
-    }
-
-    @ParameterizedTest
-    @EnumSource(Operation.class)
-    void operacaoSeguinteRepeteODiretorioEDepoisOMeta(Operation operation) throws Exception {
-        try (NQueue<String> queue = filled(true)) {
-            queue.testSetIoHook(onCompaction(record(NQueueFaults.fail(QueueIoProbe.Step.DIRECTORY_SYNC, false, 1))));
-            compact(queue);
-            assertEquals(List.of("COMPACTION_COPY", "COMPACTION_SYNC", "DATA_SWAP", "DIRECTORY_SYNC"), steps,
-                    "o meta não pode ser gravado com o diretório pendente");
-            steps.clear();
-            queue.testSetIoHook(record(null));
-            operation.run(queue);
-            assertEquals(List.of("DIRECTORY_SYNC", "META_WRITE"), steps.subList(0, 2));
-            queue.testSetIoHook(null);
-        }
-    }
-
-    @Test
-    void comODiretorioPendenteNadaGravaOMeta() throws Exception {
-        try (NQueue<String> queue = filled(true)) {
-            queue.testSetIoHook(record(
-                    NQueueFaults.fail(QueueIoProbe.Step.DIRECTORY_SYNC, false, Integer.MAX_VALUE)));
-            compact(queue);
-            steps.clear();
-            assertThrows(IOException.class, () -> queue.offer("recusado"));
-            assertThrows(IOException.class, queue::poll);
-            assertThrows(IOException.class, queue::pollRecord);
-            assertThrows(IOException.class, queue::sync);
-            assertEquals(REMAINING, queue.readRange(0, 10).items(), "as leituras não dependem do meta");
-        }
-        assertFalse(steps.contains("META_WRITE"), "gravou o meta antes do diretório: " + steps);
-        assertEquals(REMAINING, NQueueFaults.reopenAndDrain(tempDir, NAME));
-    }
-
-    // ── Sistema de arquivos que não sincroniza diretório ──────────────────
-
-    /** Recusado na abertura, o diretório não é exigido depois: a fila funciona como antes de existir a regra. */
-    @Test
-    void diretorioQueRecusaSincronizacaoNaoParaAFilaDepoisDeCompactar() throws Exception {
-        QueueIoProbe probe = new QueueIoProbe();
-        probe.install(record(NQueueFaults.fail(QueueIoProbe.Step.DIRECTORY_SYNC, false, Integer.MAX_VALUE)));
-        try (NQueue<String> queue = NQueue.open(tempDir, NAME,
-                options(true).withCompactionWasteThreshold(0.5d), probe)) {
-            for (String item : ALL) {
-                queue.offer(item);
-            }
-            compact(queue);
-            assertTrue(steps.contains("DATA_SWAP"), "a compactação trocou o arquivo: " + steps);
-            queue.offer("item-x");
-            queue.sync();
-            assertEquals(plus(REMAINING, "item-x"), NQueueFaults.drain(queue));
-            // Uma cópia: esvaziar a fila pode disparar outra compactação, que ainda anota os passos dela.
-            assertEquals(1, Collections.frequency(List.copyOf(steps), "DIRECTORY_SYNC"), "só a tentativa da abertura");
-        }
-    }
-
     // ── Queda ─────────────────────────────────────────────────────────────
 
     @ParameterizedTest
     @CsvSource({ "COMPACTION_COPY,false", "COMPACTION_COPY,true", "COMPACTION_SYNC,true", "DATA_SWAP,false",
-            "DATA_SWAP,true", "DIRECTORY_SYNC,true", "META_WRITE,false", "META_WRITE,true" })
+            "DATA_SWAP,true", "META_WRITE,false", "META_WRITE,true" })
     void quedaEmCadaPassoPreservaItensENumeracao(QueueIoProbe.Step step, boolean completed) throws Exception {
         Path copies = tempDir.resolve("copies");
         try (NQueue<String> queue = filled(true)) {
@@ -301,45 +210,6 @@ class NQueueCompactionSwapTest {
 
     // ── Reconstrução ──────────────────────────────────────────────────────
 
-    /** O log trocado antes da queda vem primeiro, e o meta reconstruído também é uma troca a tornar durável. */
-    @ParameterizedTest
-    @ValueSource(booleans = { false, true })
-    void reconstrucaoSincronizaODiretorioAntesEDepoisDeTrocarOMeta(boolean fsync) throws Exception {
-        filled(fsync).close();
-        Path meta = tempDir.resolve(NAME).resolve("queue.meta");
-        Files.delete(meta);
-        List<Boolean> metaExists = new ArrayList<>();
-        QueueIoProbe probe = new QueueIoProbe();
-        probe.install((step, completed) -> {
-            if (step == QueueIoProbe.Step.DIRECTORY_SYNC && !completed) {
-                metaExists.add(Files.exists(meta));
-            }
-        });
-        try (NQueue<String> queue = NQueue.open(tempDir, NAME, options(fsync), probe)) {
-            assertEquals(List.of(false, true), metaExists);
-            assertEquals(ALL, NQueueFaults.drain(queue));
-        }
-        metaExists.clear();
-        NQueue.open(tempDir, NAME, options(fsync), probe).close();
-        assertEquals(List.of(true), metaExists, "sem reconstrução, só a sincronização da abertura");
-    }
-
-    @Test
-    void falhaAoSincronizarOMetaReconstruidoImpedeAAbertura() throws Exception {
-        filled(true).close();
-        Files.delete(tempDir.resolve(NAME).resolve("queue.meta"));
-        QueueIoProbe probe = new QueueIoProbe();
-        AtomicBoolean opened = new AtomicBoolean();
-        probe.install((step, completed) -> {
-            // A primeira sincronização é aceita; a segunda, depois de trocar o meta, falha.
-            if (step == QueueIoProbe.Step.DIRECTORY_SYNC && !completed && !opened.compareAndSet(false, true)) {
-                throw new IOException("falha simulada");
-            }
-        });
-        assertThrows(IOException.class, () -> NQueue.open(tempDir, NAME, options(true), probe));
-        assertEquals(ALL, NQueueFaults.reopenAndDrain(tempDir, NAME));
-    }
-
     @Test
     void resetOnRestartIgnoraANumeracaoDoMeta() throws Exception {
         Path dir = emptyLogWithMeta(0, 100, 1, 9);
@@ -370,8 +240,8 @@ class NQueueCompactionSwapTest {
     }
 
     /**
-     * O risco que a ordem de sincronização evita: {@code data.log} antigo com o meta do arquivo novo, o que uma
-     * queda de energia pode deixar sem fsync. A abertura confia no meta, corta o fim do log e perde itens.
+     * Limite conhecido, igual na 8.15.0: uma queda de energia logo depois da troca pode deixar o {@code data.log}
+     * antigo com o meta do arquivo novo. A abertura confia no meta, corta o fim do log e perde itens.
      */
     @Test
     void logAntigoComMetaNovoPerdeItens() throws Exception {
