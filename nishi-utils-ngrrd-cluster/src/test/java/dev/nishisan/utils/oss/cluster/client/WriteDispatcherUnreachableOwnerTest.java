@@ -45,6 +45,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -1043,6 +1044,70 @@ class WriteDispatcherUnreachableOwnerTest {
         check.open();
         awaitDelivered(B, X, 1, 3);
         assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    /** Com o destino preso, as leituras de muitas séries dividem uma conferência só, e todas as séries saem depois. */
+    @Test
+    void conferenciasDaCercaNaoSeAcumulamComODestinoPreso() throws Exception {
+        newDispatcher();
+        leaderFails();
+        Gate check = new Gate();
+        AtomicInteger checks = new AtomicInteger();
+        dispatcher.fencingPolicy(false, nodeId -> {
+            checks.incrementAndGet();
+            check.pass();
+            return null;
+        });
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        List<String> keys = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            String key = "epoch-" + i;
+            keys.add(key);
+            dispatcher.beginGeneration(key, GENERATION, A, new Object(), 5L);
+            write(key, 1, 3);
+        }
+        OwnerReachability reachability = dispatcher.reachability();
+
+        for (int round = 0; round < 2; round++) {
+            for (String key : keys) {
+                reachability.leaderConfirmed(key, GENERATION, B, reachability.nextAsk(), Duration.ofMillis(1));
+            }
+        }
+        check.awaitEntered();
+        assertEquals(1, checks.get(), "uma conferência por destino, por mais leituras que cheguem");
+
+        check.open();
+        for (String key : keys) {
+            awaitDelivered(B, key, 1, 3);
+        }
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    /** A série que entra numa conferência em curso recebe a recusa dela; a sem época segue sem conferência. */
+    @Test
+    void recusaDaConferenciaCompartilhadaValeParaTodasAsSeriesComEpoca() throws Exception {
+        newDispatcher();
+        leaderFails();
+        Gate check = new Gate();
+        dispatcher.fencingPolicy(false, nodeId -> {
+            check.pass();
+            return new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, nodeId + " não anuncia write.fencing");
+        });
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        for (String key : List.of(X, Y)) {
+            dispatcher.beginGeneration(key, GENERATION, A, new Object(), 5L);
+            write(key, 1, 1);
+        }
+        OwnerReachability reachability = dispatcher.reachability();
+
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), Duration.ofMillis(1));
+        check.awaitEntered();
+        reachability.leaderConfirmed(Y, GENERATION, B, reachability.nextAsk(), Duration.ofMillis(1));
+        check.open();
+
+        Await.untilTrue("as duas recusadas", AWAIT, () -> dispatcher.samplesFailed() == 2L);
+        assertTrue(nodes.delivered(B, X).isEmpty());
+        assertTrue(nodes.delivered(B, Y).isEmpty());
     }
 
     /** Conferências da cerca com o prazo recebido em cada uma; nunca recusa. */
