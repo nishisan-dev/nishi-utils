@@ -62,6 +62,8 @@ final class QueueLeaderHarness implements AutoCloseable {
 
     volatile ApplyHook offsetHook = ThrowingRunnable::run;
     volatile ApplyHook queueHook = ThrowingRunnable::run;
+    /** Roda na thread que consulta se este nó lidera, como fazem as leituras e as gravações de offset. */
+    volatile Runnable leaderCheckHook = () -> { };
 
     final QueueClusterService<String> service;
     final DistributedQueue<String> queue;
@@ -125,7 +127,7 @@ final class QueueLeaderHarness implements AutoCloseable {
         scheduler.shutdownNow();
     }
 
-    private static final class LocalTransport implements Transport {
+    private final class LocalTransport implements Transport {
         private final NodeInfo local = new NodeInfo(NodeId.of("leader"), "127.0.0.1", 0);
 
         @Override
@@ -134,6 +136,7 @@ final class QueueLeaderHarness implements AutoCloseable {
 
         @Override
         public NodeInfo local() {
+            leaderCheckHook.run();
             return local;
         }
 

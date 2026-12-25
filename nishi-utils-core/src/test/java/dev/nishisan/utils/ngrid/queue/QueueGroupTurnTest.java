@@ -27,12 +27,20 @@ import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -89,6 +97,49 @@ class QueueGroupTurnTest {
             release.countDown();
             assertEquals(Optional.of("a"), first.result());
             assertEquals(Optional.of("b"), second.result());
+        }
+    }
+
+    /** O seguidor guarda a posição que vem com o registro: ela não pode ser a do registro de outra chamada. */
+    @Test
+    void cadaRegistroVoltaComAPosicaoDele() throws Exception {
+        int items = 400;
+        try (QueueLeaderHarness cluster = new QueueLeaderHarness(tempDir, QueueLeaderHarness.timeBased())) {
+            for (int i = 0; i < items; i++) {
+                cluster.service.queue().offer("" + i);
+            }
+            ThreadLocal<Boolean> polling = ThreadLocal.withInitial(() -> false);
+            cluster.leaderCheckHook = () -> {
+                // Uma pausa de vez em quando deixa outra chamada passar na frente de quem já saiu da vez.
+                if (polling.get() && ThreadLocalRandom.current().nextInt(4) == 0) {
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(3));
+                }
+            };
+            AtomicInteger delivered = new AtomicInteger();
+            AtomicInteger misplaced = new AtomicInteger();
+            ExecutorService workers = Executors.newFixedThreadPool(8);
+            try {
+                List<Future<?>> running = new ArrayList<>();
+                for (int w = 0; w < 8; w++) {
+                    running.add(workers.submit(() -> {
+                        polling.set(true);
+                        Optional<QueueClusterService.QueueRecord<String>> read;
+                        while ((read = cluster.service.pollRecord("group:c", null)).isPresent()) {
+                            delivered.incrementAndGet();
+                            if (read.get().offset() != Long.parseLong(read.get().value())) {
+                                misplaced.incrementAndGet();
+                            }
+                        }
+                    }));
+                }
+                for (Future<?> worker : running) {
+                    worker.get(50, TimeUnit.SECONDS);
+                }
+            } finally {
+                workers.shutdownNow();
+            }
+            assertEquals(items, delivered.get());
+            assertEquals(0, misplaced.get());
         }
     }
 
