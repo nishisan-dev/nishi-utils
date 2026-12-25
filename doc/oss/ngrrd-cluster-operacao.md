@@ -299,7 +299,8 @@ Durante essa janela:
   O padrão de `retryTimeout` do cliente é 5 minutos; ele é independente do
   `migrationTimeout` de 10 minutos do storage. O `retryTimeout` limita as barreiras e as
   operações síncronas, não as escritas já admitidas no buffer: essas retentam até a resposta
-  final do storage ou o `close()` do cliente.
+  final do storage ou o `close()` do cliente. Desde a 8.16.0, com o nó sem responder, elas seguem
+  para o dono que o líder informar ([detalhes](#dono-inalcançável-no-cliente)).
 - O buffer padrão comporta 100.000 amostras **por nó de destino**. Quando enche, a política
   `BLOCK` bloqueia o produtor; `FAIL` lança `BUFFER_FULL`. O buffer é em memória.
 - O limite de memória permanece por destino e inclui as séries em espera. Se esse limite
@@ -1677,6 +1678,36 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
 - **Métricas:** no nó, `fencing.rejectedWrites`, `.rejectedOpens`, `.epochRaises` (subidas de época de série já
   existente; a criação da série com época não conta), `.epochAdoptedOnWrite` e
   `.legacyRejected`; no cliente, `fenced`, `fencing.drainedOnReopen` e `writerEpoch.unfencedSeries`.
+
+### Dono inalcançável no cliente
+
+Um nó desligado não responde `WRONG_OWNER`. Para um cliente com escritas pendentes não ficar preso a um nó já drenado,
+o cliente 8.16 pergunta ao líder (`ngrrd.catalog.lookup`) quando o nó deixa de responder.
+
+- **Quando:** na segunda falha de envio seguida, com 1 s de falha contínua; no estouro de `requestTimeout`, ou com o
+  cliente fechando, já na primeira. Sai `INFO NGRRD_CLIENT_OWNER_UNREACHABLE nó= pendentes=`. A primeira rodada espera
+  até 2 s, por sorteio, para os clientes não perguntarem todos juntos.
+- **O que move a série:** só a resposta `ACTIVE` em outro nó, vinda do líder. As amostras pendentes (memória e spill)
+  vão para o dono novo na ordem (`INFO NGRRD_CLIENT_OWNER_MOVED nó= séries=`). Série em migração, líder fora ou líder
+  sem a consulta não movem nada: a pergunta se repete.
+- **Ritmo:** no mínimo 2 s entre rodadas, até 5 páginas de `client.catalogLookupBatchSize` chaves (no máximo 2.000) por
+  rodada. Se alguma série mudou de dono, ou se o nó está `DRAINING`/`DRAINED`, a rodada segue até perguntar por todas.
+  Uma série cujo dono continua o mesmo volta a ser perguntada em 2 s, com o intervalo dobrando até 30 s. Com o nó em
+  manutenção, a segunda rodada em diante sai a cada 30 s.
+- **Fim:** qualquer resposta do nó (`INFO NGRRD_CLIENT_OWNER_REACHABLE nó=`), ou nenhuma escrita pendente para ele
+  (`INFO NGRRD_CLIENT_OWNER_UNREACHABLE_END nó=`).
+- **Líder que não conhece a série:** `WARNING NGRRD_CLIENT_OWNER_ABSENT nó= séries= exemplo=` (no máximo um a cada
+  10 s). As amostras ficam retidas: um líder recém-eleito e atrasado pode não conhecer uma série que está intacta no nó
+  parado, e descartar ou reabrir perderia dados. Se a série foi mesmo removida, quem decide é o nó, quando voltar.
+- **Limite que fica:** um nó que cai com séries ainda dele não tem saída automática. O cliente retém as escritas e
+  pergunta até ele voltar. Para desligar um nó de vez, drene antes e espere `DRAINED`.
+- **Cerca por escritor:** se o dono novo não anuncia `write.fencing`, a série com época não é movida: ela passa a
+  terminal com `UNSUPPORTED_BY_NODE`, como num redirecionamento.
+- **Troca de líder:** uma colocação confirmada pode se perder numa queda do líder. Se o líder novo voltar a apontar o
+  dono anterior, a série volta para ele; vale sempre a resposta da consulta mais recente.
+- **Leituras, `checkpoint`, `flush` e `open`** fazem a mesma pergunta, uma por operação e no máximo uma a cada 2 s, e
+  seguem no dono novo. O **`close()`** pergunta sem atraso, dentro do `closeTimeout`, e pula o `CLOSE` remoto do nó
+  parado.
 
 ### Manutenção de nó
 

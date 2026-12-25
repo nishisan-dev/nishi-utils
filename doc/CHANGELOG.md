@@ -152,6 +152,22 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   - `NGRRD_CLIENT_SPILL_FULL` mostra em `vivo=` o vivo da regra do teto (com os cabeçalhos dos registros), com os bytes
     de dado em `vivoDados=`.
 
+#### Dono inalcançável no cliente
+- **Correção: escritas presas num nó desligado depois da drenagem.** Um cliente com escritas pendentes para um nó que
+  já não respondia repetia o envio a ele para sempre, mesmo com a série já em outro dono: um nó desligado não responde
+  `WRONG_OWNER`. Agora, com o nó sem responder (segunda falha seguida com 1 s de falha contínua; no estouro de prazo ou
+  no `close()`, já na primeira), o cliente pergunta ao líder o dono das séries com escrita pendente ali, por páginas, e
+  as leva para o dono novo na ordem, com as amostras do spill. Só `ACTIVE` em outro nó, vindo do líder, move a série.
+- Leituras, `checkpoint`, `flush` e `open` também perguntam ao líder quando o dono não responde, em vez de esgotar o
+  `retryTimeout` nele. O `close()` leva as escritas pendentes ao dono novo dentro do `closeTimeout`, e pula o `CLOSE`
+  remoto de um nó que não responde.
+- **O que não muda:** um nó que cai com séries ainda dele não tem saída automática. O cliente retém as escritas e
+  repete a pergunta até o nó voltar. Se o líder não conhece a série, ela também fica retida
+  (`NGRRD_CLIENT_OWNER_ABSENT`, WARN).
+- Marcadores novos: `NGRRD_CLIENT_OWNER_UNREACHABLE`, `NGRRD_CLIENT_OWNER_REACHABLE`,
+  `NGRRD_CLIENT_OWNER_UNREACHABLE_END` e `NGRRD_CLIENT_OWNER_MOVED` (INFO) e `NGRRD_CLIENT_OWNER_ABSENT` (WARN).
+  Detalhes em [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#dono-inalcançável-no-cliente).
+
 #### Persistência de definição de série
 - Vínculo de definição e época do escritor persistidos no journal; repositório local de definições com coleta de
   lixo (`definitions/`). O nó reabre as séries sozinho depois de um restart, confirmando o dono no líder. A

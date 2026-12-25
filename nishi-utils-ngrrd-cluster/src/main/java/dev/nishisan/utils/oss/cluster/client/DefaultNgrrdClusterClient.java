@@ -46,6 +46,7 @@ import dev.nishisan.utils.oss.cluster.api.SeriesVerification;
 import dev.nishisan.utils.oss.cluster.api.WriteMark;
 import dev.nishisan.utils.oss.cluster.api.WriterOptions;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
+import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.client.DefinitionInterner.InternedDefinition;
 import dev.nishisan.utils.oss.cluster.metrics.LatencySnapshot;
@@ -257,6 +258,10 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                     cfg.writeFailureReporting(), cfg.reopenParallelism(),
                     cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
                             ? WriteDispatcher.SpillSettings.of(cfg) : null);
+            dispatcher.ownerRoundPageSize(cfg.catalogLookupBatchSize());
+            dispatcher.leavingNodes(nodeId -> catalog.nodeStatusLocal(nodeId)
+                    .map(status -> status.state() == NodeState.DRAINING || status.state() == NodeState.DRAINED)
+                    .orElse(false));
             // 8.16 (T9): manutenção lida da réplica local do catálogo, com cache de 1 s por nó.
             ClientMaintenance maintenance = new ClientMaintenance(
                     new CatalogNodeMaintenanceView(catalog::nodeStatusLocal, Clock.systemUTC()),
@@ -547,6 +552,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 Clock.systemUTC(), handles::remove, capabilities, () -> closed, definition.geometry(),
                 definition.definitionName(), maintenance);
         handle.initialWriterEpoch(writerEpoch);
+        handle.reachability(dispatcher.reachability());
         handle.open();
         return handle;
     }
@@ -1021,6 +1027,9 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         // um closeTimeout inteiro "renovado" para cada fase — do contrário N handles lentos, mais o
         // dispatcher, podiam multiplicar o tempo total de close() por várias vezes closeTimeout.
         long deadline = System.currentTimeMillis() + config.closeTimeout().toMillis();
+        // Antes dos handles: o flush de cada um espera pelas escritas de um nó desligado, e só as rodadas de consulta
+        // ao líder as levam para o dono novo.
+        dispatcher.beginClosing(config.closeTimeout());
         for (RemoteSeriesHandle handle : handles.snapshot()) {
             long remainingMs = deadline - System.currentTimeMillis();
             Duration flushBudget = remainingMs > 0 ? Duration.ofMillis(remainingMs) : Duration.ZERO;

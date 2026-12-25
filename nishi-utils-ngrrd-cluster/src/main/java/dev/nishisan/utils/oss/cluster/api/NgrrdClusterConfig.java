@@ -60,7 +60,9 @@ import java.util.function.Function;
  *                                  buffer do {@code WriteDispatcher}: elas retentam ({@code MIGRATING},
  *                                  {@code NOT_OPEN}, {@code WRONG_OWNER}, falha de transporte) até uma resposta
  *                                  final do cluster ou o {@code close()} do cliente — com um storage node fora,
- *                                  ficam no buffer até ele voltar
+ *                                  ficam no buffer até ele voltar ou até o líder informar outro dono para a
+ *                                  série. As operações síncronas também consultam o líder quando o dono não
+ *                                  responde, dentro deste prazo
  * @param retryBackoffMin           backoff mínimo entre retentativas
  * @param retryBackoffMax           teto do backoff exponencial entre retentativas
  * @param leaderWaitTimeout         prazo de espera por um líder eleito (conexão e resolução de placement)

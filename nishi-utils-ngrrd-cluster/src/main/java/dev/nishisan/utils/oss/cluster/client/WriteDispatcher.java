@@ -69,6 +69,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -81,6 +82,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -126,6 +128,22 @@ import java.util.stream.Collectors;
  * saltos —, só aquela série é pausada e o dono é confirmado no líder por uma consulta em lote
  * ({@link PlacementLookup#resolveExistingAtLeader(java.util.Collection, Duration)}), coalescida entre as
  * séries. O primeiro {@code OK} da série encerra o episódio.</p>
+ *
+ * <p><strong>Dono inalcançável.</strong> Um nó que não responde também não redireciona. Depois da segunda falha de
+ * envio seguida com 1 s de falha contínua (ou da primeira, se for estouro de prazo ou no fechamento), o nó passa a
+ * inalcançável, e rodadas pelo relógio ({@link #startOwnerRounds}) perguntam ao líder, por páginas, o dono das séries
+ * com escrita pendente ali. Só {@code ACTIVE(outro nó)} vindo do líder move a série; qualquer outra resposta, ausência
+ * ou falha a deixa onde está. A consulta não pausa a série: com amostras dela no lote em voo
+ * ({@code NodeBuffer.inFlightKeys}), o movimento fica anotado ({@code NodeBuffer.pendingMoves}) e só é aplicado se o
+ * lote falhar, depois de as amostras voltarem à frente do buffer; se o nó responder, vale a resposta. Qualquer envio
+ * respondido encerra o episódio. Um nó que morre com séries ainda dele não tem saída automática: as amostras ficam
+ * retidas até ele voltar ou o cliente fechar.</p>
+ *
+ * <p><strong>O líder pode voltar atrás.</strong> Uma colocação confirmada pode se perder numa troca de líder:
+ * {@code ACTIVE(B)} e depois {@code ACTIVE(A)}. O dono confirmado ({@code confirmedOwner}) só desconfia de dica de nó;
+ * nunca barra uma resposta posterior do líder. Cada consulta leva um número de ordem tirado antes de ela sair
+ * ({@code leaderAsks}), e a rota guarda o da última resposta aceita ({@code SeriesRoute.leaderAsk}): a resposta de uma
+ * consulta anterior é ignorada, e a de uma posterior substitui ou cancela o movimento anotado.</p>
  *
  * <p><strong>Marcas de escrita ({@link NgrrdClusterConfig.WriteFailureReporting#MARKS}).</strong> {@link #mark()}
  * fotografa {@code submitted} das rotas pendentes e registra em cada uma um waiter (marca, fronteira), sem esperar.
@@ -222,6 +240,106 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final AtomicBoolean ownerLookupRunning = new AtomicBoolean(false);
     /** Último WARNING de falha da consulta ao líder — rate limit global (uma consulta cobre várias séries). */
     private final AtomicLong lastOwnerLookupFailureLogMs = new AtomicLong(Long.MIN_VALUE);
+    /**
+     * Número de ordem das consultas ao líder (rodadas, #177 e as do handle), tirado antes de cada uma sair. Entre duas
+     * respostas para a mesma série vale a da consulta de número maior, seja qual for a ordem de chegada.
+     */
+    private final AtomicLong leaderAsks = new AtomicLong();
+    /**
+     * Rodadas de consulta ao líder para os nós inalcançáveis: uma tarefa por vez ({@link #ownerRoundRunning}), uma
+     * página por vez. Separada da consulta do #177, que não pode esperar por milhares de páginas. Virtual thread: a
+     * tarefa só bloqueia em RPC.
+     */
+    private final ExecutorService ownerRoundPool = Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("ngrrd-owner-round-", 0).factory());
+    private final AtomicBoolean ownerRoundRunning = new AtomicBoolean(false);
+    /** Identidade dos episódios de nó inalcançável, única no dispatcher. */
+    private final AtomicLong unreachableEpisodes = new AtomicLong();
+    /** Páginas perguntadas ao líder pelas rodadas de nó inalcançável. */
+    private final LongAdder ownerRoundPages = new LongAdder();
+    private volatile OwnerRoundTiming ownerRoundTiming = OwnerRoundTiming.DEFAULT;
+    private volatile int ownerRoundPageSize = MAX_OWNER_ROUND_PAGE;
+    /** O nó está saindo do cluster ({@code DRAINING}/{@code DRAINED}) segundo a réplica local do catálogo. */
+    private volatile Predicate<String> leavingNodes = nodeId -> false;
+    /** Fechamento do cliente em curso (os handles podem ainda estar fechando): as rodadas saem sem atraso. */
+    private volatile boolean closing;
+    /** Instante-limite do fechamento, no {@link #clock}: nenhuma consulta das rodadas passa dele. */
+    private volatile long closeDeadlineMs = Long.MAX_VALUE;
+    /** Último WARNING de falha de uma rodada; taxa limitada para todo o dispatcher. */
+    private final AtomicLong lastOwnerRoundFailureLogMs = new AtomicLong(Long.MIN_VALUE);
+    /** Último WARNING de séries que o líder não conhece numa rodada; taxa limitada para todo o dispatcher. */
+    private final AtomicLong lastOwnerRoundAbsentLogMs = new AtomicLong(Long.MIN_VALUE);
+
+    /** Teto de chaves por página das rodadas de nó inalcançável. */
+    static final int MAX_OWNER_ROUND_PAGE = 2_000;
+    /** Páginas por rodada enquanto nenhuma série mudou de dono e o nó não está saindo do cluster. */
+    static final int OWNER_ROUND_PAGES = 5;
+
+    /**
+     * Tempos das rodadas de nó inalcançável; ajustáveis só nos testes.
+     *
+     * @param failingForMs     falha contínua mínima, com duas falhas seguidas, para o nó ser dado como inalcançável
+     * @param firstDelayMaxMs  teto do atraso aleatório da primeira rodada (espalha clientes que viram o nó cair juntos)
+     * @param minGapMs         intervalo entre rodadas, e o menor intervalo entre duas perguntas da mesma série
+     * @param maxGapMs         teto do intervalo de uma série cujo dono segue o mesmo (dobra a cada resposta, ±20%)
+     * @param maintenanceGapMs intervalo entre rodadas, depois da primeira, com o nó em manutenção
+     */
+    record OwnerRoundTiming(long failingForMs, long firstDelayMaxMs, long minGapMs, long maxGapMs,
+            long maintenanceGapMs) {
+        static final OwnerRoundTiming DEFAULT = new OwnerRoundTiming(1_000L, 2_000L, 2_000L, 30_000L, 30_000L);
+    }
+
+    /** Ajusta os tempos das rodadas de nó inalcançável: só para testes. */
+    void ownerRoundTimingForTest(OwnerRoundTiming timing) {
+        this.ownerRoundTiming = Objects.requireNonNull(timing, "timing");
+    }
+
+    /** Chaves por página das rodadas: o lote de consulta ao catálogo, até {@value #MAX_OWNER_ROUND_PAGE}. */
+    void ownerRoundPageSize(int catalogLookupBatchSize) {
+        this.ownerRoundPageSize = Math.max(1, Math.min(MAX_OWNER_ROUND_PAGE, catalogLookupBatchSize));
+    }
+
+    /**
+     * Fonte de "o nó está saindo do cluster", lida da réplica local (sem RPC): a rodada desse nó segue até perguntar
+     * por todas as séries. {@code null} = nenhum.
+     */
+    void leavingNodes(Predicate<String> leaving) {
+        this.leavingNodes = leaving != null ? leaving : nodeId -> false;
+    }
+
+    /** Páginas perguntadas ao líder pelas rodadas de nó inalcançável — visível para testes. */
+    long ownerRoundPages() {
+        return ownerRoundPages.sum();
+    }
+
+    private final OwnerReachability reachability = new OwnerReachability() {
+        @Override
+        public boolean unreachable(String nodeId) {
+            NodeBuffer buf = buffers.get(nodeId);
+            return buf != null && buf.unreachable;
+        }
+
+        @Override
+        public long nextAsk() {
+            return leaderAsks.incrementAndGet();
+        }
+
+        @Override
+        public void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask) {
+            followKnownOwner(seriesKey, generation, ownerNodeId, ask, true);
+        }
+
+        @Override
+        public void opened(String seriesKey, String generation, String ownerNodeId, long ask) {
+            followKnownOwner(seriesKey, generation, ownerNodeId, ask, false);
+        }
+    };
+
+    /** O que o handle troca com o dispatcher sobre donos inalcançáveis. */
+    OwnerReachability reachability() {
+        return reachability;
+    }
+
     private final Thread tickThread;
     record OwnerHint(String seriesKey, String generation, String owner) { }
     private volatile java.util.function.Consumer<OwnerHint> generationOwnerListener = hint -> { };
@@ -1240,6 +1358,28 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             throw closedRoute(write.seriesKey());
         }
+        // Só a thread que admite mexe nele: diz se ela está contada em route.waitingWriters.
+        boolean[] waiting = {false};
+        try {
+            admit(write, route, waiting);
+        } finally {
+            if (waiting[0]) {
+                route.lock.lock();
+                try {
+                    route.waitingWriters--;
+                } finally {
+                    route.lock.unlock();
+                }
+            }
+        }
+    }
+
+    /**
+     * Laço de admissão de {@link #enqueue}. Recusada por falta de espaço, a escrita conta em
+     * {@code SeriesRoute.waitingWriters} até sair daqui ({@code waiting}): um escritor bloqueado num nó inalcançável
+     * também faz a série entrar na consulta ao líder, mesmo sem nenhuma amostra dela no buffer.
+     */
+    private void admit(SeriesWrite write, SeriesRoute route, boolean[] waiting) {
         boolean offeredCounted = false;
         for (;;) {
             NodeBuffer buf;
@@ -1338,6 +1478,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     }
                 } finally {
                     buf.lock.unlock();
+                }
+                if (!accepted && !waiting[0]) {
+                    waiting[0] = true;
+                    route.waitingWriters++;
                 }
             } finally {
                 route.lock.unlock();
@@ -1867,6 +2011,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (closed) {
             return;
         }
+        beginClosing(budget);
         closed = true;
         tickThread.interrupt();
         for (NodeBuffer buf : buffers.values()) {
@@ -1882,9 +2027,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         long deadline = clock.millis() + budgetMillis;
         while (clock.millis() < deadline && hasOutstandingWrites()) {
             // O tick já parou: a liberação K1 periódica segue aqui, senão um destino cheio só de prefixos pausados
-            // não drena durante o close() (R2).
+            // não drena durante o close() (R2). As rodadas de nó inalcançável também: sem elas, o fechamento esperaria
+            // até o fim do orçamento por um nó desligado cujas séries já têm outro dono.
             refreshStalledNodes();
             releaseStuckSpillPauses();
+            startOwnerRounds();
             for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
                 scheduleFlush(entry.getKey(), entry.getValue());
             }
@@ -1894,6 +2041,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         settleMarksOnClose();
         recoveryPool.shutdownNow();
         ownerLookupPool.shutdownNow();
+        ownerRoundPool.shutdownNow();
         flushPool.shutdown();
         try {
             if (!flushPool.awaitTermination(2, TimeUnit.SECONDS)) {
@@ -1904,8 +2052,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             flushPool.shutdownNow();
         }
         try {
-            // shutdownNow já interrompeu a consulta em andamento; espera ela soltar antes do descarte final.
+            // shutdownNow já interrompeu as consultas em andamento; espera elas soltarem antes do descarte final, com
+            // um prazo só para as duas.
+            long lookupsDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
             ownerLookupPool.awaitTermination(1, TimeUnit.SECONDS);
+            ownerRoundPool.awaitTermination(Math.max(0L, lookupsDeadlineNanos - System.nanoTime()),
+                    TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -2536,6 +2688,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             refreshStalledNodes();
             releaseStuckSpillPauses();
+            startOwnerRounds();
             try {
                 refreshSpillSizing();
             } catch (RuntimeException e) {
@@ -2619,7 +2772,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 if (pending == null) { break; }
                 SeriesWrite write = pending.write();
                 SeriesRoute current = routes.get(write.seriesKey());
-                if (current != null && Objects.equals(current.generation, write.generationId())) batch.add(pending);
+                if (current != null && Objects.equals(current.generation, write.generationId())) {
+                    batch.add(pending);
+                    // No mesmo hold da retirada: quem vir a série fora do buffer vê também que ela está em voo.
+                    buf.inFlightKeys.add(write.seriesKey());
+                }
             }
             buf.notFull.signalAll();
             if (buf.spill != null) {
@@ -2632,68 +2789,105 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
+    /**
+     * Envia um lote e aplica a resposta. Toda saída tira as séries do lote de {@code buf.inFlightKeys} e recolhe os
+     * movimentos anotados enquanto ele estava em voo ({@link NodeBuffer#pendingMoves}): sem resposta (falha, ou lote
+     * todo falhado no cliente pela cerca), eles são aplicados depois de as amostras voltarem à frente do buffer; com
+     * resposta, são descartados e vale o que o nó respondeu.
+     */
     private void sendBatch(String owner, NodeBuffer buf, List<Pending> taken) {
-        Map<String, List<Pending>> bySeries = new LinkedHashMap<>();
-        for (Pending pending : taken) {
-            bySeries.computeIfAbsent(pending.write().seriesKey(), ignored -> new ArrayList<>()).add(pending);
+        List<String> succeeded = List.of();
+        boolean landed = false;
+        boolean answered = false;
+        try {
+            Map<String, List<Pending>> bySeries = new LinkedHashMap<>();
+            for (Pending pending : taken) {
+                bySeries.computeIfAbsent(pending.write().seriesKey(), ignored -> new ArrayList<>()).add(pending);
+            }
+            // Rota terminal pela cerca: as amostras do epoch cercado falham aqui, sem envio. Sem nenhuma rota cercada
+            // (o caso comum) a checagem por série, com get e lock da rota, é dispensada.
+            if (fencedRoutes.get() > 0) {
+                bySeries.entrySet().removeIf(entry -> failFencedLocally(entry.getKey(), entry.getValue()));
+            }
+            if (bySeries.isEmpty()) {
+                return;
+            }
+            int kept = bySeries.values().stream().mapToInt(List::size).sum();
+            List<Pending> batch = kept == taken.size() ? taken
+                    : bySeries.values().stream().flatMap(List::stream).toList();
+            WriteBatchResponse response;
+            try {
+                response = callWriteBatch(owner, buf, batch, bySeries.size());
+            } catch (RuntimeException | Error e) {
+                // Qualquer falha devolve o lote: as amostras já saíram do buffer, e perdê-las aqui seria silencioso.
+                List<PendingMove> moves = landBatch(buf, batch, List.of());
+                landed = true;
+                buf.backoffUntilMs = clock.millis() + retryPolicy.backoffFor(buf.nextBackoffAttempt()).toMillis();
+                if (e instanceof Error error) {
+                    applyPendingMoves(owner, moves);
+                    throw error;
+                }
+                onTransportFailure(owner, buf, e);
+                noteSendFailure(owner, buf, e);
+                applyPendingMoves(owner, moves);
+                return;
+            }
+            answered = true;
+            batchesSentCount.increment();
+            buf.resetBackoffAttempts();
+            noteSendAnswered(owner, buf);
+            if (buf.maintenanceHeld.compareAndSet(true, false)) {
+                LOGGER.info("NGRRD_CLIENT_NODE_MAINTENANCE_END nó=" + owner);
+            }
+            if (response.statusBySeries().values().stream().anyMatch(status -> status != SeriesStatus.OK)) {
+                // Antes dos logs de retry, fora dos locks: com o dono em manutenção eles vão para FINE.
+                buf.maintenance = maintenanceView.maintenance(owner).isPresent();
+            }
+
+            succeeded = new ArrayList<>(bySeries.size());
+            for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
+                applyStatus(owner, buf, entry.getKey(), entry.getValue(), response, succeeded);
+            }
+        } finally {
+            if (!landed) {
+                List<PendingMove> moves = landBatch(buf, List.of(), succeeded);
+                if (!answered) {
+                    applyPendingMoves(owner, moves);
+                }
+            }
         }
-        // Rota terminal pela cerca: as amostras do epoch cercado falham aqui, sem envio. Sem nenhuma rota cercada
-        // (o caso comum) a checagem por série, com get e lock da rota, é dispensada.
-        if (fencedRoutes.get() > 0) {
-            bySeries.entrySet().removeIf(entry -> failFencedLocally(entry.getKey(), entry.getValue()));
-        }
-        if (bySeries.isEmpty()) {
-            return;
-        }
-        int kept = bySeries.values().stream().mapToInt(List::size).sum();
-        List<Pending> batch = kept == taken.size() ? taken
-                : bySeries.values().stream().flatMap(List::stream).toList();
+    }
+
+    /** Monta e envia o {@code WRITE_BATCH} de {@code batch} ({@code seriesCount} séries); nunca devolve {@code null}. */
+    private WriteBatchResponse callWriteBatch(String owner, NodeBuffer buf, List<Pending> batch, int seriesCount) {
         if (spillSettings != null) {
             measureBytesPerSample(buf, batch);
         }
         // D16/D31: um epoch por série no lote (takeBatch não mistura); o mapa vai sempre, mesmo vazio (cliente 8.16).
         List<SeriesWrite> writes = new ArrayList<>(batch.size());
         // Pré-dimensionado pelo número de séries do lote (no máximo uma época por série), sem rehash.
-        Map<String, Long> writerEpochs = HashMap.newHashMap(bySeries.size());
+        Map<String, Long> writerEpochs = HashMap.newHashMap(seriesCount);
         for (Pending pending : batch) {
             writes.add(pending.write());
             if (pending.epoch() > 0) {
                 writerEpochs.put(pending.write().seriesKey(), pending.epoch());
             }
         }
-        WriteBatchResponse response;
-        try {
-            response = rpc.call(NodeId.of(owner), Commands.WRITE_BATCH, new WriteBatchRequest(writes, writerEpochs),
-                    WriteBatchResponse.class);
-        } catch (NgrrdClusterException e) {
-            requeueFront(buf, batch);
-            buf.backoffUntilMs = clock.millis() + retryPolicy.backoffFor(buf.nextBackoffAttempt()).toMillis();
-            onTransportFailure(owner, buf, e);
-            return;
+        WriteBatchResponse response = rpc.call(NodeId.of(owner), Commands.WRITE_BATCH,
+                new WriteBatchRequest(writes, writerEpochs), WriteBatchResponse.class);
+        if (response == null) {
+            throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "WRITE_BATCH sem resposta de " + owner);
         }
-        batchesSentCount.increment();
-        buf.resetBackoffAttempts();
-        if (buf.maintenanceHeld.compareAndSet(true, false)) {
-            LOGGER.info("NGRRD_CLIENT_NODE_MAINTENANCE_END nó=" + owner);
-        }
-        if (response.statusBySeries().values().stream().anyMatch(status -> status != SeriesStatus.OK)) {
-            // Antes dos logs de retry, fora dos locks: com o dono em manutenção eles vão para FINE.
-            buf.maintenance = maintenanceView.maintenance(owner).isPresent();
-        }
-
-        List<String> succeeded = new ArrayList<>(bySeries.size());
-        try {
-            for (Map.Entry<String, List<Pending>> entry : bySeries.entrySet()) {
-                applyStatus(owner, buf, entry.getKey(), entry.getValue(), response, succeeded);
-            }
-        } finally {
-            clearAttempts(buf, succeeded);
-        }
+        return response;
     }
 
     /**
-     * Zera, numa aquisição só do {@code buf.lock} por lote, as tentativas de reenvio das séries que tiveram o
-     * {@code OK} aplicado. As tentativas só alimentam o backoff por série neste buffer, e o próximo
+     * Fim do lote em voo, num único hold de {@code buf.lock}: devolve {@code unsent} à frente do buffer, zera as
+     * tentativas de reenvio das séries {@code succeeded} e tira as séries do lote de {@code buf.inFlightKeys}. Devolve
+     * os movimentos anotados enquanto ele estava em voo, que saem do buffer aqui. Entre a retirada e este hold, as
+     * séries do lote aparecem sempre como em voo; depois dele, as amostras delas já estão de volta.
+     *
+     * <p><strong>Tentativas.</strong> As tentativas só alimentam o backoff por série neste buffer, e o próximo
      * {@code takeBatch} dele é desta mesma thread, depois daqui: o estado com que o buffer segue é o mesmo de zerar
      * série a série dentro do {@code applyStatus}. Muda só o momento: tentativas que outra thread traga para a série
      * neste buffer entre o {@code OK} e aqui (redirecionamento) são zeradas, como se tivessem chegado antes do OK.
@@ -2706,15 +2900,38 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * depende delas. A janela já existia na 8.15 e agora cobre também o {@code applyStatus} das séries seguintes do
      * lote.
      */
-    private static void clearAttempts(NodeBuffer buf, List<String> seriesKeys) {
-        if (seriesKeys.isEmpty()) {
-            return;
-        }
+    private List<PendingMove> landBatch(NodeBuffer buf, List<Pending> unsent, List<String> succeeded) {
         buf.lock.lock();
         try {
-            buf.queue.succeeded(seriesKeys);
+            requeueFront(buf, unsent);
+            buf.queue.succeeded(succeeded);
+            buf.inFlightKeys.clear();
+            if (buf.pendingMoves.isEmpty()) {
+                return List.of();
+            }
+            List<PendingMove> moves = List.copyOf(buf.pendingMoves.values());
+            buf.pendingMoves.clear();
+            return moves;
         } finally {
             buf.lock.unlock();
+        }
+    }
+
+    /**
+     * Aplica os movimentos anotados para séries do lote que falhou, com as amostras delas já de volta à frente do
+     * buffer de {@code owner}. Só a thread do envio chama, ainda dona do {@code inFlight} do buffer: nenhum lote novo
+     * sai para {@code owner} no meio.
+     */
+    private void applyPendingMoves(String owner, List<PendingMove> moves) {
+        Set<String> destinations = new HashSet<>();
+        for (PendingMove move : moves) {
+            if (moveToOwner(move.route(), owner, move.to(), move.refusal(), move.ask(), move.byLeader())
+                    == MoveOutcome.MOVED) {
+                destinations.add(move.to());
+            }
+        }
+        for (String destination : destinations) {
+            scheduleFlush(destination, buffers.get(destination));
         }
     }
 
@@ -2758,7 +2975,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * retido, o log é {@code FINE} e só a entrada no estado é anunciada ({@code INFO NGRRD_CLIENT_NODE_MAINTENANCE}),
      * até o primeiro sucesso ({@code NGRRD_CLIENT_NODE_MAINTENANCE_END}). Fora de manutenção, WARN por tentativa.
      */
-    private void onTransportFailure(String owner, NodeBuffer buf, NgrrdClusterException failure) {
+    private void onTransportFailure(String owner, NodeBuffer buf, Throwable failure) {
         if (maintenanceView.maintenance(owner).isEmpty()) {
             LOGGER.log(Level.WARNING, "Falha de transporte ao enviar WRITE_BATCH para " + owner, failure);
             return;
@@ -2774,7 +2991,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /**
      * Aplica à rota da série o status dela na resposta do lote. Com {@code OK}, acrescenta a série a
      * {@code succeeded}: quem chama zera as tentativas de reenvio dela em {@code buf}, uma vez por lote
-     * ({@link #clearAttempts}).
+     * ({@link #landBatch}).
      */
     private void applyStatus(String owner, NodeBuffer buf, String seriesKey, List<Pending> writes,
             WriteBatchResponse response, List<String> succeeded) {
@@ -3016,7 +3233,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     private long rerouteLocked(SeriesRoute route, NodeBuffer fromBuf, String seriesKey, List<Pending> frontWrites,
             String newOwner, long delayMs) {
-        Extracted extracted = extractSeriesFrom(fromBuf, seriesKey);
+        return placeLocked(route, extractSeriesFrom(fromBuf, seriesKey), seriesKey, frontWrites, newOwner, delayMs);
+    }
+
+    /**
+     * Segunda metade de {@link #rerouteLocked}: põe em {@code newOwner} as escritas já retiradas do dono anterior e
+     * publica a rota nova. Nenhum {@code buf.lock} pode estar tomado ao entrar. Chamado sob {@code route.lock}.
+     */
+    private long placeLocked(SeriesRoute route, Extracted extracted, String seriesKey, List<Pending> frontWrites,
+            String newOwner, long delayMs) {
         List<Pending> reordered = new ArrayList<>(frontWrites.size() + extracted.writes().size());
         reordered.addAll(frontWrites);
         reordered.addAll(extracted.writes());
@@ -3174,6 +3399,503 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         route.spillPauseBuf = null;
     }
 
+    /**
+     * Ponto único de movimento de uma série para um dono descoberto sem resposta do atual: rodada de nó inalcançável,
+     * consulta do handle ao líder ou {@code OPEN} aceito em outro nó.
+     *
+     * <p>Confere e retira num só hold do buffer de {@code from}: fora de voo, as amostras saem dali e, com aquele lock
+     * já solto, entram na frente do buffer de {@code to}; em voo, nada muda de lugar e o movimento fica anotado em
+     * {@link NodeBuffer#pendingMoves}, no lugar de um anterior. Uma pausa da série em {@code from} (reabertura ou
+     * {@code MIGRATING}) some com a retirada.</p>
+     *
+     * <p>Uma resposta do líder só é aceita se {@code ask} não for anterior à última aceita pela rota
+     * ({@code leaderAsk}); isso vale também na hora de aplicar um movimento anotado, então uma resposta mais nova o
+     * cancela. Um {@code OPEN} aceito, além disso, não contraria o dono confirmado pelo líder nem uma consulta do #177
+     * em curso. Fora de qualquer lock; o chamador agenda o flush de {@code to}.</p>
+     */
+    private MoveOutcome moveToOwner(SeriesRoute route, String from, String to, NgrrdClusterException refusal, long ask,
+            boolean byLeader) {
+        NgrrdClusterException refused = null;
+        long refusedEpoch = 0L;
+        boolean retire = false;
+        route.lock.lock();
+        try {
+            if (!isCurrent(route) || drained || !from.equals(route.owner) || to.equals(from) || route.redirectPending
+                    || route.fenceCode != null || ask < route.leaderAsk) {
+                return MoveOutcome.KEPT;
+            }
+            if (!byLeader && (route.ownerLookupPending
+                    || (route.confirmedOwner != null && !route.confirmedOwner.equals(to)))) {
+                return MoveOutcome.KEPT;
+            }
+            NodeBuffer fromBuf = buffers.computeIfAbsent(from, NodeBuffer::new);
+            boolean refusing = refusal != null && route.writerEpoch > 0;
+            Extracted extracted = null;
+            fromBuf.lock.lock();
+            try {
+                if (fromBuf.inFlightKeys.contains(route.key)) {
+                    PendingMove noted = fromBuf.pendingMoves.get(route);
+                    if (!byLeader && noted != null && noted.byLeader()) {
+                        return MoveOutcome.KEPT;
+                    }
+                    fromBuf.pendingMoves.put(route, new PendingMove(route, to, refusal, ask, byLeader));
+                    if (byLeader) {
+                        route.leaderAsk = ask;
+                    }
+                    return MoveOutcome.NOTED;
+                }
+                if (!refusing) {
+                    extracted = fromBuf.queue.extract(route.key);
+                }
+                // Também sem amostra retirada: um escritor desta série pode estar esperando vaga aqui.
+                fromBuf.notFull.signalAll();
+            } finally {
+                fromBuf.lock.unlock();
+            }
+            if (byLeader) {
+                route.leaderAsk = ask;
+            }
+            if (refusing) {
+                // D9: sem write.fencing no dono novo, a rota com epoch vira terminal; o backlog falha no cliente.
+                refused = refuseRedirectLocked(route, to, refusal);
+                refusedEpoch = route.writerEpoch;
+            } else {
+                if (byLeader) {
+                    route.confirmedOwner = to;
+                    route.redirectedBy.clear();
+                    // A consulta do #177 em curso esperava justamente por esta resposta.
+                    route.ownerLookupPending = false;
+                }
+                placeLocked(route, extracted, route.key, List.of(), to, 0L);
+                notifyOwner(route.key, to, route);
+                // A consulta do #177 encerrada acima podia ser o que segurava no mapa uma rota já sem holder nem escrita.
+                retire = retirable(route);
+            }
+        } finally {
+            route.lock.unlock();
+        }
+        if (refused == null) {
+            if (retire) {
+                tryRemove(route);
+            }
+            return MoveOutcome.MOVED;
+        }
+        warnUnfenced(to, route.key, refusedEpoch, "REDIRECT");
+        notifyFenceTerminal(route, new SeriesWrite(route.key, null, 0L, 0d, route.generation), refused, refusedEpoch);
+        scheduleFlush(from, buffers.get(from));
+        return MoveOutcome.REFUSED;
+    }
+
+    /** O líder respondeu, na consulta {@code ask}, que o dono segue sendo {@code owner}: cancela um movimento anotado antes. */
+    private void keepOwner(SeriesRoute route, String owner, long ask) {
+        route.lock.lock();
+        try {
+            if (isCurrent(route) && owner.equals(route.owner) && ask > route.leaderAsk) {
+                route.leaderAsk = ask;
+            }
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
+    /** Dono descoberto pelo handle ({@link OwnerReachability}): leva as escritas pendentes para ele, se for outro. */
+    private void followKnownOwner(String seriesKey, String generation, String owner, long ask, boolean byLeader) {
+        SeriesRoute route = routes.get(seriesKey);
+        if (route == null) {
+            return;
+        }
+        String current;
+        route.lock.lock();
+        try {
+            if (!isCurrent(route) || !Objects.equals(route.generation, generation)) {
+                return;
+            }
+            current = route.owner;
+        } finally {
+            route.lock.unlock();
+        }
+        if (owner.equals(current)) {
+            if (byLeader) {
+                keepOwner(route, owner, ask);
+            }
+            return;
+        }
+        // No OPEN aceito a cerca já foi decidida pelo eco da resposta.
+        NgrrdClusterException refusal = byLeader ? fencingRefusal(route, current, owner) : null;
+        if (moveToOwner(route, current, owner, refusal, ask, byLeader) == MoveOutcome.MOVED) {
+            scheduleFlush(owner, buffers.get(owner));
+        }
+    }
+
+    /**
+     * Envio sem resposta: conta a falha e decide se o nó passa a inalcançável. Duas falhas seguidas com
+     * {@link OwnerRoundTiming#failingForMs} de falha contínua; estouro de prazo ou cliente fechando, já na primeira.
+     */
+    private void noteSendFailure(String node, NodeBuffer buf, Throwable failure) {
+        long now = clock.millis();
+        boolean timeout = failure instanceof NgrrdClusterException e && e.code() == ErrorCode.TIMEOUT;
+        boolean started = false;
+        buf.lock.lock();
+        try {
+            if (buf.consecutiveFailures++ == 0) {
+                buf.failingSinceMs = now;
+            }
+            if (!buf.unreachable && (timeout || closing || (buf.consecutiveFailures >= 2
+                    && now - buf.failingSinceMs >= ownerRoundTiming.failingForMs()))) {
+                startEpisodeLocked(buf, now);
+                started = true;
+            }
+        } finally {
+            buf.lock.unlock();
+        }
+        if (started) {
+            LOGGER.info("NGRRD_CLIENT_OWNER_UNREACHABLE nó=" + node + " pendentes=" + pendingSamples(buf)
+                    + "; consultando o líder sobre o dono das séries com escrita pendente");
+        }
+        startOwnerRounds();
+    }
+
+    /** Início de um episódio de nó inalcançável. Sob {@code buf.lock}. */
+    private void startEpisodeLocked(NodeBuffer buf, long now) {
+        buf.unreachableEpisode = unreachableEpisodes.incrementAndGet();
+        buf.ownerRounds = 0;
+        // No fechamento não há atraso a espalhar: o orçamento é curto.
+        buf.firstRoundAtMs = closing ? now
+                : now + ThreadLocalRandom.current().nextLong(ownerRoundTiming.firstDelayMaxMs() + 1);
+        buf.unreachable = true;
+    }
+
+    /** O nó respondeu a um envio: fim do episódio, se havia. */
+    private void noteSendAnswered(String node, NodeBuffer buf) {
+        if (endEpisode(buf)) {
+            LOGGER.info("NGRRD_CLIENT_OWNER_REACHABLE nó=" + node);
+        }
+    }
+
+    /** Zera as falhas seguidas e o episódio; devolve {@code true} se o nó estava inalcançável. */
+    private boolean endEpisode(NodeBuffer buf) {
+        buf.lock.lock();
+        try {
+            boolean ended = buf.unreachable;
+            buf.unreachable = false;
+            buf.consecutiveFailures = 0;
+            return ended;
+        } finally {
+            buf.lock.unlock();
+        }
+    }
+
+    /**
+     * O cliente começou a fechar, com {@code budget} de orçamento total: chamado antes de os handles fecharem, para as
+     * séries de um nó desligado seguirem para o dono novo enquanto o {@code flush} de cada handle ainda espera por elas.
+     * Um nó com envio falhando já conta como inalcançável, a próxima rodada de cada um sai sem atraso, e nenhuma
+     * consulta passa do prazo. Idempotente; uma chamada posterior só encurta o prazo.
+     */
+    void beginClosing(Duration budget) {
+        long now = clock.millis();
+        closeDeadlineMs = Math.min(closeDeadlineMs, now + Math.max(0L, budget.toMillis()));
+        boolean first = !closing;
+        closing = true;
+        if (first) {
+            for (NodeBuffer buf : buffers.values()) {
+                buf.lock.lock();
+                try {
+                    if (buf.unreachable) {
+                        buf.ownerRounds = 0;
+                        buf.firstRoundAtMs = now;
+                    } else if (buf.consecutiveFailures > 0) {
+                        startEpisodeLocked(buf, now);
+                    }
+                } finally {
+                    buf.lock.unlock();
+                }
+            }
+        }
+        startOwnerRounds();
+    }
+
+    /** O nó está inalcançável e é hora da próxima rodada dele. */
+    private boolean ownerRoundDue(NodeBuffer buf) {
+        if (!buf.unreachable) {
+            return false;
+        }
+        long now = clock.millis();
+        if (buf.ownerRounds == 0) {
+            return now >= buf.firstRoundAtMs;
+        }
+        OwnerRoundTiming timing = ownerRoundTiming;
+        long gap = buf.maintenance && !closing ? timing.maintenanceGapMs() : timing.minGapMs();
+        return now - buf.lastRoundEndMs >= gap;
+    }
+
+    /**
+     * Inicia a tarefa das rodadas se algum nó inalcançável estiver na hora. Chamado pelo tick, pelo laço do
+     * {@code close()} e a cada falha de envio: o ritmo é o do relógio, porque com perda de pacotes uma falha só aparece
+     * a cada {@code requestTimeout}. Não bloqueia.
+     */
+    private void startOwnerRounds() {
+        boolean due = false;
+        for (NodeBuffer buf : buffers.values()) {
+            if (ownerRoundDue(buf)) {
+                due = true;
+                break;
+            }
+        }
+        if (!due || !ownerRoundRunning.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            ownerRoundPool.execute(this::runOwnerRounds);
+        } catch (RejectedExecutionException shutDown) {
+            ownerRoundRunning.set(false);
+        }
+    }
+
+    private void runOwnerRounds() {
+        try {
+            boolean ran;
+            do {
+                ran = false;
+                for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
+                    if (ownerRoundPool.isShutdown()) {
+                        return;
+                    }
+                    if (ownerRoundDue(entry.getValue())) {
+                        runOwnerRound(entry.getKey(), entry.getValue());
+                        ran = true;
+                    }
+                }
+            } while (ran);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.WARNING, "Falha numa rodada de consulta de donos ao líder", e);
+        } finally {
+            ownerRoundRunning.set(false);
+        }
+    }
+
+    /**
+     * Uma rodada: pergunta ao líder pelas séries com escrita pendente em {@code node}, as que esperam há mais tempo
+     * primeiro. Até {@value #OWNER_ROUND_PAGES} páginas enquanto nada mudou de dono; com alguma mudança, ou com o nó
+     * saindo do cluster, segue até acabar. Uma página que falha encerra a rodada, e as anteriores já foram aplicadas.
+     * Sem nenhuma pendência para o nó, encerra o episódio.
+     */
+    private void runOwnerRound(String node, NodeBuffer buf) {
+        long episode = buf.unreachableEpisode;
+        boolean startedClosing = closing;
+        try {
+            List<SeriesRoute> due = new ArrayList<>();
+            if (!collectOwnerQuestions(node, episode, due)) {
+                if (endEpisode(buf)) {
+                    LOGGER.info("NGRRD_CLIENT_OWNER_UNREACHABLE_END nó=" + node + " sem escrita pendente");
+                }
+                if (buf.maintenanceHeld.compareAndSet(true, false)) {
+                    // Nada mais está retido por esse nó: as séries dele seguiram para outro dono.
+                    LOGGER.info("NGRRD_CLIENT_NODE_MAINTENANCE_END nó=" + node);
+                }
+                return;
+            }
+            boolean untilDone = isLeaving(node);
+            int pageSize = ownerRoundPageSize;
+            int moved = 0;
+            for (int start = 0, pages = 0; start < due.size(); start += pageSize, pages++) {
+                if ((pages >= OWNER_ROUND_PAGES && !untilDone) || !buf.unreachable
+                        || buf.unreachableEpisode != episode || ownerRoundPool.isShutdown()) {
+                    break;
+                }
+                int pageMoved = askOwners(node, buf, episode,
+                        due.subList(start, Math.min(start + pageSize, due.size())));
+                if (pageMoved < 0) {
+                    break;
+                }
+                moved += pageMoved;
+                untilDone |= pageMoved > 0;
+            }
+            if (moved > 0) {
+                LOGGER.info("NGRRD_CLIENT_OWNER_MOVED nó=" + node + " séries=" + moved);
+            }
+        } finally {
+            buf.lock.lock();
+            try {
+                buf.lastRoundEndMs = clock.millis();
+                // Se o fechamento ou outro episódio começou no meio, a primeira rodada dele ainda está por sair.
+                if (startedClosing == closing && buf.unreachableEpisode == episode) {
+                    buf.ownerRounds++;
+                }
+            } finally {
+                buf.lock.unlock();
+            }
+        }
+    }
+
+    private boolean isLeaving(String node) {
+        try {
+            return leavingNodes.test(node);
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, e, () -> "Falha ao ler o status local de " + node);
+            return false;
+        }
+    }
+
+    /**
+     * Junta em {@code due} as séries de {@code node} já na hora de perguntar, da pergunta mais antiga para a mais
+     * recente. Entra toda rota com o dono {@code node} e escrita sem desfecho (na memória dele ou no spill de qualquer
+     * nó) ou escritor esperando vaga. Devolve {@code false} se não há nenhuma, na hora ou não.
+     */
+    private boolean collectOwnerQuestions(String node, long episode, List<SeriesRoute> due) {
+        boolean pending = false;
+        long now = clock.millis();
+        Map<SeriesRoute, Long> askedAt = new IdentityHashMap<>();
+        for (SeriesRoute route : routes.values()) {
+            route.lock.lock();
+            try {
+                if (!node.equals(route.owner) || !isCurrent(route) || route.fenceCode != null
+                        || (route.submitted <= route.completed && route.spilledPending == 0
+                                && route.waitingWriters == 0)) {
+                    continue;
+                }
+                pending = true;
+                boolean asked = route.askedEpisode == episode;
+                if (!asked || closing || now - route.lastAskedMs >= route.askGapMs) {
+                    askedAt.put(route, asked ? route.lastAskedMs : Long.MIN_VALUE);
+                    due.add(route);
+                }
+            } finally {
+                route.lock.unlock();
+            }
+        }
+        due.sort(Comparator.comparingLong(askedAt::get));
+        return pending;
+    }
+
+    /**
+     * Pergunta ao líder o dono das séries de {@code page} e aplica a resposta. Devolve quantas mudaram de dono (ou
+     * ficaram com o movimento anotado), ou {@code -1} se a página falhou, o prazo do fechamento acabou ou o nó voltou a
+     * responder no meio: nesses casos nada é aplicado.
+     */
+    private int askOwners(String node, NodeBuffer buf, long episode, List<SeriesRoute> page) {
+        long maxWaitMs = Math.min(OWNER_LOOKUP_MAX_WAIT.toMillis(), retryPolicy.timeout().toMillis());
+        if (closing) {
+            maxWaitMs = Math.min(maxWaitMs, closeDeadlineMs - clock.millis());
+        }
+        if (maxWaitMs <= 0) {
+            return -1;
+        }
+        List<String> keys = new ArrayList<>(page.size());
+        for (SeriesRoute route : page) {
+            keys.add(route.key);
+            noteAsked(route, episode);
+        }
+        ownerRoundPages.increment();
+        long ask = leaderAsks.incrementAndGet();
+        Map<String, SeriesPlacement> found;
+        try {
+            found = placementLookup.resolveExistingAtLeader(keys, Duration.ofMillis(maxWaitMs));
+            if (found == null) {
+                throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "consulta ao líder sem resposta");
+            }
+        } catch (RuntimeException e) {
+            // Sem autoridade não há movimento: nem a última dica (lastHint) nem a réplica local decidem aqui.
+            logOwnerRoundFailure(node, buf, page.size(), e);
+            return -1;
+        }
+        if (!buf.unreachable || buf.unreachableEpisode != episode) {
+            return -1;
+        }
+        return applyOwnerAnswers(node, page, found, ask);
+    }
+
+    /** Aplica a resposta {@code found} da consulta {@code ask}; devolve quantas séries têm outro dono. */
+    private int applyOwnerAnswers(String node, List<SeriesRoute> page, Map<String, SeriesPlacement> found, long ask) {
+        int moved = 0;
+        int absent = 0;
+        String absentExample = null;
+        // D9: uma conferência de write.fencing por destino por página, fora de qualquer lock.
+        Map<String, Optional<NgrrdClusterException>> refusals = new HashMap<>();
+        Set<String> destinations = new HashSet<>();
+        for (SeriesRoute route : page) {
+            SeriesPlacement placement = found.get(route.key);
+            if (placement == null) {
+                // Um líder recém-eleito e atrasado pode não conhecer uma série com imagem intacta: reabrir ou
+                // descartar aqui perderia as amostras. Quem decide é o nó, quando voltar.
+                absent++;
+                absentExample = route.key;
+                noteSameOwner(route);
+                continue;
+            }
+            if (placement.state() != PlacementState.ACTIVE) {
+                continue;
+            }
+            String owner = placement.ownerNodeId();
+            if (node.equals(owner)) {
+                keepOwner(route, owner, ask);
+                noteSameOwner(route);
+                continue;
+            }
+            NgrrdClusterException refusal = route.writerEpoch <= 0 ? null
+                    : refusals.computeIfAbsent(owner, to -> Optional.ofNullable(fencingRefusal(route, node, to)))
+                            .orElse(null);
+            MoveOutcome outcome = moveToOwner(route, node, owner, refusal, ask, true);
+            if (outcome == MoveOutcome.MOVED) {
+                destinations.add(owner);
+            }
+            if (outcome != MoveOutcome.KEPT) {
+                moved++;
+            }
+        }
+        for (String destination : destinations) {
+            scheduleFlush(destination, buffers.get(destination));
+        }
+        if (absent > 0 && allowLog(lastOwnerRoundAbsentLogMs)) {
+            LOGGER.warning("NGRRD_CLIENT_OWNER_ABSENT nó=" + node + " séries=" + absent + " exemplo=" + absentExample
+                    + ": o líder não conhece a série; as escritas ficam retidas até o nó voltar ou o cliente fechar");
+        }
+        return moved;
+    }
+
+    private void noteAsked(SeriesRoute route, long episode) {
+        route.lock.lock();
+        try {
+            if (route.askedEpisode != episode) {
+                route.askedEpisode = episode;
+                route.sameOwnerAnswers = 0;
+            }
+            route.lastAskedMs = clock.millis();
+            route.askGapMs = ownerRoundTiming.minGapMs();
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
+    /** O dono da série não mudou: o intervalo até a próxima pergunta dobra, até o teto, com ±20%. */
+    private void noteSameOwner(SeriesRoute route) {
+        OwnerRoundTiming timing = ownerRoundTiming;
+        double jitter = ThreadLocalRandom.current().nextDouble(0.8, 1.2);
+        route.lock.lock();
+        try {
+            long gap = Math.min(timing.maxGapMs(), timing.minGapMs() << Math.min(route.sameOwnerAnswers, 20));
+            route.sameOwnerAnswers++;
+            route.askGapMs = (long) (gap * jitter);
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
+    /** WARNING com taxa limitada; {@code FINE} com o nó em manutenção, em que a parada é esperada. */
+    private void logOwnerRoundFailure(String node, NodeBuffer buf, int seriesCount, RuntimeException failure) {
+        if (!buf.maintenance && allowLog(lastOwnerRoundFailureLogMs)) {
+            LOGGER.warning("Falha ao consultar no líder o dono de " + seriesCount + " série(s) de " + node
+                    + ", que não responde; as escritas ficam nele e a consulta se repete: " + failure);
+        }
+        LOGGER.log(Level.FINE, "Falha na consulta de donos ao líder", failure);
+    }
+
+    /** Taxa limitada a um log a cada {@value #RETRY_LOG_INTERVAL_MS} ms por {@code lastLogMs}. */
+    private boolean allowLog(AtomicLong lastLogMs) {
+        long now = clock.millis();
+        long last = lastLogMs.get();
+        return (last == Long.MIN_VALUE || now - last >= RETRY_LOG_INTERVAL_MS) && lastLogMs.compareAndSet(last, now);
+    }
+
     /** Enfileira {@code seriesKey} para a consulta coalescida ao líder e garante uma tarefa de consulta ativa. */
     private void scheduleOwnerLookup(String seriesKey) {
         ownerLookupQueue.add(seriesKey);
@@ -3228,6 +3950,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         Map<String, SeriesRoute> expectedRoutes = new HashMap<>();
         for (String key : keys) expectedRoutes.put(key, routes.get(key));
         ownerLookupsCount.increment();
+        long ask = leaderAsks.incrementAndGet();
         try {
             found = placementLookup.resolveExistingAtLeader(keys, maxWait);
             if (found == null) {
@@ -3240,7 +3963,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         Error error = failure instanceof Error lookupError ? lookupError : null;
         for (String seriesKey : keys) {
             try {
-                applyOwnerLookup(seriesKey, found, failure, expectedRoutes.get(seriesKey));
+                applyOwnerLookup(seriesKey, found, failure, expectedRoutes.get(seriesKey), ask);
             } catch (Throwable e) {
                 LOGGER.log(Level.WARNING, "Falha ao aplicar o dono confirmado pelo líder para " + seriesKey, e);
                 if (error == null && e instanceof Error applyError) {
@@ -3275,9 +3998,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * recebida, com o backoff por série: sem autoridade, ficar no nó que deu a dica contraditória prenderia a
      * série ali para sempre se ele não for o dono (ex.: o dono real com réplica atrasada, que depois se
      * atualiza). Cada nova contradição volta a consultar o líder, que desempata assim que responder.
-     * Depois do descarte final do {@code close()}, não faz nada além de liberar a flag de consulta.
+     * Se a rota já aceitou a resposta de uma consulta posterior a {@code ask}, esta não decide nada: a série só volta a
+     * ficar pronta no dono atual, com backoff. Depois do descarte final do {@code close()}, não faz nada além de
+     * liberar a flag de consulta.
      */
-    private void applyOwnerLookup(String seriesKey, Map<String, SeriesPlacement> found, Throwable failure, SeriesRoute route) {
+    private void applyOwnerLookup(String seriesKey, Map<String, SeriesPlacement> found, Throwable failure,
+            SeriesRoute route, long ask) {
         if (route == null) {
             return;
         }
@@ -3325,11 +4051,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                         target = hint;
                         targetDelay = backoffMs;
                     }
+                } else if (ask < route.leaderAsk) {
+                    delayMs = deferSeries(currentBuf, seriesKey, backoffMs);
                 } else if (placement == null) {
                     placementLookup.invalidate(seriesKey);
                     reopenBuf = currentBuf;
                 } else if (placement.state() == PlacementState.ACTIVE) {
                     String confirmed = placement.ownerNodeId();
+                    route.leaderAsk = ask;
                     route.confirmedOwner = confirmed;
                     route.redirectedBy.clear();
                     if (confirmed.equals(current)) {
@@ -3674,7 +4403,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * Pausa a série de {@code expected} em {@code buf} (com {@code writes} na frente) até a reabertura terminar. A
      * pausa sem prazo só é aplicada a uma rota ainda no mapa, sob o lock dela: uma rota destacada (substituída ou
      * removida) não pausa a chave, que já pode ser de outra geração. Ao terminar, se a rota tiver saído do mapa
-     * nesse meio tempo, desfaz só a própria pausa (a da geração nova, se houver, fica).
+     * nesse meio tempo, desfaz só a própria pausa (a da geração nova, se houver, fica). A série pode também mudar de
+     * dono com a reabertura em curso ({@link #moveToOwner} leva as amostras e apaga a pausa daqui): por isso o fim da
+     * reabertura só age se a pausa ainda for a dela ({@link #endReopenPause}).
      */
     private void reopenAsync(String owner, NodeBuffer buf, SeriesRoute expected, List<Pending> writes) {
         String key = expected.key;
@@ -3699,7 +4430,23 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 finally { finishReopen(owner, buf, expected, pause, opened); }
             });
         } catch (RejectedExecutionException closing) {
-            deferSeries(buf, key, -1);
+            endReopenPause(buf, key, pause, -1);
+        }
+    }
+
+    /**
+     * Troca a pausa da reabertura pelo atraso {@code delayMillis} ({@code < 0}: backoff por série), só se ela ainda for
+     * a pausa da série em {@code buf}. Se não for, a série saiu daqui ou outra pausa a substituiu: nem o atraso nem a
+     * contagem de tentativas são aplicados.
+     */
+    private void endReopenPause(NodeBuffer buf, String key, PendingWrites.Delay pause, long delayMillis) {
+        buf.lock.lock();
+        try {
+            if (buf.queue.isPausedBy(key, pause)) {
+                deferSeries(buf, key, delayMillis);
+            }
+        } finally {
+            buf.lock.unlock();
         }
     }
 
@@ -3711,7 +4458,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         try {
             current = isCurrent(expected);
             if (current) {
-                deferSeries(buf, expected.key, opened ? 0 : -1);
+                endReopenPause(buf, expected.key, pause, opened ? 0 : -1);
             } else {
                 buf.lock.lock();
                 try {
@@ -3823,6 +4570,21 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private boolean redirectPending;
         /** Última dica de dono recebida no episódio; seguida quando a consulta ao líder falha. */
         private String lastHint;
+        /**
+         * Número da consulta ({@link #leaderAsks}) cuja resposta {@code ACTIVE} do líder foi a última aceita para a
+         * série. Só cresce e atravessa os episódios. Sob {@link #lock}.
+         */
+        private long leaderAsk;
+        /** Escritores com a admissão recusada por falta de espaço, esperando vaga. Sob {@link #lock}. */
+        private int waitingWriters;
+        // Consulta de nó inalcançável, distinta da do #177 (ownerLookupPending): não pausa a série. Sob lock.
+        /** Episódio ({@code NodeBuffer.unreachableEpisode}) em que a série foi perguntada pela última vez. */
+        private long askedEpisode;
+        private long lastAskedMs;
+        /** Intervalo até a próxima pergunta, contado de {@link #lastAskedMs}. */
+        private long askGapMs;
+        /** Respostas seguidas "o dono é o mesmo" neste episódio: expoente do intervalo. */
+        private int sameOwnerAnswers;
         /** MARKS: faixas de sequência com falha final ainda não reportadas por uma marca, em ordem. */
         private final ArrayDeque<FailedRange> unreportedFailures = new ArrayDeque<>();
         /** MARKS: marcas esperando esta rota, em ordem de marca (fronteiras não decrescentes). */
@@ -4254,6 +5016,29 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     record Pending(SeriesWrite write, long epoch) { }
 
     /**
+     * Movimento anotado para uma série em voo ({@link #moveToOwner}).
+     *
+     * @param to       dono novo
+     * @param refusal  recusa da cerca conferida para {@code to}, ou {@code null}
+     * @param ask      número da consulta que o originou
+     * @param byLeader {@code true} se veio de uma resposta do líder; {@code false} de um {@code OPEN} aceito
+     */
+    private record PendingMove(SeriesRoute route, String to, NgrrdClusterException refusal, long ask,
+            boolean byLeader) { }
+
+    /** Desfecho de {@link #moveToOwner}. */
+    private enum MoveOutcome {
+        /** As amostras foram para o dono novo. */
+        MOVED,
+        /** Série no lote em voo: o movimento ficou anotado até o lote terminar. */
+        NOTED,
+        /** O dono novo não honra a cerca: a rota ficou terminal. */
+        REFUSED,
+        /** Nada mudou. */
+        KEPT
+    }
+
+    /**
      * Fila de uma série num buffer: as escritas, em ordem, e os epochs delas em corridas {@code [epoch, quantidade]}
      * na mesma ordem. Quase sempre há uma corrida só (o epoch de uma rota só sobe): ela fica nos campos
      * {@link #headEpoch}/{@link #headCount}, e o deque das corridas seguintes só é alocado quando há mais de uma. Sob
@@ -4442,6 +5227,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 if (series.containsKey(key)) { ready.add(key); }
             }
         }
+        /** {@code delay} ainda é a pausa de {@code key} aqui (por identidade). */
+        boolean isPausedBy(String key, Delay delay) { return delay != null && paused.get(key) == delay; }
         void defer(String key, long until) {
             Delay old = paused.put(key, new Delay(key, until));
             if (old != null) { wakeups.remove(old); }
@@ -4745,6 +5532,28 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private final AtomicBoolean inFlight = new AtomicBoolean(false);
         private final AtomicInteger backoffAttempts = new AtomicInteger(0);
         private volatile long backoffUntilMs = 0L;
+        /**
+         * Séries com amostras no lote em voo: entram no hold da retirada ({@code takeBatch}) e saem no hold que devolve
+         * as amostras do lote que falhou ({@code landBatch}). Sob {@link #lock}.
+         */
+        private final Set<String> inFlightKeys = new HashSet<>();
+        /**
+         * Movimentos de séries em voo, anotados até o fim do lote; no máximo um por rota, o da consulta mais recente.
+         * Entram sob o {@code route.lock} da rota e {@link #lock}.
+         */
+        private final Map<SeriesRoute, PendingMove> pendingMoves = new HashMap<>();
+        // Episódio de nó inalcançável: os campos mudam sob lock; os voláteis também são lidos sem ele.
+        /** Envios seguidos sem resposta. */
+        private int consecutiveFailures;
+        private long failingSinceMs;
+        /** O envio falha sem resposta há tempo bastante para perguntar ao líder pelas séries daqui. */
+        private volatile boolean unreachable;
+        /** Identidade do episódio atual; muda a cada vez que o nó vira inalcançável. */
+        private volatile long unreachableEpisode;
+        private volatile long firstRoundAtMs;
+        /** Rodadas terminadas neste episódio (zera no início do fechamento, para a próxima sair na hora). */
+        private volatile int ownerRounds;
+        private volatile long lastRoundEndMs;
         /** Nó em manutenção na última consulta à {@link NodeMaintenanceView}: congela taxa e teto do spill. */
         private volatile boolean maintenance;
         /**
