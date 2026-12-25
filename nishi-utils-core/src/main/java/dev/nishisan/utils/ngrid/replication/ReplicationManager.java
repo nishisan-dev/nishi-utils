@@ -1227,8 +1227,9 @@ public class ReplicationManager
      * thread, {@code get}, with or without a timeout, and {@code join} on an unfinished write of the topic, or on a
      * future derived from it by its own methods, throw {@link IllegalStateException}. A result already known is
      * returned as usual, and so is one of another topic, as long as the topics do not wait for each other. Waits
-     * through another thread or through {@link CompletableFuture#allOf} and {@link CompletableFuture#anyOf}, and cycles
-     * between topics, are not detected and last until the operation times out.
+     * through another thread, through {@link CompletableFuture#allOf}, {@link CompletableFuture#anyOf} of two or more
+     * futures or {@link CompletableFuture#minimalCompletionStage()}, and cycles between topics, are not detected and
+     * last until the operation times out.
      *
      * @param topic          the replication topic
      * @param payload        the payload applied locally and shipped to followers

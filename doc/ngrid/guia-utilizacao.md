@@ -1010,9 +1010,11 @@ falhava pelo prazo da operação quando não sobrava. A partir da 8.16.0:
   `IllegalStateException`, e precisa tratar essa exceção ou deixar de esperar;
 - se a exceção sai do `apply`, a escrita de fora falha para quem a fez, com `NGRID_LEADER_APPLY_FAILED` no log. Os
   seguidores a aplicam, e o líder fica sem ela. A escrita de dentro já tinha sido aceita e é aplicada em todos;
-- a espera por outra thread, por `CompletableFuture.allOf` ou `anyOf`, e o ciclo entre tópicos não são detectados. O
-  tópico para até o prazo da operação e, se a aplicação passar de 10 s, aparece como
-  `NGRID_APPLY_LANE_STALLED reason=slow-apply`.
+- a espera por outra thread, por `CompletableFuture.allOf`, por `anyOf` de dois ou mais futuros, por
+  `minimalCompletionStage().toCompletableFuture()` ou por `outro.thenCombine(escrita, ...)`, e o ciclo entre tópicos não
+  são detectados. `anyOf` de um futuro só devolve uma cópia dele no JDK 21, e lança na hora. Nos casos não detectados, o
+  tópico para até o prazo da operação e, se a aplicação passar de 10 s, aparece como `NGRID_APPLY_LANE_STALLED
+  reason=slow-apply`.
 
 **Como corrigir.** Não espere: deixe a escrita de dentro seguir e trate o resultado numa continuação que não bloqueie,
 ou faça a segunda escrita fora do `apply`, depois que a primeira terminar.

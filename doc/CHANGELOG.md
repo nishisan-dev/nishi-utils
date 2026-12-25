@@ -51,8 +51,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   esperava um pouco e tratava `TimeoutException` passa a receber `IllegalStateException`. A escrita de dentro continua
   aceita e é aplicada na vez dela. Se a exceção sai do `apply`, a escrita de fora falha para quem a fez e o líder fica
   sem ela (`NGRID_LEADER_APPLY_FAILED`), enquanto os seguidores a aplicam. A espera por outra thread, por
-  `CompletableFuture.allOf`/`anyOf` e o ciclo entre tópicos vão até o prazo da operação e aparecem no aviso de aplicação
-  lenta. Ver "Escrever dentro do `apply`" no guia do NGrid.
+  `CompletableFuture.allOf`, por `anyOf` de dois ou mais futuros, por `minimalCompletionStage()` e o ciclo entre tópicos
+  vão até o prazo da operação e aparecem no aviso de aplicação lenta. Ver "Escrever dentro do `apply`" no guia do NGrid.
 
 #### Alertas, estados e sinais novos para o operador
 - Alertas do NGrid: `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL); `TOPIC_HELD_AGAINST_LEADER` (WARNING), que

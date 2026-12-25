@@ -30,9 +30,10 @@ import java.util.concurrent.TimeoutException;
  * is any wait on another thread.
  *
  * <p>The futures derived from this one by its own methods ({@code thenApply}, {@code copy} and so on) refuse the wait
- * too, for as long as the write is unfinished. The static combinators ({@link CompletableFuture#allOf},
- * {@link CompletableFuture#anyOf}) and the futures derived from another future create their own type and are not
- * covered: waiting for them on the lane lasts until the operation times out.
+ * too, for as long as the write is unfinished. {@link CompletableFuture#allOf}, {@link CompletableFuture#anyOf} of two
+ * or more futures, {@code minimalCompletionStage().toCompletableFuture()} and the futures derived from another future
+ * create a plain future and are not covered: waiting for them on the lane lasts until the operation times out.
+ * {@code anyOf} of a single future is a copy of it in JDK 21, and refuses the wait.
  */
 final class ApplyResultFuture<T> extends CompletableFuture<T> {
 
