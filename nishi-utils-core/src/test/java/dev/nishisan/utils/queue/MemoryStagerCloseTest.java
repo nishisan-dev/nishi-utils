@@ -86,12 +86,12 @@ class MemoryStagerCloseTest {
             while (!queueLock.hasQueuedThread(producer) && !offered.isDone()) {
                 Thread.sleep(1);
             }
-            if (!offered.isDone()) {
+            if (!offered.isDone() && !written.contains("b")) {
                 return;
             }
-            // A espera por espaço venceu entre o anúncio e o dreno: "b" nem chegou ao buffer.
-            assertEquals(MemoryStager.DIRECT_OFFER, offered.get());
+            // "b" entrou a tempo de ir no mesmo dreno que "a", ou a espera por espaço venceu antes de ele entrar.
             queueLock.unlock();
+            assertEquals(written.contains("b") ? -1L : MemoryStager.DIRECT_OFFER, offered.get(10, TimeUnit.SECONDS));
         }
         throw new AssertionError("o produtor nunca chegou a pôr o item no buffer");
     }
