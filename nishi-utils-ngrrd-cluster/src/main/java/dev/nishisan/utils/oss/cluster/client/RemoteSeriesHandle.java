@@ -767,9 +767,6 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 }
                 throw absent;
             } catch (NgrrdClusterException e) {
-                if (leaderLacksLookup(e) && retry.deadline.remainingMs(null) > 0) {
-                    throw e;
-                }
                 pauseBeforeAskingAgain(e, attempt, stale, retry);
             }
         }
@@ -791,8 +788,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
 
     /**
      * Espera antes de repetir a consulta ao líder que falhou com {@code failure}, ou a lança se não há repetição: prazo
-     * esgotado (o de manutenção, se foi estendido), tentativa única, {@code CLOSED} ou cliente fechado, inclusive durante
-     * a espera.
+     * esgotado (o de manutenção, se foi estendido), líder sem a consulta ({@link #leaderLacksLookup}), tentativa única,
+     * {@code CLOSED} ou cliente fechado, inclusive durante a espera.
      */
     private void pauseBeforeAskingAgain(NgrrdClusterException failure, int attempt, SeriesPlacement cached,
             OperationRetry retry) {
@@ -800,8 +797,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         if (remainingMs <= 0 && retry.deadline.extended()) {
             throw retry.deadline.maintenanceTimeout(failure);
         }
-        if (retry.deadline.singleAttempt() || remainingMs <= 0 || failure.code() == ErrorCode.CLOSED
-                || clientClosed.getAsBoolean()) {
+        if (retry.deadline.singleAttempt() || remainingMs <= 0 || leaderLacksLookup(failure)
+                || failure.code() == ErrorCode.CLOSED || clientClosed.getAsBoolean()) {
             throw failure;
         }
         LOGGER.log(Level.FINE, failure, () -> "Falha ao confirmar no líder o placement de " + seriesKey + " (cache: "
@@ -1385,12 +1382,13 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         /**
          * Espera o dono anunciar {@code capability}, alternando com a consulta ao líder: um nó que saiu do cluster não
          * publica mais status, e só o líder diz para onde a série foi. Cada volta espera no máximo {@code requestTimeout}
-         * pelo status e, se a consulta falhar, dorme o backoff da política, até o prazo da operação. Numa tentativa
-         * única de reabertura há só uma volta, sem espera pelo status.
+         * pelo status e, se a consulta falhar, dorme o backoff da política, até o prazo da operação. Um líder sem a
+         * consulta termina a espera na hora. Numa tentativa única de reabertura há só uma volta, sem espera pelo status.
          *
          * @return o placement do líder, se diverge do cache; {@code null} se o dono anuncia a capacidade ou se o líder o
          *         confirmou, e então quem chama a confere no dono com o prazo que resta
-         * @throws NgrrdClusterException a última falha da consulta, no fim do prazo, ou as de {@link #relocatedAtLeader}
+         * @throws NgrrdClusterException a última falha da consulta ({@link #pauseBeforeAskingAgain}), ou as de
+         *         {@link #relocatedAtLeader}
          */
         private SeriesPlacement relocatedUnlessAdvertised(String capability) {
             for (int attempt = 1;; attempt++) {
