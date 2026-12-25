@@ -603,6 +603,8 @@ ngrrd:
     maxInFlight: 8                     # opcional, default min(8, max(2, nCPU)); >= 1
     threads: 0                         # opcional, default 0; >= 0 — pool dedicado de force (8.15.0, seção 6.7)
     spreadFraction: 0.8                # opcional, default 0.8; em (0, 1] — espalhamento do ciclo (8.15.0, seção 6.7)
+  handback:                            # opcional — devolução de liderança (8.16.0, seção 6.2)
+    timeout: 120s                      # opcional, default 120s; > 30s e, acima de 120s, < rebalance.migrationTimeout
 ```
 
 **Modo de escrita do volume (`ngrrd.volume.writeMode`, 8.13.0).** `mmap` (default, ausente = `mmap`) grava
@@ -662,6 +664,16 @@ Repassados ao `NGridNodeBuilder` por baixo do `StorageNodeConfig`:
   (a malha continua sendo servida normalmente pelo incumbente atual nesse meio-tempo; só a
   reassunção de liderança fica represada). Aceito porque a alternativa — reclaim imediato por
   watermark — é exatamente o cenário de perda de dados acima.
+- **`handbackTimeout` (`ngrrd.handback.timeout`, default 120 s, 8.16.0):** prazo da devolução de
+  liderança acima. O NGrid tem um prazo em cada lado: `handoverMaxDuration`, em quem lidera e concede, e
+  `handoverSnapshotTimeout`, em quem pede e copia os mapas. Esta chave alimenta os dois. Como cada lado
+  usa o valor do próprio nó, entre nós com valores diferentes vale o **menor**: use o mesmo em todos. Do
+  pedido até o fim da devolução (ou até o prazo) o líder recusa toda escrita replicada, então o prazo é
+  também o teto dessa pausa. A subida falha, citando a chave e o valor, se ele for `<= 30s` (o prazo do
+  próprio pedido, `handoverRequestTimeout`) ou se, acima do padrão, não for menor que
+  `ngrrd.rebalance.migrationTimeout`. Quem não usa a chave não passa por essa segunda regra. O prazo do
+  pedido (30 s) e o intervalo entre tentativas (60 s) não são configuráveis. Quando e como mudar:
+  [guia de operação](ngrrd-cluster-operacao.md#prazo-da-devolução-de-liderança-ngrrdhandbacktimeout).
 - **`placementGraceAfterLeadership` (default 3 s, não exposto no YAML):** janela após este nó
   assumir a liderança durante a qual `PlacementRequestHandler` recusa criar placements **novos**
   (responde `NOT_LEADER`, o cliente retenta) — dá tempo da réplica local do catálogo convergir

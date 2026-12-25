@@ -1025,7 +1025,9 @@ O handback já possui prazos próprios: GRANT `handoverRequestTimeout=30s`, inst
 `handoverSnapshotTimeout=120s` e máximo do líder `handoverMaxDuration=120s`, contados desde o
 início da tentativa conforme o código existente. Transferência e checkpoint consomem esse
 orçamento. O checkpoint não roda na thread de transporte nem nos schedulers. Não aumentar
-prazos para mascarar falhas sem medir o catálogo real e a pausa de escrita do líder.
+prazos para mascarar falhas sem medir o catálogo real e a pausa de escrita do líder. Desde a 8.16.0
+os dois prazos de 120 s têm uma chave, `ngrrd.handback.timeout`; ver
+[Prazo da devolução de liderança](#prazo-da-devolução-de-liderança-ngrrdhandbacktimeout).
 
 ### Folga de heap durante bootstrap ou handback
 
@@ -1798,6 +1800,70 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   bloco por spill concorrente. Com blocos de ~880 B, o excesso medido foi de +186 a +640 B na 8.16.0 e de +32 a
   +520 B com a regra de admissão anterior (sem os registros do NQueue), em que o comportamento já existia; no teste,
   o disco real não passou do total. A serialização da admissão contra o total fica para a próxima versão.
+
+### Prazo da devolução de liderança (`ngrrd.handback.timeout`)
+
+Quando o nó de maior afinidade volta, ele pede a liderança ao líder interino, copia os mapas replicados e só
+então assume. O prazo dessa devolução é de 120 s por padrão. Num catálogo grande, ou com disco ou rede lentos, a
+cópia pode não caber: a tentativa é abandonada, o líder interino continua, e depois de 60 s o nó tenta de novo.
+Cada tentativa congela a escrita replicada, então uma devolução que nunca cabe no prazo vira uma pausa que se
+repete.
+
+**Só mude o prazo se a cópia não cabe nele.** O sinal é este aviso no nó que volta, com o prazo já esgotado:
+
+```
+Affinity handback (candidate) timed out in CANDIDATE_INSTALLING with required topics not installed [...]
+```
+
+**Como escolher.** No log do nó que volta, meça o tempo entre `Affinity handback: GRANT received` e
+`Affinity handback: cutover complete`, numa devolução que terminou, e use **pelo menos o dobro**. O prazo conta
+desde o pedido, um pouco antes do `GRANT received`, e a folga cobre também isso. Se nenhuma devolução terminou,
+as linhas `Affinity handback: topic ... installed at` mostram quanto da cópia coube no prazo. Refaça a conta
+quando o catálogo crescer.
+
+```yaml
+ngrrd:
+  handback:
+    timeout: 300s        # padrão 120s
+```
+
+- **O mesmo valor em todos os storage nodes.** Cada lado da devolução usa o prazo do próprio nó, e vale o menor
+  dos dois. Se o de quem copia for menor, ele desiste antes; se for maior, ele segue copiando de um líder que já
+  desistiu e voltou a aceitar escrita.
+- **Exige reinício**, um nó por vez, e um prazo maior só tem efeito quando todos os nós estiverem na 8.16 com a
+  chave. Até lá, vale o menor prazo entre os dois nós da devolução.
+- **O prazo é também o teto da pausa.** Durante a devolução o líder recusa a escrita replicada. Um prazo maior não
+  alonga uma devolução que dá certo, mas alonga a pausa quando ela falha.
+- **A subida falha**, citando a chave e o valor, se o prazo for `<= 30s` ou se, acima de 120 s, não for menor que
+  `ngrrd.rebalance.migrationTimeout`.
+
+O que acontece durante a pausa:
+
+- **Seguem:** a escrita em série já aberta e a leitura, que não passam pelos mapas replicados.
+- **Recusados, com nova tentativa do cliente até o prazo dele:** abrir, reabrir e criar série.
+- **Recusada com erro:** a exclusão pedida durante a pausa. Repita depois; a que já estava pendente segue sozinha.
+- **Migrações:** as novas são puladas. A que chega ao fim sem conseguir gravar a troca de dono fica `MIGRATING`,
+  com a origem intacta, e o próximo líder a resolve ao assumir. Se a devolução for **abandonada**, o líder não
+  muda, e essa série fica `MIGRATING` até a próxima troca de liderança. Isso já acontecia com 120 s.
+
+Nenhum prazo abaixo faz perder dado já gravado ou travar o nó com uma devolução mais longa. Os que precisam
+acompanhar a chave estão marcados. O storage node não conhece a configuração do cliente, então **a relação com os
+prazos do cliente não é validada na subida**: confira-a à mão.
+
+| Prazo (padrão) | Com a devolução em 120 s | Com a devolução em 300 s | Ajuste |
+|---|---|---|---|
+| Cliente: `client.retryTimeout` (5 min) | `open` espera a pausa passar, e também `flush` e `checkpoint` de série que precise reabrir | a pausa ocupa o prazo inteiro: essas chamadas podem falhar com `NO_LEADER` ou `TIMEOUT` | **Sim.** Maior que a chave, com folga para a eleição e as reaberturas; por exemplo, `10m` para `300s` |
+| Cliente: buffer por nó | enche se muitas séries precisarem reabrir | enche por mais tempo; vale a política do buffer (`BLOCK`, `FAIL` ou `SPILL`) | **Confira** se cobre a pausa. As amostras já admitidas continuam sendo retentadas |
+| Cliente: `client.leaderWaitTimeout` (30 s) | criar série desiste antes do fim da pausa | igual | Só se a aplicação precisa criar série durante a pausa |
+| Cliente: `client.closeTimeout` (30 s) | fechar o cliente na pausa pode não entregar as séries que precisam reabrir | igual | Evite fechar clientes durante a devolução |
+| Cliente e nó: `requestTimeout` (20 s) | a recusa é imediata, não gasta o prazo | igual | Não |
+| `ngrrd.rebalance.migrationTimeout` (10 min) | não vence na pausa | não vence, mas sobra menos | **Sim.** Tem de ser maior que a chave (validado na subida) |
+| Reserva da migração no destino (igual ao `migrationTimeout`) | não vence | não vence | Acompanha o `migrationTimeout` |
+| `ngrrd.nodeStatusStaleAfter` (50 s) | depois dele os nós parecem desatualizados, e criar série falha com `NO_STORAGE_NODE_AVAILABLE` até o próximo status | igual, por mais tempo | Não. Aumentá-lo atrasaria a detecção de um nó fora do ar |
+| Janela de 3 s depois de assumir a liderança | começa depois da pausa | igual | Não |
+| Custódia da migração (tentativas de 1 a 30 s, alerta aos 60 s) | repete até conseguir; o alerta pode aparecer | igual, por mais tempo | Não |
+| Exclusão pendente (tentativas de 1 a 60 s) | repete até conseguir | igual; conclui até 60 s depois da pausa | Não |
+| Época de escritor | não usa os mapas replicados; só a cópia informativa atrasa | igual | Não |
 
 ### Hold de tópico do NGrid (runbook)
 
