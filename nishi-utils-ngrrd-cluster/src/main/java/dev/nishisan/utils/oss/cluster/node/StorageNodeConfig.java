@@ -195,6 +195,13 @@ import java.util.function.Function;
  * @param unfencedWrites           escrita sem {@code writerEpoch} numa série que já viu epoch
  *                                 ({@code ngrrd.fencing.unfencedWrites}, 8.16): {@code REJECT} (default) responde
  *                                 {@code FENCED} ao cliente 8.16 e {@code ERROR} ao 8.15; {@code ACCEPT} aceita
+ * @param handbackTimeout          prazo da devolução de liderança ({@code ngrrd.handback.timeout}, 8.16), default
+ *                                 {@link #DEFAULT_HANDBACK_TIMEOUT}. Um valor só alimenta os dois prazos do NGrid: o
+ *                                 de quem serve e concede ({@code handoverMaxDuration}) e o de quem pede e copia
+ *                                 ({@code handoverSnapshotTimeout}). Use o mesmo valor em todos os nós: entre nós com
+ *                                 valores diferentes, vale o menor. Durante a devolução o líder recusa escrita
+ *                                 replicada, então este é também o teto dessa pausa. Tem de ser maior que 30 s (o
+ *                                 prazo do próprio pedido) e, acima do default, menor que {@code migrationTimeout}
  */
 public record StorageNodeConfig(
         String nodeId,
@@ -246,7 +253,8 @@ public record StorageNodeConfig(
         LocalCheckpointSettings localCheckpoint,
         int handleIdleTtlStepFactor,
         DefinitionSettings definitions,
-        WriterFencing.UnfencedWrites unfencedWrites) {
+        WriterFencing.UnfencedWrites unfencedWrites,
+        Duration handbackTimeout) {
 
     /** Default de {@link #handleIdleTtlStepFactor()}. */
     public static final int DEFAULT_HANDLE_IDLE_TTL_STEP_FACTOR = 2;
@@ -254,9 +262,19 @@ public record StorageNodeConfig(
     /** Default de {@link #placementInspectTimeout()}. */
     public static final Duration DEFAULT_PLACEMENT_INSPECT_TIMEOUT = Duration.ofSeconds(2);
 
+    /** Default de {@link #handbackTimeout()}: o mesmo dos dois prazos da devolução no NGrid. */
+    public static final Duration DEFAULT_HANDBACK_TIMEOUT = Duration.ofSeconds(120);
+
+    /**
+     * Prazo do pedido de devolução no NGrid ({@code handoverRequestTimeout}), que o nó de storage deixa no padrão e
+     * não expõe. O prazo da devolução inteira tem de ser maior que ele.
+     */
+    private static final Duration HANDBACK_REQUEST_TIMEOUT = Duration.ofSeconds(30);
+
     /**
      * Construtor de compatibilidade (forma da 8.15.0), com {@code definitions} no padrão
-     * ({@link DefinitionSettings#defaults()}) e {@code unfencedWrites} em {@code REJECT}.
+     * ({@link DefinitionSettings#defaults()}), {@code unfencedWrites} em {@code REJECT} e {@code handbackTimeout}
+     * em {@link #DEFAULT_HANDBACK_TIMEOUT}.
      */
     public StorageNodeConfig(
         String nodeId,
@@ -317,7 +335,7 @@ public record StorageNodeConfig(
                 orphanGrace, seriesObjectPrefix, distributionMode, weight, migrationBytesPerSecond,
                 maxDestinationCatalogLag, quotaMaxSeries, quotaMaxBytes, placementRules,
                 placementInspectTimeout, volumeWriteMode, localCheckpoint, handleIdleTtlStepFactor,
-                DefinitionSettings.defaults(), WriterFencing.UnfencedWrites.REJECT);
+                DefinitionSettings.defaults(), WriterFencing.UnfencedWrites.REJECT, DEFAULT_HANDBACK_TIMEOUT);
     }
 
     /** Construtor de compatibilidade (forma da 8.14.0 sem o fator), com {@code handleIdleTtlStepFactor} no default. */
@@ -865,6 +883,7 @@ public record StorageNodeConfig(
         if (migrationTimeout.isNegative() || migrationTimeout.isZero()) {
             throw new IllegalArgumentException("migrationTimeout deve ser > 0");
         }
+        validateHandbackTimeout(handbackTimeout, migrationTimeout);
         if (migrationChunkBytes <= 0) {
             throw new IllegalArgumentException("migrationChunkBytes deve ser > 0: " + migrationChunkBytes);
         }
@@ -890,6 +909,24 @@ public record StorageNodeConfig(
         seriesObjectPrefix = SeriesObjectKeys.normalize(seriesObjectPrefix);
         if (seriesObjectPrefix.isBlank()) {
             throw new IllegalArgumentException("seriesObjectPrefix não pode ser vazio");
+        }
+    }
+
+    /**
+     * Limites do prazo da devolução. O limite superior só vale para quem subiu o prazo: um {@code migrationTimeout}
+     * curto, sem a chave, já convivia com os {@link #DEFAULT_HANDBACK_TIMEOUT} e continua subindo.
+     */
+    private static void validateHandbackTimeout(Duration handbackTimeout, Duration migrationTimeout) {
+        Objects.requireNonNull(handbackTimeout, "handbackTimeout é obrigatório");
+        if (handbackTimeout.compareTo(HANDBACK_REQUEST_TIMEOUT) <= 0) {
+            throw new IllegalArgumentException("ngrrd.handback.timeout deve ser maior que " + HANDBACK_REQUEST_TIMEOUT
+                    + " (o prazo do pedido de devolução): " + handbackTimeout);
+        }
+        if (handbackTimeout.compareTo(DEFAULT_HANDBACK_TIMEOUT) > 0
+                && handbackTimeout.compareTo(migrationTimeout) >= 0) {
+            throw new IllegalArgumentException("ngrrd.handback.timeout acima do padrão (" + DEFAULT_HANDBACK_TIMEOUT
+                    + ") deve ser menor que ngrrd.rebalance.migrationTimeout (" + migrationTimeout
+                    + "), senão uma migração em curso vence com a escrita congelada: " + handbackTimeout);
         }
     }
 
@@ -1077,6 +1114,9 @@ public record StorageNodeConfig(
                     throw new IllegalArgumentException("ngrrd.fencing.unfencedWrites: " + e.getMessage(), e);
                 }
             }
+            if (ngrrd.handback != null) {
+                applyDuration(ngrrd.handback.timeout, "ngrrd.handback.timeout", builder::handbackTimeout);
+            }
             return builder.build();
         }
 
@@ -1185,6 +1225,12 @@ public record StorageNodeConfig(
         public CheckpointSection checkpoint;
         public DefinitionsSection definitions;
         public FencingSection fencing;
+        public HandbackSection handback;
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private static final class HandbackSection {
+        public String timeout;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -1294,6 +1340,7 @@ public record StorageNodeConfig(
         private LocalCheckpointSettings localCheckpoint = LocalCheckpointSettings.disabled();
         private DefinitionSettings definitions = DefinitionSettings.defaults();
         private WriterFencing.UnfencedWrites unfencedWrites = WriterFencing.UnfencedWrites.REJECT;
+        private Duration handbackTimeout = DEFAULT_HANDBACK_TIMEOUT;
         private Duration statusReportInterval = Duration.ofSeconds(10);
         /** {@code null} = calculado em {@link #build()} a partir de {@link #statusReportInterval}. */
         private Duration nodeStatusStaleAfter;
@@ -1465,6 +1512,16 @@ public record StorageNodeConfig(
             return this;
         }
 
+        /**
+         * Prazo da devolução de liderança ({@code ngrrd.handback.timeout}), aplicado a quem serve e a quem pede;
+         * default {@link StorageNodeConfig#DEFAULT_HANDBACK_TIMEOUT}. Use o mesmo valor em todos os nós; ver os
+         * limites no Javadoc do record.
+         */
+        public Builder handbackTimeout(Duration handbackTimeout) {
+            this.handbackTimeout = handbackTimeout;
+            return this;
+        }
+
         /** Janela após assumir a liderança durante a qual novos placements não são criados (default 3 s). */
         public Builder placementGraceAfterLeadership(Duration placementGraceAfterLeadership) {
             this.placementGraceAfterLeadership = placementGraceAfterLeadership;
@@ -1633,7 +1690,7 @@ public record StorageNodeConfig(
                     maxSeriesBytes, migrationStatusPollInterval, reconcileInterval, orphanGrace,
                     seriesObjectPrefix, distributionMode, weight, migrationBytesPerSecond, maxDestinationCatalogLag,
                     quotaMaxSeries, quotaMaxBytes, placementRules, placementInspectTimeout, volumeWriteMode,
-                    localCheckpoint, handleIdleTtlStepFactor, definitions, unfencedWrites);
+                    localCheckpoint, handleIdleTtlStepFactor, definitions, unfencedWrites, handbackTimeout);
         }
 
         private static Duration maxDuration(Duration a, Duration b) {

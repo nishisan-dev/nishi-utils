@@ -324,6 +324,60 @@ class StorageNodeConfigYamlTest {
     }
 
     @Test
+    void prazoDaDevolucaoELidoDoYamlComPadraoEVariavelDeAmbiente() {
+        String base = """
+                node:
+                  id: storage-0
+                  host: 127.0.0.1
+                  port: 9100
+                  dataDir: /var/ngrrd/storage-0/data
+                ngrrd:
+                  volume:
+                    dir: /var/ngrrd/storage-0/volume
+                    name: ngrrd
+                """;
+        String fromEnv = base + "  handback:\n    timeout: ${HANDBACK_TIMEOUT:240s}\n";
+
+        assertEquals(Duration.ofSeconds(300), StorageNodeConfig.fromYaml(
+                base + "  handback:\n    timeout: 300s\n", NO_ENV).handbackTimeout());
+        assertEquals(Duration.ofSeconds(120), StorageNodeConfig.fromYaml(base, NO_ENV).handbackTimeout());
+        assertEquals(Duration.ofSeconds(120),
+                StorageNodeConfig.fromYaml(base + "  handback:\n", NO_ENV).handbackTimeout());
+        assertEquals(Duration.ofSeconds(240), StorageNodeConfig.fromYaml(fromEnv, NO_ENV).handbackTimeout());
+        assertEquals(Duration.ofMinutes(6), StorageNodeConfig.fromYaml(fromEnv,
+                Map.of("HANDBACK_TIMEOUT", "6m")::get).handbackTimeout());
+    }
+
+    @Test
+    void prazoDaDevolucaoInvalidoNoYamlImpedeASubidaCitandoAChaveEOValor() {
+        String yaml = """
+                node:
+                  id: storage-0
+                  host: 127.0.0.1
+                  port: 9100
+                  dataDir: /var/ngrrd/storage-0/data
+                ngrrd:
+                  volume:
+                    dir: /var/ngrrd/storage-0/volume
+                    name: ngrrd
+                  rebalance:
+                    migrationTimeout: 5m
+                  handback:
+                    timeout: %s
+                """;
+
+        for (String[] invalid : new String[][] {{"30s", "PT30S"}, {"0s", "PT0S"}, {"PT-5S", "PT-5S"},
+                {"5m", "PT5M"}, {"cinco", "cinco"}}) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> StorageNodeConfig.fromYaml(yaml.formatted(invalid[0]), NO_ENV), invalid[0]);
+            assertTrue(error.getMessage().contains("ngrrd.handback.timeout"), error.getMessage());
+            assertTrue(error.getMessage().contains(invalid[1]), error.getMessage());
+        }
+        assertEquals(Duration.ofSeconds(299),
+                StorageNodeConfig.fromYaml(yaml.formatted("299s"), NO_ENV).handbackTimeout());
+    }
+
+    @Test
     void volumeWriteModeELidoDoYamlSemDiferenciarCaixaEAusenteEMmap() {
         String base = """
                 node:
