@@ -779,7 +779,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
 
     /**
      * Espera antes de repetir a consulta ao líder que falhou com {@code failure}, ou a lança se não há repetição: prazo
-     * esgotado (o de manutenção, se foi estendido), tentativa única ou {@code CLOSED}.
+     * esgotado (o de manutenção, se foi estendido), tentativa única, {@code CLOSED} ou cliente fechado, inclusive durante
+     * a espera.
      */
     private void pauseBeforeAskingAgain(NgrrdClusterException failure, int attempt, SeriesPlacement cached,
             OperationRetry retry) {
@@ -787,13 +788,17 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         if (remainingMs <= 0 && retry.deadline.extended()) {
             throw retry.deadline.maintenanceTimeout(failure);
         }
-        if (retry.deadline.singleAttempt() || remainingMs <= 0 || failure.code() == ErrorCode.CLOSED) {
+        if (retry.deadline.singleAttempt() || remainingMs <= 0 || failure.code() == ErrorCode.CLOSED
+                || clientClosed.getAsBoolean()) {
             throw failure;
         }
         LOGGER.log(Level.FINE, failure, () -> "Falha ao confirmar no líder o placement de " + seriesKey + " (cache: "
                 + cached.generationId() + " em " + cached.ownerNodeId() + ", handle: " + generation
                 + "); repetindo dentro do prazo");
         sleepQuietly(Duration.ofMillis(Math.min(remainingMs, retryPolicy.backoffFor(attempt).toMillis())));
+        if (clientClosed.getAsBoolean()) {
+            throw failure;
+        }
     }
 
     /**
