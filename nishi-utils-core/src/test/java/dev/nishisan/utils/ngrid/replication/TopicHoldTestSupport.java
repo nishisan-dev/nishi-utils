@@ -225,13 +225,21 @@ final class TopicHoldTestSupport {
         }
     }
 
-    /** Captura os registros de log do {@link ReplicationManager}. */
+    /** Captura os registros de log do {@link ReplicationManager}, ou de outra classe. */
     static final class LogCapture extends Handler implements AutoCloseable {
-        private final Logger logger = Logger.getLogger(ReplicationManager.class.getName());
+        private final Logger logger;
         private final List<LogRecord> records = new CopyOnWriteArrayList<>();
 
+        private LogCapture(Class<?> source) {
+            this.logger = Logger.getLogger(source.getName());
+        }
+
         static LogCapture attach() {
-            LogCapture capture = new LogCapture();
+            return attach(ReplicationManager.class);
+        }
+
+        static LogCapture attach(Class<?> source) {
+            LogCapture capture = new LogCapture(source);
             capture.logger.addHandler(capture);
             return capture;
         }

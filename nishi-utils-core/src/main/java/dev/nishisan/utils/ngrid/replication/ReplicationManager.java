@@ -1262,7 +1262,8 @@ public class ReplicationManager
             reachWriteStage(WriteStage.ACCEPTED);
             UUID operationId = UUID.randomUUID();
             PendingOperation operation = new PendingOperation(operationId, topic, wirePayload, localApplyPayload,
-                    epoch, requiredQuorum(quorumOverride));
+                    epoch, requiredQuorum(quorumOverride),
+                    reservation == null ? new CompletableFuture<>() : reservation.newResult());
             pending.put(operationId, operation);
             log.put(operationId, new ReplicatedRecord(operationId, topic, wirePayload, OperationStatus.PENDING));
 
@@ -5967,7 +5968,7 @@ public class ReplicationManager
         /** 8.16.0: the sequence is assigned and the op-log holds the operation; set under the emission lock. */
         private volatile boolean emitted;
         private final Set<NodeId> acknowledgements = ConcurrentHashMap.newKeySet();
-        private final CompletableFuture<ReplicationResult> future = new CompletableFuture<>();
+        private final CompletableFuture<ReplicationResult> future;
         private volatile OperationStatus status = OperationStatus.PENDING;
         private final Instant createdAt = Instant.now();
         private final java.util.concurrent.atomic.AtomicBoolean localApplied = new java.util.concurrent.atomic.AtomicBoolean(
@@ -5975,12 +5976,8 @@ public class ReplicationManager
         private final java.util.concurrent.atomic.AtomicBoolean commitStarted = new java.util.concurrent.atomic.AtomicBoolean(
                 false);
 
-        private PendingOperation(UUID operationId, String topic, Object payload, long epoch, int quorum) {
-            this(operationId, topic, payload, payload, epoch, quorum);
-        }
-
         private PendingOperation(UUID operationId, String topic, Object payload, Object localApplyPayload,
-                long epoch, int quorum) {
+                long epoch, int quorum, CompletableFuture<ReplicationResult> future) {
             this.operationId = operationId;
             this.topic = topic;
             this.payload = payload;
@@ -5988,6 +5985,7 @@ public class ReplicationManager
             this.epoch = epoch;
             this.originalQuorum = quorum;
             this.quorum = quorum;
+            this.future = future;
         }
 
         /**

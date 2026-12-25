@@ -28,6 +28,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -50,6 +51,9 @@ import java.util.logging.Logger;
  * same operation, in its turn and with no limit of attempts, and refuses new operations until it goes through. Any
  * other error fails the operation and the lane moves on.
  *
+ * <p>An apply cannot wait for a later write of the same topic, which runs only after it returns: see
+ * {@link ApplyResultFuture}.
+ *
  * <p>The thread survives what an operation throws, but not every {@link Error}. A lane whose thread died gets another
  * one from the next {@link #reserve()} or {@link #revive()}, and nothing is skipped nor applied twice: the operation in
  * progress keeps its place at the head and is attempted again unless its apply had already returned, in which case only
@@ -71,6 +75,9 @@ final class TopicApplyLane {
     /** Pause before repeating an operation whose turn was cut short by an unexpected error. */
     private static final long CUT_SHORT_RETRY_DELAY_MS = 100L;
 
+    /** The lane whose thread is the current one, or {@code null}. */
+    private static final ThreadLocal<TopicApplyLane> CURRENT = new ThreadLocal<>();
+
     /** Operations waiting behind the running one before the lane refuses more. Not final only for the tests. */
     static volatile int maxQueued = 10_000;
 
@@ -84,6 +91,15 @@ final class TopicApplyLane {
      * @param permanent   whether the latest error says that repeating cannot help: see {@link #isPermanent}
      */
     record Stall(long sequence, Throwable cause, int attempts, long sinceNanos, boolean permanent) {
+    }
+
+    /** An apply waited for a write of its own topic. A type of its own only so the lane recognizes it when wrapped. */
+    private static final class ReentrantWaitException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        private ReentrantWaitException(String message) {
+            super(message);
+        }
     }
 
     /**
@@ -168,6 +184,8 @@ final class TopicApplyLane {
     /** When the lane took {@link #running}. */
     private long runningSinceNanos;
     private long refused;
+    /** Whether a wait refused by {@link #reentrantWait()} was already logged. */
+    private boolean reentrantWaitReported;
 
     TopicApplyLane(String topic) {
         this.topic = Objects.requireNonNull(topic, "topic");
@@ -214,6 +232,11 @@ final class TopicApplyLane {
             } finally {
                 lock.unlock();
             }
+        }
+
+        /** The future for the result of the operation that uses this place. */
+        <T> CompletableFuture<T> newResult() {
+            return new ApplyResultFuture<>(TopicApplyLane.this);
         }
 
         /** Gives the place back, if it was not used. */
@@ -292,6 +315,37 @@ final class TopicApplyLane {
         } finally {
             lock.unlock();
         }
+    }
+
+    /** Whether the caller runs on the thread of this lane. */
+    boolean isCurrentThread() {
+        return CURRENT.get() == this;
+    }
+
+    /**
+     * Error for a wait, on the thread of this lane, for a write the lane has still to apply. Logged once per lane: the
+     * handler that does it once does it on every write, and each apply it makes fail is logged on its own.
+     */
+    IllegalStateException reentrantWait() {
+        IllegalStateException refusal = new ReentrantWaitException("The apply of topic " + topic
+                + " cannot wait for the result of another write of the same topic: writes are applied one at a time and"
+                + " in order, so that one is applied only after the current apply returns. The write was accepted and"
+                + " will be applied in its turn");
+        long sequence;
+        lock.lock();
+        try {
+            if (reentrantWaitReported) {
+                return refusal;
+            }
+            reentrantWaitReported = true;
+            sequence = running == null ? -1L : running.sequence();
+        } finally {
+            lock.unlock();
+        }
+        LOGGER.log(Level.SEVERE, "NGRID_APPLY_REENTRANT_WAIT topic=" + topic + " seq=" + sequence + ": the handler"
+                + " waited for a write of its own topic, which can only be applied after this one, and the wait was"
+                + " refused. Fix the handler; this is not logged again for the topic", refusal);
+        return refusal;
     }
 
     Status status() {
@@ -455,6 +509,7 @@ final class TopicApplyLane {
     }
 
     private void run(boolean replacement) {
+        CURRENT.set(this);
         try {
             if (replacement) {
                 LOGGER.warning("NGRID_APPLY_LANE_THREAD_RESTARTED topic=" + topic);
@@ -631,14 +686,16 @@ final class TopicApplyLane {
 
     /**
      * Whether the error came from reading or writing storage, so repeating the same operation can succeed. An
-     * unreadable payload is also reported through an {@link IOException}, but repeating it never succeeds.
+     * unreadable payload is also reported through an {@link IOException}, but repeating it never succeeds. Neither does
+     * an apply that waits for a write of its own topic, whatever the handler wraps that error in.
      */
     static boolean isStorageFailure(Throwable error) {
         boolean storage = false;
         int depth = 0;
         for (Throwable cause = error; cause != null && depth < 32; cause = cause.getCause(), depth++) {
             if (cause instanceof JacksonException || cause instanceof ObjectStreamException
-                    || cause instanceof CharacterCodingException || cause instanceof UTFDataFormatException) {
+                    || cause instanceof CharacterCodingException || cause instanceof UTFDataFormatException
+                    || cause instanceof ReentrantWaitException) {
                 return false;
             }
             storage |= cause instanceof IOException;

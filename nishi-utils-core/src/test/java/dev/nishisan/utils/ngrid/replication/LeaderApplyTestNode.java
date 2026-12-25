@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -202,6 +203,23 @@ final class LeaderApplyTestNode implements AutoCloseable {
                 new RelayStreamBatchPayload(topic, 1L, List.of(), RIVAL_WATERMARK, 500L, true)));
     }
 
+    /** Quadros do op-log deste líder para o tópico, como um seguidor os recebe, a partir da sequência 1. */
+    List<byte[]> streamFrames(String topic) throws InterruptedException {
+        transport.clearSent();
+        transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_FETCH, "stream", REQUESTER, LOCAL,
+                new RelayStreamFetchPayload(topic, 1L, 100)));
+        TopicHoldTestSupport.awaitCondition(
+                () -> !transport.sentOfType(MessageType.RELAY_STREAM_BATCH).isEmpty(), 5_000, "stream não servido");
+        return transport.sentOfType(MessageType.RELAY_STREAM_BATCH).get(0).payload(RelayStreamBatchPayload.class)
+                .frames();
+    }
+
+    /** Entrega estes quadros como o começo do stream do rival. */
+    void deliverRivalStream(String topic, List<byte[]> frames) {
+        transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", RIVAL, LOCAL,
+                new RelayStreamBatchPayload(topic, 1L, frames, RIVAL_WATERMARK, 1L, false)));
+    }
+
     /** Pedidos de stream enviados para o tópico. */
     long fetches(String topic) {
         return transport.sentOfType(MessageType.RELAY_STREAM_FETCH).stream()
@@ -291,6 +309,7 @@ final class LeaderApplyTestNode implements AutoCloseable {
         volatile Consumer<String> onEncodedValue;
         private final Map<String, Gate> gates = new ConcurrentHashMap<>();
         private final Map<String, ConcurrentLinkedQueue<Throwable>> failures = new ConcurrentHashMap<>();
+        private final Map<String, Callable<?>> actions = new ConcurrentHashMap<>();
         private final Map<String, Exception> brokenValues = new ConcurrentHashMap<>();
         private final Map<String, AtomicInteger> attempts = new ConcurrentHashMap<>();
 
@@ -307,6 +326,11 @@ final class LeaderApplyTestNode implements AutoCloseable {
         /** Faz toda aplicação do valor lançar este erro, até {@link #heal}. */
         void breakOn(String value, Exception error) {
             brokenValues.put(value, error);
+        }
+
+        /** Roda esta ação em cada {@code apply} do valor, antes de guardá-lo; o que ela lança sai do {@code apply}. */
+        void during(String value, Callable<?> action) {
+            actions.put(value, action);
         }
 
         void heal(String value) {
@@ -357,6 +381,10 @@ final class LeaderApplyTestNode implements AutoCloseable {
             Exception broken = brokenValues.get(value);
             if (broken != null) {
                 throw broken;
+            }
+            Callable<?> action = actions.get(value);
+            if (action != null) {
+                action.call();
             }
             applied.add(value);
         }
