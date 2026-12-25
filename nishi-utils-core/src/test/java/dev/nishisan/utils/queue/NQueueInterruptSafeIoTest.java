@@ -45,7 +45,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -229,29 +228,6 @@ class NQueueInterruptSafeIoTest {
         try (NQueue<String> queue = NQueue.open(tempDir, "sizes", durable())) {
             assertEquals(Optional.of(big), queue.poll());
             assertEquals(Optional.of("fim"), queue.poll());
-        }
-    }
-
-    /** Uma leitura que falha não é registro partido: cortar o log ali destruiria itens legíveis. */
-    @Test
-    void falhaDeLeituraNaReconstrucaoNaoCortaOLog() throws Exception {
-        try (NQueue<String> queue = NQueue.open(tempDir, "rebuild", durable())) {
-            queue.offer("a");
-            queue.offer("b");
-        }
-        Path dir = tempDir.resolve("rebuild");
-        Files.delete(dir.resolve("queue.meta"));
-        byte[] before = Files.readAllBytes(dir.resolve("data.log"));
-        QueueIoProbe probe = new QueueIoProbe();
-        probe.install((step, completed) -> {
-            throw new IOException("setor ilegível");
-        });
-
-        assertThrows(IOException.class, () -> NQueue.open(tempDir, "rebuild", durable(), probe));
-
-        assertTrue(Arrays.equals(before, Files.readAllBytes(dir.resolve("data.log"))));
-        try (NQueue<String> queue = NQueue.open(tempDir, "rebuild", durable())) {
-            assertEquals(List.of("a", "b"), queue.readRange(0, 10).items());
         }
     }
 

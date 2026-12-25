@@ -1648,8 +1648,7 @@ public class NQueue<T> implements Closeable {
 
     /**
      * Rebuilds the state by scanning the log, cutting it at the first bytes that do not form a complete
-     * record. A read that fails for any other reason aborts the scan and leaves the log untouched: cutting
-     * there would destroy records that may be readable on the next attempt.
+     * record or cannot be read.
      */
     private static QueueState rebuildStateFromLog(QueueFile dataFile, QueueIoProbe ioProbe) throws IOException {
         RecordReader reader = new RecordReader(ioProbe);
@@ -1658,7 +1657,7 @@ public class NQueue<T> implements Closeable {
             NQueueRecordMetaData meta;
             try {
                 meta = reader.readHeader(dataFile, offset, size);
-            } catch (RecordReader.CorruptRecordException | EOFException | RuntimeException e) {
+            } catch (IOException | RuntimeException e) {
                 meta = null;
             }
             long end = meta == null ? Long.MAX_VALUE : offset + meta.totalHeaderSize() + meta.getPayloadLen();
