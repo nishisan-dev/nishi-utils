@@ -66,6 +66,7 @@ class SharedRouteCacheTest {
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(40));
         resolver = new PlacementResolver(cache, fixture.rpc, retry, fixture.clock, new CatalogLookupClient(
                 fixture.rpc, retry, fixture.clock, 100, CapabilityFixtures.advertisingAll()));
+        resolver.generationDeletedListener(fixture.dispatcher::noteGenerationDeleted);
     }
 
     @AfterEach
@@ -144,6 +145,61 @@ class SharedRouteCacheTest {
         DefaultNgrrdClusterClient.failRemovedGenerations(resolver, handles, K, Set.of(), "ausente: ");
 
         assertFalse(resolver.masksDeletedGeneration(K));
+    }
+
+    /** Handle com um lote preso no nó: a rota só sai quando a resposta chegar. */
+    private RemoteSeriesHandle handleWithBatchInFlight() {
+        RemoteSeriesHandle handle = writingHandle();
+        fixture.nodes.holdNextBatch();
+        handle.write("in", new Sample(2L, 2d));
+        fixture.nodes.awaitHeld();
+        return handle;
+    }
+
+    /** A exclusão grava a lápide, e a resposta do líder a outra thread a tira antes de o lote preso voltar. */
+    private void deleteAndLetTheLeaderClearTheTombstone() {
+        DefaultNgrrdClusterClient.failRemovedGenerations(resolver, handles, K, List.of(GEN), "removida: ");
+        assertTrue(resolver.masksDeletedGeneration(K));
+        fixture.clock.advance(Duration.ofSeconds(1));
+        cache.leaderAnswered(K, null, cache.now());
+        assertFalse(resolver.masksDeletedGeneration(K));
+    }
+
+    @Test
+    void geracaoApagadaComLoteEmVooNaoVoltaAoCacheMesmoDepoisDeALapideSair() {
+        RemoteSeriesHandle handle = handleWithBatchInFlight();
+
+        deleteAndLetTheLeaderClearTheTombstone();
+        fixture.nodes.releaseAll();
+        awaitRouteRetired();
+
+        assertFalse(handle.isOpen());
+        assertTrue(resolver.placementCached(K).isEmpty(), "geração apagada voltou: " + cache.get(K));
+    }
+
+    @Test
+    void geracaoApagadaDepoisDeOHandleFecharTambemNaoVoltaAoCache() {
+        RemoteSeriesHandle handle = handleWithBatchInFlight();
+        handle.discard();
+        assertTrue(fixture.dispatcher.hasRoute(K), "o lote em voo segura a rota do handle fechado");
+
+        deleteAndLetTheLeaderClearTheTombstone();
+        fixture.nodes.releaseAll();
+        awaitRouteRetired();
+
+        assertTrue(resolver.placementCached(K).isEmpty(), "geração apagada voltou: " + cache.get(K));
+    }
+
+    @Test
+    void geracaoVivaVoltaAoCacheDepoisDoDespejoMesmoComOutraGeracaoApagada() {
+        writingHandle();
+        resolver.noteDeleted(K, "g0");
+        fixture.clock.advance(Duration.ofSeconds(1));
+        cache.leaderAnswered(K, null, cache.now());
+
+        awaitRouteRetired();
+
+        assertEquals(GEN, resolver.placementCached(K).orElseThrow().generationId());
     }
 
     // ------------------------------------------------------------ lápide que ficou para trás de um OPEN aceito

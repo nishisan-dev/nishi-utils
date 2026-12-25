@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 
 /**
  * Resolve o dono de uma série no cliente sobre o cache de rotas ({@link BoundedRouteCache}) e, na falta dele,
@@ -53,6 +54,7 @@ public final class PlacementResolver implements PlacementLookup {
     private final RetryPolicy retry;
     private final Clock clock;
     private final CatalogLookupClient catalogLookupClient;
+    private volatile BiConsumer<String, String> generationDeletedListener = (seriesKey, generation) -> { };
 
     /** {@code cache} é o mesmo do {@link WriteDispatcher} do cliente. */
     PlacementResolver(BoundedRouteCache cache, ClusterRpc rpc, RetryPolicy retry, Clock clock,
@@ -64,8 +66,22 @@ public final class PlacementResolver implements PlacementLookup {
         this.catalogLookupClient = Objects.requireNonNull(catalogLookupClient, "catalogLookupClient");
     }
 
-    /** Grava a lápide de {@code generation} no cache; sem geração, só descarta a entrada. */
+    /**
+     * Quem é avisado, com a série e a geração, de cada geração que o cliente soube apagada: a rota viva dela não pode
+     * devolvê-la ao cache quando sair, mesmo que a lápide já tenha saído ({@link WriteDispatcher#noteGenerationDeleted}).
+     */
+    void generationDeletedListener(BiConsumer<String, String> listener) {
+        this.generationDeletedListener = Objects.requireNonNull(listener, "listener");
+    }
+
+    /**
+     * Grava a lápide de {@code generation} no cache; sem geração, só descarta a entrada. O aviso à rota vem antes: se ela
+     * sair entre os dois, a lápide cobre o que ela gravou. Nunca chamar sob o lock de uma rota.
+     */
     @Override public void noteDeleted(String key, String generation) {
+        if (generation != null) {
+            generationDeletedListener.accept(key, generation);
+        }
         cache.noteDeleted(key, generation);
     }
 

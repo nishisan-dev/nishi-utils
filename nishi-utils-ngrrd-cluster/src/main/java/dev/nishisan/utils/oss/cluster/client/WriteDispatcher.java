@@ -1615,6 +1615,25 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
+     * O cliente soube que a geração {@code generation} de {@code key} foi apagada. A rota viva dela, se houver, guarda
+     * isso e não devolve a geração ao cache quando sair: um lote em voo pode segurá-la até depois de a resposta do líder
+     * tirar a lápide. Não muda as amostras pendentes nem os contextos ligados. Nunca chamar sob {@code route.lock}.
+     */
+    void noteGenerationDeleted(String key, String generation) {
+        SeriesRoute route = lockCurrent(key);
+        if (route == null) {
+            return;
+        }
+        try {
+            if (Objects.equals(route.generation, generation)) {
+                route.generationDeleted = true;
+            }
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
+    /**
      * Rota quiescente (§4.1): nada da série está em andamento, então ela pode sair do mapa sem perder nada, com ou sem
      * contexto ligado (a próxima escrita a recria). Vale quando:
      *
@@ -1717,13 +1736,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /**
      * Grava no cache de rotas o dono, a geração e a recusa terminal da rota que vai sair (§4.2), ainda dentro do
      * {@code compute} que a tira do mapa: a próxima ativação já vê a recusa. Uma geração apagada não vai para o cache
-     * (a lápide é do {@link PlacementLookup#noteDeleted}), e {@code UNSUPPORTED_BY_NODE} é guardado por nó
+     * (a lápide é do {@link PlacementLookup#noteDeleted}), nem quando a lápide já saiu dele: a própria rota sabe, pela
+     * recusa do nó ou por {@link #noteGenerationDeleted}. {@code UNSUPPORTED_BY_NODE} é guardado por nó
      * ({@link #unfencedNodes}). Uma falha do cache só vai para o log: perder a recusa leva a um reenvio que o nó recusa
      * de novo. Sob {@code route.lock}.
      */
     private void recordRetired(SeriesRoute route) {
         RouteCache cache = routeCache;
-        if (cache == null || route.generation == null || route.failureCode == ErrorCode.SERIES_DELETED) {
+        if (cache == null || route.generation == null || route.generationDeleted
+                || route.failureCode == ErrorCode.SERIES_DELETED) {
             return;
         }
         ErrorCode refusal = route.failureCode == ErrorCode.QUARANTINED ? ErrorCode.QUARANTINED
@@ -4908,6 +4929,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
          * como fora do mapa mesmo que {@code routes.get} ainda a devolva. Nunca volta a {@code false}.
          */
         private boolean detached;
+        /**
+         * O cliente soube que a geração da rota foi apagada ({@link WriteDispatcher#noteGenerationDeleted}). Só muda sob
+         * {@link #lock}, e nunca volta a {@code false}: uma geração não é recriada.
+         */
+        private boolean generationDeleted;
         /**
          * A falha da rota já foi entregue ao chamador (por um {@code release}): dispensa {@code isIdle} na remoção,
          * mas não {@code submitted == completed}. Só muda sob {@link #lock}.
