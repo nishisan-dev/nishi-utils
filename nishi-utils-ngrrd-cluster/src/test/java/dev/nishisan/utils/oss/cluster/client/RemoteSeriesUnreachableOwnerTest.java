@@ -1,0 +1,365 @@
+/*
+ *  Copyright (C) 2020-2025 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+
+package dev.nishisan.utils.oss.cluster.client;
+
+import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.oss.Ngrrd;
+import dev.nishisan.utils.oss.api.SeriesNotFoundException;
+import dev.nishisan.utils.oss.cluster.api.ErrorCode;
+import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
+import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.ReadPresetResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesStatusResponse;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
+import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.io.IOException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
+
+import static dev.nishisan.utils.oss.cluster.client.UnreachableOwnerFixture.A;
+import static dev.nishisan.utils.oss.cluster.client.UnreachableOwnerFixture.B;
+import static dev.nishisan.utils.oss.cluster.client.UnreachableOwnerFixture.placement;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Leitura, comando e abertura de um handle cujo dono não responde: quando ele pergunta ao líder e o que faz. */
+@Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+class RemoteSeriesUnreachableOwnerTest {
+
+    private static final long RPC_TIMEOUT_MS = 1_000L;
+
+    private final TestClock clock = new TestClock();
+    private final List<String> calls = new ArrayList<>();
+    private final List<Duration> leaderBudgets = new ArrayList<>();
+    private final Set<String> down = new TreeSet<>();
+    private final RecordingReachability reachability = new RecordingReachability();
+    private ErrorCode downCode = ErrorCode.TIMEOUT;
+    /** Placement da réplica local, que a abertura usa. */
+    private String replicaOwner = A;
+    /** Resposta do líder; {@code null} = ausente. */
+    private SeriesPlacement atLeader = placement(B, PlacementState.ACTIVE);
+    private RuntimeException leaderFailure;
+
+    @Test
+    void leituraComPrazoEstouradoPerguntaAoLiderESegueParaODonoNovo() {
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+
+        handle.readPreset("day");
+        handle.readPreset("day");
+
+        assertEquals(List.of(A, B, B), callsTo(Commands.READ_PRESET), "a segunda leitura já vai ao dono novo");
+        assertEquals(List.of(Duration.ofMillis(RPC_TIMEOUT_MS)), leaderBudgets);
+        assertEquals(List.of("leader " + B), reachability.events, "o dispatcher é avisado para levar as escritas");
+    }
+
+    @Test
+    void leituraComONoSuspeitoPerguntaAntesDaPrimeiraTentativa() {
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+        reachability.unreachable.add(A);
+
+        handle.readPreset("day");
+
+        assertEquals(List.of(B), callsTo(Commands.READ_PRESET));
+        assertEquals(1, leaderBudgets.size());
+    }
+
+    @Test
+    void leituraComONoSuspeitoEOMesmoDonoTentaOProprioNo() {
+        RemoteSeriesHandle handle = openHandle(true);
+        reachability.unreachable.add(A);
+        atLeader = placement(A, PlacementState.ACTIVE);
+
+        handle.readPreset("day");
+
+        assertEquals(List.of(A), callsTo(Commands.READ_PRESET));
+        assertEquals(List.of("leader " + A), reachability.events, "o dono atual também cancela um movimento anotado");
+    }
+
+    @Test
+    void handleSomenteLeituraTambemSegue() {
+        RemoteSeriesHandle handle = openHandle(false);
+        down.add(A);
+
+        handle.readPreset("day");
+
+        assertEquals(List.of(A, B), callsTo(Commands.READ_PRESET));
+    }
+
+    @Test
+    void checkpointSegueParaODonoNovo() {
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+
+        handle.checkpoint();
+
+        assertEquals(List.of(A, B), callsTo(Commands.CHECKPOINT));
+    }
+
+    @Test
+    void falhaImediataSoPerguntaDepoisDaSegundaComUmSegundoDeFalhaContinua() {
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+        downCode = ErrorCode.REMOTE_ERROR;
+
+        handle.readPreset("day");
+
+        List<String> reads = callsTo(Commands.READ_PRESET);
+        assertEquals(B, reads.get(reads.size() - 1));
+        assertTrue(reads.size() >= 3, "pelo menos duas falhas em A: " + reads);
+        assertEquals(1, leaderBudgets.size());
+        assertTrue(clock.millis() >= 1_000L, "consultou depois de " + clock.millis() + " ms");
+    }
+
+    @Test
+    void semRespostaDoLiderAOperacaoSegueNoDonoAtualAteOPrazo() {
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+        leaderFailure = new NgrrdClusterException(ErrorCode.NO_LEADER, "sem líder");
+
+        assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+
+        assertFalse(callsTo(Commands.READ_PRESET).contains(B));
+        assertTrue(leaderBudgets.size() >= 2, "repete a consulta: " + leaderBudgets.size());
+        assertTrue(leaderBudgets.size() <= 6, "no máximo uma a cada 2 s: " + leaderBudgets.size());
+        assertTrue(reachability.events.isEmpty());
+        assertTrue(clock.millis() <= 11_000L, "prazo da operação: " + clock.millis());
+    }
+
+    @Test
+    void ausenteOuMigrandoNoLiderNaoFechaOHandleNemMudaODono() {
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+        atLeader = null;
+        assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+        atLeader = placement(A, PlacementState.MIGRATING);
+        assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+        assertFalse(callsTo(Commands.READ_PRESET).contains(B));
+
+        down.clear();
+        handle.readPreset("day");
+        List<String> reads = callsTo(Commands.READ_PRESET);
+        assertEquals(A, reads.get(reads.size() - 1));
+    }
+
+    @Test
+    void aberturaUsaOPlacementDoLiderEAvisaODispatcher() {
+        down.add(A);
+        RemoteSeriesHandle handle = newHandle(true);
+
+        handle.open();
+
+        assertEquals(List.of(A, B), callsTo(Commands.OPEN), "a réplica local ainda aponta A");
+        // Antes do primeiro OPEN aceito não há geração: só o OPEN avisa.
+        assertEquals(List.of("opened " + B), reachability.events);
+        handle.readPreset("day");
+        assertEquals(List.of(B), callsTo(Commands.READ_PRESET));
+    }
+
+    @Test
+    void fechamentoPulaOCloseDeNoInalcancavel() {
+        RemoteSeriesHandle handle = openHandle(true);
+        reachability.unreachable.add(A);
+
+        handle.close(Duration.ofSeconds(5));
+
+        assertTrue(callsTo(Commands.CLOSE).isEmpty());
+        assertTrue(leaderBudgets.isEmpty(), "o fechamento não consulta o líder");
+    }
+
+    private RemoteSeriesHandle openHandle(boolean writable) {
+        RemoteSeriesHandle handle = newHandle(writable);
+        handle.open();
+        calls.clear();
+        reachability.events.clear();
+        return handle;
+    }
+
+    private RemoteSeriesHandle newHandle(boolean writable) {
+        RemoteSeriesHandle handle = new RemoteSeriesHandle("series", "yaml", "hash", Map.of(),
+                Ngrrd.OpenOptions.defaults().withCreateIfMissing(writable), new Lookup(), new Rpc(), new Buffer(),
+                new RetryPolicy(Duration.ofSeconds(10), Duration.ofMillis(5), Duration.ofMillis(10)),
+                Duration.ofMillis(RPC_TIMEOUT_MS), Duration.ofSeconds(5), clock, (key, closed) -> { },
+                CapabilityFixtures.advertisingAll(), () -> false);
+        handle.reachability(reachability);
+        return handle;
+    }
+
+    private List<String> callsTo(String command) {
+        return calls.stream().filter(call -> call.startsWith(command + " "))
+                .map(call -> call.substring(command.length() + 1)).toList();
+    }
+
+    private final class Rpc implements ClusterRpc {
+        @Override
+        public <R> R call(NodeId target, String command, Object body, Class<R> type) {
+            throw new AssertionError("toda chamada tem prazo explícito");
+        }
+
+        @Override
+        public <R> R call(NodeId target, String command, Object body, Class<R> type, Duration timeout) {
+            calls.add(command + " " + target.value());
+            if (down.contains(target.value())) {
+                // Estouro de prazo gasta o prazo da tentativa; falha imediata, 300 ms.
+                clock.advance(downCode == ErrorCode.TIMEOUT ? timeout.toMillis() : 300L);
+                // A causa de I/O é o que distingue a falha de transporte de um erro respondido pelo nó.
+                throw new NgrrdClusterException(downCode, "nó fora do ar: " + target.value(),
+                        new IOException("sem conexão"));
+            }
+            if (type == ReadPresetResponse.class) {
+                return type.cast(new ReadPresetResponse(SeriesStatus.OK, target.value(), Map.of(), null));
+            }
+            return type.cast(new SeriesStatusResponse(SeriesStatus.OK, target.value(), null, Boolean.TRUE));
+        }
+
+        @Override
+        public NodeId localId() {
+            return NodeId.of("client");
+        }
+
+        @Override
+        public Optional<NodeId> leaderId() {
+            return Optional.of(NodeId.of("leader"));
+        }
+    }
+
+    private final class Lookup implements PlacementLookup {
+        @Override
+        public SeriesPlacement resolve(String seriesKey, String definitionHashHex) {
+            return placement(replicaOwner, PlacementState.ACTIVE);
+        }
+
+        @Override
+        public SeriesPlacement resolveExisting(String seriesKey, Duration maxWait) {
+            return placement(replicaOwner, PlacementState.ACTIVE);
+        }
+
+        @Override
+        public SeriesPlacement resolveExistingAtLeader(String seriesKey, Duration maxWait) {
+            leaderBudgets.add(maxWait);
+            if (leaderFailure != null) {
+                throw leaderFailure;
+            }
+            if (atLeader == null) {
+                throw new SeriesNotFoundException(seriesKey, SeriesNotFoundException.Reason.NOT_PLACED);
+            }
+            return atLeader;
+        }
+
+        @Override
+        public Optional<SeriesPlacement> placementCached(String seriesKey) {
+            return Optional.of(placement(replicaOwner, PlacementState.ACTIVE));
+        }
+
+        @Override
+        public void invalidate(String seriesKey) {
+        }
+
+        @Override
+        public void noteOwner(String seriesKey, String ownerNodeId) {
+            replicaOwner = ownerNodeId;
+        }
+    }
+
+    private static final class Buffer implements WriteBuffer {
+        @Override
+        public void enqueue(String ownerNodeId, SeriesWrite write) {
+        }
+
+        @Override
+        public void flushNodeSync(String ownerNodeId) {
+        }
+
+        @Override
+        public void flushNodeSync(String ownerNodeId, Duration maxWait) {
+        }
+    }
+
+    private static final class RecordingReachability implements OwnerReachability {
+        final Set<String> unreachable = new TreeSet<>();
+        final List<String> events = new ArrayList<>();
+        private long asks;
+
+        @Override
+        public boolean unreachable(String nodeId) {
+            return unreachable.contains(nodeId);
+        }
+
+        @Override
+        public long nextAsk() {
+            return ++asks;
+        }
+
+        @Override
+        public void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask) {
+            events.add("leader " + ownerNodeId);
+        }
+
+        @Override
+        public void opened(String seriesKey, String generation, String ownerNodeId, long ask) {
+            events.add("opened " + ownerNodeId);
+        }
+    }
+
+    private static final class TestClock extends Clock {
+        private long now;
+
+        void advance(long millis) {
+            now += millis;
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return Instant.ofEpochMilli(now);
+        }
+
+        @Override
+        public long millis() {
+            return now;
+        }
+    }
+}
