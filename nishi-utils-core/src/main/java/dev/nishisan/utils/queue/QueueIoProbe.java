@@ -34,8 +34,6 @@ final class QueueIoProbe {
         DATA_WRITE,
         /** Syncing {@code data.log}. */
         DATA_SYNC,
-        /** Cutting off {@code data.log} what a failed append left there. */
-        DATA_TRUNCATE,
         /** Writing {@code queue.meta}; already durable on return when fsync is on. */
         META_WRITE,
         /** Syncing {@code queue.meta} on demand. */
