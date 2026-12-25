@@ -256,7 +256,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final ExecutorService ownerRoundPool = Executors.newThreadPerTaskExecutor(
             Thread.ofVirtual().name("ngrrd-owner-round-", 0).factory());
     private final AtomicBoolean ownerRoundRunning = new AtomicBoolean(false);
-    /** Conferência da cerca em curso por destino, para donos informados a handles ({@link #followLeaderOwner}). */
+    /** Conferência da cerca em curso por destino ({@link #followAfterFencingCheck}). */
     private final ConcurrentMap<String, OwnerFencingCheck> ownerFencingChecks = new ConcurrentHashMap<>();
     /** Identidade dos episódios de nó inalcançável, única no dispatcher. */
     private final AtomicLong unreachableEpisodes = new AtomicLong();
@@ -533,11 +533,37 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
         NgrrdClusterException refusal(String nodeId);
 
-        /** Como {@link #refusal(String)}, esperando no máximo {@code maxWait} por um status que ainda não apareceu. */
-        default NgrrdClusterException refusal(String nodeId, Duration maxWait) {
-            return refusal(nodeId);
+        /**
+         * Como {@link #refusal(String)}, esperando no máximo {@code maxWait} por um status que ainda não apareceu e
+         * separando a capacidade confirmada da que não se conseguiu confirmar. A implementação padrão só conhece a
+         * recusa: sem ela, o nó conta como quem anuncia a capacidade.
+         */
+        default FencingAnswer check(String nodeId, Duration maxWait) {
+            NgrrdClusterException found = refusal(nodeId);
+            if (found == null) {
+                return FencingAnswer.ADVERTISED;
+            }
+            return found.code() == ErrorCode.UNSUPPORTED_BY_NODE ? FencingAnswer.refused(found)
+                    : FencingAnswer.UNKNOWN;
         }
     }
+
+    /**
+     * Resultado de uma conferência de {@code write.fencing}.
+     *
+     * @param refusal a recusa a dar às rotas com epoch; só com {@link NodeCapabilities.Support#REFUSED}
+     */
+    record FencingAnswer(NodeCapabilities.Support support, NgrrdClusterException refusal) {
+        static final FencingAnswer ADVERTISED = new FencingAnswer(NodeCapabilities.Support.ADVERTISED, null);
+        static final FencingAnswer UNKNOWN = new FencingAnswer(NodeCapabilities.Support.UNKNOWN, null);
+
+        static FencingAnswer refused(NgrrdClusterException refusal) {
+            return new FencingAnswer(NodeCapabilities.Support.REFUSED, refusal);
+        }
+    }
+
+    /** Conferência de {@code write.fencing} memorizada: quando terminou ({@code nanoTime}) e se o nó anuncia. */
+    private record FencingMemo(long finishedAtNanos, boolean advertised) { }
 
     /** Intervalo mínimo entre dois {@code NGRRD_WRITER_UNFENCED} do mesmo nó. */
     static final long UNFENCED_WARN_INTERVAL_MS = 60_000L;
@@ -553,13 +579,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /** Avisos {@code NGRRD_WRITER_UNFENCED} suprimidos por nó desde o último emitido. */
     private final ConcurrentMap<String, LongAdder> suppressedUnfencedWarns = new ConcurrentHashMap<>();
     /**
-     * Validade da conferência de {@code write.fencing} por nó que não recusou (capacidade presente ou status
-     * desconhecido): um líder lento custa no máximo uma espera por nó nessa janela (e não uma por série redirecionada
-     * na mesma drenagem). Uma recusa nunca é memorizada.
+     * Validade da conferência de {@code write.fencing} por nó que não recusou. A capacidade presente vale para todos; o
+     * status desconhecido, só para os redirecionamentos, que esperam pela conferência ({@link #fencingRefusal}): um
+     * líder lento lhes custa no máximo uma espera por nó nessa janela, e não uma por série redirecionada na mesma
+     * drenagem. Uma recusa nunca é memorizada.
      */
     static final long FENCING_CHECK_TTL_MS = 2_000L;
-    /** Quando terminou a última conferência de {@code write.fencing} de cada nó que não recusou ({@code nanoTime}). */
-    private final ConcurrentMap<String, Long> fencingChecks = new ConcurrentHashMap<>();
+    /** Última conferência de {@code write.fencing} de cada nó que não recusou. */
+    private final ConcurrentMap<String, FencingMemo> fencingChecks = new ConcurrentHashMap<>();
 
     /**
      * Política da cerca por escritor no cliente (8.16.0): {@code requireFencing} ({@code client.requireFencing}, D40)
@@ -580,41 +607,49 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (route.writerEpoch <= 0 || newOwner == null || newOwner.equals(currentOwner)) {
             return null;
         }
-        return nodeFencingRefusal(newOwner, maxWait);
+        if (freshFencingMemo(newOwner) != null) {
+            return null;
+        }
+        FencingAnswer answer = checkFencing(newOwner, maxWait);
+        if (answer.support() == NodeCapabilities.Support.UNKNOWN) {
+            fencingChecks.put(newOwner, new FencingMemo(System.nanoTime(), false));
+        }
+        return answer.refusal();
     }
 
     /**
-     * Recusa confirmada de {@code write.fencing} por {@code newOwner}, ou {@code null}. Uma falha inesperada da
-     * conferência vai para o log e não recusa. A espera por um status que não aparece é de no máximo {@code maxWait}; se
-     * ela o gastou inteiro, o resultado não é memorizado, porque um prazo curto não pode responder pelas conferências
-     * seguintes, com mais tempo.
+     * Confere {@code write.fencing} de {@code nodeId}, esperando no máximo {@code maxWait} por um status que não
+     * aparece. Uma falha inesperada vai para o log e conta como desconhecido. Só a capacidade presente é memorizada
+     * aqui: uma recusa é conferida de novo a cada vez, porque um nó que acaba de anunciar {@code write.fencing} (rolling
+     * upgrade) não pode tornar uma rota terminal por uma resposta de até 2 s atrás.
      */
-    private NgrrdClusterException nodeFencingRefusal(String newOwner, Duration maxWait) {
-        Long checkedAt = fencingChecks.get(newOwner);
-        if (checkedAt != null && System.nanoTime() - checkedAt < TimeUnit.MILLISECONDS.toNanos(FENCING_CHECK_TTL_MS)) {
-            return null;
-        }
-        NgrrdClusterException refusal;
-        long startedAt = System.nanoTime();
+    private FencingAnswer checkFencing(String nodeId, Duration maxWait) {
+        FencingAnswer answer;
         try {
-            NgrrdClusterException found = fencingSupport.refusal(newOwner, maxWait);
-            refusal = found != null && found.code() == ErrorCode.UNSUPPORTED_BY_NODE ? found : null;
+            answer = fencingSupport.check(nodeId, maxWait);
         } catch (RuntimeException e) {
-            LOGGER.log(Level.FINE, e, () -> "Falha ao conferir write.fencing em " + newOwner);
-            refusal = null;
+            LOGGER.log(Level.FINE, e, () -> "Falha ao conferir write.fencing em " + nodeId);
+            answer = FencingAnswer.UNKNOWN;
         }
-        if (refusal == null) {
-            // Só "sem recusa" (capacidade presente ou status desconhecido) é memorizado: uma recusa é conferida de novo
-            // a cada redirecionamento, porque um nó que acaba de anunciar write.fencing (rolling upgrade) não pode
-            // tornar uma rota terminal por uma resposta de até 2 s atrás.
-            long finishedAt = System.nanoTime();
-            if (finishedAt - startedAt < TimeUnit.MILLISECONDS.toNanos(maxWait.toMillis())) {
-                fencingChecks.put(newOwner, finishedAt);
-            }
-        } else {
-            fencingChecks.remove(newOwner);
+        switch (answer.support()) {
+            case ADVERTISED -> fencingChecks.put(nodeId, new FencingMemo(System.nanoTime(), true));
+            case REFUSED -> fencingChecks.remove(nodeId);
+            case UNKNOWN -> { }
         }
-        return refusal;
+        return answer;
+    }
+
+    /** Conferência memorizada de {@code nodeId} ainda na validade, ou {@code null}. */
+    private FencingMemo freshFencingMemo(String nodeId) {
+        FencingMemo memo = fencingChecks.get(nodeId);
+        return memo != null && System.nanoTime() - memo.finishedAtNanos()
+                < TimeUnit.MILLISECONDS.toNanos(FENCING_CHECK_TTL_MS) ? memo : null;
+    }
+
+    /** {@code nodeId} anuncia {@code write.fencing}, por uma conferência ainda na validade. Não bloqueia. */
+    private boolean knownToFence(String nodeId) {
+        FencingMemo memo = freshFencingMemo(nodeId);
+        return memo != null && memo.advertised();
     }
 
     /**
@@ -3731,25 +3766,35 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /**
      * Dono informado pelo líder a um handle. Não bloqueia: se for preciso conferir {@code write.fencing} do dono novo, o
      * que pode esperar por uma leitura no líder, a conferência é feita numa thread à parte, que leva a série quando
-     * terminar. O número de ordem {@code ask} resolve o que chegar nesse meio tempo.
-     *
-     * <p>Há no máximo uma conferência em curso por destino, em {@link #ownerFencingChecks}: quem chega durante ela só
-     * acrescenta a sua série, uma entrada por série. Com o destino sem responder, as threads presas não passam do número
-     * de nós, por mais leituras que cheguem.</p>
+     * terminar ({@link #followAfterFencingCheck}).
      */
     private void followLeaderOwner(String seriesKey, String generation, String owner, long ask) {
         SeriesRoute route = routes.get(seriesKey);
         if (route == null) {
             return;
         }
-        if (!needsFencingCheck(route, owner)) {
+        if (needsFencingCheck(route, owner) && !knownToFence(owner)) {
+            followAfterFencingCheck(owner, List.of(new OwnerAnswer(route, generation, ask, null)));
+        } else {
             followKnownOwner(route, generation, owner, ask, true);
-            return;
         }
-        OwnerAnswer answer = new OwnerAnswer(route, generation, ask);
+    }
+
+    /**
+     * Leva as séries de {@code answers} para {@code owner} depois de conferir {@code write.fencing} dele numa thread à
+     * parte; volta na hora. O número de ordem de cada resposta resolve o que chegar nesse meio tempo.
+     *
+     * <p>Há no máximo uma conferência em curso por destino, em {@link #ownerFencingChecks}: quem chega durante ela,
+     * leitura ou rodada, só acrescenta as suas séries, uma entrada por série. Com o destino sem responder, as threads
+     * presas não passam do número de nós, por mais leituras que cheguem, e as séries de outros destinos seguem.</p>
+     */
+    private void followAfterFencingCheck(String owner, Collection<OwnerAnswer> answers) {
         OwnerFencingCheck check = ownerFencingChecks.compute(owner, (ignored, current) -> {
             OwnerFencingCheck joined = current != null ? current : new OwnerFencingCheck();
-            joined.waiting.merge(seriesKey, answer, (known, late) -> late.ask() > known.ask() ? late : known);
+            for (OwnerAnswer answer : answers) {
+                joined.waiting.merge(answer.route().key, answer,
+                        (known, late) -> late.ask() > known.ask() ? late : known);
+            }
             return joined;
         });
         if (!check.started.compareAndSet(false, true)) {
@@ -3771,18 +3816,27 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private void runOwnerFencingCheck(String owner, OwnerFencingCheck check) {
         NgrrdClusterException refusal;
         try {
-            refusal = nodeFencingRefusal(owner, fencingWait(OWNER_LOOKUP_MAX_WAIT.toMillis()));
+            refusal = checkFencing(owner, fencingWait(OWNER_LOOKUP_MAX_WAIT.toMillis())).refusal();
         } finally {
             ownerFencingChecks.remove(owner, check);
         }
         boolean moved = false;
+        // Por nó das rodadas: as séries movidas e as recusadas.
+        Map<String, int[]> roundMoves = new HashMap<>();
         for (OwnerAnswer answer : check.waiting.values()) {
             try {
                 SeriesRoute route = answer.route();
-                if (isCurrentGeneration(route, answer.generation())) {
-                    // A recusa só vale para quem ainda tem época e ainda está em outro nó.
-                    NgrrdClusterException applied = needsFencingCheck(route, owner) ? refusal : null;
-                    moved |= moveToOwner(route, owner, applied, answer.ask(), true) == MoveOutcome.MOVED;
+                if (!isCurrentGeneration(route, answer.generation())) {
+                    continue;
+                }
+                // A recusa só vale para quem ainda tem época e ainda está em outro nó.
+                NgrrdClusterException applied = needsFencingCheck(route, owner) ? refusal : null;
+                MoveOutcome outcome = moveToOwner(route, owner, applied, answer.ask(), true);
+                moved |= outcome == MoveOutcome.MOVED;
+                if (answer.roundNode() != null
+                        && (outcome == MoveOutcome.MOVED || outcome == MoveOutcome.REFUSED)) {
+                    roundMoves.computeIfAbsent(answer.roundNode(), ignored -> new int[2])
+                            [outcome == MoveOutcome.MOVED ? 0 : 1]++;
                 }
             } catch (RuntimeException e) {
                 LOGGER.log(Level.WARNING, e, () -> "Falha ao levar as escritas de " + answer.route().key + " para "
@@ -3792,19 +3846,24 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (moved) {
             scheduleFlush(owner, buffers.get(owner));
         }
+        roundMoves.forEach((node, counts) -> logMoves(node, counts[0], counts[1]));
     }
 
-    /** Conferência de {@code write.fencing} de um dono informado a handles, com as séries que esperam por ela. */
+    /** Conferência de {@code write.fencing} de um dono informado pelo líder, com as séries que esperam por ela. */
     private static final class OwnerFencingCheck {
         /** Resposta mais nova de cada série. Só muda dentro do {@code compute} do mapa; depois de sair dele, não muda. */
         private final Map<String, OwnerAnswer> waiting = new HashMap<>();
         private final AtomicBoolean started = new AtomicBoolean(false);
     }
 
-    /** O líder informou o dono da série na consulta {@code ask}. */
-    private record OwnerAnswer(SeriesRoute route, String generation, long ask) { }
+    /**
+     * O líder informou o dono da série na consulta {@code ask}.
+     *
+     * @param roundNode nó da rodada que perguntou, para o log; {@code null} se quem perguntou foi um handle
+     */
+    private record OwnerAnswer(SeriesRoute route, String generation, long ask, String roundNode) { }
 
-    /** A rota tem época e {@code owner} é outro nó: movê-la passa por {@link #fencingRefusal}, que pode bloquear. */
+    /** A rota tem época e {@code owner} é outro nó: movê-la exige conferir {@code write.fencing} dele. */
     private static boolean needsFencingCheck(SeriesRoute route, String owner) {
         route.lock.lock();
         try {
@@ -4069,8 +4128,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /**
      * Pergunta ao líder o dono das séries de {@code page} e aplica a resposta. Devolve quantas têm outro dono (movidas,
-     * com o movimento anotado ou recusadas pela cerca), ou {@code -1} se a página falhou, o prazo do fechamento acabou
-     * ou o nó voltou a responder no meio: nesses casos nada é aplicado.
+     * com o movimento anotado ou à espera da conferência da cerca), ou {@code -1} se a página falhou, o prazo do
+     * fechamento acabou ou o nó voltou a responder no meio: nesses casos nada é aplicado.
      */
     private int askOwners(String node, NodeBuffer buf, long episode, List<SeriesRoute> page) {
         long maxWaitMs = Math.min(OWNER_LOOKUP_MAX_WAIT.toMillis(), retryPolicy.timeout().toMillis());
@@ -4080,7 +4139,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (maxWaitMs <= 0) {
             return -1;
         }
-        long deadlineMs = clock.millis() + maxWaitMs;
         List<String> keys = new ArrayList<>(page.size());
         for (SeriesRoute route : page) {
             keys.add(route.key);
@@ -4101,22 +4159,22 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (!buf.unreachable || buf.unreachableEpisode != episode) {
             return -1;
         }
-        return applyOwnerAnswers(node, page, found, ask, deadlineMs);
+        return applyOwnerAnswers(node, page, found, ask);
     }
 
     /**
-     * Aplica a resposta {@code found} da consulta {@code ask}; devolve quantas séries têm outro dono. As conferências da
-     * cerca esperam só o que resta da página, até {@code deadlineMs}.
+     * Aplica a resposta {@code found} da consulta {@code ask}; devolve quantas séries têm outro dono. Não espera pelas
+     * conferências da cerca, que levam as séries delas depois ({@link #followAfterFencingCheck}): um destino que não
+     * responde não segura a rodada, que é uma só para todos os nós.
      */
-    private int applyOwnerAnswers(String node, List<SeriesRoute> page, Map<String, SeriesPlacement> found, long ask,
-            long deadlineMs) {
+    private int applyOwnerAnswers(String node, List<SeriesRoute> page, Map<String, SeriesPlacement> found, long ask) {
         int moved = 0;
         int noted = 0;
-        int refused = 0;
+        int checking = 0;
         int absent = 0;
         String absentExample = null;
-        // D9: uma conferência de write.fencing por destino por página, fora de qualquer lock.
-        Map<String, Optional<NgrrdClusterException>> refusals = new HashMap<>();
+        // D9: séries com época à espera da conferência de write.fencing, uma por destino por página.
+        Map<String, List<OwnerAnswer>> toCheck = new HashMap<>();
         Set<String> destinations = new HashSet<>();
         for (SeriesRoute route : page) {
             SeriesPlacement placement = found.get(route.key);
@@ -4135,10 +4193,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 continue;
             }
             // Contra o dono atual da rota, que pode já não ser o nó da página.
-            NgrrdClusterException refusal = !needsFencingCheck(route, owner) ? null
-                    : refusals.computeIfAbsent(owner, to -> Optional.ofNullable(fencingRefusal(route, null, to,
-                            fencingWait(deadlineMs - clock.millis())))).orElse(null);
-            MoveOutcome outcome = moveToOwner(route, owner, refusal, ask, true);
+            if (needsFencingCheck(route, owner) && !knownToFence(owner)) {
+                toCheck.computeIfAbsent(owner, ignored -> new ArrayList<>())
+                        .add(new OwnerAnswer(route, route.generation, ask, node));
+                if (node.equals(owner)) {
+                    noteSameOwner(route);
+                } else {
+                    checking++;
+                }
+                continue;
+            }
+            MoveOutcome outcome = moveToOwner(route, owner, null, ask, true);
             if (outcome == MoveOutcome.MOVED) {
                 destinations.add(owner);
             }
@@ -4151,19 +4216,20 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 case MOVED -> moved++;
                 // Contada só quando sair de fato, no fim do lote em voo (applyPendingMoves).
                 case NOTED -> noted++;
-                case REFUSED -> refused++;
-                case KEPT -> { }
+                // REFUSED não acontece sem recusa a aplicar: ela sai da conferência à parte.
+                case REFUSED, KEPT -> { }
             }
         }
         for (String destination : destinations) {
             scheduleFlush(destination, buffers.get(destination));
         }
-        logMoves(node, moved, refused);
+        toCheck.forEach(this::followAfterFencingCheck);
+        logMoves(node, moved, 0);
         if (absent > 0 && allowLog(lastOwnerRoundAbsentLogMs)) {
             LOGGER.warning("NGRRD_CLIENT_OWNER_ABSENT nó=" + node + " séries=" + absent + " exemplo=" + absentExample
                     + ": o líder não conhece a série; as escritas ficam retidas até o nó voltar ou o cliente fechar");
         }
-        return moved + noted + refused;
+        return moved + noted + checking;
     }
 
     private void noteAsked(SeriesRoute route, long episode) {

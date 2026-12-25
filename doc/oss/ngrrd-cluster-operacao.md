@@ -1707,6 +1707,7 @@ o cliente 8.16 pergunta ao líder (`ngrrd.catalog.lookup`) quando o nó deixa de
   pergunta até ele voltar. Para desligar um nó de vez, drene antes e espere `DRAINED`.
 - **Cerca por escritor:** se o dono novo não anuncia `write.fencing`, a série com época não é movida: ela passa a
   terminal com `UNSUPPORTED_BY_NODE`, como num redirecionamento (`INFO NGRRD_CLIENT_OWNER_MOVE_REFUSED nó= séries=`).
+  A conferência é feita à parte, por até 5 s: não segura leituras nem as séries de outros nós.
 - **Troca de líder:** uma colocação confirmada pode se perder numa queda do líder. Se o líder novo voltar a apontar o
   dono anterior, a série volta para ele; vale sempre a resposta da consulta mais recente. Se a mais recente diz que a
   série está migrando, ou que o líder não a conhece, um movimento que esperava o fim de um lote é cancelado.
@@ -1720,8 +1721,9 @@ o cliente 8.16 pergunta ao líder (`ngrrd.catalog.lookup`) quando o nó deixa de
 - **Leituras, `checkpoint`, `flush` e `open`** fazem a mesma pergunta quando a própria chamada falha (no máximo uma a
   cada 2 s por operação) e seguem no dono novo. Com o nó já dado como inalcançável, a pergunta sai antes da tentativa,
   com até um quarto do prazo, uma vez a cada 2 s por handle e até 8 ao mesmo tempo por nó. As outras operações tentam o
-  nó com até três quartos do prazo e deixam o resto para a pergunta, se ele não responder. O **`close()`** pergunta sem atraso, dentro do `closeTimeout`, e pula o `CLOSE` remoto do nó
-  parado. Abrir um handle somente leitura não muda o destino das escritas.
+  nó com até três quartos do prazo e deixam o resto para a pergunta, se ele não responder. O **`close()`**
+  pergunta sem atraso, dentro do `closeTimeout`, e pula o `CLOSE` remoto do nó parado. Abrir um handle somente leitura
+  não muda o destino das escritas.
 
 ### Manutenção de nó
 

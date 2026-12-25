@@ -392,17 +392,19 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         return new WriteDispatcher.FencingSupport() {
             @Override
             public NgrrdClusterException refusal(String nodeId) {
-                return refusal(nodeId, maxWait);
+                return check(nodeId, maxWait).refusal();
             }
 
             @Override
-            public NgrrdClusterException refusal(String nodeId, Duration remaining) {
+            public WriteDispatcher.FencingAnswer check(String nodeId, Duration remaining) {
                 Duration limit = remaining.compareTo(maxWait) < 0 ? remaining : maxWait;
-                return capabilities.probe(nodeId, StorageCapabilities.WRITE_FENCING, limit)
-                        == NodeCapabilities.Support.REFUSED
-                        ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
-                                nodeId + " não anuncia " + StorageCapabilities.WRITE_FENCING)
-                        : null;
+                return switch (capabilities.probe(nodeId, StorageCapabilities.WRITE_FENCING, limit)) {
+                    case ADVERTISED -> WriteDispatcher.FencingAnswer.ADVERTISED;
+                    case UNKNOWN -> WriteDispatcher.FencingAnswer.UNKNOWN;
+                    case REFUSED -> WriteDispatcher.FencingAnswer.refused(new NgrrdClusterException(
+                            ErrorCode.UNSUPPORTED_BY_NODE, nodeId + " não anuncia "
+                                    + StorageCapabilities.WRITE_FENCING));
+                };
             }
         };
     }

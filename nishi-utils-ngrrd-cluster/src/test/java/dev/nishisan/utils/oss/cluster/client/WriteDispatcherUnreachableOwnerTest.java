@@ -29,6 +29,7 @@ import dev.nishisan.utils.oss.cluster.client.UnreachableOwnerFixture.FakeLeader;
 import dev.nishisan.utils.oss.cluster.client.UnreachableOwnerFixture.FakeNodes;
 import dev.nishisan.utils.oss.cluster.client.UnreachableOwnerFixture.Gate;
 import dev.nishisan.utils.oss.cluster.client.UnreachableOwnerFixture.LeaderAnswer;
+import dev.nishisan.utils.oss.cluster.client.WriteDispatcher.FencingAnswer;
 import dev.nishisan.utils.oss.cluster.client.WriteDispatcher.OwnerRoundTiming;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
@@ -1141,9 +1142,11 @@ class WriteDispatcherUnreachableOwnerTest {
         assertTrue(nodes.delivered(B, Y).isEmpty());
     }
 
-    /** Conferências da cerca com o prazo recebido em cada uma; nunca recusa. */
+    /** Conferências da cerca com o prazo recebido em cada uma; respondem {@link #answer}, depois de {@link #gate}. */
     private static final class RecordingFencing implements WriteDispatcher.FencingSupport {
         private final List<Duration> budgets = new CopyOnWriteArrayList<>();
+        private volatile FencingAnswer answer = FencingAnswer.ADVERTISED;
+        private volatile Gate gate;
 
         @Override
         public NgrrdClusterException refusal(String nodeId) {
@@ -1151,9 +1154,13 @@ class WriteDispatcherUnreachableOwnerTest {
         }
 
         @Override
-        public NgrrdClusterException refusal(String nodeId, Duration maxWait) {
+        public FencingAnswer check(String nodeId, Duration maxWait) {
             budgets.add(maxWait);
-            return null;
+            Gate held = gate;
+            if (held != null) {
+                held.pass();
+            }
+            return answer;
         }
     }
 
@@ -1178,19 +1185,96 @@ class WriteDispatcherUnreachableOwnerTest {
         assertTrue(fencing.budgets.get(1).toMillis() <= 300L, "restava do fechamento: " + fencing.budgets.get(1));
     }
 
+    /**
+     * A conferência iniciada por uma página de prazo curto (1 s) tem o teto fixo, e não o dela: a série de um handle que
+     * entra depois divide a mesma conferência sem herdar aquele prazo, e as duas saem.
+     */
     @Test
-    void conferenciaDaCercaNaPaginaRecebeOQueRestaDaPagina() {
-        newDispatcher();
+    void serieQueEntraNumaConferenciaEmCursoNaoHerdaOPrazoDeQuemAIniciou() throws Exception {
+        newDispatcher(1_000, 100, BufferFullPolicy.BLOCK, WriteFailureReporting.BARRIER,
+                new RetryPolicy(Duration.ofSeconds(1), Duration.ofMillis(5), Duration.ofMillis(40)), key -> true, 0L);
         RecordingFencing fencing = new RecordingFencing();
+        Gate check = new Gate();
+        fencing.gate = check;
         dispatcher.fencingPolicy(false, fencing);
         nodes.down.put(A, ErrorCode.REMOTE_ERROR);
-        leader.owner(B);
+        AtomicInteger answers = new AtomicInteger();
+        leader.rule = key -> {
+            if (answers.incrementAndGet() > 1) {
+                throw new NgrrdClusterException(ErrorCode.NO_LEADER, "sem líder");
+            }
+            return placement(B, PlacementState.ACTIVE);
+        };
+        for (String key : List.of(X, Y)) {
+            dispatcher.beginGeneration(key, GENERATION, A, new Object(), 5L);
+        }
+        write(X, 1, 3);
+        check.awaitEntered();
+        write(Y, 1, 3);
+        OwnerReachability reachability = dispatcher.reachability();
+        reachability.leaderConfirmed(Y, GENERATION, B, reachability.nextAsk());
+
+        check.open();
+        awaitDelivered(B, X, 1, 3);
+        awaitDelivered(B, Y, 1, 3);
+        assertEquals(List.of(WriteDispatcher.OWNER_LOOKUP_MAX_WAIT), fencing.budgets);
+    }
+
+    /** "Desconhecido" não vale para a série seguinte, que confere de novo; "anuncia" vale. */
+    @Test
+    void conferenciaCompartilhadaSoMemorizaACapacidadeConfirmada() {
+        newDispatcher();
+        leaderFails();
+        RecordingFencing fencing = new RecordingFencing();
+        fencing.answer = FencingAnswer.UNKNOWN;
+        dispatcher.fencingPolicy(false, fencing);
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        String z = "series-z";
+        for (String key : List.of(X, Y, z)) {
+            dispatcher.beginGeneration(key, GENERATION, A, new Object(), 5L);
+            write(key, 1, 3);
+        }
+        OwnerReachability reachability = dispatcher.reachability();
+
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
+        awaitDelivered(B, X, 1, 3);
+        fencing.answer = FencingAnswer.ADVERTISED;
+        reachability.leaderConfirmed(Y, GENERATION, B, reachability.nextAsk());
+        awaitDelivered(B, Y, 1, 3);
+        assertEquals(2, fencing.budgets.size(), "o desconhecido de X não respondeu por Y");
+        reachability.leaderConfirmed(z, GENERATION, B, reachability.nextAsk());
+        awaitDelivered(B, z, 1, 3);
+        assertEquals(2, fencing.budgets.size(), "a capacidade confirmada foi memorizada");
+    }
+
+    /** A rodada é uma só para todos os nós: a conferência presa do dono novo de A não atrasa as séries de C. */
+    @Test
+    void conferenciaPresaDeUmDestinoNaoSeguraARodadaDosOutrosNos() throws Exception {
+        String c = "storage-c";
+        String d = "storage-d";
+        newDispatcher();
+        Gate check = new Gate();
+        dispatcher.fencingPolicy(false, nodeId -> {
+            if (nodeId.equals(B)) {
+                check.pass();
+            }
+            return null;
+        });
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        nodes.down.put(c, ErrorCode.REMOTE_ERROR);
+        leader.rule = key -> placement(key.equals(X) ? B : d, PlacementState.ACTIVE);
         dispatcher.beginGeneration(X, GENERATION, A, new Object(), 5L);
         write(X, 1, 3);
+        check.awaitEntered();
 
+        dispatcher.beginGeneration(Y, GENERATION, c, new Object(), 5L);
+        dispatcher.enqueue(c, new SeriesWrite(Y, "in", 1L, 1d, GENERATION));
+        awaitDelivered(d, Y, 1, 1);
+        assertTrue(nodes.delivered(B, X).isEmpty(), "a conferência de B segue presa");
+
+        check.open();
         awaitDelivered(B, X, 1, 3);
-        assertTrue(fencing.budgets.get(0).compareTo(WriteDispatcher.OWNER_LOOKUP_MAX_WAIT) <= 0,
-                "prazo da página: " + fencing.budgets.get(0));
+        assertEquals(0L, dispatcher.samplesFailed());
     }
 
     /** Um número limitado de consultas prévias ao mesmo tempo por nó, somados todos os handles do cliente. */
