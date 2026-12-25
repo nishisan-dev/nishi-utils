@@ -2051,6 +2051,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         try {
             if (!flushPool.awaitTermination(2, TimeUnit.SECONDS)) {
                 flushPool.shutdownNow();
+                // Um envio interrompido devolve o lote: espera pouco por ele, para entrar no descarte abaixo.
+                flushPool.awaitTermination(1, TimeUnit.SECONDS);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -3221,7 +3223,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             if (contradictory) {
                 buf.lock.lock();
                 try {
-                    for (int i = writes.size() - 1; i >= 0; i--) { buf.queue.addFirst(writes.get(i)); }
+                    requeueFront(buf, writes);
                     // Pausada até a resposta do líder, como numa reabertura (reopenAsync).
                     buf.queue.defer(seriesKey, Long.MAX_VALUE);
                 } finally { buf.lock.unlock(); }
@@ -4486,18 +4488,27 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return false;
     }
 
+    /** Devolve {@code writes} à frente de {@code buf}, na ordem; depois do descarte final, conta como falha. */
     private void requeueFront(NodeBuffer buf, List<Pending> writes) {
         if (writes.isEmpty()) {
             return;
         }
         buf.lock.lock();
         try {
-            for (int i = writes.size() - 1; i >= 0; i--) {
-                buf.queue.addFirst(writes.get(i));
+            if (!drained) {
+                for (int i = writes.size() - 1; i >= 0; i--) {
+                    buf.queue.addFirst(writes.get(i));
+                }
+                return;
             }
         } finally {
             buf.lock.unlock();
         }
+        // Lote que voltou depois do descarte final do close(): ninguém mais o enviaria nem o contaria. A conferência é
+        // sob o lock com que o descarte esvazia o buffer: o que entrou antes dele é contado lá, e o resto, aqui.
+        samplesFailedCount.add(writes.size());
+        LOGGER.log(Level.SEVERE, writes.size() + " amostra(s) pendente(s) para " + buf.nodeId
+                + " descartada(s): o envio só terminou depois do fechamento do dispatcher");
     }
 
     /**
@@ -4558,7 +4569,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             buf.lock.lock();
             try {
-                for (int i = writes.size() - 1; i >= 0; i--) { buf.queue.addFirst(writes.get(i)); }
+                requeueFront(buf, writes);
                 pause = buf.queue.pause(key, Long.MAX_VALUE);
             } finally { buf.lock.unlock(); }
         } finally { expected.lock.unlock(); }

@@ -744,6 +744,38 @@ class WriteDispatcherUnreachableOwnerTest {
         stuck.open();
     }
 
+    /** O envio preso é interrompido no fim do orçamento e devolve o lote a tempo de entrar no descarte. */
+    @Test
+    void loteInterrompidoPeloFechamentoEContadoComoFalha() throws Exception {
+        newDispatcher(1_000, 1, BufferFullPolicy.BLOCK);
+        open(X);
+        Gate stuck = nodes.holdNext(A);
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        write(X, 1, 3);
+        stuck.awaitEntered();
+
+        dispatcher.close(Duration.ofMillis(100));
+
+        assertEquals(3L, dispatcher.samplesFailed());
+    }
+
+    /** O envio ignora a interrupção e só falha depois do descarte final: as amostras dele não somem da conta. */
+    @Test
+    void loteQueVoltaDepoisDoDescarteFinalEContadoComoFalha() throws Exception {
+        newDispatcher(1_000, 1, BufferFullPolicy.BLOCK);
+        open(X);
+        Gate stuck = nodes.holdNextIgnoringInterrupts(A);
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        write(X, 1, 3);
+        stuck.awaitEntered();
+
+        dispatcher.close(Duration.ofMillis(100));
+        assertEquals(2L, dispatcher.samplesFailed(), "só as que estavam no buffer");
+
+        stuck.open();
+        Await.untilTrue("a do lote em voo também conta", AWAIT, () -> dispatcher.samplesFailed() == 3L);
+    }
+
     // ------------------------------------------------------------------ respostas que não movem
 
     private enum NoMove { SAME_OWNER, ABSENT, MIGRATING, NO_LEADER, UNSUPPORTED_LEADER, UNEXPECTED_FAILURE }

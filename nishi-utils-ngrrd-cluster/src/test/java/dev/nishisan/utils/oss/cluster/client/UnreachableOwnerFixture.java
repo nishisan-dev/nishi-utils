@@ -69,13 +69,37 @@ final class UnreachableOwnerFixture {
     static final class Gate {
         private final CountDownLatch entered = new CountDownLatch(1);
         private final CountDownLatch released = new CountDownLatch(1);
+        private final boolean ignoringInterrupts;
+
+        Gate() {
+            this(false);
+        }
+
+        private Gate(boolean ignoringInterrupts) {
+            this.ignoringInterrupts = ignoringInterrupts;
+        }
 
         void pass() {
             entered.countDown();
+            if (ignoringInterrupts) {
+                passIgnoringInterrupts();
+                return;
+            }
             try {
                 released.await(60, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            }
+        }
+
+        private void passIgnoringInterrupts() {
+            for (;;) {
+                try {
+                    released.await(60, TimeUnit.SECONDS);
+                    return;
+                } catch (InterruptedException e) {
+                    // Um envio que não reage à interrupção: segue esperando a trava abrir.
+                }
             }
         }
 
@@ -105,6 +129,13 @@ final class UnreachableOwnerFixture {
         /** Segura a próxima chamada a {@code node}; o estado do nó só é lido depois de a trava abrir. */
         Gate holdNext(String node) {
             Gate gate = new Gate();
+            gates.put(node, gate);
+            return gate;
+        }
+
+        /** Como {@link #holdNext}, com uma chamada que não reage à interrupção da thread. */
+        Gate holdNextIgnoringInterrupts(String node) {
+            Gate gate = new Gate(true);
             gates.put(node, gate);
             return gate;
         }
