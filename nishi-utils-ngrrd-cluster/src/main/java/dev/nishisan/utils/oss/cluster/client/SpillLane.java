@@ -66,6 +66,8 @@ final class SpillLane {
     /** Bloco da cabeça, com ao menos uma amostra por sair, ou {@code null}. */
     private Hand front;
     private List<Sample> tail = new ArrayList<>();
+    /** A cauda codificada, ou {@code null} se ela mudou desde a última codificação. */
+    private byte[] encodedTail;
     private final Map<Long, Integer> samplesByRoute = new HashMap<>();
     private long samples;
 
@@ -199,12 +201,22 @@ final class SpillLane {
     /** Põe a amostra no fim da faixa, em memória. */
     void addToTail(Sample sample) {
         tail.add(sample);
+        encodedTail = null;
         added(sample);
     }
 
     /** A amostra {@code index} da cauda saiu da faixa. */
     void removeFromTail(int index) {
         removed(tail.remove(index));
+        encodedTail = null;
+    }
+
+    /** A cauda, não vazia, num bloco; codificada uma vez só enquanto espera por espaço em disco. */
+    byte[] encodedTail() {
+        if (encodedTail == null) {
+            encodedTail = SpillBlockCodec.encode(tail);
+        }
+        return encodedTail;
     }
 
     List<Sample> tail() {
@@ -214,6 +226,7 @@ final class SpillLane {
     /** A cauda foi gravada em disco ou passou para a cabeça. */
     void clearTail() {
         tail = new ArrayList<>();
+        encodedTail = null;
     }
 
     /** Não há bloco por ler entre a varredura e a cauda. */

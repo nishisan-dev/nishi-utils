@@ -117,6 +117,61 @@ class SpillTailRegroupTest {
     }
 
     /**
+     * Spill cheio, com um lote quase completo em memória em cada uma das 31 faixas de destinos parados, e cada série da
+     * principal completa um deles. Gravar todos levaria o disco a quase duas vezes o teto: sem espaço, a série fica na
+     * principal, e as do próprio nó, atrás dela e ainda seladas, saem mesmo assim. Com os destinos de volta, tudo sai,
+     * em ordem.
+     */
+    @Test
+    void semEspacoNoTetoASerieDeDestinoParadoFicaNaPrincipalEAsOutrasSaem() throws Exception {
+        int batch = 10;
+        String key = "k".repeat(1_000);
+        long blockBytes = blockBytes(key, batch);
+        long ownRoute = 1L;
+        try (Fixture fixture = new Fixture(batch, 200L * blockBytes)) {
+            for (int i = 0; i < PARKED; i++) {
+                fixture.park("parado-" + i, PARKED_ROUTES + i);
+                fixture.offer(PARKED_ROUTES + i, key + i);
+            }
+            fixture.await("cabeças das faixas", () -> fixture.spill.laneCount() == PARKED && fixture.memoryEmpty());
+            for (int i = 0; i < PARKED; i++) {
+                for (int n = 1; n < batch; n++) {
+                    long route = PARKED_ROUTES + 100L * n + i;
+                    fixture.park("parado-" + i, route);
+                    fixture.offer(route, key + route);
+                }
+            }
+            fixture.await("caudas", () -> fixture.settled(PARKED * (batch - 1L)) && fixture.spill.liveBytes() == 0L);
+            List<Long> moving = new ArrayList<>();
+            for (int i = 0; i < PARKED; i++) {
+                long route = 10L + i;
+                moving.add(route);
+                fixture.owners.put(route, SELF);
+                for (int n = 0; n < batch; n++) {
+                    fixture.offer(route, key + route);
+                }
+            }
+            fixture.owners.put(ownRoute, SELF);
+            fixture.fill(ownRoute, key);
+            assertTrue(fixture.admitted.get(ownRoute) >= 5L * batch, "séries do nó atrás das outras: " + fixture);
+
+            for (int i = 0; i < PARKED; i++) {
+                fixture.owners.put(moving.get(i), "parado-" + i);
+            }
+            fixture.refillable = true;
+            fixture.signalWork();
+            fixture.await("séries do nó entregues com os destinos parados",
+                    () -> fixture.delivered.getOrDefault(ownRoute, 0L).equals(fixture.admitted.get(ownRoute)));
+            fixture.assertWithinCeiling();
+            assertTrue(fixture.spill.liveSamples() >= 2L * PARKED * batch, "os parados continuam no spill: "
+                    + fixture);
+
+            fixture.releaseAll();
+            fixture.awaitDrained();
+        }
+    }
+
+    /**
      * A varredura passa por uma cauda com amostras de uma série cujo dono recusa uma entrega e aceita a seguinte: o
      * espaço dele pode aparecer entre uma e outra. A que ficou segura as mais novas da mesma série.
      */
@@ -159,6 +214,36 @@ class SpillTailRegroupTest {
         }
     }
 
+    /**
+     * Uma varredura espera, com um bloco em mão, por um destino no ar e sem espaço. O bloco vai ser regravado, então
+     * continua no vivo: sem isso, uma cauda poderia ocupar o espaço dele. Com a cabeça presa e sem entregas, o vivo não
+     * muda durante a varredura.
+     */
+    @Test
+    void oBlocoEmMaoDaVarreduraContinuaNoVivo() throws Exception {
+        int batch = 10;
+        long headRoute = 1L;
+        long route = 2L;
+        try (Fixture fixture = new Fixture(batch, 1L << 20)) {
+            fixture.park("parado", headRoute);
+            fixture.offer(headRoute, "h");
+            fixture.await("cabeça da faixa", () -> fixture.spill.laneCount() == 1 && fixture.memoryEmpty());
+            fixture.owners.put(route, "parado");
+            for (int i = 0; i < 3; i++) {
+                fixture.offerTogether(route, "x", batch);
+            }
+            fixture.await("blocos da faixa", () -> fixture.spill.liveBlocks() == 3L && fixture.memoryEmpty());
+            long live = fixture.spill.recordedLiveBytes();
+            fixture.minLive.set(Long.MAX_VALUE);
+            fixture.full.add("storage-c");
+            fixture.owners.put(route, "storage-c");
+            fixture.await("varredura concluída", () -> fixture.spill.sweeps() > 0L);
+            assertEquals(live, fixture.minLive.get(), "menor vivo durante a varredura: " + fixture);
+            fixture.releaseAll();
+            fixture.awaitDrained();
+        }
+    }
+
     private static long blockBytes(String key, int samples) {
         List<Sample> block = new ArrayList<>();
         for (int i = 1; i <= samples; i++) {
@@ -190,6 +275,8 @@ class SpillTailRegroupTest {
         final AtomicLong lostRoutes = new AtomicLong();
         final AtomicLong maxOnDisk = new AtomicLong();
         final AtomicLong maxInMemory = new AtomicLong();
+        /** Menor vivo no fim de uma passada. */
+        final AtomicLong minLive = new AtomicLong(Long.MAX_VALUE);
         /** Blocos gravados com menos de um lote. */
         final AtomicLong shortBlocks = new AtomicLong();
         final long ceiling;
@@ -399,6 +486,7 @@ class SpillTailRegroupTest {
             long live = spill.liveSamples();
             stepEnd = new StepEnd(live, spill.samplesInMemory());
             maxInMemory.accumulateAndGet(stepEnd.inMemory(), Math::max);
+            minLive.accumulateAndGet(spill.recordedLiveBytes(), Math::min);
         }
 
         @Override

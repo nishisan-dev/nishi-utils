@@ -520,27 +520,39 @@ class NodeSpillRedirectProgressTest {
     @ParameterizedTest
     @MethodSource("seeds")
     void ordemPorSerieComRedirecionamentosETrocaDeGeracao(long seed) throws Exception {
-        runRandom(seed, null, 0);
+        runRandom(seed, null, 0, false);
+    }
+
+    /**
+     * A mesma propriedade com o teto encolhendo e voltando: as caudas cheias ficam sem espaço em disco, e as amostras
+     * de outro dono ficam na principal enquanto as outras séries saem de trás delas.
+     */
+    @ParameterizedTest
+    @MethodSource("seeds")
+    void ordemPorSerieComAsFaixasSemEspacoNoTeto(long seed) throws Exception {
+        runRandom(seed, null, seed % 2 == 0 ? 78 : 0, true);
     }
 
     /** A mesma propriedade com uma falha no meio: o que não sai é exatamente o reportado como perdido. */
     @ParameterizedTest
     @MethodSource("seeds")
     void ordemPorSerieComRedirecionamentosTrocaDeGeracaoEFalhaDeIo(long seed) throws Exception {
-        runRandom(seed, Fault.values()[(int) (seed % Fault.values().length)], 0);
+        runRandom(seed, Fault.values()[(int) (seed % Fault.values().length)], 0, false);
     }
 
     /** A mesma propriedade com 80 destinos para 32 faixas: séries de donos diferentes dividem faixa. */
     @ParameterizedTest
     @MethodSource("seeds")
     void ordemPorSerieComMaisDestinosQueFaixas(long seed) throws Exception {
-        runRandom(seed, seed % 4 == 0 ? Fault.CORRUPT : null, 78);
+        runRandom(seed, seed % 4 == 0 ? Fault.CORRUPT : null, 78, false);
     }
 
-    private void runRandom(long seed, Fault fault, int moreNodes) throws Exception {
+    private void runRandom(long seed, Fault fault, int moreNodes, boolean tightCeiling) throws Exception {
         Random random = new Random(seed);
-        SpillClusterModel model = new SpillClusterModel(moreNodes > 0 ? 400 : 60,
+        SpillClusterModel model = new SpillClusterModel(moreNodes > 0 ? 400 : tightCeiling ? 300 : 60,
                 moreNodes > 0 ? 0.8 : 0.5, 5 + 2 * moreNodes);
+        long wideCeiling = tightCeiling ? 256L << 10 : model.ceiling;
+        model.ceiling = wideCeiling;
         for (int i = 0; i < moreNodes; i++) {
             model.nodes.add(new ModelNode("storage-" + i));
         }
@@ -568,6 +580,7 @@ class NodeSpillRedirectProgressTest {
         model.onStep = () -> {
             if (model.steps >= chaosSteps) {
                 model.refusals = null;
+                model.ceiling = wideCeiling;
                 for (ModelNode node : model.nodes) {
                     node.stopped = false;
                 }
@@ -582,6 +595,9 @@ class NodeSpillRedirectProgressTest {
                 if (random.nextInt(30) == 0) {
                     model.currentRoute(random).owner = model.nodes.get(random.nextInt(model.nodes.size()));
                 }
+            }
+            if (tightCeiling && random.nextInt(100) == 0) {
+                model.ceiling = model.ceiling == wideCeiling ? 8L << 10 : wideCeiling;
             }
             if (random.nextInt(250) == 0) {
                 model.replaceGeneration(random.nextInt(model.current.size()));

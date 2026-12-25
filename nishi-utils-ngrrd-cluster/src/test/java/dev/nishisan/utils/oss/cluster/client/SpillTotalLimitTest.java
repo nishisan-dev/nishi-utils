@@ -23,6 +23,8 @@ import dev.nishisan.utils.oss.cluster.client.SpillClusterModel.SharedTotal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -30,6 +32,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -51,6 +54,8 @@ class SpillTotalLimitTest {
     private static final int BLOCKS_PER_SPILL = 10 * LANES;
     /** Passada em que as 32 faixas de cada spill começam a varrer, com a principal já vazia. */
     private static final long SWEEP_STEP = 450L;
+    /** Passadas do cenário em que tudo muda de faixa. */
+    private static final long MOVING_STEPS = 2_500L;
 
     @TempDir
     Path tempDir;
@@ -67,18 +72,7 @@ class SpillTotalLimitTest {
             models.add(sweepingInEveryLane());
         }
         SharedTotal total = new SharedTotal(TOTAL, models);
-        List<Report> reports = new ArrayList<>();
-        try (ExecutorService pool = Executors.newFixedThreadPool(SPILLS)) {
-            List<Future<Report>> runs = new ArrayList<>();
-            for (int i = 0; i < SPILLS; i++) {
-                SpillClusterModel model = models.get(i);
-                Path root = tempDir.resolve("no-" + i);
-                runs.add(pool.submit(() -> model.run(root, () -> releasedPending(model) == 0L)));
-            }
-            for (Future<Report> run : runs) {
-                reports.add(run.get());
-            }
-        }
+        List<Report> reports = runTogether(models, model -> releasedPending(model) == 0L);
         String context = "contado=" + total.maxCounted + " disco=" + total.maxOnDisk + " limite=" + total.limit()
                 + " total=" + total.max + " " + reports.get(0);
         assertAll(
@@ -87,6 +81,90 @@ class SpillTotalLimitTest {
                 () -> assertTrue(total.maxCounted > total.max * 3L / 4L, "varreduras não coincidiram: " + context),
                 () -> assertTrue(total.maxCounted <= total.limit(), "soma contada acima do limite: " + context),
                 () -> assertTrue(total.maxOnDisk <= total.limit(), "soma no disco acima do limite: " + context));
+    }
+
+    /**
+     * Soma medida com o que ela tem de pior depois da admissão: o total cheio só de dado vivo, tudo passando ao mesmo
+     * tempo para uma faixa de cada spill, em blocos desalinhados dos de origem, e depois regravado. Cada nó fica no
+     * teto dele; a soma não tem quem a segure.
+     */
+    @ParameterizedTest
+    @CsvSource({"8, 1, 10", "30, 2, 10", "30, 1, 10", "8, 1, 500"})
+    void comTudoMudandoDeFaixaASomaFicaNoLimiteCalculado(int spills, int nodesPerTotal, int batch) throws Exception {
+        long max = 8L << 20;
+        List<SpillClusterModel> models = new ArrayList<>();
+        for (int i = 0; i < spills; i++) {
+            models.add(movingEverything(max / nodesPerTotal, batch, max / spills));
+        }
+        SharedTotal total = new SharedTotal(max, models);
+        List<Report> reports = runTogether(models, model -> model.steps >= MOVING_STEPS);
+        String context = "MEDIDA spills=" + spills + " totalPorTetoDoNo=" + nodesPerTotal + " lote=" + batch
+                + " maiorSoma=" + total.maxOnDisk + " total=" + max + " razao=" + (double) total.maxOnDisk / max
+                + " razaoPrevista=" + (double) total.limit() / max + " " + reports.get(0);
+        assertAll(
+                () -> reports.forEach(report -> assertTrue(report.sweeps() > 0L, "varreduras: " + report)),
+                () -> assertTrue(total.maxOnDisk > max * 2L / 5L, "total cheio: " + context),
+                () -> assertTrue(total.maxOnDisk <= total.limit(), "soma no disco acima do limite: " + context));
+    }
+
+    /**
+     * Cada bloco da carga é de uma série, com um dicionário de uns 2 KB: quase o bloco inteiro com lote 10, um quarto
+     * dele com lote 500. O terceiro tem meio lote de y: daí em diante, cada bloco de faixa junta metades de dois, com
+     * o dicionário dos dois. A está parado, e a principal passa toda para a faixa de B. Depois, B para, metade das
+     * séries passa para C, no ar e sem espaço, e a faixa é regravada.
+     */
+    private static SpillClusterModel movingEverything(long nodeCeiling, int batch, long expectedBytes) {
+        int prefix = 2_000;
+        int series = (int) (expectedBytes / (prefix + 12L * batch)) + 8;
+        SpillClusterModel model = new SpillClusterModel(Integer.MAX_VALUE, 1.0, series);
+        model.batch = batch;
+        model.generationPrefix = "g".repeat(prefix);
+        int headBlocks = 2;
+        model.loadPlan = i -> {
+            int block = i / batch;
+            if (block < headBlocks) {
+                return i == 0 ? 1 : 0;
+            }
+            if (block == headBlocks) {
+                return i % batch < batch / 2 ? 0 : 1;
+            }
+            return 1 + (block - headBlocks) % series;
+        };
+        // Cada spill com a parte dele do total: sem isso, os primeiros a carregar deixariam os outros quase vazios.
+        model.fillTo(nodeCeiling, (double) expectedBytes / nodeCeiling);
+        model.nodeA.memory = model.nodeA.capacity;
+        model.nodeA.stopped = true;
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.period = Integer.MAX_VALUE;
+        model.nodeC.memory = model.nodeC.capacity;
+        model.nodeC.period = Integer.MAX_VALUE;
+        model.onStep = () -> {
+            if (model.steps == 1_000L) {
+                model.nodeB.stopped = true;
+                for (int i = 2; i < model.current.size(); i += 2) {
+                    model.current.get(i).owner = model.nodeC;
+                }
+            }
+        };
+        return model;
+    }
+
+    /** Todos os modelos ao mesmo tempo, cada um na thread dele. */
+    private List<Report> runTogether(List<SpillClusterModel> models, Predicate<SpillClusterModel> goal)
+            throws Exception {
+        List<Report> reports = new ArrayList<>();
+        try (ExecutorService pool = Executors.newFixedThreadPool(models.size())) {
+            List<Future<Report>> runs = new ArrayList<>();
+            for (int i = 0; i < models.size(); i++) {
+                SpillClusterModel model = models.get(i);
+                Path root = tempDir.resolve("no-" + i);
+                runs.add(pool.submit(() -> model.run(root, () -> goal.test(model))));
+            }
+            for (Future<Report> run : runs) {
+                reports.add(run.get());
+            }
+        }
+        return reports;
     }
 
     /**
