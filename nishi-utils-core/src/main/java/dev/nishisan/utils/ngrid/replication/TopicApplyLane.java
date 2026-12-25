@@ -181,6 +181,8 @@ final class TopicApplyLane {
     /** Storage failure of the running operation, or {@code null} while the lane is not stalled. */
     private Stall stall;
     private Stall lastStall;
+    /** Whether the handler is running. Only the lane thread reads and writes it. */
+    private boolean applying;
     /** When the lane took {@link #running}. */
     private long runningSinceNanos;
     private long refused;
@@ -281,7 +283,7 @@ final class TopicApplyLane {
         if (closed) {
             return Admission.CLOSED;
         }
-        if (stall != null) {
+        if (stall != null && !isWrittenByAnotherLane()) {
             refused++;
             return Admission.STALLED;
         }
@@ -293,6 +295,17 @@ final class TopicApplyLane {
             startThread();
         }
         return Admission.ACCEPTED;
+    }
+
+    /**
+     * Whether the caller is the apply of another topic. Its write waits in the queue of a stalled lane instead of being
+     * refused: the refusal would fail an operation whose own storage is fine, and two stalled topics that write to each
+     * other would refuse each other for good. The queue limit still holds. An apply that writes to its own stalled
+     * topic is being repeated, and is refused: accepting it would add one more copy of the write in every attempt.
+     */
+    private boolean isWrittenByAnotherLane() {
+        TopicApplyLane writer = CURRENT.get();
+        return writer != null && writer != this && writer.applying;
     }
 
     /** Called under the lane lock. If the system refuses the thread, the lane stays without one and may try again. */
@@ -596,6 +609,7 @@ final class TopicApplyLane {
     }
 
     private Throwable tryApply(Operation operation) {
+        applying = true;
         try {
             operation.apply();
             settled = true;
@@ -603,6 +617,8 @@ final class TopicApplyLane {
         } catch (Throwable error) {
             // Throwable (not Exception): an Error must neither kill the lane thread nor skip the cleanup.
             return error;
+        } finally {
+            applying = false;
         }
     }
 

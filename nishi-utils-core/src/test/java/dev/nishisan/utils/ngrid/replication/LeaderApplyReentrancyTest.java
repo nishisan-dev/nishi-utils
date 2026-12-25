@@ -34,6 +34,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
@@ -245,6 +246,51 @@ class LeaderApplyReentrancyTest {
             node.write(TOPIC, "after").get(5, TimeUnit.SECONDS);
             assertEquals(2, handler.attempts("outer"), "a recusa não é repetida");
             assertEquals(List.of("inner", "after"), handler.applied, "o tópico volta a andar");
+        }
+    }
+
+    /** Escreve e só depois toca o disco, que continua fora: a repetição é recusada e a operação falha. */
+    @Test
+    void escreveNoProprioTopicoEDepoisFalhaPorDisco() throws Exception {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, LONG, TOPIC)) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            handler.during("outer", () -> {
+                node.write(TOPIC, "inner");
+                throw new IOException("disco fora");
+            });
+
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> node.write(TOPIC, "outer").get(5, TimeUnit.SECONDS));
+
+            assertInstanceOf(LeaderSyncingException.class, failure.getCause());
+            node.write(TOPIC, "after").get(5, TimeUnit.SECONDS);
+            assertEquals(2, handler.attempts("outer"));
+            assertEquals(List.of("inner", "after"), handler.applied, "uma cópia só da escrita de dentro");
+        }
+    }
+
+    /** Toca o disco antes de escrever: o tópico para enquanto o disco falha, e a operação falha quando ele volta. */
+    @Test
+    void falhaPorDiscoAntesDeEscreverNoProprioTopico() throws Exception {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, LONG, TOPIC)) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            AtomicBoolean diskBroken = new AtomicBoolean(true);
+            handler.during("outer", () -> {
+                if (diskBroken.get()) {
+                    throw new IOException("disco fora");
+                }
+                return node.write(TOPIC, "inner");
+            });
+            CompletableFuture<ReplicationResult> outer = node.write(TOPIC, "outer");
+            TopicHoldTestSupport.awaitCondition(() -> handler.attempts("outer") >= 4, 10_000, "a operação é repetida");
+            assertFalse(outer.isDone(), "enquanto o disco falha, o tópico espera");
+
+            diskBroken.set(false);
+
+            ExecutionException failure = assertThrows(ExecutionException.class, () -> outer.get(10, TimeUnit.SECONDS));
+            assertInstanceOf(LeaderSyncingException.class, failure.getCause());
+            node.write(TOPIC, "after").get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("after"), handler.applied, "a escrita de dentro nunca foi aceita");
         }
     }
 

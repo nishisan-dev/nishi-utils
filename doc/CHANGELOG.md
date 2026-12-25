@@ -241,8 +241,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   aplicavam a operação e o líder ficava sem ela. A mesma recusa vale quando 10.000 operações do tópico esperam
   aplicação. O log marca a parada com `NGRID_APPLY_LANE_STALLED` (no máximo uma linha por minuto e por tópico) e a volta
   com `NGRID_APPLY_LANE_RESUMED`. Um erro que não é de disco continua falhando só a operação, agora com
-  `NGRID_LEADER_APPLY_FAILED`. Isso inclui a recusa de uma escrita feita dentro do `apply` com o tópico parado, que traz
-  o erro de disco como causa.
+  `NGRID_LEADER_APPLY_FAILED`. Isso inclui a recusa de uma escrita que o `apply` faz no próprio tópico parado, que traz
+  o erro de disco como causa. A que ele faz em outro tópico parado é aceita e espera na fila daquele tópico.
 - **Escrita recusada pelo op-log não fica mais aplicada no líder:** a repetição periódica e a saída de um par podiam
   aplicar e confirmar uma operação antes de ela estar no op-log.
 - **Nó que deixa de liderar termina as próprias escritas antes de seguir o líder novo:** enquanto houver operação do

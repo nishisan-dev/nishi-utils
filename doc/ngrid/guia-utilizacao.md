@@ -1023,6 +1023,15 @@ ou faça a segunda escrita fora do `apply`, depois que a primeira terminar.
 desfeita, e a que ele tenta fazer durante a repetição é recusada com `LeaderSyncingException`, porque o tópico está
 parado. Se essa recusa sai do `apply`, a operação falha como acima e o tópico volta a andar.
 
+**Escrever em outro tópico que está parado.** A escrita é aceita, espera na fila daquele tópico e é aplicada, na ordem,
+quando o disco dele voltar. Quem escreveu não para. Isso vale para o que é feito dentro do `apply`, inclusive na
+continuação de um futuro que já estava pronto. A continuação que roda depois, quando a escrita termina, conta como
+escrita de fora e é recusada, mesmo que rode na thread do tópico. Cuidados:
+
+- não espere o resultado: o `apply` ficaria preso até o prazo da operação e falharia só no líder;
+- o limite de 10.000 operações continua valendo. Com a fila do outro tópico cheia, a escrita é recusada e, se a recusa
+  sai do `apply`, a operação falha só no líder, com `NGRID_LEADER_APPLY_FAILED`. Os seguidores a aplicam.
+
 ### Nós que já divergiram
 
 Até a 8.15.0, o líder podia aplicar escritas próximas do mesmo tópico fora da ordem do op-log. O líder ficava com um valor
