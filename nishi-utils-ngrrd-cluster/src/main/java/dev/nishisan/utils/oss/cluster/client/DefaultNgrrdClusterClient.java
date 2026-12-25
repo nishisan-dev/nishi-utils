@@ -46,7 +46,6 @@ import dev.nishisan.utils.oss.cluster.api.SeriesVerification;
 import dev.nishisan.utils.oss.cluster.api.WriteMark;
 import dev.nishisan.utils.oss.cluster.api.WriterOptions;
 import dev.nishisan.utils.oss.cluster.catalog.CatalogService;
-import dev.nishisan.utils.oss.cluster.catalog.NodeState;
 import dev.nishisan.utils.oss.cluster.catalog.StorageNodeStatus;
 import dev.nishisan.utils.oss.cluster.client.DefinitionInterner.InternedDefinition;
 import dev.nishisan.utils.oss.cluster.metrics.LatencySnapshot;
@@ -259,9 +258,6 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                     cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
                             ? WriteDispatcher.SpillSettings.of(cfg) : null);
             dispatcher.ownerRoundPageSize(cfg.catalogLookupBatchSize());
-            dispatcher.leavingNodes(nodeId -> catalog.nodeStatusLocal(nodeId)
-                    .map(status -> status.state() == NodeState.DRAINING || status.state() == NodeState.DRAINED)
-                    .orElse(false));
             // 8.16 (T9): manutenção lida da réplica local do catálogo, com cache de 1 s por nó.
             ClientMaintenance maintenance = new ClientMaintenance(
                     new CatalogNodeMaintenanceView(catalog::nodeStatusLocal, Clock.systemUTC()),
@@ -389,14 +385,26 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     /**
      * Conferência de {@code write.fencing} usada no redirecionamento (D9): só a recusa confirmada pelo status no líder
      * recusa; status indisponível (nenhum publicado, ou leitura forte falhando até {@code maxWait}) é desconhecido e
-     * não torna a rota terminal (§3.3.4 item 7: o eco do próximo lote decide).
+     * não torna a rota terminal (§3.3.4 item 7: o eco do próximo lote decide). {@code maxWait} é o teto; quem confere
+     * com menos prazo restante espera só o que lhe resta.
      */
     static WriteDispatcher.FencingSupport fencingSupport(NodeCapabilities capabilities, Duration maxWait) {
-        return nodeId -> capabilities.probe(nodeId, StorageCapabilities.WRITE_FENCING, maxWait)
-                == NodeCapabilities.Support.REFUSED
-                ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
-                        nodeId + " não anuncia " + StorageCapabilities.WRITE_FENCING)
-                : null;
+        return new WriteDispatcher.FencingSupport() {
+            @Override
+            public NgrrdClusterException refusal(String nodeId) {
+                return refusal(nodeId, maxWait);
+            }
+
+            @Override
+            public NgrrdClusterException refusal(String nodeId, Duration remaining) {
+                Duration limit = remaining.compareTo(maxWait) < 0 ? remaining : maxWait;
+                return capabilities.probe(nodeId, StorageCapabilities.WRITE_FENCING, limit)
+                        == NodeCapabilities.Support.REFUSED
+                        ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
+                                nodeId + " não anuncia " + StorageCapabilities.WRITE_FENCING)
+                        : null;
+            }
+        };
     }
 
     /**

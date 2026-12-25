@@ -86,7 +86,6 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -259,12 +258,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final AtomicBoolean ownerRoundRunning = new AtomicBoolean(false);
     /** Identidade dos episódios de nó inalcançável, única no dispatcher. */
     private final AtomicLong unreachableEpisodes = new AtomicLong();
-    /** Páginas perguntadas ao líder pelas rodadas de nó inalcançável. */
-    private final LongAdder ownerRoundPages = new LongAdder();
     private volatile OwnerRoundTiming ownerRoundTiming = OwnerRoundTiming.DEFAULT;
     private volatile int ownerRoundPageSize = MAX_OWNER_ROUND_PAGE;
-    /** O nó está saindo do cluster ({@code DRAINING}/{@code DRAINED}) segundo a réplica local do catálogo. */
-    private volatile Predicate<String> leavingNodes = nodeId -> false;
     /** Fechamento do cliente em curso (os handles podem ainda estar fechando): as rodadas saem sem atraso. */
     private volatile boolean closing;
     /** Instante-limite do fechamento, no {@link #clock}: nenhuma consulta das rodadas passa dele. */
@@ -276,7 +271,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /** Teto de chaves por página das rodadas de nó inalcançável. */
     static final int MAX_OWNER_ROUND_PAGE = 2_000;
-    /** Páginas por rodada enquanto nenhuma série mudou de dono e o nó não está saindo do cluster. */
+    /** Páginas por rodada enquanto nenhuma série mudou de dono. */
     static final int OWNER_ROUND_PAGES = 5;
 
     /**
@@ -284,7 +279,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      *
      * @param failingForMs     falha contínua mínima, com duas falhas seguidas, para o nó ser dado como inalcançável
      * @param firstDelayMaxMs  teto do atraso aleatório da primeira rodada (espalha clientes que viram o nó cair juntos)
-     * @param minGapMs         intervalo entre rodadas, e o menor intervalo entre duas perguntas da mesma série
+     * @param minGapMs         intervalo entre rodadas, o menor intervalo entre duas perguntas da mesma série e entre duas
+     *                         consultas prévias dos handles sobre o mesmo nó
      * @param maxGapMs         teto do intervalo de uma série cujo dono segue o mesmo (dobra a cada resposta, ±20%)
      * @param maintenanceGapMs intervalo entre rodadas, depois da primeira, com o nó em manutenção
      */
@@ -303,24 +299,23 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         this.ownerRoundPageSize = Math.max(1, Math.min(MAX_OWNER_ROUND_PAGE, catalogLookupBatchSize));
     }
 
-    /**
-     * Fonte de "o nó está saindo do cluster", lida da réplica local (sem RPC): a rodada desse nó segue até perguntar
-     * por todas as séries. {@code null} = nenhum.
-     */
-    void leavingNodes(Predicate<String> leaving) {
-        this.leavingNodes = leaving != null ? leaving : nodeId -> false;
-    }
-
-    /** Páginas perguntadas ao líder pelas rodadas de nó inalcançável — visível para testes. */
-    long ownerRoundPages() {
-        return ownerRoundPages.sum();
-    }
-
     private final OwnerReachability reachability = new OwnerReachability() {
         @Override
         public boolean unreachable(String nodeId) {
             NodeBuffer buf = buffers.get(nodeId);
             return buf != null && buf.unreachable;
+        }
+
+        @Override
+        public boolean claimAsk(String nodeId) {
+            NodeBuffer buf = buffers.get(nodeId);
+            if (buf == null || !buf.unreachable) {
+                return false;
+            }
+            long now = clock.millis();
+            long last = buf.lastHandleAskMs.get();
+            return (last == Long.MIN_VALUE || now - last >= ownerRoundTiming.minGapMs())
+                    && buf.lastHandleAskMs.compareAndSet(last, now);
         }
 
         @Override
@@ -335,8 +330,16 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
 
         @Override
+        public void leaderWithoutOwner(String seriesKey, String generation, String sourceNodeId, long ask) {
+            SeriesRoute route = routes.get(seriesKey);
+            if (route != null) {
+                noteWithoutOwner(route, generation, sourceNodeId, ask);
+            }
+        }
+
+        @Override
         public void opened(String seriesKey, String generation, String ownerNodeId, long ask) {
-            followKnownOwner(seriesKey, generation, ownerNodeId, ask, false);
+            followKnownOwner(seriesKey, generation, ownerNodeId, ask, false, Duration.ZERO);
         }
     };
 
@@ -525,6 +528,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         FencingSupport ANY = nodeId -> null;
 
         NgrrdClusterException refusal(String nodeId);
+
+        /** Como {@link #refusal(String)}, esperando no máximo {@code maxWait} por um status que ainda não apareceu. */
+        default NgrrdClusterException refusal(String nodeId, Duration maxWait) {
+            return refusal(nodeId);
+        }
     }
 
     /** Intervalo mínimo entre dois {@code NGRRD_WRITER_UNFENCED} do mesmo nó. */
@@ -561,9 +569,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /**
      * Recusa confirmada do dono novo {@code newOwner} para a rota com epoch, ou {@code null}. Sem epoch, ou sem troca
-     * de dono, não consulta nada. Uma falha inesperada da conferência vai para o log e não recusa.
+     * de dono, não consulta nada. Uma falha inesperada da conferência vai para o log e não recusa. A espera por um status
+     * que não aparece é de no máximo {@code maxWait}; se ela o gastou inteiro, o resultado não é memorizado, porque um
+     * prazo curto não pode responder por outra série com mais tempo.
      */
-    private NgrrdClusterException fencingRefusal(SeriesRoute route, String currentOwner, String newOwner) {
+    private NgrrdClusterException fencingRefusal(SeriesRoute route, String currentOwner, String newOwner,
+            Duration maxWait) {
         if (route.writerEpoch <= 0 || newOwner == null || newOwner.equals(currentOwner)) {
             return null;
         }
@@ -572,8 +583,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             return null;
         }
         NgrrdClusterException refusal;
+        long startedAt = System.nanoTime();
         try {
-            NgrrdClusterException found = fencingSupport.refusal(newOwner);
+            NgrrdClusterException found = fencingSupport.refusal(newOwner, maxWait);
             refusal = found != null && found.code() == ErrorCode.UNSUPPORTED_BY_NODE ? found : null;
         } catch (RuntimeException e) {
             LOGGER.log(Level.FINE, e, () -> "Falha ao conferir write.fencing em " + newOwner + " para " + route.key);
@@ -583,11 +595,23 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             // Só "sem recusa" (capacidade presente ou status desconhecido) é memorizado: uma recusa é conferida de novo
             // a cada redirecionamento, porque um nó que acaba de anunciar write.fencing (rolling upgrade) não pode
             // tornar uma rota terminal por uma resposta de até 2 s atrás.
-            fencingChecks.put(newOwner, System.nanoTime());
+            long finishedAt = System.nanoTime();
+            if (finishedAt - startedAt < TimeUnit.MILLISECONDS.toNanos(maxWait.toMillis())) {
+                fencingChecks.put(newOwner, finishedAt);
+            }
         } else {
             fencingChecks.remove(newOwner);
         }
         return refusal;
+    }
+
+    /**
+     * Teto da espera de {@link #fencingRefusal}: {@code limitMs} ({@code Long.MAX_VALUE} = só o da própria conferência)
+     * e, com o cliente fechando, também o que resta do fechamento.
+     */
+    private Duration fencingWait(long limitMs) {
+        long remainingMs = closing ? Math.min(limitMs, closeDeadlineMs - clock.millis()) : limitMs;
+        return Duration.ofMillis(Math.max(0L, remainingMs));
     }
 
     /**
@@ -1363,29 +1387,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             throw closedRoute(write.seriesKey());
         }
-        // Só a thread que admite mexe nele: diz se ela está contada em route.waitingWriters.
-        boolean[] waiting = {false};
-        try {
-            admit(write, route, waiting);
-        } finally {
-            if (waiting[0]) {
-                route.lock.lock();
-                try {
-                    route.waitingWriters--;
-                } finally {
-                    route.lock.unlock();
-                }
-            }
-        }
-    }
-
-    /**
-     * Laço de admissão de {@link #enqueue}. Recusada por falta de espaço, a escrita conta em
-     * {@code SeriesRoute.waitingWriters} até sair daqui ({@code waiting}): um escritor bloqueado num nó inalcançável
-     * também faz a série entrar na consulta ao líder, mesmo sem nenhuma amostra dela no buffer.
-     */
-    private void admit(SeriesWrite write, SeriesRoute route, boolean[] waiting) {
         boolean offeredCounted = false;
+        // Recusada por falta de espaço, a escrita conta em route.waitingWriters até sair daqui: um escritor bloqueado
+        // num nó inalcançável também faz a série entrar na consulta ao líder, mesmo sem amostra dela no buffer.
+        boolean waiting = false;
+        try {
         for (;;) {
             NodeBuffer buf;
             String owner;
@@ -1484,8 +1490,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 } finally {
                     buf.lock.unlock();
                 }
-                if (!accepted && !waiting[0]) {
-                    waiting[0] = true;
+                if (!accepted && !waiting) {
+                    waiting = true;
                     route.waitingWriters++;
                 }
             } finally {
@@ -1514,6 +1520,16 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 throw new NgrrdClusterException(ErrorCode.CLOSED, "interrompido aguardando espaço no buffer", e);
             } finally {
                 buf.lock.unlock();
+            }
+        }
+        } finally {
+            if (waiting) {
+                route.lock.lock();
+                try {
+                    route.waitingWriters--;
+                } finally {
+                    route.lock.unlock();
+                }
             }
         }
     }
@@ -2877,7 +2893,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 response = callWriteBatch(owner, buf, batch, bySeries.size());
             } catch (RuntimeException | Error e) {
                 // Qualquer falha devolve o lote: as amostras já saíram do buffer, e perdê-las aqui seria silencioso.
-                List<PendingMove> moves = landBatch(buf, batch, List.of());
+                List<PendingMove> moves = landBatch(buf, batch, outcome, false);
                 landed = true;
                 buf.backoffUntilMs = clock.millis() + retryPolicy.backoffFor(buf.nextBackoffAttempt()).toMillis();
                 if (e instanceof Error error) {
@@ -2892,7 +2908,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             answered = true;
             batchesSentCount.increment();
             buf.resetBackoffAttempts();
-            noteSendAnswered(owner, buf);
             if (buf.maintenanceHeld.compareAndSet(true, false)) {
                 LOGGER.info("NGRRD_CLIENT_NODE_MAINTENANCE_END nó=" + owner);
             }
@@ -2925,9 +2940,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             if (!landed) {
                 List<Pending> unstarted = started == bySeries.size() ? List.of()
                         : bySeries.values().stream().skip(started).flatMap(List::stream).toList();
-                List<PendingMove> moves = landBatch(buf, unstarted, outcome.succeeded);
+                List<PendingMove> moves = landBatch(buf, unstarted, outcome, answered);
                 if (!answered) {
                     applyPendingMoves(owner, moves);
+                }
+                if (outcome.reachableAgain) {
+                    LOGGER.info("NGRRD_CLIENT_OWNER_REACHABLE nó=" + owner);
                 }
             }
         }
@@ -2942,6 +2960,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
          * logo antes do passo que o decide; uma falha depois disso não pode devolvê-las de novo.
          */
         private boolean settled;
+        /** O nó respondeu depois de ter sido dado como inalcançável. */
+        private boolean reachableAgain;
     }
 
     /**
@@ -2989,9 +3009,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /**
      * Fim do lote em voo, num único hold de {@code buf.lock}: devolve {@code unsent} à frente do buffer, zera as
-     * tentativas de reenvio das séries {@code succeeded} e tira as séries do lote de {@code buf.inFlightKeys}. Devolve
-     * os movimentos anotados enquanto ele estava em voo, que saem do buffer aqui. Entre a retirada e este hold, as
-     * séries do lote aparecem sempre como em voo; depois dele, as amostras delas já estão de volta.
+     * tentativas de reenvio das séries {@code outcome.succeeded}, tira as séries do lote de {@code buf.inFlightKeys} e,
+     * com {@code answered}, encerra o episódio de nó inalcançável. Devolve os movimentos anotados enquanto ele estava em
+     * voo, que saem do buffer aqui. Entre a retirada e este hold, as séries do lote aparecem sempre como em voo; depois
+     * dele, as amostras delas já estão de volta.
      *
      * <p><strong>Tentativas.</strong> As tentativas só alimentam o backoff por série neste buffer, e o próximo
      * {@code takeBatch} dele é desta mesma thread, depois daqui: o estado com que o buffer segue é o mesmo de zerar
@@ -3006,12 +3027,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * depende delas. A janela já existia na 8.15 e agora cobre também o {@code applyStatus} das séries seguintes do
      * lote.
      */
-    private List<PendingMove> landBatch(NodeBuffer buf, List<Pending> unsent, List<String> succeeded) {
+    private List<PendingMove> landBatch(NodeBuffer buf, List<Pending> unsent, BatchOutcome outcome, boolean answered) {
         buf.lock.lock();
         try {
             requeueFront(buf, unsent);
-            buf.queue.succeeded(succeeded);
+            buf.queue.succeeded(outcome.succeeded);
             buf.inFlightKeys.clear();
+            if (answered) {
+                outcome.reachableAgain = endEpisodeLocked(buf);
+            }
             if (buf.pendingMoves.isEmpty()) {
                 return List.of();
             }
@@ -3033,8 +3057,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         int moved = 0;
         int refused = 0;
         for (PendingMove move : moves) {
-            MoveOutcome outcome = moveToOwner(move.route(), owner, move.to(), move.refusal(), move.ask(),
-                    move.byLeader());
+            MoveOutcome outcome = moveToOwner(move.route(), move.to(), move.refusal(), move.ask(), move.byLeader());
             if (outcome == MoveOutcome.MOVED) {
                 moved++;
                 destinations.add(move.to());
@@ -3287,7 +3310,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         long delayMs;
         String visited;
         // D9: a capacidade do dono novo é conferida antes do route.lock (pode ler o status no líder).
-        NgrrdClusterException refusal = fencingRefusal(route, owner, newOwner);
+        NgrrdClusterException refusal = fencingRefusal(route, owner, newOwner,
+                fencingWait(Long.MAX_VALUE));
         NgrrdClusterException refused = null;
         long refusedEpoch = 0L;
         boolean retire = false;
@@ -3557,25 +3581,40 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * Ponto único de movimento de uma série para um dono descoberto sem resposta do atual: rodada de nó inalcançável,
      * consulta do handle ao líder ou {@code OPEN} aceito em outro nó.
      *
-     * <p>Confere e retira num só hold do buffer de {@code from}: fora de voo, as amostras saem dali e, com aquele lock
-     * já solto, entram na frente do buffer de {@code to}; em voo, nada muda de lugar e o movimento fica anotado em
-     * {@link NodeBuffer#pendingMoves}, no lugar de um anterior. Uma pausa da série em {@code from} (reabertura ou
+     * <p>Sai do dono da rota no momento, e não daquele sobre o qual se perguntou: a série pode ter mudado de nó com a
+     * consulta em curso. Confere e retira num só hold do buffer dele: fora de voo, as amostras saem dali e, com aquele
+     * lock já solto, entram na frente do buffer de {@code to}; em voo, nada muda de lugar e o movimento fica anotado em
+     * {@link NodeBuffer#pendingMoves}, no lugar de um anterior. Uma pausa da série no buffer de origem (reabertura ou
      * {@code MIGRATING}) some com a retirada.</p>
      *
      * <p>Uma resposta do líder só é aceita se {@code ask} não for anterior à última aceita pela rota
      * ({@code leaderAsk}); isso vale também na hora de aplicar um movimento anotado, então uma resposta mais nova o
-     * cancela. Um {@code OPEN} aceito, além disso, não contraria o dono confirmado pelo líder nem uma consulta do #177
-     * em curso. Fora de qualquer lock; o chamador agenda o flush de {@code to}.</p>
+     * cancela, inclusive a que confirma o dono atual, que não move nada. Um {@code OPEN} aceito, além disso, não
+     * contraria o dono confirmado pelo líder nem uma consulta do #177 em curso. Fora de qualquer lock; o chamador agenda
+     * o flush de {@code to}.</p>
      */
-    private MoveOutcome moveToOwner(SeriesRoute route, String from, String to, NgrrdClusterException refusal, long ask,
+    private MoveOutcome moveToOwner(SeriesRoute route, String to, NgrrdClusterException refusal, long ask,
             boolean byLeader) {
+        String from;
         NgrrdClusterException refused = null;
         long refusedEpoch = 0L;
         boolean retire = false;
         route.lock.lock();
         try {
-            if (!isCurrent(route) || drained || !from.equals(route.owner) || to.equals(from) || route.redirectPending
-                    || route.fenceCode != null || ask < route.leaderAsk) {
+            if (!isCurrent(route) || ask < route.leaderAsk) {
+                return MoveOutcome.KEPT;
+            }
+            from = route.owner;
+            if (to.equals(from)) {
+                if (byLeader) {
+                    route.leaderAsk = ask;
+                    if (route.confirmedOwner != null) {
+                        route.confirmedOwner = to;
+                    }
+                }
+                return MoveOutcome.KEPT;
+            }
+            if (drained || route.redirectPending || route.fenceCode != null) {
                 return MoveOutcome.KEPT;
             }
             if (!byLeader && (route.ownerLookupPending
@@ -3640,15 +3679,31 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         return MoveOutcome.REFUSED;
     }
 
-    /** O líder respondeu, na consulta {@code ask}, que o dono segue sendo {@code owner}: cancela um movimento anotado antes. */
-    private void keepOwner(SeriesRoute route, String owner, long ask) {
+    /** {@link #noteWithoutOwnerLocked} numa rota da geração {@code generation}. */
+    private void noteWithoutOwner(SeriesRoute route, String generation, String source, long ask) {
         route.lock.lock();
         try {
-            if (isCurrent(route) && owner.equals(route.owner) && ask > route.leaderAsk) {
-                route.leaderAsk = ask;
+            if (isCurrent(route) && Objects.equals(route.generation, generation)) {
+                noteWithoutOwnerLocked(route, source, ask);
             }
         } finally {
             route.lock.unlock();
+        }
+    }
+
+    /**
+     * O líder respondeu, na consulta {@code ask}, sem um dono {@code ACTIVE}: a série está migrando de {@code source},
+     * ou ele não a conhece ({@code null}). Não move nada, mas é a palavra mais nova dele: cancela um movimento anotado
+     * por uma consulta anterior, e um dono confirmado antes que não seja {@code source} deixa de valer. Sob
+     * {@code route.lock}.
+     */
+    private static void noteWithoutOwnerLocked(SeriesRoute route, String source, long ask) {
+        if (ask < route.leaderAsk) {
+            return;
+        }
+        route.leaderAsk = ask;
+        if (source == null || !source.equals(route.confirmedOwner)) {
+            route.confirmedOwner = null;
         }
     }
 
@@ -3659,13 +3714,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * chegar nesse meio tempo.
      */
     private void followLeaderOwner(String seriesKey, String generation, String owner, long ask, Duration maxWait) {
-        if (!needsFencingCheck(seriesKey, owner)) {
-            followKnownOwner(seriesKey, generation, owner, ask, true);
+        SeriesRoute route = routes.get(seriesKey);
+        if (route == null) {
+            return;
+        }
+        if (!needsFencingCheck(route, owner)) {
+            followKnownOwner(seriesKey, generation, owner, ask, true, maxWait);
             return;
         }
         Future<?> move;
         try {
-            move = ownerRoundPool.submit(() -> followKnownOwner(seriesKey, generation, owner, ask, true));
+            move = ownerRoundPool.submit(() -> followKnownOwner(seriesKey, generation, owner, ask, true, maxWait));
         } catch (RejectedExecutionException shutDown) {
             // Dispatcher fechado: não há mais escrita a levar.
             return;
@@ -3683,11 +3742,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /** A rota tem época e {@code owner} é outro nó: movê-la passa por {@link #fencingRefusal}, que pode bloquear. */
-    private boolean needsFencingCheck(String seriesKey, String owner) {
-        SeriesRoute route = routes.get(seriesKey);
-        if (route == null) {
-            return false;
-        }
+    private static boolean needsFencingCheck(SeriesRoute route, String owner) {
         route.lock.lock();
         try {
             return route.writerEpoch > 0 && !owner.equals(route.owner);
@@ -3697,30 +3752,24 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /** Dono descoberto pelo handle ({@link OwnerReachability}): leva as escritas pendentes para ele, se for outro. */
-    private void followKnownOwner(String seriesKey, String generation, String owner, long ask, boolean byLeader) {
+    private void followKnownOwner(String seriesKey, String generation, String owner, long ask, boolean byLeader,
+            Duration maxWait) {
         SeriesRoute route = routes.get(seriesKey);
         if (route == null) {
             return;
         }
-        String current;
         route.lock.lock();
         try {
             if (!isCurrent(route) || !Objects.equals(route.generation, generation)) {
                 return;
             }
-            current = route.owner;
         } finally {
             route.lock.unlock();
         }
-        if (owner.equals(current)) {
-            if (byLeader) {
-                keepOwner(route, owner, ask);
-            }
-            return;
-        }
         // No OPEN aceito a cerca já foi decidida pelo eco da resposta.
-        NgrrdClusterException refusal = byLeader ? fencingRefusal(route, current, owner) : null;
-        if (moveToOwner(route, current, owner, refusal, ask, byLeader) == MoveOutcome.MOVED) {
+        NgrrdClusterException refusal = byLeader && needsFencingCheck(route, owner)
+                ? fencingRefusal(route, null, owner, fencingWait(maxWait.toMillis())) : null;
+        if (moveToOwner(route, owner, refusal, ask, byLeader) == MoveOutcome.MOVED) {
             scheduleFlush(owner, buffers.get(owner));
         }
     }
@@ -3769,21 +3818,20 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         buf.unreachable = true;
     }
 
-    /** O nó respondeu a um envio: fim do episódio, se havia. */
-    private void noteSendAnswered(String node, NodeBuffer buf) {
-        if (endEpisode(buf)) {
-            LOGGER.info("NGRRD_CLIENT_OWNER_REACHABLE nó=" + node);
-        }
+    /**
+     * Zera as falhas seguidas e o episódio; devolve {@code true} se o nó estava inalcançável. Sob {@code buf.lock}.
+     */
+    private static boolean endEpisodeLocked(NodeBuffer buf) {
+        boolean ended = buf.unreachable;
+        buf.unreachable = false;
+        buf.consecutiveFailures = 0;
+        return ended;
     }
 
-    /** Zera as falhas seguidas e o episódio; devolve {@code true} se o nó estava inalcançável. */
-    private boolean endEpisode(NodeBuffer buf) {
+    private static boolean endEpisode(NodeBuffer buf) {
         buf.lock.lock();
         try {
-            boolean ended = buf.unreachable;
-            buf.unreachable = false;
-            buf.consecutiveFailures = 0;
-            return ended;
+            return endEpisodeLocked(buf);
         } finally {
             buf.lock.unlock();
         }
@@ -3882,9 +3930,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /**
      * Uma rodada: pergunta ao líder pelas séries com escrita pendente em {@code node}, as que esperam há mais tempo
-     * primeiro. Até {@value #OWNER_ROUND_PAGES} páginas enquanto nada mudou de dono; com alguma mudança, ou com o nó
-     * saindo do cluster, segue até acabar. Uma página que falha encerra a rodada, e as anteriores já foram aplicadas.
-     * Sem nenhuma pendência para o nó, encerra o episódio.
+     * primeiro. Até {@value #OWNER_ROUND_PAGES} páginas enquanto nada mudou de dono; com alguma mudança, segue até
+     * acabar. Uma página que falha encerra a rodada, e as anteriores já foram aplicadas. Sem nenhuma pendência para o
+     * nó, encerra o episódio.
      */
     private void runOwnerRound(String node, NodeBuffer buf) {
         long episode = buf.unreachableEpisode;
@@ -3901,7 +3949,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 }
                 return;
             }
-            boolean untilDone = isLeaving(node);
+            boolean untilDone = false;
             int pageSize = ownerRoundPageSize;
             for (int start = 0, pages = 0; start < due.size(); start += pageSize, pages++) {
                 if ((pages >= OWNER_ROUND_PAGES && !untilDone) || !buf.unreachable
@@ -3929,15 +3977,6 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
-    private boolean isLeaving(String node) {
-        try {
-            return leavingNodes.test(node);
-        } catch (RuntimeException e) {
-            LOGGER.log(Level.FINE, e, () -> "Falha ao ler o status local de " + node);
-            return false;
-        }
-    }
-
     /**
      * Junta em {@code due} as séries de {@code node} já na hora de perguntar, da pergunta mais antiga para a mais
      * recente. Entra toda rota com o dono {@code node} e escrita sem desfecho (na memória dele ou no spill de qualquer
@@ -3951,8 +3990,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             route.lock.lock();
             try {
                 if (!node.equals(route.owner) || !isCurrent(route) || route.fenceCode != null
-                        || (route.submitted <= route.completed && route.spilledPending == 0
-                                && route.waitingWriters == 0)) {
+                        || (route.submitted <= route.completed && route.waitingWriters == 0)) {
                     continue;
                 }
                 pending = true;
@@ -3982,12 +4020,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (maxWaitMs <= 0) {
             return -1;
         }
+        long deadlineMs = clock.millis() + maxWaitMs;
         List<String> keys = new ArrayList<>(page.size());
         for (SeriesRoute route : page) {
             keys.add(route.key);
             noteAsked(route, episode);
         }
-        ownerRoundPages.increment();
         long ask = leaderAsks.incrementAndGet();
         Map<String, SeriesPlacement> found;
         try {
@@ -4003,11 +4041,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (!buf.unreachable || buf.unreachableEpisode != episode) {
             return -1;
         }
-        return applyOwnerAnswers(node, page, found, ask);
+        return applyOwnerAnswers(node, page, found, ask, deadlineMs);
     }
 
-    /** Aplica a resposta {@code found} da consulta {@code ask}; devolve quantas séries têm outro dono. */
-    private int applyOwnerAnswers(String node, List<SeriesRoute> page, Map<String, SeriesPlacement> found, long ask) {
+    /**
+     * Aplica a resposta {@code found} da consulta {@code ask}; devolve quantas séries têm outro dono. As conferências da
+     * cerca esperam só o que resta da página, até {@code deadlineMs}.
+     */
+    private int applyOwnerAnswers(String node, List<SeriesRoute> page, Map<String, SeriesPlacement> found, long ask,
+            long deadlineMs) {
         int moved = 0;
         int noted = 0;
         int refused = 0;
@@ -4023,26 +4065,30 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 // descartar aqui perderia as amostras. Quem decide é o nó, quando voltar.
                 absent++;
                 absentExample = route.key;
+                noteWithoutOwner(route, route.generation, null, ask);
                 noteSameOwner(route);
-                continue;
-            }
-            if (placement.state() != PlacementState.ACTIVE) {
                 continue;
             }
             String owner = placement.ownerNodeId();
+            if (placement.state() != PlacementState.ACTIVE) {
+                noteWithoutOwner(route, route.generation, owner, ask);
+                continue;
+            }
+            // Contra o dono atual da rota, que pode já não ser o nó da página.
+            NgrrdClusterException refusal = !needsFencingCheck(route, owner) ? null
+                    : refusals.computeIfAbsent(owner, to -> Optional.ofNullable(fencingRefusal(route, null, to,
+                            fencingWait(deadlineMs - clock.millis())))).orElse(null);
+            MoveOutcome outcome = moveToOwner(route, owner, refusal, ask, true);
+            if (outcome == MoveOutcome.MOVED) {
+                destinations.add(owner);
+            }
             if (node.equals(owner)) {
-                keepOwner(route, owner, ask);
+                // Nada saiu do nó da página; se a série tinha saído dele com a consulta em curso, ela voltou.
                 noteSameOwner(route);
                 continue;
             }
-            NgrrdClusterException refusal = route.writerEpoch <= 0 ? null
-                    : refusals.computeIfAbsent(owner, to -> Optional.ofNullable(fencingRefusal(route, node, to)))
-                            .orElse(null);
-            switch (moveToOwner(route, node, owner, refusal, ask, true)) {
-                case MOVED -> {
-                    moved++;
-                    destinations.add(owner);
-                }
+            switch (outcome) {
+                case MOVED -> moved++;
                 // Contada só quando sair de fato, no fim do lote em voo (applyPendingMoves).
                 case NOTED -> noted++;
                 case REFUSED -> refused++;
@@ -4189,10 +4235,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * sem {@code catalog.lookup} faria cada contradição falhar); a pilha só em FINE.
      */
     private void logOwnerLookupFailure(int seriesCount, Throwable failure) {
-        long now = clock.millis();
-        long last = lastOwnerLookupFailureLogMs.get();
-        if ((last == Long.MIN_VALUE || now - last >= RETRY_LOG_INTERVAL_MS)
-                && lastOwnerLookupFailureLogMs.compareAndSet(last, now)) {
+        if (allowLog(lastOwnerLookupFailureLogMs)) {
             LOGGER.warning("Falha ao confirmar no líder o dono de " + seriesCount + " série(s) com dicas de"
                     + " WRONG_OWNER contraditórias; seguindo o último dono confirmado ou, sem ele, a última dica, com"
                     + " backoff: " + failure);
@@ -4238,7 +4281,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         } finally {
             route.lock.unlock();
         }
-        NgrrdClusterException refusal = candidate == null ? null : fencingRefusal(route, knownOwner, candidate);
+        NgrrdClusterException refusal = candidate == null ? null : fencingRefusal(route, knownOwner, candidate,
+                fencingWait(Long.MAX_VALUE));
         route.lock.lock();
         try {
             if (route.detached || routes.get(seriesKey) != route || !route.ownerLookupPending) return;
@@ -4265,6 +4309,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 } else if (ask < route.leaderAsk) {
                     delayMs = deferSeries(currentBuf, seriesKey, backoffMs);
                 } else if (placement == null) {
+                    noteWithoutOwnerLocked(route, null, ask);
                     placementLookup.invalidate(seriesKey);
                     reopenBuf = currentBuf;
                 } else if (placement.state() == PlacementState.ACTIVE) {
@@ -4283,10 +4328,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 } else {
                     // MIGRATING: a origem responde MIGRATING até o fim da cópia (backoff de MIGRATING por série).
                     String source = placement.ownerNodeId();
-                    if (!source.equals(route.confirmedOwner)) {
-                        // Palavra mais nova do líder: o dono confirmado antes não vale mais nem como último recurso.
-                        route.confirmedOwner = null;
-                    }
+                    noteWithoutOwnerLocked(route, source, ask);
                     if (source.equals(current)) {
                         delayMs = deferSeries(currentBuf, seriesKey, -1);
                         flushOwner = source;
@@ -4803,8 +4845,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         /** Última dica de dono recebida no episódio; seguida quando a consulta ao líder falha. */
         private String lastHint;
         /**
-         * Número da consulta ({@link #leaderAsks}) cuja resposta {@code ACTIVE} do líder foi a última aceita para a
-         * série. Só cresce e atravessa os episódios. Sob {@link #lock}.
+         * Número da consulta ({@link #leaderAsks}) cuja resposta do líder (dono ativo, migrando ou ausente) foi a
+         * última aceita para a série. Só cresce e atravessa os episódios. Sob {@link #lock}.
          */
         private long leaderAsk;
         /** Escritores com a admissão recusada por falta de espaço, esperando vaga. Sob {@link #lock}. */
@@ -5786,6 +5828,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         /** Rodadas terminadas neste episódio (zera no início do fechamento, para a próxima sair na hora). */
         private volatile int ownerRounds;
         private volatile long lastRoundEndMs;
+        /** Última consulta prévia de um handle sobre este nó ({@link OwnerReachability#claimAsk}). */
+        private final AtomicLong lastHandleAskMs = new AtomicLong(Long.MIN_VALUE);
         /** Nó em manutenção na última consulta à {@link NodeMaintenanceView}: congela taxa e teto do spill. */
         private volatile boolean maintenance;
         /**

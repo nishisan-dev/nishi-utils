@@ -77,6 +77,10 @@ class RemoteSeriesUnreachableOwnerTest {
     /** Quanto o relógio anda em cada consulta ao líder. */
     private long leaderDelayMs;
     private NodeCapabilities capabilities = CapabilityFixtures.advertisingAll();
+    /** Os nós devolvem o eco da época no {@code OPEN}. */
+    private boolean epochEchoed = true;
+    /** {@code client.requireFencing}: o dispatcher exige o eco. */
+    private boolean fencingRequired;
 
     @Test
     void leituraComPrazoEstouradoPerguntaAoLiderESegueParaODonoNovo() {
@@ -125,6 +129,36 @@ class RemoteSeriesUnreachableOwnerTest {
 
         assertEquals(List.of(A), callsTo(Commands.READ_PRESET));
         assertEquals(List.of("leader " + A), reachability.events, "o dono atual também cancela um movimento anotado");
+    }
+
+    /** Dos 10 s da leitura, a consulta prévia usa no máximo 2,5 s: 0,5 s de consulta deixa 2 s para a cerca. */
+    @Test
+    void consultaPreviaGastaSoUmaParteDoPrazo() {
+        RemoteSeriesHandle handle = openHandle(true);
+        reachability.unreachable.add(A);
+        atLeader = placement(A, PlacementState.ACTIVE);
+        leaderDelayMs = 500L;
+
+        handle.readPreset("day");
+
+        assertEquals(List.of(Duration.ofSeconds(2)), reachability.budgets);
+        assertEquals(List.of(A), callsTo(Commands.READ_PRESET));
+    }
+
+    @Test
+    void semAVezDaConsultaPreviaALeituraTentaONoSuspeito() {
+        RemoteSeriesHandle handle = openHandle(true);
+        reachability.unreachable.add(A);
+        reachability.claimDenied = true;
+
+        handle.readPreset("day");
+        assertEquals(List.of(A), callsTo(Commands.READ_PRESET));
+        assertTrue(leaderBudgets.isEmpty(), "outro handle acabou de consultar");
+
+        down.add(A);
+        handle.readPreset("day");
+        assertEquals(List.of(A, A, B), callsTo(Commands.READ_PRESET), "a falha da própria chamada ainda consulta");
+        assertEquals(1, leaderBudgets.size());
     }
 
     @Test
@@ -183,8 +217,11 @@ class RemoteSeriesUnreachableOwnerTest {
         down.add(A);
         atLeader = null;
         assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+        assertEquals(Set.of("without null"), Set.copyOf(reachability.events), "o dispatcher sabe da resposta");
+        reachability.events.clear();
         atLeader = placement(A, PlacementState.MIGRATING);
         assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+        assertEquals(Set.of("without " + A), Set.copyOf(reachability.events));
         assertFalse(callsTo(Commands.READ_PRESET).contains(B));
 
         down.clear();
@@ -205,6 +242,42 @@ class RemoteSeriesUnreachableOwnerTest {
         assertEquals(List.of("opened " + B), reachability.events);
         handle.readPreset("day");
         assertEquals(List.of(B), callsTo(Commands.READ_PRESET));
+    }
+
+    /** A leitura abre sem conferir a cerca do dono novo: não pode levar para ele a rota de escrita da série. */
+    @Test
+    void aberturaSomenteLeituraNaoMoveARotaDeEscrita() {
+        newHandle(false).open();
+
+        assertEquals(1, callsTo(Commands.OPEN).size());
+        assertTrue(reachability.events.isEmpty(), "avisos: " + reachability.events);
+    }
+
+    /** B abriu sem devolver o eco da época: com a cerca exigida, a série termina ali e nenhuma escrita vai para B. */
+    @Test
+    void reaberturaSemEcoComACercaExigidaNaoLevaAsEscritas() {
+        RemoteSeriesHandle handle = openHandleWithEpoch();
+        replicaOwner = B;
+        epochEchoed = false;
+        fencingRequired = true;
+
+        assertFalse(handle.reopen());
+
+        assertEquals(List.of(B), callsTo(Commands.OPEN));
+        assertTrue(reachability.events.isEmpty(), "avisos: " + reachability.events);
+        assertFalse(handle.isOpen());
+    }
+
+    /** Sem a exigência, a falta do eco só avisa, e as escritas seguem. */
+    @Test
+    void reaberturaSemEcoSemACercaExigidaLevaAsEscritas() {
+        RemoteSeriesHandle handle = openHandleWithEpoch();
+        replicaOwner = B;
+        epochEchoed = false;
+
+        assertTrue(handle.reopen());
+
+        assertEquals(List.of("opened " + B), reachability.events);
     }
 
     /** Reabertura com época: a cerca do dono informado pelo líder é conferida antes de o OPEN sair para ele. */
@@ -300,7 +373,7 @@ class RemoteSeriesUnreachableOwnerTest {
             }
             Long epoch = body instanceof OpenRequest open ? open.writerEpoch() : null;
             return type.cast(new SeriesStatusResponse(SeriesStatus.OK, target.value(), null, Boolean.TRUE,
-                    epoch == null ? null : Boolean.TRUE, epoch));
+                    epoch == null || !epochEchoed ? null : Boolean.TRUE, epoch));
         }
 
         @Override
@@ -353,7 +426,12 @@ class RemoteSeriesUnreachableOwnerTest {
         }
     }
 
-    private static final class Buffer implements WriteBuffer {
+    private final class Buffer implements WriteBuffer {
+        @Override
+        public boolean noteUnfenced(String key, String generation, String owner, long writerEpoch, String via) {
+            return fencingRequired;
+        }
+
         @Override
         public void enqueue(String ownerNodeId, SeriesWrite write) {
         }
@@ -372,6 +450,8 @@ class RemoteSeriesUnreachableOwnerTest {
         final List<String> events = new ArrayList<>();
         /** Prazo restante recebido em cada {@link #leaderConfirmed}. */
         final List<Duration> budgets = new ArrayList<>();
+        /** A vez da consulta prévia é de outro handle. */
+        private boolean claimDenied;
         private long asks;
 
         @Override
@@ -380,8 +460,18 @@ class RemoteSeriesUnreachableOwnerTest {
         }
 
         @Override
+        public boolean claimAsk(String nodeId) {
+            return !claimDenied && unreachable(nodeId);
+        }
+
+        @Override
         public long nextAsk() {
             return ++asks;
+        }
+
+        @Override
+        public void leaderWithoutOwner(String seriesKey, String generation, String sourceNodeId, long ask) {
+            events.add("without " + sourceNodeId);
         }
 
         @Override

@@ -167,6 +167,12 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Correção: dica de réplica atrasada com o líder fora.** Quando um nó aponta outro dono e a consulta ao líder para
   desempatar falha, a série fica no dono que o líder já confirmou, e a consulta se repete. Antes, seguia a dica. Sem
   dono confirmado, segue a última dica, como antes.
+- **Correção: amostras fora da conta no `close()`.** Um lote em voo que só voltava depois do descarte final do
+  fechamento sumia sem contar em `samplesFailed`. Agora o fechamento espera até 1 s pelos envios interrompidos, e o que
+  voltar depois disso conta como falha.
+- **Correção: falha inesperada ao aplicar a resposta de um lote.** Uma exceção no desfecho de uma série (num listener,
+  por exemplo) descartava em silêncio as amostras das séries seguintes do lote e prendia o `flush` delas. Agora atinge
+  só a série em que ocorreu, sem perder nem repetir as amostras dela.
 - Marcadores novos: `NGRRD_CLIENT_OWNER_UNREACHABLE`, `NGRRD_CLIENT_OWNER_REACHABLE`,
   `NGRRD_CLIENT_OWNER_UNREACHABLE_END`, `NGRRD_CLIENT_OWNER_MOVED` e `NGRRD_CLIENT_OWNER_MOVE_REFUSED` (INFO) e
   `NGRRD_CLIENT_OWNER_ABSENT` (WARN).

@@ -121,7 +121,10 @@ final class UnreachableOwnerFixture {
         final Map<String, Deque<SeriesStatus>> scripted = new ConcurrentHashMap<>();
         /** Dono informado por um nó num {@code WRONG_OWNER}; ausente = resposta sem dono. */
         final Map<String, String> hint = new ConcurrentHashMap<>();
-        /** Geração da série em {@code nó/série}: escrita de outra recebe {@code SERIES_DELETED}. Ausente = qualquer uma. */
+        /** Nó que falha de um jeito inesperado: lança a exceção, ou devolve resposta nula com {@link #NULL_REPLY}. */
+        final Map<String, RuntimeException> broken = new ConcurrentHashMap<>();
+        static final RuntimeException NULL_REPLY = new RuntimeException("resposta nula");
+        /** Geração por {@code nó/série}: escrita de outra recebe {@code SERIES_DELETED}. Ausente = qualquer uma. */
         final Map<String, String> generations = new ConcurrentHashMap<>();
         private final Map<String, Gate> gates = new ConcurrentHashMap<>();
         private final Map<String, AtomicInteger> calls = new ConcurrentHashMap<>();
@@ -160,6 +163,13 @@ final class UnreachableOwnerFixture {
             ErrorCode failure = down.get(node);
             if (failure != null) {
                 throw new NgrrdClusterException(failure, "nó fora do ar: " + node);
+            }
+            RuntimeException unexpected = broken.get(node);
+            if (unexpected == NULL_REPLY) {
+                return null;
+            }
+            if (unexpected != null) {
+                throw unexpected;
             }
             Map<String, List<Long>> bySeries = new LinkedHashMap<>();
             Set<String> deadGeneration = new HashSet<>();

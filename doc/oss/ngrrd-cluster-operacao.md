@@ -1695,9 +1695,9 @@ o cliente 8.16 pergunta ao líder (`ngrrd.catalog.lookup`) quando o nó deixa de
   saíram de fato: uma série com lote em voo sai, e conta, quando o lote termina em falha). Série em migração, líder
   fora ou líder sem a consulta não movem nada: a pergunta se repete.
 - **Ritmo:** no mínimo 2 s entre rodadas, até 5 páginas de `client.catalogLookupBatchSize` chaves (no máximo 2.000) por
-  rodada. Se alguma série mudou de dono, ou se o nó está `DRAINING`/`DRAINED`, a rodada segue até perguntar por todas.
-  Uma série cujo dono continua o mesmo volta a ser perguntada em 2 s, com o intervalo dobrando até 30 s. Com o nó em
-  manutenção, a segunda rodada em diante sai a cada 30 s.
+  rodada. Se alguma série mudou de dono, a rodada segue até perguntar por todas. Uma série cujo dono continua o mesmo
+  volta a ser perguntada em 2 s, com o intervalo dobrando até 30 s. Com o nó em manutenção, a segunda rodada em diante
+  sai a cada 30 s.
 - **Fim:** qualquer resposta do nó (`INFO NGRRD_CLIENT_OWNER_REACHABLE nó=`), ou nenhuma escrita pendente para ele
   (`INFO NGRRD_CLIENT_OWNER_UNREACHABLE_END nó=`).
 - **Líder que não conhece a série:** `WARNING NGRRD_CLIENT_OWNER_ABSENT nó= séries= exemplo=` (no máximo um a cada
@@ -1708,16 +1708,20 @@ o cliente 8.16 pergunta ao líder (`ngrrd.catalog.lookup`) quando o nó deixa de
 - **Cerca por escritor:** se o dono novo não anuncia `write.fencing`, a série com época não é movida: ela passa a
   terminal com `UNSUPPORTED_BY_NODE`, como num redirecionamento (`INFO NGRRD_CLIENT_OWNER_MOVE_REFUSED nó= séries=`).
 - **Troca de líder:** uma colocação confirmada pode se perder numa queda do líder. Se o líder novo voltar a apontar o
-  dono anterior, a série volta para ele; vale sempre a resposta da consulta mais recente.
+  dono anterior, a série volta para ele; vale sempre a resposta da consulta mais recente. Se a mais recente diz que a
+  série está migrando, ou que o líder não a conhece, um movimento que esperava o fim de um lote é cancelado.
 - **Dica de outro nó com o líder fora:** se um nó aponta outro dono e o líder não responde à consulta de desempate, a
   série fica no dono que o líder já confirmou, e a consulta se repete.
 - **Série apagada e recriada em outro nó:** as amostras da geração antiga, presas no nó parado, vão ao dono novo com a
   geração delas e são recusadas com `SERIES_DELETED`; contam em `samplesFailed` e não entram na série nova.
 - **`closeTimeout`** precisa ser maior que `requestTimeout`: um lote já enviado a um nó que parou de responder só falha
-  no fim do `requestTimeout`, e antes disso as escritas dele não seguem para o dono novo.
-- **Leituras, `checkpoint`, `flush` e `open`** fazem a mesma pergunta, uma por operação e no máximo uma a cada 2 s, e
-  seguem no dono novo. O **`close()`** pergunta sem atraso, dentro do `closeTimeout`, e pula o `CLOSE` remoto do nó
-  parado.
+  no fim do `requestTimeout`, e antes disso as escritas dele não seguem para o dono novo. O que não saiu até o fim do
+  orçamento é descartado e conta em `samplesFailed`, inclusive um lote que só volta depois.
+- **Leituras, `checkpoint`, `flush` e `open`** fazem a mesma pergunta quando a própria chamada falha (no máximo uma a
+  cada 2 s por operação) e seguem no dono novo. Com o nó já dado como inalcançável, a pergunta sai antes da tentativa,
+  com até um quarto do prazo, mas só uma vez a cada 2 s por nó, somadas todas as séries do cliente; as outras operações
+  tentam o nó primeiro. O **`close()`** pergunta sem atraso, dentro do `closeTimeout`, e pula o `CLOSE` remoto do nó
+  parado. Abrir um handle somente leitura não muda o destino das escritas.
 
 ### Manutenção de nó
 

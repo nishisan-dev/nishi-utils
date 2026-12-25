@@ -34,6 +34,11 @@ interface OwnerReachability {
         }
 
         @Override
+        public boolean claimAsk(String nodeId) {
+            return false;
+        }
+
+        @Override
         public long nextAsk() {
             return 0L;
         }
@@ -44,12 +49,23 @@ interface OwnerReachability {
         }
 
         @Override
+        public void leaderWithoutOwner(String seriesKey, String generation, String sourceNodeId, long ask) {
+        }
+
+        @Override
         public void opened(String seriesKey, String generation, String ownerNodeId, long ask) {
         }
     };
 
     /** {@code true} enquanto o envio de escritas para {@code nodeId} falha sem resposta. Não bloqueia. */
     boolean unreachable(String nodeId);
+
+    /**
+     * Pede a vez de consultar o líder <strong>antes</strong> de tentar {@code nodeId}, que está inalcançável: uma
+     * consulta a cada 2 s por nó, somados todos os handles do cliente. {@code false} se o nó não está inalcançável ou a
+     * vez é de outro: quem perguntou tenta o nó. Não bloqueia.
+     */
+    boolean claimAsk(String nodeId);
 
     /**
      * Número de ordem de uma consulta de dono, tirado <strong>antes</strong> de ela sair: a resposta de uma consulta
@@ -65,6 +81,13 @@ interface OwnerReachability {
      *                novo, numa série com época; estourado, as escritas seguem depois, sem segurar quem chamou
      */
     void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask, Duration maxWait);
+
+    /**
+     * O líder respondeu, na consulta {@code ask}, que a série não tem dono {@code ACTIVE}: está migrando de
+     * {@code sourceNodeId}, ou ele não a conhece ({@code null}). Não move nada, mas cancela um movimento anotado por uma
+     * consulta anterior. Nunca chamar sob lock.
+     */
+    void leaderWithoutOwner(String seriesKey, String generation, String sourceNodeId, long ask);
 
     /**
      * {@code ownerNodeId} aceitou o {@code OPEN} da geração {@code generation}, com o placement resolvido depois de

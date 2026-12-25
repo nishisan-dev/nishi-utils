@@ -157,6 +157,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     private static final long OWNER_ASK_GAP_MS = 2_000L;
     /** Falha contínua mínima, com duas falhas seguidas, para uma chamada consultar o líder sobre o dono. */
     private static final long OWNER_FAILING_FOR_MS = 1_000L;
+    /** Fração do prazo restante (uma em tantas) que a consulta ao líder antes da primeira tentativa pode gastar. */
+    private static final long PRIOR_ASK_SHARE = 4L;
     /** Donos inalcançáveis vistos pelo envio de escritas, e o aviso de volta dos donos descobertos aqui. */
     private volatile OwnerReachability reachability = OwnerReachability.NONE;
 
@@ -377,9 +379,6 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                     // holder órfão (endGeneration é idempotente).
                     dispatcher.endGeneration(seriesKey, generation, this);
                 }
-                // A rota da mesma geração continua no dono em que estava (beginGeneration não o troca): sem o aviso,
-                // as escritas pendentes seguiriam para um nó que talvez não responda mais.
-                reachability.opened(seriesKey, generation, candidateOwner, ask);
                 if (!fenced && dispatcher.noteUnfenced(seriesKey, generation, candidateOwner, epoch, "OPEN")) {
                     // D40 com requireFencing: a rota já ficou terminal no dispatcher; o handle também.
                     NgrrdClusterException unfenced = new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
@@ -387,6 +386,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                                     + " (writerEpoch=" + epoch + "); client.requireFencing exige a cerca");
                     markFenced(unfenced, epoch);
                     throw unfenced;
+                }
+                if (writable) {
+                    // A rota da mesma geração continua no dono em que estava (beginGeneration não o troca): sem o
+                    // aviso, as escritas pendentes seguiriam para um nó que talvez não responda mais. Só depois da
+                    // cerca decidida acima, e nunca por uma leitura, que abre sem conferir a cerca do dono novo.
+                    reachability.opened(seriesKey, generation, candidateOwner, ask);
                 }
                 return;
             }
@@ -1073,10 +1078,11 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
      * {@code TIMEOUT} de manutenção.
      *
      * <p>Com {@code followOwner}, um nó que não responde faz a chamada perguntar o dono ao líder: antes da primeira
-     * tentativa, se o envio de escritas já o deu como inalcançável; senão, no estouro de prazo de uma tentativa ou
-     * depois de duas falhas com {@value #OWNER_FAILING_FOR_MS} ms de falha contínua, e de novo a cada
-     * {@value #OWNER_ASK_GAP_MS} ms. Outro dono encerra a chamada com {@link Reply#moved()}; sem resposta do líder, ou
-     * com o mesmo dono, a retentativa segue até o prazo. A tentativa única de reabertura nunca pergunta.</p>
+     * tentativa, se o envio de escritas já o deu como inalcançável, com até um quarto do prazo restante e no máximo uma
+     * vez a cada 2 s por nó, somados todos os handles ({@link OwnerReachability#claimAsk}); senão, no estouro de prazo
+     * de uma tentativa ou depois de duas falhas com {@value #OWNER_FAILING_FOR_MS} ms de falha contínua, e de novo a
+     * cada {@value #OWNER_ASK_GAP_MS} ms. Outro dono encerra a chamada com {@link Reply#moved()}; sem resposta do líder,
+     * ou com o mesmo dono, a retentativa segue até o prazo. A tentativa única de reabertura nunca pergunta.</p>
      */
     private <R> Reply<R> callWithTransportRetry(NodeId target, String command, Object body, Class<R> responseType,
             OperationDeadline deadline, boolean followOwner) {
@@ -1094,10 +1100,11 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 throw new NgrrdClusterException(ErrorCode.TIMEOUT, "prazo esgotado em " + command + " de " + seriesKey);
             }
             if (followOwner && attempt == 0 && !ownerAsked && !deadline.singleAttempt()
-                    && reachability.unreachable(target.value())) {
+                    && reachability.claimAsk(target.value())) {
                 ownerAsked = true;
                 ownerAskedAt = clock.millis();
-                SeriesPlacement moved = askMovedOwner(target.value(), remainingMs);
+                // Só uma parte do prazo: com o líder lento, ainda sobra tempo de tentar o próprio nó.
+                SeriesPlacement moved = askMovedOwner(target.value(), remainingMs / PRIOR_ASK_SHARE);
                 if (moved != null) {
                     return new Reply<>(null, moved);
                 }
@@ -1162,16 +1169,27 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         SeriesPlacement placement;
         try {
             placement = resolver.resolveExistingAtLeader(seriesKey, Duration.ofMillis(Math.max(1L, maxWaitMs)));
+        } catch (SeriesNotFoundException absent) {
+            // Um líder recém-eleito e atrasado pode não a conhecer; quem decide é o dono.
+            if (generation != null) {
+                reachability.leaderWithoutOwner(seriesKey, generation, null, ask);
+            }
+            return null;
         } catch (RuntimeException e) {
-            // Inclui a série ausente: um líder recém-eleito e atrasado pode não a conhecer; quem decide é o dono.
             LOGGER.log(Level.FINE, e, () -> "Falha ao consultar no líder o dono de " + seriesKey + " com " + target
                     + " sem responder");
             return null;
         }
-        if (placement == null || placement.state() != PlacementState.ACTIVE) {
+        if (placement == null) {
             return null;
         }
         String confirmed = placement.ownerNodeId();
+        if (placement.state() != PlacementState.ACTIVE) {
+            if (generation != null) {
+                reachability.leaderWithoutOwner(seriesKey, generation, confirmed, ask);
+            }
+            return null;
+        }
         if (generation != null) {
             reachability.leaderConfirmed(seriesKey, generation, confirmed, ask,
                     Duration.ofMillis(Math.max(0L, remainingMs - (clock.millis() - startedAt))));
@@ -1258,9 +1276,14 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         owner = confirmed.ownerNodeId();
         retry.confirmedOwner = confirmed.ownerNodeId();
         retry.redirectedBy.clear();
-        if (generation != null && confirmed.state() == PlacementState.ACTIVE) {
+        if (generation == null) {
+            return;
+        }
+        if (confirmed.state() == PlacementState.ACTIVE) {
             reachability.leaderConfirmed(seriesKey, generation, confirmed.ownerNodeId(), ask,
                     Duration.ofMillis(Math.max(0L, retry.deadline.remainingMs(null))));
+        } else {
+            reachability.leaderWithoutOwner(seriesKey, generation, confirmed.ownerNodeId(), ask);
         }
     }
 
