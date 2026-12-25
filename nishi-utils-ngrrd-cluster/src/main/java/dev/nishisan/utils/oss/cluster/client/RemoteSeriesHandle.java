@@ -371,7 +371,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                     throw terminal(SeriesStatus.SERIES_DELETED, "series generation changed: " + seriesKey);
                 }
                 // Só o líder diz que a geração do handle acabou. A resposta dele volta aqui como relocated.
-                relocated = confirmGenerationAtLeader(placement, retry);
+                relocated = confirmPlacementAtLeader(placement, retry);
                 continue;
             }
             String candidateOwner = placement.ownerNodeId();
@@ -525,8 +525,17 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
             if (response.status() == SeriesStatus.SERIES_DELETED && generation == null && cachedOwner != null) {
                 // Handle novo sobre uma entrada velha do cache: a geração apagada é a dela, e outro cliente pode ter
                 // recriado a série. A próxima volta usa o que o líder disser, e uma recusa nela é definitiva.
-                relocated = resolver.resolveExistingAtLeader(seriesKey, retry.remaining());
+                relocated = confirmPlacementAtLeader(placement, retry);
                 continue;
+            }
+            if (response.status() == SeriesStatus.QUARANTINED && cachedOwner != null && !cachedOwner.confirmed
+                    && !candidateOwner.equals(retry.confirmedOwner)) {
+                // A quarentena é da cópia deste nó, e a série pode já estar em outro. Só vale se o líder o confirmar.
+                SeriesPlacement atLeader = confirmPlacementAtLeader(placement, retry);
+                if (!sameOwnerAndGeneration(atLeader, placement)) {
+                    relocated = atLeader;
+                    continue;
+                }
             }
             switch (response.status()) {
                 case WRONG_OWNER, MIGRATING, NOT_LEADER -> {
@@ -730,18 +739,19 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
     }
 
     /**
-     * Placement da série no líder, depois de o cache de rotas mostrar outra geração que não a do handle: a entrada pode
-     * ser mais velha que ele. Ela sai do cache antes da pergunta, para a próxima abertura não partir dela.
+     * Placement da série no líder, depois de a entrada {@code stale} do cache de rotas virar suspeita: ela mostra outra
+     * geração que não a do handle, ou o dono dela recusou a série ({@code SERIES_DELETED}, {@code QUARANTINED}). A
+     * entrada pode ter horas. Ela sai do cache antes da pergunta, para a próxima abertura não partir dela.
      *
-     * <p>Uma falha da consulta deixa a geração desconhecida, e nunca encerra o handle: a pergunta se repete com espera
-     * até o prazo da operação, e a falha sobe como veio. Numa tentativa única de reabertura não há repetição; também não
-     * se repete {@code UNSUPPORTED_BY_NODE} (líder sem a consulta) nem {@code CLOSED}.</p>
+     * <p>Uma falha da consulta não confirma nada, e nunca encerra o handle: a pergunta se repete com espera até o prazo
+     * da operação, e a falha sobe como veio. Numa tentativa única de reabertura não há repetição; também não se repete
+     * {@code UNSUPPORTED_BY_NODE} (líder sem a consulta) nem {@code CLOSED}.</p>
      *
      * @throws NgrrdClusterException {@code SERIES_DELETED}, com o handle gravável já terminal, se o líder confirma a
      *         ausência da série
      * @throws SeriesNotFoundException se o líder confirma a ausência e o handle é somente leitura
      */
-    private SeriesPlacement confirmGenerationAtLeader(SeriesPlacement stale, OperationRetry retry) {
+    private SeriesPlacement confirmPlacementAtLeader(SeriesPlacement stale, OperationRetry retry) {
         resolver.invalidateIfUnchanged(seriesKey, stale);
         for (int attempt = 1;; attempt++) {
             Duration remaining = retry.remaining();
@@ -760,6 +770,11 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 pauseBeforeAskingAgain(e, attempt, stale, retry);
             }
         }
+    }
+
+    private static boolean sameOwnerAndGeneration(SeriesPlacement one, SeriesPlacement other) {
+        return one.ownerNodeId().equals(other.ownerNodeId())
+                && Objects.equals(one.generationId(), other.generationId());
     }
 
     /**
@@ -1404,8 +1419,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 return null;
             }
             confirmed = true;
-            if (!atLeader.ownerNodeId().equals(cached.ownerNodeId())
-                    || !Objects.equals(atLeader.generationId(), cached.generationId())) {
+            if (!sameOwnerAndGeneration(atLeader, cached)) {
                 relocated = atLeader;
             }
             return relocated;
