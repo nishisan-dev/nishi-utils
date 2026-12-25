@@ -183,6 +183,32 @@ class NQueueSideFailureTest {
         assertEquals(List.of(), NQueueFaults.reopenAndDrain(tempDir, NAME));
     }
 
+    /** No dreno, a falha devolveria à memória um lote já gravado, que seria gravado outra vez. */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void compactacaoRecusadaNoDrenoNaoDuplicaOLote(boolean error) throws Exception {
+        try (NQueue<String> queue = NQueue.open(tempDir, NAME,
+                options().withMemoryBuffer(true).withCompactionWasteThreshold(0.1d))) {
+            for (String item : List.of("a", "b", "c", "d")) {
+                queue.offer(item);
+            }
+            queue.flush();
+            RefusingExecutor executor = refuseCompactions(queue, 2, error);
+            assertEquals(Optional.of("a"), queue.poll());
+            assertEquals(1, executor.refused.get(), "o poll dispara a primeira compactação");
+            NQueueFaults.stageInMemory(queue);
+            queue.offer("x");
+            queue.offer("y");
+            try {
+                queue.flush();
+            } catch (RuntimeException | Error e) {
+                // Se a recusa chegasse aqui, o dreno seguinte repetiria o lote: a contagem abaixo mostra.
+            }
+            assertEquals(2, executor.refused.get(), "o dreno dispara a segunda");
+            assertEquals(List.of("b", "c", "d", "x", "y"), NQueueFaults.drain(queue));
+        }
+    }
+
     // ── Apoio ─────────────────────────────────────────────────────────────
 
     private static NQueue.Options options() {

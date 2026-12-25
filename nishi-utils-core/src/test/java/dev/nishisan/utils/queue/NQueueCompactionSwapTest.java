@@ -110,6 +110,27 @@ class NQueueCompactionSwapTest {
         assertEquals(List.of(), NQueueFaults.reopenAndDrain(tempDir, NAME));
     }
 
+    /**
+     * O arquivo novo é aberto e contado antes da troca. Depois dela, a falha deixaria a fila gravando no arquivo
+     * antigo, já sem nome, e tudo o que viesse a seguir sumiria ao fechar.
+     */
+    @Test
+    void falhaAoLerOArquivoNovoMantemOAntigo() throws Exception {
+        AtomicBoolean failed = new AtomicBoolean();
+        try (NQueue<String> queue = filled(true)) {
+            queue.testSetIoHook(onCompaction((step, completed) -> {
+                if (step == QueueIoProbe.Step.DATA_READ && failed.compareAndSet(false, true)) {
+                    throw new IOException("falha simulada");
+                }
+            }));
+            compact(queue);
+            queue.testSetIoHook(null);
+            assertTrue(failed.get(), "a compactação não leu o arquivo novo");
+            queue.offer("item-x");
+        }
+        assertEquals(plus(REMAINING, "item-x"), NQueueFaults.reopenAndDrain(tempDir, NAME));
+    }
+
     /** Uma cópia curta trocaria o arquivo por outro sem os últimos registros. */
     @Test
     void copiaIncompletaNaoTrocaOArquivo() throws Exception {
