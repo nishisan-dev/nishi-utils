@@ -58,6 +58,25 @@ public final class NQueueFaults {
         queue.testSetIoHook(fail(QueueIoProbe.Step.DATA_WRITE, false, Integer.MAX_VALUE));
     }
 
+    /**
+     * O disco para de aceitar dados com vários itens confirmados só em memória: a gravação do buffer espera
+     * {@code release} e falha, e as seguintes também. Sem a espera, a fila recusaria itens já depois do primeiro.
+     */
+    public static void failDataWritesAfter(NQueue<?> queue, CountDownLatch release) {
+        queue.testSetIoHook((step, completed) -> {
+            if (step == QueueIoProbe.Step.DATA_WRITE && !completed) {
+                try {
+                    if (!release.await(60, TimeUnit.SECONDS)) {
+                        throw new IOException("o teste não liberou a gravação");
+                    }
+                } catch (InterruptedException e) {
+                    throw new IOException(e);
+                }
+                throw new IOException("falha simulada em " + step);
+            }
+        });
+    }
+
     /** Faz só a próxima gravação de dados falhar. */
     public static void failNextDataWrite(NQueue<?> queue) {
         queue.testSetIoHook(fail(QueueIoProbe.Step.DATA_WRITE, false, 1));
