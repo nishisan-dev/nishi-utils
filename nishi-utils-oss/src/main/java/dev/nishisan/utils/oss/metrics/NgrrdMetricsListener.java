@@ -18,7 +18,10 @@ public interface NgrrdMetricsListener {
 
     // ------------------------------------------------------------ forma canônica
 
-    /** Sample atrasada além do {@code maxLatenessSec} e descartada/aceita conforme política. */
+    /**
+     * Amostra descartada por ser de um passo-base anterior ao que está aberto na coluna. A
+     * {@code lateSamplePolicy} e o {@code maxLatenessSec} da definição não são considerados.
+     */
     default void onLateSample(String seriesKey, String dsName, long latenessSec) {
         onLateSample(dsName, latenessSec);
     }

@@ -8,6 +8,11 @@ import dev.nishisan.utils.oss.definition.LateSamplePolicy;
  * Decide o destino de uma amostra com base no timestamp do sample, na janela
  * do bloco atualmente aberto e na política configurada.
  *
+ * <p><strong>O {@code NgrrdWriter} não usa esta classe</strong>, e por isso a
+ * classificação abaixo não descreve o que a série grava. No writer, amostra de um
+ * passo-base anterior ao que está aberto na coluna é sempre descartada, qualquer
+ * que seja a política; amostra do passo ainda aberto é aplicada de novo.</p>
+ *
  * <p>{@link Outcome}:</p>
  * <ul>
  *     <li>{@link Outcome#IN_TIME} — amostra dentro do bloco aberto.</li>

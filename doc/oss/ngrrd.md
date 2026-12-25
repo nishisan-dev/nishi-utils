@@ -46,7 +46,9 @@ Object Storage S3-compatível) e definição declarativa em YAML.
 
 - **Engine pura** (`engine/`): determinística e sem IO — `CounterDeriver`,
   `PrimaryDataPoint`, `RraConsolidator`, `BestFitSelector`, `TimeBucket`,
-  `LateSampleHandler`, `FormulaEvaluator`.
+  `LateSampleHandler`, `FormulaEvaluator`. O writer não usa o `LateSampleHandler`: amostra de um passo-base
+  anterior ao que está aberto na coluna é sempre descartada (sem erro, com `onLateSample`), qualquer que seja a
+  `lateSamplePolicy`, e amostra do passo ainda aberto é aplicada de novo.
 - **Formato** (`format/`): `SeriesGeometry` (offsets determinísticos a partir da
   definição), `SeriesFileCodec` (header + live-state + CRC32), `SeriesHeader` e
   `SeriesLiveState`.
@@ -274,6 +276,8 @@ metadata:
 spec:
   time:
     baseStepSec: 300
+    # lateSamplePolicy é validada, mas o writer não a aplica: amostra de passo-base anterior ao aberto
+    # é sempre descartada, e amostra do passo aberto é aplicada de novo.
     lateSamplePolicy:
       maxLatenessSec: 600
       onLate: "bucket_if_possible"
@@ -365,6 +369,7 @@ spec:
   time:
     baseStepSec: 300
     timestampAlignment: epoch
+    # validada, mas não aplicada pelo writer (ver o comentário do primeiro exemplo)
     lateSamplePolicy:
       maxLatenessSec: 600
       onLate: "bucket_if_possible"

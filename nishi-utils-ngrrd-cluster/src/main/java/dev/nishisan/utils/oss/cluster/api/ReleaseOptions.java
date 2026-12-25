@@ -23,8 +23,9 @@ import java.time.Duration;
  * Opções de {@link NgrrdClusterClient#release(java.util.Collection, ReleaseOptions)}.
  *
  * @param checkpoint           {@code true}: depois do dreno, pede {@code CHECKPOINT} ao dono de cada série sem falha
- *                             de escrita — a garantia passa a ser fsync confirmado no dono, ao custo de uma RPC por
- *                             série. {@code false} (padrão): a garantia é a de uma marca de escrita, ACK do dono sem
+ *                             de escrita, ao custo de uma RPC por série: em série {@code FSYNC} a garantia passa a
+ *                             ser fsync confirmado no dono; em {@code OS_CACHE} o checkpoint só grava no cache do
+ *                             sistema, e o fsync ocorre no fechamento do handle no nó. {@code false} (padrão): a garantia é a de uma marca de escrita, ACK do dono sem
  *                             fsync; quando o checkpoint local periódico ({@code ngrrd.checkpoint}) está ligado no nó,
  *                             ele limita a janela de perda numa queda abrupta (vem desligado por padrão)
  * @param closeOnNode          {@code true}: manda {@code CLOSE} ao dono de cada série drenada, para desativação

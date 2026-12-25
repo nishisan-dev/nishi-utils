@@ -512,7 +512,9 @@ simultâneos somam seus tetos.
   acontece depois de o callback de revogação de A terminar. O `release` precisa caber nesse callback:
   use `timeout` **menor** que o prazo do grupo (`max.poll.interval.ms` ou equivalente), com folga.
 - **Reescrita depois do offset.** B reprocessa a partir do offset confirmado. Amostras que A já tinha
-  gravado depois desse offset são reescritas; com o mesmo timestamp, vale a `lateSamplePolicy` da série.
+  gravado depois desse offset são reescritas. A `lateSamplePolicy` da série não é aplicada: amostra de um passo-base
+  anterior ao que está aberto na coluna é sempre descartada, sem erro, qualquer que seja a política declarada, e
+  amostra do passo ainda aberto é aplicada de novo.
 - **Limite: entrega sem cerca na 8.15.** Se A estourar o prazo e o grupo reatribuir P, A e B podem
   escrever ao mesmo tempo, e vale o último escritor. Desde a 8.16.0, B fecha essa janela abrindo as séries com
   `WriterOptions.epoch(client.acquireWriterEpoch(scope))`: o dono passa a responder `FENCED` às escritas de A

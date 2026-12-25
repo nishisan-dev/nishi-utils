@@ -312,8 +312,10 @@ public interface NgrrdClusterClient extends Closeable {
      * <p><b>Durabilidade.</b> Sem {@code checkpoint}, a garantia de {@link ReleaseStatus#RELEASED} é a mesma de uma
      * marca de escrita: ACK do dono, sem fsync — uma queda abrupta do nó logo depois pode perder as últimas amostras.
      * Quando o checkpoint local periódico ({@code ngrrd.checkpoint}) está ligado no nó, ele limita essa janela; vem
-     * desligado por padrão, e aí a janela não tem esse limite. Com {@code checkpoint}, é fsync confirmado no dono, ao
-     * custo de uma RPC por série.</p>
+     * desligado por padrão, e aí a janela não tem esse limite. Com {@code checkpoint}, o dono confirma um checkpoint,
+     * ao custo de uma RPC por série: em série {@code FSYNC} ele força o disco (fsync confirmado no dono); em
+     * {@code OS_CACHE} só grava no cache do sistema (o do checkpoint local também), e o fsync ocorre no fechamento do
+     * handle no nó.</p>
      *
      * <p><b>Prazo e execução.</b> O prazo TOTAL ({@link ReleaseOptions#timeout()}, padrão
      * {@link NgrrdClusterConfig#closeTimeout()}) vale para dreno, checkpoint e {@code CLOSE}. As RPCs de
@@ -334,7 +336,9 @@ public interface NgrrdClusterClient extends Closeable {
      * confirmado. O {@code timeout} tem de caber, com folga, no prazo do grupo para o callback. Se o cliente antigo
      * estourar esse prazo e o grupo reatribuir P, os dois podem escrever ao mesmo tempo, e vale o último escritor
      * (esta versão não tem cerca contra isso). Amostras gravadas depois do offset confirmado são reescritas por quem
-     * assume; com o mesmo timestamp, vale a {@code lateSamplePolicy} da série.</p>
+     * assume. O nó não aplica a {@code lateSamplePolicy} da série: amostra de um passo-base anterior ao que está aberto
+     * naquela coluna é sempre descartada, sem erro, qualquer que seja a política declarada; amostra do passo ainda
+     * aberto é aplicada de novo.</p>
      *
      * @param seriesKeys chaves das séries; repetidas contam uma vez. Uma chave que este cliente não usa termina
      *                   {@link ReleaseStatus#NOT_HELD}
