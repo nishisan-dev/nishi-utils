@@ -23,6 +23,13 @@ Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`), em desenvolvimento. Espe
     séries dele como `UNVERIFIED`.
 
   Quem já usa só o `NgrrdClusterClient` não é afetado pela retirada.
+- **Leitura por um handle somente leitura já aberto, com a série ausente no líder, termina em
+  `SeriesNotFoundException`** (`Reason.NOT_PLACED`). Antes, se a leitura precisava reabrir a série e o dono dizia que a
+  geração foi apagada, ou se o placement conhecido já era de outra geração, ela lançava `NgrrdClusterException` com
+  `SERIES_DELETED`. O cliente agora confirma no líder antes de encerrar o handle. O handle se fecha como antes, e as
+  leituras seguintes repetem a exceção. `SeriesNotFoundException` não é subclasse de `NgrrdClusterException`: quem lê
+  precisa tratar as duas. Continuam em `SERIES_DELETED` o handle gravável (e a vista somente leitura sobre ele), a
+  leitura que o próprio dono recusa por série apagada e a série que o líder mostra recriada em outra geração.
 
 ### nishi-utils-ngrrd-cluster
 - **O cliente não replica mais o catálogo de séries.** O nó dele registra só `ngrrd.nodes`; `ngrrd.catalog` e
