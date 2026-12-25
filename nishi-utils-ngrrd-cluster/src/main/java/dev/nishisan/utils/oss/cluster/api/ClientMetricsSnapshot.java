@@ -67,6 +67,8 @@ import java.util.Objects;
  * @param unfencedSeries  séries com {@link WriterOptions} cujo dono não confirmou a cerca na última reabertura ou no
  *                        último lote (gauge {@code writerEpoch.unfencedSeries}, ver
  *                        {@link NgrrdClusterConfig#requireFencing()})
+ * @param routeMetrics    métricas das rotas de escrita, do cache de rotas e do cache de handles (ver
+ *                        {@link RouteMetrics}); tudo em zero na assinatura anterior à 8.17.0
  */
 public record ClientMetricsSnapshot(
         long samplesEnqueued,
@@ -89,7 +91,8 @@ public record ClientMetricsSnapshot(
         long maintenanceExtendedOperations,
         long fenced,
         long fencingDrainedOnReopen,
-        int unfencedSeries) {
+        int unfencedSeries,
+        RouteMetrics routeMetrics) {
 
     public ClientMetricsSnapshot {
         retriesByStatus = Map.copyOf(Objects.requireNonNullElse(retriesByStatus, Map.of()));
@@ -97,6 +100,20 @@ public record ClientMetricsSnapshot(
         rpcLatency = Objects.requireNonNullElse(rpcLatency, LatencySnapshot.EMPTY);
         rpcLatencyByCommand = Map.copyOf(Objects.requireNonNullElse(rpcLatencyByCommand, Map.of()));
         bufferByNode = Map.copyOf(Objects.requireNonNullElse(bufferByNode, Map.of()));
+        routeMetrics = Objects.requireNonNullElse(routeMetrics, RouteMetrics.NONE);
+    }
+
+    /** Compatibilidade com a assinatura da 8.16.0: sem as métricas de rotas e do cache de handles. */
+    public ClientMetricsSnapshot(long samplesEnqueued, long samplesSent, long samplesFailed, long batchesSent,
+            Map<SeriesStatus, Long> retriesByStatus, Map<String, Long> bufferedSamples, int openHandles,
+            LatencySnapshot rpcLatency, long placeCount, long ownerLookups, long redirectCycles,
+            Map<String, LatencySnapshot> rpcLatencyByCommand, int routes, long routesRemoved,
+            int internedDefinitions, Map<String, NodeBufferMetrics> bufferByNode, int maintenanceHeldNodes,
+            long maintenanceExtendedOperations, long fenced, long fencingDrainedOnReopen, int unfencedSeries) {
+        this(samplesEnqueued, samplesSent, samplesFailed, batchesSent, retriesByStatus, bufferedSamples, openHandles,
+                rpcLatency, placeCount, ownerLookups, redirectCycles, rpcLatencyByCommand, routes, routesRemoved,
+                internedDefinitions, bufferByNode, maintenanceHeldNodes, maintenanceExtendedOperations, fenced,
+                fencingDrainedOnReopen, unfencedSeries, RouteMetrics.NONE);
     }
 
     /** Compatibilidade com a assinatura da 8.15.0: sem as métricas do buffer por nó nem as de manutenção. */

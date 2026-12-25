@@ -53,6 +53,11 @@ Release do ngrrd-cluster (`nishi-utils-ngrrd-cluster`), em desenvolvimento. Espe
   referência forte. O handle que a aplicação largou sem fechar pode então ser recolhido pelo coletor de lixo; o nó não
   recebe `CLOSE` e fecha a série pela própria ociosidade. Um handle com operação ou amostra pendente não entra nessa
   regra. Sem as duas chaves, nada muda.
+- **Métricas das rotas e do cache de handles no cliente.** `ClientMetricsSnapshot` ganha o componente `routeMetrics`
+  (`RouteMetrics`), no fim. As assinaturas anteriores do construtor continuam e vêm com essas métricas em zero.
+  `openHandles` conta também os handles guardados por referência fraca (`handlesWeak`). Ficam em zero os contadores da
+  escrita direta, que o cliente ainda não oferece: `cacheHits`, `cacheMisses`, `lookupBatches`, `lookupKeys`, `created`,
+  `unreportedFailures` e `directWriteSamples`.
 - **O `dataDir` do cliente vindo da 8.16 não é limpo.** O estado antigo do catálogo continua no disco, e o cliente segue
   anunciando a posição antiga do tópico `map:ngrrd.catalog`. A seção 5 do guia diz como liberar o disco: esvaziar o
   spill, usar um `dataDir` novo ou apagar à mão os nomes listados. Para voltar um cliente à 8.16, use um diretório limpo.

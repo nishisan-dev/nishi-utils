@@ -42,6 +42,7 @@ import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.api.RebalanceTrigger;
 import dev.nishisan.utils.oss.cluster.api.ReleaseOptions;
 import dev.nishisan.utils.oss.cluster.api.ReleaseResult;
+import dev.nishisan.utils.oss.cluster.api.RouteMetrics;
 import dev.nishisan.utils.oss.cluster.api.SeriesInfo;
 import dev.nishisan.utils.oss.cluster.api.SeriesVerification;
 import dev.nishisan.utils.oss.cluster.api.WriteMark;
@@ -145,6 +146,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     private final ClientMaintenance maintenance;
     /** OPENs por hash reenviados com o YAML ({@code definitions.resent}, 8.17, §6.4). */
     private final LongAdder definitionsResent = new LongAdder();
+    /** Cache de rotas do {@link #resolver} e do {@link #dispatcher}, aqui só pelas métricas. */
+    private final BoundedRouteCache routeCache;
 
     private volatile boolean closed;
 
@@ -152,7 +155,8 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
             boolean temporaryDataDir, MetricsTrackingClusterRpc rpc, PlacementResolver resolver,
             SeriesExistence existence, SeriesVerifier verifier, WriteDispatcher dispatcher,
             SeriesHandleCache handles, NodeCapabilities capabilities, DefinitionInterner interner,
-            ClientMaintenance maintenance) {
+            ClientMaintenance maintenance, BoundedRouteCache routeCache) {
+        this.routeCache = routeCache;
         this.config = config;
         this.node = node;
         this.dataDir = dataDir;
@@ -299,7 +303,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 cfg.maintenanceTimeout(), cfg.reopenParallelism());
         DefaultNgrrdClusterClient client = new DefaultNgrrdClusterClient(cfg, node, dataDir, temporaryDataDir,
                 rpc, resolver, existence, verifier, dispatcher, handles, capabilities, new DefinitionInterner(),
-                maintenance);
+                maintenance, routeCache);
         clientRef.set(client);
         return client;
     }
@@ -638,7 +642,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         return handle;
     }
 
-    /** OPENs por hash reenviados com o YAML ({@code definitions.resent}); ainda não publicado em {@link #metrics()}. */
+    /** OPENs por hash reenviados com o YAML ({@code definitions.resent}, {@link RouteMetrics#definitionsResent()}). */
     long definitionsResent() {
         return definitionsResent.sum();
     }
@@ -668,7 +672,19 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 dispatcher.ownerLookups(), dispatcher.redirectCycles(), metricsRpc.latencySnapshotByCommand(),
                 dispatcher.routes(), dispatcher.routesRemoved(), interner.size(), dispatcher.bufferMetrics(),
                 dispatcher.maintenanceHeldNodes(), maintenance.extendedOperations(), dispatcher.fenced(),
-                dispatcher.fencingDrainedOnReopen(), dispatcher.unfencedSeries());
+                dispatcher.fencingDrainedOnReopen(), dispatcher.unfencedSeries(),
+                // O cliente ainda não monta a escrita direta: os contadores que só ela produz ficam em zero.
+                routeMetrics(dispatcher, routeCache, handles, definitionsResent(), DirectWriteCounters.NOT_MOUNTED));
+    }
+
+    /** {@link RouteMetrics} lidas das fontes dadas. */
+    static RouteMetrics routeMetrics(WriteDispatcher dispatcher, BoundedRouteCache routeCache,
+            SeriesHandleCache handles, long definitionsResent, DirectWriteCounters directWrites) {
+        return new RouteMetrics(dispatcher.routes(), routeCache.size(), routeCache.hits(), routeCache.misses(),
+                routeCache.evicted(), dispatcher.routesEvicted(), directWrites.lookupBatches(),
+                directWrites.lookupKeys(), directWrites.created(), directWrites.unreportedFailures(),
+                handles.weakHandles(), handles.collectedHandles(), definitionsResent, directWrites.samples(),
+                dispatcher.batchEpochFallbacks());
     }
 
     @Override
