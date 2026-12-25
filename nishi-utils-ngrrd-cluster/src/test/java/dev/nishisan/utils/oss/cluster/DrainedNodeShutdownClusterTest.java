@@ -38,6 +38,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -53,6 +54,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
@@ -114,6 +116,8 @@ class DrainedNodeShutdownClusterTest {
     private final ClientLogs logs = new ClientLogs();
     private final List<NgrrdClusterClient> directClients = new CopyOnWriteArrayList<>();
     private final Map<Integer, NgrrdHandle> readerHandles = new ConcurrentHashMap<>();
+    /** Índices no dono novo depois de cada contorno, por "contorno/situação" ({@link #measureSeries}). */
+    private final Map<String, TreeSet<Integer>> indexesByWorkaround = new ConcurrentHashMap<>();
     private NgrrdClusterTestHarness harness;
     private Path base;
     private String yaml;
@@ -350,7 +354,7 @@ class DrainedNodeShutdownClusterTest {
                 () -> assertTrue(objectsOnReturned.isEmpty(), "objetos recriados no nó antigo: " + objectsOnReturned));
     }
 
-    /** Contornos com o nó antigo desligado, um cliente por contorno; só mede. */
+    /** Contornos com o nó antigo desligado, um cliente por contorno: nenhum perde amostra nem atrapalha a chegada. */
     @Test
     void medeContornosComONoAntigoDesligado() throws Exception {
         startCluster(66, false);
@@ -410,9 +414,22 @@ class DrainedNodeShutdownClusterTest {
             thread.join();
         }
         logs.print("contornos");
+
+        assertAll(workarounds.stream().flatMap(workaround -> Stream.<Executable>of(
+                () -> assertIndexesArrived(workaround.name() + "/sem presas", Set.of(FIRST_INDEX + 5)),
+                () -> assertIndexesArrived(workaround.name() + "/com presas",
+                        Set.of(FIRST_INDEX, FIRST_INDEX + 1, FIRST_INDEX + 5)))));
     }
 
-    /** Buffer do nó antigo cheio em {@code BLOCK} e {@code FAIL}, e as marcas do modo {@code MARKS}; só mede. */
+    private void assertIndexesArrived(String situation, Set<Integer> expected) {
+        TreeSet<Integer> found = indexesByWorkaround.getOrDefault(situation, new TreeSet<>());
+        assertTrue(found.containsAll(expected), situation + ": no dono novo " + found + ", esperado " + expected);
+    }
+
+    /**
+     * Buffer do nó antigo cheio em {@code BLOCK} e {@code FAIL}, e as marcas do modo {@code MARKS}: as amostras aceitas
+     * chegam ao dono novo e o buffer volta a aceitar.
+     */
     @Test
     void medeBufferCheioComONoAntigoDesligado() throws Exception {
         startCluster(30, false);
@@ -439,6 +456,8 @@ class DrainedNodeShutdownClusterTest {
         report("BLOCK", "aceitas=" + blockedWriter.accepted + "/" + blockedWriter.count + " com capacidade 10, bloqueado="
                 + blockedWriter.isRunning() + " maior espera de uma escrita aceita ms=" + blockedWriter.longestWriteMs
                 + " métricas " + blocking.metrics());
+        long blockedArrivedMs = awaitValue(block.stuckSeries, FIRST_INDEX, OBSERVATION);
+        int acceptedByBlock = blockedWriter.accepted.get();
         report("BLOCK", "close do cliente com escritor bloqueado " + bounded(blocking::close));
         blockedWriter.join();
         report("BLOCK", "escritor bloqueado terminou com " + blockedWriter.failure + " métricas " + blocking.metrics());
@@ -450,9 +469,13 @@ class DrainedNodeShutdownClusterTest {
         report("FAIL", "aceitas=" + failingWriter.accepted + "/60 falha=" + failingWriter.failure);
         measureNeighbours("FAIL", fail);
         Thread.sleep(OBSERVATION.toMillis());
-        report("FAIL", "nova escrita depois de " + OBSERVATION + " "
-                + bounded(() -> write(fail.stuck, fail.stuckSeries, FIRST_INDEX + 100)) + " métricas " + failing.metrics());
+        Outcome writeAfterFull = bounded(() -> write(fail.stuck, fail.stuckSeries, FIRST_INDEX + 100));
+        report("FAIL", "nova escrita depois de " + OBSERVATION + " " + writeAfterFull + " métricas "
+                + failing.metrics());
         report("FAIL", "close do cliente " + bounded(failing::close) + " métricas " + failing.metrics());
+        TreeSet<Integer> expectedInFail = expectedIndexes(failingWriter.accepted.get());
+        expectedInFail.add(FIRST_INDEX + 100);
+        TreeSet<Integer> foundInFail = readIndexes(fail.stuckSeries);
 
         write(marks.stuck, marks.stuckSeries, FIRST_INDEX);
         WriteMark stuckMark = marking.mark();
@@ -462,12 +485,26 @@ class DrainedNodeShutdownClusterTest {
         Thread.sleep(OBSERVATION.toMillis());
         report("MARKS", "depois de " + OBSERVATION + " marca com amostra presa=" + stuckMark.result()
                 + " marca seguinte, com a série sã=" + healthyMark.result());
+        boolean markedBeforeClose = stuckMark.isDone() && healthyMark.isDone();
         report("MARKS", "close do cliente " + bounded(marking::close) + " métricas " + marking.metrics());
         report("MARKS", "marca com amostra presa depois do close " + bounded(() -> stuckMark.completion().join()));
         logs.print("buffer");
+
+        assertAll(
+                () -> assertTrue(blockedArrivedMs >= 0, "BLOCK: a primeira amostra deveria chegar ao dono novo"),
+                () -> assertTrue(acceptedByBlock > 20, "BLOCK: o escritor deveria andar: " + acceptedByBlock),
+                () -> assertTrue(writeAfterFull.succeeded(), "FAIL: o buffer deveria esvaziar: " + writeAfterFull),
+                () -> assertTrue(foundInFail.containsAll(expectedInFail),
+                        "FAIL: aceitas " + expectedInFail + ", no dono novo " + foundInFail),
+                () -> assertEquals(0L, failing.metrics().samplesFailed(), "FAIL: amostras aceitas e perdidas"),
+                () -> assertTrue(markedBeforeClose, "MARKS: as marcas deveriam concluir sem o nó antigo"),
+                () -> assertEquals(0L, stuckMark.result().orElseThrow().samplesFailed(), "MARKS: falhas na marca"));
     }
 
-    /** Política de transbordo em disco, com reinício limpo e com sobra de spill de uma queda simulada; só mede. */
+    /**
+     * Política de transbordo em disco, com reinício limpo e com sobra de spill de uma queda simulada: tudo o que foi
+     * aceito chega ao dono novo.
+     */
     @Test
     void medeSpillComONoAntigoDesligado() throws Exception {
         Optional<BufferFullPolicy> spillPolicy = spillPolicy();
@@ -495,6 +532,7 @@ class DrainedNodeShutdownClusterTest {
         report("SPILL", "arquivos de spill antes do close=" + countFiles(spillRoot));
         report("SPILL", "close do cliente " + bounded(client::close) + " métricas " + client.metrics());
         report("SPILL", "arquivos de spill depois do close=" + countFiles(spillRoot));
+        long failedInSpill = client.metrics().samplesFailed();
 
         copyTree(leftover, spillRoot);
         report("SPILL", "arquivos de spill recolocados (queda simulada)=" + countFiles(spillRoot));
@@ -504,8 +542,16 @@ class DrainedNodeShutdownClusterTest {
         write(reopened, spill.stuckSeries, FIRST_INDEX + 300);
         report("SPILL", "escrita nova depois do reinício chegou em ms="
                 + awaitValue(spill.stuckSeries, FIRST_INDEX + 300, OBSERVATION));
-        report("SPILL", "índices no dono novo " + readIndexes(spill.stuckSeries) + " métricas " + restarted.metrics());
+        TreeSet<Integer> found = readIndexes(spill.stuckSeries);
+        report("SPILL", "índices no dono novo " + found + " métricas " + restarted.metrics());
         logs.print("spill");
+
+        TreeSet<Integer> expected = expectedIndexes(writer.count);
+        expected.add(FIRST_INDEX + 300);
+        assertAll(
+                () -> assertEquals(writer.count, writer.accepted.get(), "aceitas; falha=" + writer.failure),
+                () -> assertTrue(found.containsAll(expected), "no dono novo " + found),
+                () -> assertEquals(0L, failedInSpill, "amostras perdidas no close"));
     }
 
     /** Como os casos a e b, com o nó drenado sendo o líder. */
@@ -562,16 +608,19 @@ class DrainedNodeShutdownClusterTest {
         Outcome read = bounded(() -> readIndexes(current.get(), series));
         Outcome write = bounded(() -> write(current.get(), series, FIRST_INDEX + 5));
         long arrivedMs = awaitValue(series, FIRST_INDEX + 5, OBSERVATION);
+        TreeSet<Integer> found = readIndexes(series);
+        indexesByWorkaround.put(subject.name + "/" + situation, found);
         report(subject.name, situation + " (" + stuckSamples + "): contorno " + applied + "; read " + read + "; write "
-                + write + "; escrita nova chegou em ms=" + arrivedMs + "; índices no dono novo " + readIndexes(series)
+                + write + "; escrita nova chegou em ms=" + arrivedMs + "; índices no dono novo " + found
                 + "; métricas " + subject.client.metrics());
         if (workaround.name().equals("reiniciar-cliente")) {
             NgrrdHandle reopened = subject.client.open(yaml, tags(subject.stuckSeries));
             write(reopened, subject.stuckSeries, FIRST_INDEX + 5);
-            report(subject.name, "com presas (2): escrita nova chegou em ms="
-                    + awaitValue(subject.stuckSeries, FIRST_INDEX + 5, OBSERVATION) + "; read "
-                    + bounded(() -> readIndexes(reopened, subject.stuckSeries)) + "; índices no dono novo "
-                    + readIndexes(subject.stuckSeries));
+            long stuckArrivedMs = awaitValue(subject.stuckSeries, FIRST_INDEX + 5, OBSERVATION);
+            TreeSet<Integer> stuckFound = readIndexes(subject.stuckSeries);
+            indexesByWorkaround.put(subject.name + "/com presas", stuckFound);
+            report(subject.name, "com presas (2): escrita nova chegou em ms=" + stuckArrivedMs + "; read "
+                    + bounded(() -> readIndexes(reopened, subject.stuckSeries)) + "; índices no dono novo " + stuckFound);
         }
     }
 

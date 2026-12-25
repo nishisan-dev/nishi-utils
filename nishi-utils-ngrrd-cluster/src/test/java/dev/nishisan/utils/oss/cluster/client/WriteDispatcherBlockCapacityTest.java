@@ -31,9 +31,11 @@ import dev.nishisan.utils.oss.cluster.protocol.WriteBatchRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
@@ -55,6 +57,9 @@ class WriteDispatcherBlockCapacityTest {
     private static final String X = "series-x";
     private static final String GENERATION = "g";
 
+    @TempDir
+    Path tempDir;
+
     private final FakeNodes nodes = new FakeNodes();
     private final RecordingClusterRpc rpc = new RecordingClusterRpc(NodeId.of("client-under-test"));
     private WriteDispatcher dispatcher;
@@ -68,10 +73,13 @@ class WriteDispatcherBlockCapacityTest {
 
     private void start(long capacity, int batch, BufferFullPolicy policy) {
         rpc.respondByTarget(nodes::respond);
+        WriteDispatcher.SpillSettings spill = policy != BufferFullPolicy.SPILL ? null
+                : new WriteDispatcher.SpillSettings(tempDir.resolve("spill"), 64L << 20, 1L << 30,
+                        Duration.ofMinutes(15), SpillSizing.REAL_DISK);
         dispatcher = new WriteDispatcher(rpc, new FakeLeader(),
                 new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(1), Duration.ofMillis(3)), batch,
                 Duration.ofMillis(5), new BufferLimit.Samples(capacity), policy, Duration.ofSeconds(20), key -> true,
-                (key, owner) -> { }, Clock.systemUTC(), null, null, WriteFailureReporting.BARRIER, 2, null);
+                (key, owner) -> { }, Clock.systemUTC(), null, null, WriteFailureReporting.BARRIER, 2, spill);
         dispatcher.beginGeneration(X, GENERATION, A);
     }
 
@@ -119,6 +127,30 @@ class WriteDispatcherBlockCapacityTest {
         dispatcher.flushAllSync();
         assertEquals(LongStream.rangeClosed(1, accepted.get()).boxed().toList(), nodes.delivered(A, X));
         assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    /** Com o excedente em disco, a memória do nó fora do ar tem o mesmo teto, e tudo sai em ordem na volta dele. */
+    @ParameterizedTest
+    @CsvSource({"10, 500, 20", "500, 500, 1000", "1000, 500, 1500"})
+    void memoriaDoNoForaDoArTemOMesmoTetoComSpill(long capacity, int batch, long ceiling) {
+        start(capacity, batch, BufferFullPolicy.SPILL);
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        long total = 3 * ceiling;
+        for (long ts = 1; ts <= total; ts++) {
+            write(ts);
+        }
+        int calls = nodes.calls(A);
+        Await.untilTrue("cem falhas com o excedente em disco", AWAIT, () -> nodes.calls(A) >= calls + 100);
+        long highWater = dispatcher.queueHighWater(A);
+
+        assertTrue(highWater >= capacity, "a memória encheu: " + highWater);
+        assertTrue(highWater <= ceiling, "memória de " + highWater + " amostras, teto " + ceiling);
+
+        nodes.down.remove(A);
+        Await.untilTrue("tudo entregue", AWAIT, () -> nodes.delivered(A, X).size() >= total);
+        assertEquals(LongStream.rangeClosed(1, total).boxed().toList(), nodes.delivered(A, X));
+        assertEquals(0L, dispatcher.samplesFailed());
+        assertEquals(0L, dispatcher.spillOrderViolations());
     }
 
     @Test
