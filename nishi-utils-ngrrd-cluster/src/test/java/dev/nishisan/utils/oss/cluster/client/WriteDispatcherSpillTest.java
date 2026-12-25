@@ -79,6 +79,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Política {@code SPILL} do {@link WriteDispatcher} (T11, spec 8.16.0, §5.3.2 e §12.1): transbordo com o nó
@@ -97,6 +98,8 @@ class WriteDispatcherSpillTest {
 
     @TempDir
     Path tempDir;
+    /** Com valor, o spill fica neste diretório, e não no {@link #tempDir}. */
+    private Path smallDiskRoot;
 
     private FakeCluster cluster;
     private WriteDispatcher dispatcher;
@@ -115,7 +118,7 @@ class WriteDispatcherSpillTest {
     }
 
     private Path spillRoot() {
-        return tempDir.resolve("spill");
+        return smallDiskRoot != null ? smallDiskRoot.resolve("spill") : tempDir.resolve("spill");
     }
 
     private WriteDispatcher newDispatcher(long capacity, int batch, long maxBytesPerNode, RecordingDisk probe,
@@ -922,6 +925,93 @@ class WriteDispatcherSpillTest {
         assertEquals(50L, delivered + failedAtClose);
         assertEquals(0L, dispatcher.spillOrderViolations());
         dispatcher = null;
+    }
+
+    /**
+     * Fechamento com x numa faixa presa em B, fora do ar: um lote na cabeça, o resto em disco e uma cauda menor que um
+     * lote em memória. O {@code close} não espera a cauda se completar, e cada amostra não entregue é contada.
+     */
+    @Test
+    @Timeout(60)
+    void fechamentoContaAsAmostrasDaCaudaDeUmaFaixa() throws Exception {
+        newDispatcher(10, 5);
+        cluster.down.add(A);
+        cluster.down.add(B);
+        open("x", "gx", A);
+        long total = 0L;
+        while (total < 60L) {
+            write("x", total++);
+        }
+        awaitSpilledOnDisk(A, 60);
+        cluster.owner.put("x", B);
+        cluster.down.remove(A);
+        NodeSpill spill = dispatcher.nodeSpill(A);
+        Await.untilTrue("x na faixa de B", AWAIT, () -> spill.laneCount() == 1 && metrics(B).bufferSamples() >= 10L);
+        // Admitidas uma a uma: com o lote de 5, uma cauda parcial aparece em até duas.
+        while (total < 65L && spill.samplesInMemory() == 0L) {
+            write("x", total++);
+            Thread.sleep(200L);
+        }
+        assertTrue(spill.samplesInMemory() > 0L, "amostras na cauda");
+        assertTrue(spill.liveSamples() > spill.samplesInMemory(), "e mais à frente delas");
+        long expected = total;
+
+        long violations = dispatcher.spillOrderViolations();
+        dispatcher.close(Duration.ofSeconds(1));
+        assertEquals(expected, cluster.deliveredCount() + dispatcher.samplesFailed(), "cada amostra tem desfecho");
+        assertEquals(0, cluster.deliveredCount());
+        assertEquals(0L, violations);
+    }
+
+    /**
+     * Disco cheio de verdade: o spill num sistema de arquivos menor que o teto dele, até a gravação falhar. O que
+     * estava em disco é dado como perdido, com um SEVERE, e contado; o que estava em memória é entregue. Precisa de um
+     * {@code tmpfs} pequeno em {@code /dev/shm}, como o de um contêiner; sem ele, não roda.
+     */
+    @Test
+    @Timeout(120)
+    void discoCheioContaAPerdaEEntregaOQueEstavaEmMemoria() throws Exception {
+        Path shm = Path.of("/dev/shm");
+        assumeTrue(Files.isDirectory(shm) && Files.isWritable(shm), "sem /dev/shm");
+        long usable = Files.getFileStore(shm).getUsableSpace();
+        assumeTrue(usable <= 128 * MIB, "/dev/shm grande demais para encher: " + usable);
+        Path root = Files.createTempDirectory(shm, "ngrrd-spill-");
+        CapturedLog log = CapturedLog.on(WriteDispatcher.class);
+        try {
+            smallDiskRoot = root;
+            newDispatcher(20, 5, 1L << 30, new RecordingDisk(), key -> true);
+            cluster.down.add(A);
+            // A chave vai uma vez em cada bloco de 5 amostras: 20 KiB por bloco enchem o disco com poucas amostras.
+            String key = "k".repeat(20 << 10);
+            open(key, "g1", A);
+            long blocks = usable / key.length() + 100L;
+            AtomicLong written = new AtomicLong();
+            Thread writer = Thread.ofPlatform().start(() -> {
+                for (long ts = 0; ts < 5L * blocks && log.count("NGRRD_CLIENT_SPILL_LOST") == 0L; ts++) {
+                    write(key, ts);
+                    written.incrementAndGet();
+                }
+            });
+            Await.untilTrue("SEVERE da perda", Duration.ofSeconds(60),
+                    () -> log.count("NGRRD_CLIENT_SPILL_LOST") >= 1L);
+            assertTrue(dispatcher.nodeSpill(A).isFailed(), "o disco deixa de ser usado");
+            long lost = dispatcher.samplesFailed();
+            assertTrue(lost > 5L * (blocks - 100L) / 2L, "perdidas as que enchiam o disco: " + lost);
+
+            cluster.down.remove(A);
+            writer.join(AWAIT.toMillis());
+            assertFalse(writer.isAlive(), "a escrita volta a andar");
+            Await.untilTrue("desfecho de todas", AWAIT,
+                    () -> cluster.deliveredCount() + dispatcher.samplesFailed() == written.get());
+            assertEquals(lost, dispatcher.samplesFailed(), "só o que estava em disco se perde");
+            List<Long> delivered = cluster.delivered(key, "g1");
+            assertEquals(delivered.stream().sorted().distinct().toList(), delivered, "em ordem e sem repetição");
+            assertEquals(1L, log.count("NGRRD_CLIENT_SPILL_LOST"));
+        } finally {
+            log.close();
+            dispatcher.close(Duration.ofSeconds(2));
+            NodeSpill.deleteRecursively(root);
+        }
     }
 
     /** 3(b): um erro inesperado na thread do spill passa por fail(): disco perdido e contado, um SEVERE só. */

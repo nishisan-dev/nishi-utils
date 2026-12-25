@@ -92,6 +92,8 @@ final class SpillClusterModel implements NodeSpill.Sink {
     final List<Route> routes = new ArrayList<>();
     final List<Route> current = new ArrayList<>();
     final int dataBlocks;
+    /** Amostras por bloco cheio ({@code batchMaxSamples}). */
+    int batch = BATCH;
     private final double redirectedShare;
     long stepBudget = 40_000L;
     Runnable onStep = () -> { };
@@ -103,9 +105,14 @@ final class SpillClusterModel implements NodeSpill.Sink {
     IntUnaryOperator loadPlan;
     private int loaded;
     String dataSource = "in";
+    /** Começo da geração de cada série, que ocupa uma vez o dicionário de cada bloco com amostra dela. */
+    String generationPrefix = "g-";
     int admissionsLeft;
     private double admissionShare;
     private int admissionPeriod = 1;
+
+    /** Recusas ao acaso, uma em quatro: o espaço de um dono muda entre duas entregas da mesma passada. */
+    Random refusals;
 
     volatile boolean held = true;
     volatile long steps;
@@ -205,7 +212,8 @@ final class SpillClusterModel implements NodeSpill.Sink {
         int seq = route.admitted++;
         route.admittedAt.add(steps);
         route.pending++;
-        return new Sample(new SeriesWrite(route.key, dataSource, 1_000L + seq, seq, "g-" + route.id), 0L, route.id, seq);
+        return new Sample(new SeriesWrite(route.key, dataSource, 1_000L + seq, seq, generationPrefix + route.id), 0L,
+                route.id, seq);
     }
 
     long ownPending() {
@@ -262,7 +270,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
         if (onlyRedirected && route.owner == nodeA) {
             return NodeSpill.Outcome.KEPT;
         }
-        if (!route.owner.hasRoom()) {
+        if (!route.owner.hasRoom() || (refusals != null && refusals.nextInt(4) == 0)) {
             return NodeSpill.Outcome.WAIT;
         }
         route.owner.memory++;
@@ -459,7 +467,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
         lock.lock();
         try {
             if (spill.acceptsLocked()) {
-                for (int i = 0; i < BATCH; i++) {
+                for (int i = 0; i < batch; i++) {
                     spill.addLocked(nextSample(admissionShare));
                 }
                 admissionsLeft--;
@@ -509,7 +517,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
         goal = targetGoal;
         dir = root.resolve("spill-" + System.nanoTime());
         // Sem espera entre as passadas depois da carga; nela, quem dirige é a thread do teste.
-        spill = new NodeSpill(nodeA.name, dir, lock, spaceAvailable, BATCH, 1L, clock, disk, this,
+        spill = new NodeSpill(nodeA.name, dir, lock, spaceAvailable, batch, 1L, clock, disk, this,
                 waitMs -> held ? waitMs : 0L);
         spill.start();
         try {
@@ -560,7 +568,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
         for (int block = 0; block < dataBlocks && !filled(); block++) {
             lock.lock();
             try {
-                for (int i = 0; i < BATCH; i++) {
+                for (int i = 0; i < batch; i++) {
                     spill.addLocked(nextLoaded());
                 }
                 while (spill.blocksWritten() <= block && !spill.isFull()) {
@@ -612,12 +620,12 @@ final class SpillClusterModel implements NodeSpill.Sink {
         }
 
         /**
-         * Limite calculado da soma física: a admissão garante {@code físico + vivo ≤ total}; depois dela, cada amostra
-         * viva pode ser copiada uma vez antes de o original sair do disco (13/12 do vivo, que é até metade do total), e
-         * a principal de cada spill ainda pode ter dois pedaços lidos em parte.
+         * Limite calculado da soma física, sem o que as amostras crescem ao mudar de faixa: a admissão garante
+         * {@code físico + vivo ≤ total}; depois dela, cada amostra viva pode ser copiada uma vez antes de o original
+         * sair do disco, e a principal de cada spill ainda pode ter dois pedaços lidos em parte.
          */
         long limit() {
-            long limit = max + max / 24L;
+            long limit = max;
             for (SpillClusterModel member : members) {
                 limit += 2L * (SpillChunkStore.chunkBytes(member.ceiling) + MAX_RECORD_BYTES);
             }
@@ -694,6 +702,8 @@ final class SpillClusterModel implements NodeSpill.Sink {
     static final class ModelNode {
         final String name;
         int capacity = 10 * BATCH;
+        /** Amostras absorvidas a cada {@link #period} passadas. */
+        int lot = BATCH;
         int period = 4;
         boolean stopped;
         /** Com valor, alterna entre parado e não parado a cada meio período, seja qual for o ritmo: o nó no limiar. */
@@ -715,7 +725,7 @@ final class SpillClusterModel implements NodeSpill.Sink {
 
         void absorb(long step) {
             if (!stopped && step % period == 0) {
-                memory -= Math.min(BATCH, memory);
+                memory -= Math.min(lot, memory);
             }
         }
     }

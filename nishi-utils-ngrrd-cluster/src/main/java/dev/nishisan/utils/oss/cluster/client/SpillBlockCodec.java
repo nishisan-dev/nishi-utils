@@ -99,13 +99,13 @@ final class SpillBlockCodec {
 
     /**
      * Codifica {@code samples} (não vazio, subconjunto de {@code dictionaryOrder}, na mesma ordem) com a base de
-     * timestamp e a ordem do dicionário de {@code dictionaryOrder}. A varredura do spill regrava assim o subconjunto mantido de
-     * um bloco: com a base e a ordem do dicionário do bloco de origem, cada amostra ocupa no máximo o que ocupava nele
+     * timestamp e a ordem do dicionário de {@code dictionaryOrder}. A varredura do spill regrava assim o subconjunto
+     * mantido de um bloco: com a base e a ordem do dicionário do bloco de origem, cada amostra ocupa no máximo o que ocupava nele
      * (mesmo delta de timestamp; índices de série e de DS menores ou iguais, porque o dicionário do subconjunto é uma
-     * subsequência do de origem; delta de sequência menor ou igual), e o bloco só pode crescer pela base de sequência
-     * de cada entrada (até 1 byte por entrada mantida). Como cada entrada tem ao menos uma amostra de 12 bytes ou
-     * mais (dois índices, delta de timestamp e de sequência de 1 byte cada, e o valor de 8), o regravado fica em no
-     * máximo {@code 13/12} do bloco de origem.
+     * subsequência do de origem; delta de sequência menor ou igual), e uma entrada só pode crescer pela base de
+     * sequência dela, em até 9 bytes. A base só muda se a primeira amostra da entrada saiu, e cada amostra ocupa ao
+     * menos 12 bytes (dois índices, delta de timestamp e de sequência de 1 byte cada, e o valor de 8). Assim, o
+     * regravado nunca é maior que o bloco de origem.
      */
     static byte[] encode(List<Sample> samples, long tsBase, List<Sample> dictionaryOrder) {
         if (samples.isEmpty()) {

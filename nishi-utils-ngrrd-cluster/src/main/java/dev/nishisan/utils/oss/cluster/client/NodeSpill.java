@@ -89,12 +89,14 @@ import java.util.logging.Logger;
  *
  * <p><strong>Reabastecimento.</strong> Com a memória do nó abaixo da metade ({@link Sink#refillable()}), a cabeça da
  * principal volta para a memória pela rota atual de cada série ({@link Sink#drain}). Uma amostra deste nó que não cabe
- * espera, com o bloco em mão; a de outro nó que não cabe lá vai para a casa dela. Um selado sem nada à frente vai
- * direto, sem passar pelo disco.</p>
+ * espera, com o bloco em mão; a de outro nó que não cabe lá vai para a casa dela. Um selado
+ * sem nada à frente vai direto, sem passar pelo disco.</p>
  *
  * <p><strong>Faixas.</strong> A cada passada, cada faixa entrega um bloco até o destino da cabeça não ter espaço. A
- * cauda fica em memória até um lote, para uma série redirecionada não virar um bloco por bloco de origem. São no máximo
- * {@value #MAX_LANES}; do destino seguinte em diante, ele divide uma faixa existente ({@link #laneFor}).</p>
+ * cauda fica em memória até um lote ({@code batchMaxSamples}, no máximo {@value #MAX_TAIL_SAMPLES} amostras), por mais
+ * que demore: não conta no teto do disco, conta em {@link #liveSamples()} e {@link #samplesInMemory()}, e sai quando a
+ * cabeça chega nela ou por uma varredura. São no máximo {@value #MAX_LANES}; do destino seguinte em diante, ele divide
+ * uma faixa existente ({@link #laneFor}).</p>
  *
  * <p><strong>Varredura</strong> (D20). A cabeça de uma faixa pode esperar por um nó <em>parado</em>
  * ({@link Sink#stalled}) ou <em>lento</em> com amostras de outros destinos atrás dela: na principal, séries deste nó à
@@ -114,12 +116,12 @@ import java.util.logging.Logger;
  * do tempo em varredura, dure o que durar a lentidão. O limite é por faixa, não para a soma delas.</p>
  *
  * <p><strong>Teto</strong> (D29). Um registro de {@code b} bytes só é admitido em disco se
- * {@code físico + vivo + 2b ≤ teto} (do nó e da soma dos spills); senão, fica na memória e o spill é marcado
- * cheio ({@link #isFull()}), e o dispatcher trata o nó como {@code BLOCK}, com um WARN
- * {@code NGRRD_CLIENT_SPILL_FULL} por episódio. Mudar uma amostra de faixa ou regravá-la não passa pela admissão: o
- * vivo fica em até metade do teto, e a outra metade cobre os pedaços lidos em parte. Uma falha de I/O
- * ({@link #isFailed()}) também encerra a admissão, com {@code SEVERE}; o que estava em disco é dado como perdido
- * ({@link Sink#lost}) e o que está em memória segue sendo entregue.</p>
+ * {@code físico + vivo + 2b ≤ teto} (do nó e da soma dos spills); senão, fica na memória e o spill é marcado cheio
+ * ({@link #isFull()}), e o dispatcher trata o nó como {@code BLOCK}, com um WARN {@code NGRRD_CLIENT_SPILL_FULL} por
+ * episódio. Mudar uma amostra de faixa ou regravá-la não passa pela admissão: o vivo fica em até metade do teto, e
+ * a outra metade cobre os pedaços lidos em parte. Uma falha de I/O ({@link #isFailed()}) também encerra a admissão, com
+ * {@code SEVERE}; o que estava em disco é dado como perdido ({@link Sink#lost}) e o que está em memória segue sendo
+ * entregue.</p>
  *
  * <p><strong>Efêmero</strong> (D13). O diretório do nó é apagado antes de abrir, com o que um processo que caiu
  * tenha deixado, e de novo ao parar; nada é sincronizado com {@code fsync}.</p>
@@ -137,8 +139,11 @@ final class NodeSpill {
     private static final long FAILURE_LOG_INTERVAL_MS = 60_000L;
     /** Faixas além da principal. */
     static final int MAX_LANES = 32;
-    /** Lotes em memória somados nas caudas das faixas; acima disso, a maior vai para o disco. */
-    private static final int MAX_TAIL_BATCHES = 8;
+    /**
+     * Maior lote de cauda de uma faixa, com {@code batchMaxSamples} acima disso. Limita a memória das caudas, e o
+     * cabeçalho e o dicionário repetidos por bloco já não pesam com tantas amostras.
+     */
+    static final int MAX_TAIL_SAMPLES = 1_024;
     /** Blocos lidos por passada numa varredura. */
     private static final int SWEEP_BLOCKS_PER_STEP = 2;
     /** Pausa entre duas varreduras da mesma faixa, em durações da anterior. */
@@ -220,6 +225,8 @@ final class NodeSpill {
     private final Condition spaceAvailable;
     private final Condition work;
     private final int batchMaxSamples;
+    /** Amostras com que a cauda de uma faixa vai para o disco. */
+    private final int tailLot;
     private final long batchMaxDelayMs;
     private final Clock clock;
     private final Sink sink;
@@ -291,6 +298,7 @@ final class NodeSpill {
         this.spaceAvailable = Objects.requireNonNull(spaceAvailable, "spaceAvailable");
         this.work = lock.newCondition();
         this.batchMaxSamples = batchMaxSamples;
+        this.tailLot = Math.min(batchMaxSamples, MAX_TAIL_SAMPLES);
         this.batchMaxDelayMs = batchMaxDelayMs;
         this.clock = Objects.requireNonNull(clock, "clock");
         this.sink = Objects.requireNonNull(sink, "sink");
@@ -669,8 +677,8 @@ final class NodeSpill {
         }
         remove(main, swept);
         moveToTail(home, sample);
-        if (home.tail().size() >= batchMaxSamples || tailSamples > (long) MAX_TAIL_BATCHES * batchMaxSamples) {
-            flushTails();
+        if (home.tail().size() >= tailLot) {
+            flushTail(home);
         }
         return true;
     }
@@ -799,25 +807,10 @@ final class NodeSpill {
         homes.put(sample.routeId(), lane);
     }
 
-    /** Grava as caudas que chegaram a um lote e, com muitas amostras somadas nelas, as maiores. */
+    /** Grava as caudas que chegaram a um lote. */
     private void flushTails() {
         for (SpillLane lane : lanes.keySet()) {
-            if (lane.tail().size() >= batchMaxSamples && !flushTail(lane)) {
-                return;
-            }
-        }
-        while (tailSamples > (long) MAX_TAIL_BATCHES * batchMaxSamples) {
-            SpillLane largest = null;
-            for (SpillLane lane : lanes.keySet()) {
-                if (largest == null || lane.tail().size() > largest.tail().size()) {
-                    largest = lane;
-                }
-            }
-            if (largest == null || largest.tail().isEmpty()) {
-                // A conta diz que há amostras em caudas e não há: sem esta saída, o laço não terminaria.
-                return;
-            }
-            if (!flushTail(largest)) {
+            if (lane.tail().size() >= tailLot && !flushTail(lane)) {
                 return;
             }
         }
@@ -826,9 +819,6 @@ final class NodeSpill {
     /** Grava a cauda da faixa num bloco; {@code false} se a gravação falhou. */
     private boolean flushTail(SpillLane lane) {
         List<Sample> tail = lane.tail();
-        if (tail.isEmpty()) {
-            return true;
-        }
         byte[] bytes = SpillBlockCodec.encode(tail);
         try {
             assertSpillThread();
@@ -878,8 +868,8 @@ final class NodeSpill {
     }
 
     /**
-     * A faixa pede varredura: a cabeça espera por um nó parado ou lento, há nela rota que a varredura possa soltar, e a
-     * pausa desde a anterior passou.
+     * A faixa pede varredura: a cabeça espera por um nó parado ou lento, há nela rota que a
+     * varredura possa soltar, e a pausa desde a anterior passou.
      */
     private boolean sweepDue(SpillLane lane, LaneState state) {
         long now = clock.millis();
@@ -912,9 +902,6 @@ final class NodeSpill {
     }
 
     private void startSweep(SpillLane lane, LaneState state) {
-        if (!flushTail(lane)) {
-            return;
-        }
         state.sweepStartMs = clock.millis();
         state.waitedMs = 0L;
         state.waitingSinceMs = Long.MIN_VALUE;
@@ -1002,19 +989,41 @@ final class NodeSpill {
 
     /**
      * A varredura leu o trecho dela: segue pelo que foi gravado nesse meio-tempo, se houver o que soltar nele, ou
-     * termina. {@code false} se terminou, ou se a cauda não pôde ser gravada.
+     * termina, depois de passar pela cauda. {@code false} se terminou.
      */
     private boolean extendSweep(SpillLane lane, LaneState state) {
         if (hasRouteToRelease(lane, state)) {
-            if (!flushTail(lane)) {
-                return false;
-            }
             if (lane.extendSweep()) {
                 return true;
+            }
+            if (lane.isTailNext()) {
+                sweepTail(lane);
             }
         }
         finishSweep(lane, state);
         return false;
+    }
+
+    /**
+     * Solta da cauda, em memória e sem esperar por espaço, as rotas que andam e não têm amostra mais antiga na faixa.
+     * Só com todos os blocos em disco já lidos pela varredura: o que ficou deles está em {@link SpillLane#isKept}.
+     */
+    private void sweepTail(SpillLane lane) {
+        for (int i = 0; i < lane.tail().size(); ) {
+            Sample sample = lane.tail().get(i);
+            long route = sample.routeId();
+            if (lane.isKept(route) || sink.drain(sample, false) == Outcome.WAIT) {
+                lane.keep(route);
+                i++;
+                continue;
+            }
+            lane.removeFromTail(i);
+            tailSamples--;
+            liveSamples.decrementAndGet();
+            if (!lane.contains(route)) {
+                homes.remove(route);
+            }
+        }
     }
 
     private void finishSweep(SpillLane lane, LaneState state) {
@@ -1028,10 +1037,15 @@ final class NodeSpill {
         sweeps.incrementAndGet();
     }
 
-    /** Regrava o que ficou do bloco da varredura, num bloco só; {@code false} se a gravação falhou. */
+    /**
+     * Regrava o que ficou do bloco da varredura, num bloco só, que nunca é maior que o lido ({@link SpillBlockCodec});
+     * o que veio da cabeça volta para ela. {@code false} se a gravação falhou.
+     */
     private boolean rewriteKept(SpillLane lane) {
         List<Sample> kept = lane.keptSamples();
-        if (!kept.isEmpty()) {
+        if (lane.sweepRecordBytes() == 0L) {
+            lane.returnKeptToHead();
+        } else if (!kept.isEmpty()) {
             byte[] bytes = lane.encodeKept();
             try {
                 assertSpillThread();
@@ -1060,7 +1074,7 @@ final class NodeSpill {
 
     /**
      * Confere o uso físico com o teto a cada gravação. A admissão deixa o vivo em até metade do teto; regravar só soma
-     * a ele a parte já lida dos pedaços, então o teto nunca é alcançado: passar dele é um defeito da conta.
+     * a ele a parte já lida dos pedaços.
      */
     private void checkCeiling() {
         long ceiling = sink.ceilingBytes();
@@ -1090,6 +1104,7 @@ final class NodeSpill {
     private boolean writeSealed(boolean refill) {
         boolean progressed = false;
         for (int i = 0; i < SEALED_CAPACITY && !failed; i++) {
+            boolean own = refill && main.isEmpty();
             List<Sample> head;
             int sealedCount;
             lock.lock();
@@ -1102,7 +1117,7 @@ final class NodeSpill {
             if (head == null) {
                 return progressed;
             }
-            List<Sample> rest = deliverDirect(head, new HashSet<>(), refill && main.isEmpty());
+            List<Sample> rest = deliverDirect(head, new HashSet<>(), own);
             if (rest != head) {
                 replaceSealedHead(head, rest);
                 progressed = true;
@@ -1115,7 +1130,7 @@ final class NodeSpill {
             }
             if (!admitSealed(rest)) {
                 // Cheio: os blocos seguintes ainda podem ter o que entregar direto.
-                return progressed | deliverSealedFromMemory(new HashSet<>(), refill && main.isEmpty());
+                return progressed | deliverSealedFromMemory(new HashSet<>(), own);
             }
             progressed = true;
         }
@@ -1368,9 +1383,10 @@ final class NodeSpill {
         unmarkOnDisk(block.samples());
         liveBytes -= bytes.length;
         if (swept) {
-            lane.setSweepHead(block.samples(), block.tsBase());
+            long recordBytes = bytes.length + SpillChunkStore.RECORD_BYTES;
+            lane.setSweepHead(block.samples(), block.tsBase(), recordBytes);
         } else {
-            lane.setHead(block.samples(), block.tsBase());
+            lane.setHead(block.samples());
         }
         publishUsage();
         return true;

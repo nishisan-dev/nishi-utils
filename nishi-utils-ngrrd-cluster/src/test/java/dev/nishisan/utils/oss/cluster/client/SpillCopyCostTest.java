@@ -30,9 +30,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Tamanho de um bloco regravado: qualquer subconjunto de um bloco, com a base de timestamp e a ordem do dicionário do
- * bloco de origem, ocupa no máximo 13/12 dele. Com o vivo em até metade do teto (D29), regravar cabe nele. O caso difícil é o que reordenaria o
- * dicionário: as primeiras amostras de X saem (entregues), e sem manter a ordem de origem X e a DS dela passariam
- * para depois de 128 entradas Y, com índices de 2 bytes.
+ * bloco de origem, nunca ocupa mais do que ele. A base de sequência de uma entrada só cresce, em até 9 bytes, se saiu
+ * uma amostra dela, de ao menos 12. O caso difícil é o que reordenaria o dicionário: as primeiras amostras de X saem
+ * (entregues), e sem manter a ordem de origem X e a DS dela passariam para depois de 128 entradas Y, com índices de 2
+ * bytes.
  */
 class SpillCopyCostTest {
 
@@ -59,7 +60,7 @@ class SpillCopyCostTest {
     }
 
     @Test
-    void subconjuntoRegravadoNaOrdemDoDicionarioDeOrigemCabeEmTrezeDozeAvos() {
+    void subconjuntoRegravadoNaOrdemDoDicionarioDeOrigemCabeNoBlocoDeOrigem() {
         for (int samples : new int[] {500, 1_000, 5_000}) {
             for (int k : new int[] {1, 4, 10, 30}) {
                 for (int m : new int[] {1, 128, 300}) {
@@ -68,7 +69,7 @@ class SpillCopyCostTest {
                     byte[] source = SpillBlockCodec.encode(original, tsBase);
                     List<Sample> kept = new ArrayList<>(original.subList(k, original.size()));
                     byte[] rewritten = SpillBlockCodec.encode(kept, tsBase, original);
-                    assertTrue(rewritten.length * 12L <= source.length * 13L, "acima de 13/12 do bloco de origem: amostras="
+                    assertTrue(rewritten.length <= source.length, "maior que o bloco de origem: amostras="
                             + samples + " k=" + k + " m=" + m + " b=" + source.length + " regravado=" + rewritten.length);
                     assertEquals(kept.size(), SpillBlockCodec.decode(rewritten).size());
                 }
@@ -91,10 +92,10 @@ class SpillCopyCostTest {
     /**
      * Propriedade: blocos com muitas entradas e DS, bases de sequência e de timestamp grandes, deltas negativos,
      * epochs e gerações variadas (inclusive nulas); qualquer subsequência regravada na ordem do dicionário de origem
-     * fica em no máximo 13/12 da origem e volta igual.
+     * nunca fica maior que o bloco de origem e volta igual.
      */
     @Test
-    void subconjuntoAleatorioCabeEmTrezeDozeAvos() {
+    void subconjuntoAleatorioCabeNoBlocoDeOrigem() {
         Random random = new Random(0x5EEDL);
         StringBuilder report = new StringBuilder();
         for (int round = 0; round < 500; round++) {
@@ -128,12 +129,12 @@ class SpillCopyCostTest {
                 kept.add(original.get(random.nextInt(n)));
             }
             byte[] rewritten = SpillBlockCodec.encode(kept, tsBase, original);
-            if (rewritten.length * 12L > source.length * 13L) {
+            if (rewritten.length > source.length) {
                 report.append("round=").append(round).append(" n=").append(n).append(" kept=").append(kept.size())
                         .append(" b=").append(source.length).append(" regravado=").append(rewritten.length).append('\n');
             }
             assertEquals(kept, SpillBlockCodec.decode(rewritten), "round " + round);
         }
-        assertTrue(report.isEmpty(), "acima de 13/12:\n" + report);
+        assertTrue(report.isEmpty(), "maiores que o bloco de origem:\n" + report);
     }
 }

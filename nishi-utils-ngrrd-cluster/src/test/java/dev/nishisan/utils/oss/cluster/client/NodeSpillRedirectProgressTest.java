@@ -327,7 +327,7 @@ class NodeSpillRedirectProgressTest {
         Report report = run(model, () -> model.steps > 500L && old.stream().allMatch(route -> route.pending == 0L));
         assertAll(
                 () -> assertTrue(report.goalReached(), "gerações antigas descartadas: " + report),
-                () -> assertTrue(report.goalStep() <= 3_000L, "sem esperar a cabeça, que levaria 15 s: " + report),
+                () -> assertTrue(report.goalStep() <= 3_000L, "sem esperar a cabeça, que levaria 20 s: " + report),
                 () -> assertWorkBounded(report),
                 () -> assertSweeps(1L, report));
     }
@@ -539,7 +539,8 @@ class NodeSpillRedirectProgressTest {
 
     private void runRandom(long seed, Fault fault, int moreNodes) throws Exception {
         Random random = new Random(seed);
-        SpillClusterModel model = new SpillClusterModel(60 + 2 * moreNodes, 0.5, 5 + 2 * moreNodes);
+        SpillClusterModel model = new SpillClusterModel(moreNodes > 0 ? 400 : 60,
+                moreNodes > 0 ? 0.8 : 0.5, 5 + 2 * moreNodes);
         for (int i = 0; i < moreNodes; i++) {
             model.nodes.add(new ModelNode("storage-" + i));
         }
@@ -548,11 +549,25 @@ class NodeSpillRedirectProgressTest {
                 node.capacity = 3 * BATCH;
             }
         }
+        if (moreNodes > 0) {
+            // Cada destino tem duas séries, com umas quatro vezes o que cabe nele, e três em quatro ficam parados até a
+            // principal passar por todos: faltam faixas.
+            for (int i = 1; i < model.nodes.size(); i++) {
+                model.nodes.get(i).capacity = BATCH;
+                model.nodes.get(i).stopped = i % 4 != 0;
+            }
+            for (int i = 1; i < model.current.size(); i++) {
+                model.current.get(i).owner = model.nodes.get(1 + i % (model.nodes.size() - 1));
+            }
+        }
+        // Em metade das sementes, uma amostra pode não caber e a seguinte da mesma série caber.
+        model.refusals = seed % 2 == 1 ? new Random(~seed) : null;
         long chaosSteps = 2_500L;
         model.stepBudget = chaosSteps + 5_000L;
         long failStep = fault != null ? 200L + random.nextInt(1_500) : -1L;
         model.onStep = () -> {
             if (model.steps >= chaosSteps) {
+                model.refusals = null;
                 for (ModelNode node : model.nodes) {
                     node.stopped = false;
                 }
@@ -560,7 +575,7 @@ class NodeSpillRedirectProgressTest {
             }
             // Os destinos a mais param e voltam na mesma cadência que os outros, um por um.
             for (int i = 0; i < model.nodes.size(); i += 3) {
-                if (random.nextInt(40) == 0) {
+                if (random.nextInt(40) == 0 && (moreNodes == 0 || model.steps > 300L)) {
                     ModelNode node = model.nodes.get(random.nextInt(model.nodes.size()));
                     node.stopped = !node.stopped;
                 }
@@ -642,7 +657,8 @@ class NodeSpillRedirectProgressTest {
                 () -> assertEquals(0L, ownLeftWhenBack[0], "y entregue com os destinos fora do ar: " + report),
                 () -> assertWorkBounded(report),
                 () -> assertWasteBounded(model, NodeSpill.MAX_LANES, report),
-                () -> assertTrue(model.maxInMemory <= (NodeSpill.SEALED_CAPACITY + 2 + 9) * (long) BATCH,
+                () -> assertTrue(model.maxInMemory
+                        <= (NodeSpill.SEALED_CAPACITY + 3 + NodeSpill.MAX_LANES) * (long) BATCH,
                         "amostras em memória " + model.maxInMemory + ": " + report),
                 () -> assertTrue(model.maxOpenFiles <= SpillChunkStore.MAX_OPEN_FILES, "arquivos abertos "
                         + model.maxOpenFiles + ": " + report));
@@ -738,6 +754,115 @@ class NodeSpillRedirectProgressTest {
                 () -> assertSweeps(0L, report));
     }
 
+    // ------------------------------------------------------------------ caudas em memória
+
+    /**
+     * Uma amostra na cauda, atrás de uma cabeça presa em B parado, passa a ser de C, no ar: sai por varredura, sem
+     * esperar B nem o lote da cauda.
+     */
+    @Test
+    void comODestinoParadoAAmostraNaCaudaQueMudaDeDonoSai() throws Exception {
+        SpillClusterModel model = shortTail();
+        long moved = 500L;
+        model.onStep = () -> {
+            if (model.steps == moved) {
+                model.current.get(2).owner = model.nodeC;
+            }
+        };
+        Report report = run(model, () -> model.steps > moved && model.current.get(2).pending == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "a da cauda entregue com B parado: " + report),
+                () -> assertTrue(report.goalStep() <= moved + 200L, "na próxima consulta das rotas: " + report),
+                () -> assertTrue(model.current.get(1).pending > 0L, "a cabeça continua presa em B: " + report));
+    }
+
+    /** B volta: a cabeça e a cauda, menor que um lote, saem sem esperar o lote se completar. */
+    @Test
+    void comODestinoDeVoltaACaudaMenorQueUmLoteSai() throws Exception {
+        SpillClusterModel model = shortTail();
+        long back = 500L;
+        long[] pendingAtBack = {0L};
+        model.onStep = () -> {
+            if (model.steps == back) {
+                pendingAtBack[0] = model.redirectedPending();
+                model.nodeB.stopped = false;
+            }
+        };
+        Report report = run(model, () -> model.steps > back && model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "cabeça e cauda entregues: " + report),
+                () -> assertEquals(6L, pendingAtBack[0], "à espera de B: " + report),
+                () -> assertTrue(report.goalStep() <= back + 50L, "sem esperar o lote: " + report));
+    }
+
+    /** A no ar e B parado, com uma amostra na cabeça da faixa dele e cinco, de outra série, na cauda. */
+    private static SpillClusterModel shortTail() {
+        SpillClusterModel model = new SpillClusterModel(4, 1.0, 2);
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.stopped = true;
+        model.loadPlan = i -> i == 0 ? 1 : i >= 3 * BATCH && i < 3 * BATCH + 5 ? 2 : 0;
+        model.stepBudget = 5_000L;
+        return model;
+    }
+
+    /**
+     * Caudas paradas em até 31 faixas e, atrás delas na principal, muitos blocos de uma série que passa para B, no ar
+     * e sem espaço, com o spill cheio. Juntar as amostras em blocos menores que os de origem repetiria neles o
+     * dicionário, e o uso do disco passaria do teto. Com os destinos de volta, tudo sai, em ordem.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {1, 3, 10, 50, 500})
+    void comCaudasParadasMudarDeFaixaNaoPassaDoTeto(int batch) throws Exception {
+        int parked = NodeSpill.MAX_LANES - 1;
+        // Menor cauda que, com todas as faixas iguais, passa de oito lotes na soma.
+        int smallest = (8 * batch + NodeSpill.MAX_LANES) / NodeSpill.MAX_LANES;
+        int tails = smallest < batch ? 8 * batch - smallest + 1 : 0;
+        SpillClusterModel model = new SpillClusterModel(Integer.MAX_VALUE, 1.0, 1 + parked);
+        model.batch = batch;
+        int fillerFrom = (1 + parked + batch - 1) / batch * batch;
+        int tailsFrom = fillerFrom + 8 * batch;
+        int bulkFrom = tailsFrom + (tails + batch - 1) / batch * batch;
+        // Uma amostra por destino, que vai para a cabeça da faixa dele; y; as caudas; e, por fim, só a série grande.
+        model.loadPlan = i -> {
+            if (i <= parked) {
+                return 1 + i;
+            }
+            if (i >= tailsFrom && i < tailsFrom + tails) {
+                return 2 + (i - tailsFrom) / smallest;
+            }
+            return i < bulkFrom ? 0 : 1;
+        };
+        model.dataSource = "d".repeat(150);
+        // Um bloco da série grande: a DS e o resto do dicionário, e umas 12 B por amostra.
+        model.fillTo(2L * 400L * (200L + 12L * batch), 1.0);
+        model.nodeA.memory = model.nodeA.capacity;
+        model.nodeA.stopped = true;
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.period = Integer.MAX_VALUE;
+        for (int i = 0; i < parked; i++) {
+            ModelNode node = new ModelNode("parado-" + i);
+            node.memory = node.capacity;
+            node.stopped = true;
+            model.nodes.add(node);
+            model.current.get(2 + i).owner = node;
+        }
+        long back = 3_000L;
+        model.onStep = () -> {
+            if (model.steps == back) {
+                for (ModelNode node : model.nodes) {
+                    node.stopped = false;
+                    node.period = 1;
+                    node.lot = batch;
+                    node.capacity = 10 * BATCH + 2 * batch;
+                }
+            }
+        };
+        Report report = run(model, () -> model.steps > back && model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "tudo entregue depois da volta: " + report),
+                () -> assertTrue(report.dataSamples() > 300L * batch, "carga: " + report));
+    }
+
     // ------------------------------------------------------------------ cenários
 
     private Report run(SpillClusterModel model, BooleanSupplier goal) throws Exception {
@@ -772,9 +897,9 @@ class NodeSpillRedirectProgressTest {
         return new SpillClusterModel(400, 0.2, 1);
     }
 
-    /** A no ar, a 20 lotes por segundo, com 300 blocos (15 s) de 21 séries dele, por igual. */
+    /** A no ar, a 20 lotes por segundo, com 400 blocos (20 s) de 21 séries dele, por igual. */
     private static SpillClusterModel backlogOfOwnSeries() {
-        SpillClusterModel model = new SpillClusterModel(300, 0.0, 20);
+        SpillClusterModel model = new SpillClusterModel(400, 0.0, 20);
         model.current.forEach(route -> route.owner = model.nodeA);
         model.spreadLoad = true;
         model.nodeA.period = 50;
