@@ -375,27 +375,30 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 continue;
             }
             String candidateOwner = placement.ownerNodeId();
+            String knownOwner = owner();
+            boolean checkFencing = epoch > 0
+                    && (mode != OpenMode.REOPEN || (knownOwner != null && !candidateOwner.equals(knownOwner)));
             try {
-                if (!writable) {
-                    if (cachedOwner != null) {
-                        relocated = cachedOwner.relocatedUnlessAdvertised(StorageCapabilities.OPEN_CREATE_IF_MISSING);
-                        if (relocated != null) {
-                            continue;
-                        }
+                if (cachedOwner != null && (!writable || checkFencing)) {
+                    relocated = cachedOwner.relocatedUnlessAdvertised(writable
+                            ? StorageCapabilities.WRITE_FENCING : StorageCapabilities.OPEN_CREATE_IF_MISSING);
+                    if (relocated != null) {
+                        continue;
                     }
+                }
+                if (!writable) {
                     // Dono de versão anterior ignoraria createIfMissing=false e criaria a série.
                     capabilities.require(candidateOwner, StorageCapabilities.OPEN_CREATE_IF_MISSING,
                             retry.remaining());
+                }
+                if (checkFencing) {
+                    requireFencing(candidateOwner, epoch, mode, retry);
                 }
             } catch (NgrrdClusterException e) {
                 if (cachedOwner != null) {
                     cachedOwner.discardUnlessConfirmed(e);
                 }
                 throw e;
-            }
-            String knownOwner = owner();
-            if (epoch > 0 && (mode != OpenMode.REOPEN || (knownOwner != null && !candidateOwner.equals(knownOwner)))) {
-                requireFencing(candidateOwner, epoch, mode, retry);
             }
             if (epoch > 0 && writable && mode != OpenMode.REOPEN && !drained) {
                 // D31: as amostras admitidas sob o epoch anterior saem antes do OPEN com o epoch novo.
