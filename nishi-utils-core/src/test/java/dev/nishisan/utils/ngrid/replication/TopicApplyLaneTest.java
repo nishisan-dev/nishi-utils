@@ -22,10 +22,12 @@ import org.junit.jupiter.api.Timeout;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.ClosedChannelException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -249,6 +251,19 @@ class TopicApplyLaneTest {
             lane.revive();
             assertTrue(lane.awaitTermination(deadline(10_000)), "uma pista derrubada não ganha outra thread");
         }
+    }
+
+    @Test
+    void recusaDeEscritaNaoEErroDeDiscoMasDiscoEmbrulhadoContinuaSendo() {
+        IOException disk = new IOException("No space left on device");
+        assertTrue(TopicApplyLane.isStorageFailure(disk));
+        assertTrue(TopicApplyLane.isStorageFailure(new UncheckedIOException(disk)));
+        assertTrue(TopicApplyLane.isStorageFailure(new ExecutionException(new IllegalStateException("map", disk))));
+
+        LeaderSyncingException refusal = new LeaderSyncingException("write rejected", disk);
+        assertFalse(TopicApplyLane.isStorageFailure(refusal));
+        assertFalse(TopicApplyLane.isStorageFailure(new IllegalStateException("handler", refusal)));
+        assertFalse(TopicApplyLane.isStorageFailure(new IOException("handler", refusal)));
     }
 
     @Test

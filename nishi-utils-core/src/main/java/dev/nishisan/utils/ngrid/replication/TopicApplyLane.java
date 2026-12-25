@@ -688,6 +688,10 @@ final class TopicApplyLane {
      * Whether the error came from reading or writing storage, so repeating the same operation can succeed. An
      * unreadable payload is also reported through an {@link IOException}, but repeating it never succeeds. Neither does
      * an apply that waits for a write of its own topic, whatever the handler wraps that error in.
+     *
+     * <p>A write refused inside the apply is not a storage failure of the apply either, although the refusal carries
+     * the error that stopped its topic as cause. When that topic is this one, the operation being repeated is the one
+     * that keeps the topic stopped: the write would be refused in every attempt, even with the disk already good.
      */
     static boolean isStorageFailure(Throwable error) {
         boolean storage = false;
@@ -695,7 +699,7 @@ final class TopicApplyLane {
         for (Throwable cause = error; cause != null && depth < 32; cause = cause.getCause(), depth++) {
             if (cause instanceof JacksonException || cause instanceof ObjectStreamException
                     || cause instanceof CharacterCodingException || cause instanceof UTFDataFormatException
-                    || cause instanceof ReentrantWaitException) {
+                    || cause instanceof ReentrantWaitException || cause instanceof LeaderSyncingException) {
                 return false;
             }
             storage |= cause instanceof IOException;

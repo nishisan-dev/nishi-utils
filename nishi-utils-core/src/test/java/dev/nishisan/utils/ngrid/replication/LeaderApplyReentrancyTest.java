@@ -40,6 +40,7 @@ import java.util.logging.Level;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -215,6 +216,34 @@ class LeaderApplyReentrancyTest {
             node.write(TOPIC, "after").get(5, TimeUnit.SECONDS);
             assertEquals(1, handler.attempts("outer"));
             assertEquals(List.of("inner", "after"), handler.applied);
+        }
+    }
+
+    /**
+     * O handler escreve no próprio tópico e depois falha por disco. Na repetição, a escrita de dentro é recusada porque
+     * o tópico está parado, e a recusa traz como causa o erro de disco da parada. Ela não é um erro de disco novo.
+     */
+    @Test
+    void recusaPorTopicoParadoNaoContaComoNovoErroDeDisco() throws Exception {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, LONG, TOPIC)) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            IOException diskError = new IOException("disco fora");
+            handler.during("outer", () -> {
+                node.write(TOPIC, "inner");
+                if (handler.attempts("outer") == 1) {
+                    throw diskError; // só na primeira vez: depois o disco está bom
+                }
+                return null;
+            });
+
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> node.write(TOPIC, "outer").get(5, TimeUnit.SECONDS));
+
+            LeaderSyncingException refusal = assertInstanceOf(LeaderSyncingException.class, failure.getCause());
+            assertSame(diskError, refusal.getCause());
+            node.write(TOPIC, "after").get(5, TimeUnit.SECONDS);
+            assertEquals(2, handler.attempts("outer"), "a recusa não é repetida");
+            assertEquals(List.of("inner", "after"), handler.applied, "o tópico volta a andar");
         }
     }
 
