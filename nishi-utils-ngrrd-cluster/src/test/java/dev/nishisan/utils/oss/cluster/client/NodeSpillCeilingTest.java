@@ -30,6 +30,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -79,6 +80,38 @@ class NodeSpillCeilingTest {
     @Test
     void reabastecimentoComBlocosDeQuinhentasAmostrasEAdmissoesNaoPassaDoTeto() throws Exception {
         refill(500, 50, 1L << 20, true);
+    }
+
+    /**
+     * Oito blocos selados numa admissão só, com um teto em que cabem três: cada um passa pela conta antes de ir para o
+     * disco, e os outros esperam em memória. A recusa de amostras novas só vale da passada seguinte em diante.
+     */
+    @Test
+    void blocosSeladosDeUmaVezNaoPassamDoTeto() throws Exception {
+        int batch = 10;
+        List<Sample> block = new ArrayList<>();
+        MeasuringSink samples = new MeasuringSink(tempDir, new ReentrantLock(), batch, batch, 0L);
+        for (int i = 0; i < batch; i++) {
+            block.add(samples.nextSample());
+        }
+        long ceiling = 6L * (SpillBlockCodec.encode(block).length + SpillChunkStore.RECORD_BYTES);
+        try (Fixture fixture = new Fixture(batch, batch, ceiling)) {
+            fixture.lock.lock();
+            try {
+                for (int i = 0; i < NodeSpill.SEALED_CAPACITY * batch; i++) {
+                    assertTrue(fixture.spill.acceptsLocked(), "amostra " + i + ": " + fixture);
+                    fixture.spill.addLocked(fixture.sink.nextSample());
+                }
+            } finally {
+                fixture.lock.unlock();
+            }
+            fixture.awaitFull();
+            assertTrue(fixture.spill.samplesInMemory() > 0L, "o que não cabe fica em memória: " + fixture);
+            fixture.sink.refill = true;
+            fixture.signalWork();
+            fixture.awaitEmpty();
+            fixture.assertWithinCeiling();
+        }
     }
 
     /** Spill cheio: a varredura não precisa de espaço reservado, começa e termina dentro do teto. */
@@ -155,6 +188,14 @@ class NodeSpillCeilingTest {
                 } finally {
                     lock.unlock();
                 }
+            }
+        }
+
+        void awaitFull() throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+            while (!spill.isFull()) {
+                assertTrue(System.nanoTime() < deadline, "spill não encheu: " + this);
+                Thread.sleep(5L);
             }
         }
 

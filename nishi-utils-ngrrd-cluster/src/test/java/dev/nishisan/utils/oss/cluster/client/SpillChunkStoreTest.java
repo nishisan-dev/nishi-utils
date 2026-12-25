@@ -17,7 +17,9 @@
 
 package dev.nishisan.utils.oss.cluster.client;
 
+import dev.nishisan.utils.oss.cluster.client.SpillBlockCodec.Sample;
 import dev.nishisan.utils.oss.cluster.client.SpillChunkStore.Chunk;
+import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -228,7 +230,7 @@ class SpillChunkStoreTest {
         }
         lane.startSweep();
         int read = 0;
-        int[] arriving = {4, 2, 2};
+        int[] arriving = {4, 2, 2, 2};
         for (int more : arriving) {
             while (lane.hasBlocksToSweep()) {
                 lane.pollSweep();
@@ -244,6 +246,47 @@ class SpillChunkStoreTest {
         assertEquals(8 + 4 + 2, read);
         lane.finishSweep();
         assertEquals(2, lane.blocks(), "o que passou da metade fica para depois");
+    }
+
+    /**
+     * O que entra durante a varredura não divide pedaço com o que ela lê: no fim do trecho, o lido já saiu do disco.
+     * Sem isso, cada varredura deixaria mais um pedaço lido em parte, e o teto só reserva dois por faixa.
+     */
+    @Test
+    void gravacaoDuranteAVarreduraAbreOutroPedaco() throws Exception {
+        SpillLane lane = new SpillLane(store, () -> 10_000L);
+        for (int i = 0; i < 3; i++) {
+            lane.append(block(60, i));
+        }
+        lane.startSweep();
+        lane.pollSweep();
+        lane.append(block(60, 3));
+        while (lane.hasBlocksToSweep()) {
+            lane.pollSweep();
+        }
+        assertEquals(60L + SpillChunkStore.RECORD_BYTES, store.physicalBytes(), "só o que entrou depois do começo");
+        assertEquals(store.physicalBytes(), onDisk());
+        lane.finishSweep();
+        assertArrayEquals(block(60, 3), lane.pollHead());
+    }
+
+    /** Falha com uma varredura no meio de um bloco: o que já ficou dele continua à frente do resto e da cauda. */
+    @Test
+    void comODiscoPerdidoNoMeioDaVarreduraAOrdemDaFaixaSeMantem() {
+        SpillLane lane = new SpillLane(store, () -> 200L);
+        List<Sample> samples = new ArrayList<>();
+        for (long i = 0; i < 5; i++) {
+            samples.add(new Sample(new SeriesWrite("k", "a", 1_000L + i, i, "g"), 0L, 1L, i));
+        }
+        samples.subList(0, 4).forEach(lane::added);
+        lane.setHead(new ArrayList<>(samples.subList(0, 4)));
+        lane.addToTail(samples.get(4));
+        lane.startSweep();
+        lane.keepSweepHead();
+        lane.keepSweepHead();
+        lane.loseDisk();
+        assertEquals(samples, lane.memory());
+        assertEquals(5L, lane.samples());
     }
 
     /** O diretório é percorrido de tempos em tempos, e não a cada pedaço criado. */

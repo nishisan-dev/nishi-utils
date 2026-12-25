@@ -216,6 +216,11 @@ final class SpillClusterModel implements NodeSpill.Sink {
                 route.id, seq);
     }
 
+    /** Há varredura em curso; só para quem roda na thread do spill ou depois do fim. */
+    boolean sweeping() {
+        return spill.isSweeping();
+    }
+
     long ownPending() {
         return pending(true);
     }

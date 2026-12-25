@@ -257,6 +257,120 @@ class NodeSpillRedirectProgressTest {
                 () -> assertSweeps(1L, report));
     }
 
+    /**
+     * Faixa de B, no ar e lento, com a cabeça presa nele, e uma série de D no fim: a varredura não espera por espaço em
+     * B, que a cabeça já disputa, e chega a D em bem menos do que o limite de uma espera.
+     */
+    @Test
+    void aVarreduraNaoEsperaPeloDestinoQuePrendeACabeca() throws Exception {
+        int blocks = 300;
+        SpillClusterModel model = new SpillClusterModel(blocks, 1.0, 2);
+        int last = (blocks - 1) * BATCH;
+        model.loadPlan = i -> i < last ? 1 : 2;
+        ModelNode nodeD = new ModelNode("storage-d");
+        model.nodes.add(nodeD);
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.period = 2_000;
+        long redirect = 1_500L;
+        model.onStep = () -> {
+            if (model.steps == redirect) {
+                model.current.get(2).owner = nodeD;
+            }
+        };
+        Report report = run(model, () -> model.steps > redirect && model.current.get(2).pending == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "série de D entregue: " + report),
+                () -> assertTrue(report.goalStep() <= redirect + 600L, "sem esperar por B: " + report),
+                () -> assertTrue(model.current.get(1).pending > 0L, "B segue no ritmo dele: " + report),
+                () -> assertSweeps(1L, report));
+    }
+
+    /**
+     * A varredura espera por C, no ar e cheio, no meio do primeiro bloco da faixa, com amostras de B antes das dele. B
+     * volta durante a espera: a cabeça entrega as dele sem esperar a varredura andar.
+     */
+    @Test
+    void comAVarreduraEsperandoOQueFicouDoBlocoSaiPelaCabeca() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(100, 1.0, 2);
+        model.loadPlan = i -> i < BATCH ? 1 + i % 2 : 1;
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.stopped = true;
+        model.nodeC.memory = model.nodeC.capacity;
+        model.nodeC.period = 1_000_000;
+        long redirect = 1_000L;
+        long[] received = new long[1];
+        boolean[] waiting = new boolean[1];
+        model.onStep = () -> {
+            if (model.steps == redirect) {
+                model.current.get(2).owner = model.nodeC;
+            } else if (model.steps == redirect + 400L) {
+                received[0] = -model.nodeB.received;
+                model.nodeB.stopped = false;
+            } else if (model.steps == redirect + 500L) {
+                received[0] += model.nodeB.received;
+                waiting[0] = model.sweeping();
+            }
+        };
+        Report report = run(model, () -> model.steps > redirect + 500L);
+        assertAll(
+                () -> assertTrue(waiting[0], "a varredura ainda espera por C: " + report),
+                () -> assertTrue(received[0] > 0L, "recebidas por B durante a espera: " + received[0] + " " + report));
+    }
+
+    /** A varredura entrega o último bloco da faixa, que sai do mapa: ela termina e é contada. */
+    @Test
+    void aVarreduraQueEsvaziaAFaixaTermina() throws Exception {
+        SpillClusterModel model = new SpillClusterModel(4, 1.0, 2);
+        model.loadPlan = i -> i < BATCH ? 1 : 2;
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.stopped = true;
+        long redirect = 1_000L;
+        model.onStep = () -> {
+            if (model.steps == redirect) {
+                model.current.get(2).owner = model.nodeC;
+            }
+            if (model.sweeping()) {
+                // Daqui, a própria varredura entrega a cabeça e um bloco numa passada, e os outros dois na seguinte.
+                model.nodeB.stopped = false;
+                model.nodeB.memory = 0;
+            }
+        };
+        Report report = run(model, () -> model.steps > redirect && model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "faixa vazia: " + report),
+                () -> assertSweeps(1L, report));
+    }
+
+    /**
+     * A principal anda no ritmo de A até uma sequência de B, no ar e cheio, cuja faixa não tem espaço no teto. A falta
+     * de espaço pede a varredura por si: as séries de A atrás dela não esperam a cabeça ser medida como lenta.
+     */
+    @Test
+    void semEspacoNaFaixaAVarreduraDaPrincipalComecaLogo() throws Exception {
+        int before = 50 * BATCH;
+        SpillClusterModel model = new SpillClusterModel(170, 0.5, 1);
+        model.loadPlan = i -> i < before || i >= before + 20 * BATCH ? 0 : 1;
+        model.nodeB.memory = model.nodeB.capacity;
+        model.nodeB.period = 1_000_000;
+        long wideCeiling = model.ceiling;
+        long[] blockedAt = new long[1];
+        long[] resumedAt = new long[1];
+        model.onStep = () -> {
+            model.ceiling = model.current.get(0).pending > 0L ? 8L << 10 : wideCeiling;
+            if (model.ownDelivered == before) {
+                blockedAt[0] = blockedAt[0] == 0L ? model.steps : blockedAt[0];
+            } else if (model.ownDelivered > before && resumedAt[0] == 0L) {
+                resumedAt[0] = model.steps;
+            }
+        };
+        Report report = run(model, () -> model.current.get(0).pending == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "série de A entregue: " + report),
+                () -> assertTrue(blockedAt[0] > 0L, "a principal parou em B: " + report),
+                () -> assertTrue(resumedAt[0] - blockedAt[0] <= 300L, "espera da série de A: "
+                        + (resumedAt[0] - blockedAt[0]) + " " + report));
+    }
+
     /** A parado e uma série dele com geração nova: as amostras da antiga, atrás da cabeça presa, são descartadas. */
     @Test
     void comONoParadoAGeracaoTrocadaSaiDaPrincipal() throws Exception {
@@ -618,6 +732,61 @@ class NodeSpillRedirectProgressTest {
         }
         assertTrue(moreNodes == 0 || fault != null || model.maxLanes == NodeSpill.MAX_LANES, "faixas divididas: "
                 + model.maxLanes + " " + context);
+    }
+
+    /**
+     * O disco falha na leitura da faixa de D, com uma série na faixa de B, parado, atrás de amostras dele, e com outra
+     * amostra dela, mais nova, na principal. No mesmo instante, a série passa para C, e A volta a ter espaço. A da
+     * faixa sai antes, mesmo que C recuse a primeira e aceite a seguinte.
+     */
+    @Test
+    void depoisDaFalhaOQueEstavaNaFaixaSaiAntesDaPrincipal() throws Exception {
+        int queued = 100;
+        SpillClusterModel model = new SpillClusterModel(queued + 2, 1.0, 3);
+        // Um bloco de B com a série 2 no fim, os de D e um de A com a série 2 no fim.
+        int lastBlock = (queued + 1) * BATCH;
+        model.loadPlan = i -> i < BATCH ? 1 + i / (BATCH - 1) : i < lastBlock ? 3 : i < lastBlock + BATCH - 1 ? 0 : 2;
+        ModelNode nodeD = new ModelNode("storage-d");
+        nodeD.period = 1;
+        model.nodes.add(nodeD);
+        model.current.get(3).owner = nodeD;
+        for (ModelNode node : List.of(model.nodeB, nodeD)) {
+            node.memory = node.capacity;
+            node.stopped = true;
+        }
+        model.nodeA.capacity = BATCH - 2;
+        model.nodeA.period = 1_000_000;
+        model.refusals = new Random(0L) {
+            private boolean refused;
+
+            @Override
+            public int nextInt(int bound) {
+                boolean refuse = model.failedSpill && !refused;
+                refused |= refuse;
+                return refuse ? 0 : 1;
+            }
+        };
+        long failure = 400L;
+        long[] pendingAtFailure = new long[1];
+        model.onStep = () -> {
+            if (model.steps == failure - 20L) {
+                nodeD.stopped = false;
+            } else if (model.steps == failure) {
+                pendingAtFailure[0] = model.current.get(2).pending;
+                model.current.get(2).owner = model.nodeC;
+                model.nodeA.memory = 0;
+                model.disk.fault = Fault.CORRUPT;
+            } else if (model.steps == failure + 100L) {
+                model.nodeA.memory = 0;
+                model.nodeB.stopped = false;
+            }
+        };
+        Report report = run(model, () -> model.steps > failure + 100L && model.pending() == 0L);
+        assertAll(
+                () -> assertTrue(report.goalReached(), "tudo com desfecho: " + report),
+                () -> assertEquals(2L, pendingAtFailure[0], "uma na faixa e uma na principal: " + report),
+                () -> assertTrue(model.failedSpill, "falha simulada: " + report),
+                () -> assertTrue(model.current.get(2).lost.isEmpty(), "a série 2 estava em memória: " + report));
     }
 
     /**
