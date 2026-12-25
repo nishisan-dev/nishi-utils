@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -111,6 +112,48 @@ class NGridNodeCloseWithFailingQueueTest {
             restarted.close();
         }
         assertTrue(Files.exists(cleanMarker()), "com todas as filas fechadas, o encerramento é limpo");
+    }
+
+    /** Fila grande no encerramento: a compactação não termina em 10 s, é cancelada, e isso não conta como falha. */
+    @Test
+    @Timeout(value = 120, unit = TimeUnit.SECONDS)
+    void compactacaoLongaNoFechamentoNaoTiraAMarcaDeEncerramentoLimpo() throws Exception {
+        String name = "delta";
+        NGridNode node = newNode(freeLocalPort());
+        node.start();
+        AtomicBoolean cancelled;
+        try {
+            awaitLeader(node);
+            // Não declarada, nasce em DELETE_ON_CONSUME: o item consumido dá à compactação do fechamento o que fazer.
+            DistributedQueue<String> queue = node.getQueue(name, String.class);
+            for (int i = 0; i < 10; i++) {
+                queue.offer("item-" + i);
+            }
+            assertEquals(Optional.of("item-0"), queue.poll());
+            awaitBootstrapReleased(node);
+            cancelled = NQueueFaults.outlastClose(storage(node, name));
+        } catch (Exception | Error e) {
+            node.close();
+            throw e;
+        }
+        long start = System.nanoTime();
+        node.close();
+        assertTrue(cancelled.get(), "o fechamento não chegou a cancelar a compactação");
+        assertTrue(System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(9), "o fechamento espera antes de desistir");
+        assertTrue(Files.exists(cleanMarker()), "a compactação cancelada não perde nada: o encerramento é limpo");
+
+        NGridNode restarted = newNode(freeLocalPort());
+        restarted.start();
+        try {
+            awaitLeader(restarted);
+            DistributedQueue<String> queue = restarted.getQueue(name, String.class);
+            for (int i = 1; i < 10; i++) {
+                assertEquals(Optional.of("item-" + i), queue.poll());
+            }
+            assertEquals(0L, storage(restarted, name).size());
+        } finally {
+            restarted.close();
+        }
     }
 
     private Path cleanMarker() {
