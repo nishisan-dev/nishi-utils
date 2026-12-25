@@ -245,12 +245,17 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     static DefaultNgrrdClusterClient assemble(NgrrdClusterConfig cfg, NGridNode node, Path dataDir,
             boolean temporaryDataDir) {
         ClientCatalogView catalog = new ClientCatalogView(node);
-        TransportClusterRpc transportRpc = new TransportClusterRpc(node.transport(), node.coordinator(),
-                cfg.requestTimeout());
+        return assemble(cfg, node, dataDir, temporaryDataDir, catalog, new TransportClusterRpc(node.transport(),
+                node.coordinator(), cfg.requestTimeout()), NodeCapabilities.from(catalog));
+    }
+
+    /** A montagem com o transporte e as capacidades já escolhidos, para testar o cliente inteiro sem um cluster. */
+    static DefaultNgrrdClusterClient assemble(NgrrdClusterConfig cfg, NGridNode node, Path dataDir,
+            boolean temporaryDataDir, ClientCatalogView catalog, ClusterRpc transportRpc,
+            NodeCapabilities capabilities) {
         MetricsTrackingClusterRpc rpc = new MetricsTrackingClusterRpc(transportRpc);
         RetryPolicy leaderRetry = new RetryPolicy(cfg.leaderWaitTimeout(), cfg.retryBackoffMin(),
                 cfg.retryBackoffMax());
-        NodeCapabilities capabilities = NodeCapabilities.from(catalog);
         CatalogLookupClient catalogLookupClient = new CatalogLookupClient(rpc, leaderRetry, Clock.systemUTC(),
                 cfg.catalogLookupBatchSize(), capabilities);
         // Um cache só: o resolver e o dispatcher têm de ver as mesmas lápides, dicas e recusas.
