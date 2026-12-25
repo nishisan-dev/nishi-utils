@@ -55,6 +55,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
@@ -1069,7 +1070,7 @@ class WriteDispatcherUnreachableOwnerTest {
         long startedAt = System.nanoTime();
         reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
-        assertTrue(elapsedMs < 10_000L, "voltou em " + elapsedMs + " ms");
+        assertTrue(elapsedMs < 2_000L, "voltou em " + elapsedMs + " ms");
         check.awaitEntered();
         assertTrue(nodes.delivered(B, X).isEmpty(), "sem a conferência, a série com época não sai do lugar");
 
@@ -1220,17 +1221,20 @@ class WriteDispatcherUnreachableOwnerTest {
         assertEquals(List.of(WriteDispatcher.OWNER_LOOKUP_MAX_WAIT), fencing.budgets);
     }
 
-    /** "Desconhecido" não vale para a série seguinte, que confere de novo; "anuncia" vale. */
+    /** "Desconhecido" não vale para a série seguinte, que confere de novo; "anuncia" vale, por 2 s. */
     @Test
     void conferenciaCompartilhadaSoMemorizaACapacidadeConfirmada() {
         newDispatcher();
         leaderFails();
+        AtomicLong nanos = new AtomicLong();
+        dispatcher.fencingNanosForTest(nanos::get);
         RecordingFencing fencing = new RecordingFencing();
         fencing.answer = FencingAnswer.UNKNOWN;
         dispatcher.fencingPolicy(false, fencing);
         nodes.down.put(A, ErrorCode.REMOTE_ERROR);
         String z = "series-z";
-        for (String key : List.of(X, Y, z)) {
+        String w = "series-w";
+        for (String key : List.of(X, Y, z, w)) {
             dispatcher.beginGeneration(key, GENERATION, A, new Object(), 5L);
             write(key, 1, 3);
         }
@@ -1245,6 +1249,87 @@ class WriteDispatcherUnreachableOwnerTest {
         reachability.leaderConfirmed(z, GENERATION, B, reachability.nextAsk());
         awaitDelivered(B, z, 1, 3);
         assertEquals(2, fencing.budgets.size(), "a capacidade confirmada foi memorizada");
+        nanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(WriteDispatcher.FENCING_CHECK_TTL_MS));
+        reachability.leaderConfirmed(w, GENERATION, B, reachability.nextAsk());
+        awaitDelivered(B, w, 1, 3);
+        assertEquals(3, fencing.budgets.size(), "fim da validade");
+    }
+
+    /** O "desconhecido" que um redirecionamento memorizou vale só para outros redirecionamentos. */
+    @Test
+    void desconhecidoDeUmRedirecionamentoNaoValeParaAConferenciaCompartilhada() {
+        newDispatcher();
+        leaderFails();
+        dispatcher.fencingNanosForTest(() -> 0L);
+        RecordingFencing fencing = new RecordingFencing();
+        fencing.answer = FencingAnswer.UNKNOWN;
+        dispatcher.fencingPolicy(false, fencing);
+        nodes.script(A, X, SeriesStatus.WRONG_OWNER);
+        nodes.hint.put(A, B);
+        for (String key : List.of(X, Y)) {
+            dispatcher.beginGeneration(key, GENERATION, A, new Object(), 5L);
+        }
+        write(X, 1, 1);
+        awaitDelivered(B, X, 1, 1);
+        assertEquals(1, fencing.budgets.size(), "o redirecionamento conferiu");
+
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        write(Y, 1, 3);
+        fencing.answer = FencingAnswer.refused(
+                new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE, B + " não anuncia write.fencing"));
+        OwnerReachability reachability = dispatcher.reachability();
+        reachability.leaderConfirmed(Y, GENERATION, B, reachability.nextAsk());
+
+        Await.untilTrue("Y recusada", AWAIT, () -> dispatcher.samplesFailed() == 3L);
+        assertEquals(2, fencing.budgets.size());
+        assertTrue(nodes.delivered(B, Y).isEmpty());
+    }
+
+    /**
+     * Com um lote preso em A, o movimento para C já está anotado quando a resposta mais nova (B) espera a conferência da
+     * cerca. A conferência pode terminar antes ou depois do lote; nos dois casos tudo acaba em B, na ordem.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void respostaMaisNovaEsperandoAConferenciaVenceOMovimentoAnotado(boolean checkedBeforeBatchEnds) throws Exception {
+        String c = "storage-c";
+        newDispatcher();
+        leaderFails();
+        Gate check = new Gate();
+        dispatcher.fencingPolicy(false, nodeId -> {
+            if (nodeId.equals(B)) {
+                check.pass();
+            }
+            return null;
+        });
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        nodes.down.put(c, ErrorCode.REMOTE_ERROR);
+        dispatcher.beginGeneration(X, GENERATION, A, new Object(), 5L);
+        Gate held = nodes.holdNext(A);
+        write(X, 1, 1);
+        held.awaitEntered();
+        write(X, 2, 3);
+        OwnerReachability reachability = dispatcher.reachability();
+        reachability.leaderConfirmed(X, GENERATION, c, reachability.nextAsk());
+        Await.untilTrue("movimento para C anotado", AWAIT, () -> c.equals(dispatcher.notedOwner(A, X)));
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
+        check.awaitEntered();
+
+        if (checkedBeforeBatchEnds) {
+            check.open();
+            Await.untilTrue("movimento para B anotado", AWAIT, () -> B.equals(dispatcher.notedOwner(A, X)));
+            held.open();
+        } else {
+            held.open();
+            Await.untilTrue("a série passou por C", AWAIT, () -> nodes.calls(c) >= 1);
+        }
+        write(X, 4, 5);
+        check.open();
+
+        awaitDelivered(B, X, 1, 5);
+        assertEquals(checkedBeforeBatchEnds, nodes.calls(c) == 0);
+        assertTrue(nodes.delivered(A, X).isEmpty());
+        assertEquals(0L, dispatcher.samplesFailed());
     }
 
     /** A rodada é uma só para todos os nós: a conferência presa do dono novo de A não atrasa as séries de C. */

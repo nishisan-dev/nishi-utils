@@ -40,6 +40,8 @@ import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
 import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.time.Clock;
@@ -74,9 +76,12 @@ class RemoteSeriesUnreachableOwnerTest {
     /** Em {@link #hints}: o nó responde {@code MIGRATING}. */
     private static final String MIGRATING = "migrating";
 
+    private Duration requestTimeout = Duration.ofMillis(RPC_TIMEOUT_MS);
     private Duration retryTimeout = Duration.ofSeconds(10);
     private final TestClock clock = new TestClock();
     private final List<String> calls = new ArrayList<>();
+    /** Prazo de cada tentativa de leitura. */
+    private final List<Duration> attemptBudgets = new ArrayList<>();
     private final List<Duration> leaderBudgets = new ArrayList<>();
     private final Set<String> down = new TreeSet<>();
     private final RecordingReachability reachability = new RecordingReachability();
@@ -220,7 +225,7 @@ class RemoteSeriesUnreachableOwnerTest {
             long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
 
             check.awaitEntered();
-            assertTrue(elapsedMs < 10_000L, "a leitura voltou em " + elapsedMs + " ms");
+            assertTrue(elapsedMs < 2_000L, "a leitura voltou em " + elapsedMs + " ms");
             assertEquals(B, callsTo(Commands.READ_PRESET).getLast());
             assertTrue(nodes.delivered(B, "series").isEmpty(), "sem a conferência, a escrita não sai de A");
 
@@ -300,6 +305,52 @@ class RemoteSeriesUnreachableOwnerTest {
 
         assertEquals(List.of(A, B), callsTo(Commands.READ_PRESET));
         assertEquals(List.of(Duration.ofMillis(200)), leaderBudgets, "600 ms em A deixam 200 ms para a pergunta");
+    }
+
+    /**
+     * Ninguém deu A como inalcançável (um handle só de leitura, sem escrita pendente que abra o episódio): com o prazo
+     * curto, a tentativa em A ainda deixa à operação o tempo de perguntar.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void comPrazoCurtoONoMudoAindaNaoSuspeitoNaoGastaOPrazoTodo(boolean writable) {
+        retryTimeout = Duration.ofMillis(800);
+        RemoteSeriesHandle handle = openHandle(writable);
+        down.add(A);
+
+        handle.read("day");
+
+        assertEquals(List.of(A, B), callsTo(Commands.READ_PRESET));
+        assertEquals(Duration.ofMillis(600), attemptBudgets.getFirst());
+        assertEquals(List.of(Duration.ofMillis(200)), leaderBudgets);
+    }
+
+    /** Com os prazos padrão do cliente, a reserva da pergunta não encurta a primeira tentativa. */
+    @Test
+    void comOsPrazosPadraoAPrimeiraTentativaTemORequestTimeoutInteiro() {
+        requestTimeout = Duration.ofSeconds(20);
+        retryTimeout = Duration.ofMinutes(5);
+        RemoteSeriesHandle handle = openHandle(true);
+
+        handle.read("day");
+
+        assertEquals(List.of(Duration.ofSeconds(20)), attemptBudgets);
+        assertTrue(leaderBudgets.isEmpty());
+    }
+
+    /** Outra operação do handle pergunta entre a vaga obtida por esta e a vez do handle: esta devolve a vaga. */
+    @Test
+    void operacaoQuePerdeAVezDoHandleDevolveAVaga() {
+        RemoteSeriesHandle handle = openHandle(true);
+        reachability.unreachable.add(A);
+        atLeader = placement(A, PlacementState.ACTIVE);
+        reachability.onClaim = () -> handle.read("day");
+
+        handle.read("day");
+
+        assertEquals(1, leaderBudgets.size(), "só uma das duas pergunta");
+        assertEquals(0, reachability.claimsHeld);
+        assertEquals(List.of(A, A), callsTo(Commands.READ_PRESET));
     }
 
     /** O handle pergunta antes da tentativa uma vez a cada 2 s, e devolve a vaga também quando o líder falha. */
@@ -503,7 +554,7 @@ class RemoteSeriesUnreachableOwnerTest {
         RemoteSeriesHandle handle = new RemoteSeriesHandle("series", "yaml", "hash", Map.of(),
                 Ngrrd.OpenOptions.defaults().withCreateIfMissing(writable), new Lookup(), new Rpc(), new Buffer(),
                 new RetryPolicy(retryTimeout, Duration.ofMillis(5), Duration.ofMillis(10)),
-                Duration.ofMillis(RPC_TIMEOUT_MS), Duration.ofSeconds(5), clock, (key, closed) -> { },
+                requestTimeout, Duration.ofSeconds(5), clock, (key, closed) -> { },
                 capabilities, () -> false);
         handle.reachability(reachability);
         return handle;
@@ -523,6 +574,9 @@ class RemoteSeriesUnreachableOwnerTest {
         @Override
         public <R> R call(NodeId target, String command, Object body, Class<R> type, Duration timeout) {
             calls.add(command + " " + target.value());
+            if (type == ReadPresetResponse.class) {
+                attemptBudgets.add(timeout);
+            }
             if (down.contains(target.value())) {
                 // Estouro de prazo gasta o prazo da tentativa; falha imediata, 300 ms.
                 clock.advance(downCode == ErrorCode.TIMEOUT ? timeout.toMillis() : 300L);
@@ -623,6 +677,8 @@ class RemoteSeriesUnreachableOwnerTest {
         private boolean claimDenied;
         /** Vagas dadas e ainda não devolvidas. */
         private int claimsHeld;
+        /** Executado uma vez, com a vaga já dada e antes de quem a pediu continuar. */
+        private Runnable onClaim;
         private long asks;
 
         @Override
@@ -634,6 +690,11 @@ class RemoteSeriesUnreachableOwnerTest {
         public boolean claimAsk(String nodeId) {
             boolean claimed = !claimDenied && unreachable(nodeId);
             claimsHeld += claimed ? 1 : 0;
+            Runnable next = onClaim;
+            if (next != null) {
+                onClaim = null;
+                next.run();
+            }
             return claimed;
         }
 

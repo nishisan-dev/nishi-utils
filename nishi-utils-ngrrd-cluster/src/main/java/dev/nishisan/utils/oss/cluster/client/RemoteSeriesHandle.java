@@ -161,8 +161,13 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     private static final long OWNER_ASK_GAP_MS = 2_000L;
     /** Falha contínua mínima, com duas falhas seguidas, para uma chamada consultar o líder sobre o dono. */
     private static final long OWNER_FAILING_FOR_MS = 1_000L;
-    /** Fração do prazo restante (uma em tantas) que a consulta ao líder antes da primeira tentativa pode gastar. */
+    /**
+     * Fração do prazo restante (uma em tantas) da consulta ao líder: o máximo que ela gasta antes da primeira tentativa,
+     * e o que as tentativas deixam para ela enquanto não sai.
+     */
     private static final long PRIOR_ASK_SHARE = 4L;
+    /** Menor reserva útil: abaixo dela a consulta não teria chance de resposta, e a tentativa fica com o prazo todo. */
+    private static final long MIN_ASK_RESERVE_MS = 100L;
     /** Última consulta prévia deste handle ({@link #claimPriorAsk}). */
     private final AtomicLong lastPriorAskMs = new AtomicLong(Long.MIN_VALUE);
     /** Donos inalcançáveis vistos pelo envio de escritas, e o aviso de volta dos donos descobertos aqui. */
@@ -1102,11 +1107,12 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
      * <p>Com {@code followOwner}, um nó que não responde faz a chamada perguntar o dono ao líder: antes da primeira
      * tentativa, se o envio de escritas já o deu como inalcançável, com até um quarto do prazo restante, se
      * {@link #claimPriorAsk} der a vez; senão, no estouro de prazo de uma tentativa ou depois de duas falhas com
-     * {@value #OWNER_FAILING_FOR_MS} ms de falha contínua, e de novo a cada {@value #OWNER_ASK_GAP_MS} ms. Sem a vez, a
-     * tentativa num nó inalcançável gasta no máximo três quartos do prazo restante, e o resto fica para a pergunta que a
-     * segue: a operação acha o dono novo mesmo com {@code retryTimeout} menor que {@code requestTimeout}. Outro dono
-     * encerra a chamada com {@link Reply#moved()}; sem resposta do líder, ou com o mesmo dono, a retentativa segue até o
-     * prazo. A tentativa única de reabertura nunca pergunta.</p>
+     * {@value #OWNER_FAILING_FOR_MS} ms de falha contínua, e de novo a cada {@value #OWNER_ASK_GAP_MS} ms. Enquanto não
+     * pergunta, cada tentativa gasta no máximo três quartos do prazo restante, e o resto fica para a pergunta que a
+     * segue, se der pelo menos {@value #MIN_ASK_RESERVE_MS} ms: a operação acha o dono novo mesmo com
+     * {@code retryTimeout} menor que {@code requestTimeout}. Outro dono encerra a chamada com {@link Reply#moved()}; sem
+     * resposta do líder, ou com o mesmo dono, a retentativa segue até o prazo. A tentativa única de reabertura nunca
+     * pergunta.</p>
      */
     private <R> Reply<R> callWithTransportRetry(NodeId target, String command, Object body, Class<R> responseType,
             OperationDeadline deadline, boolean followOwner) {
@@ -1123,9 +1129,9 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 }
                 throw new NgrrdClusterException(ErrorCode.TIMEOUT, "prazo esgotado em " + command + " de " + seriesKey);
             }
-            boolean unanswered = followOwner && !ownerAsked && !deadline.singleAttempt()
-                    && reachability.unreachable(target.value());
-            if (unanswered && attempt == 0 && claimPriorAsk(target.value())) {
+            boolean mayAsk = followOwner && !ownerAsked && !deadline.singleAttempt();
+            if (mayAsk && attempt == 0 && reachability.unreachable(target.value())
+                    && claimPriorAsk(target.value())) {
                 ownerAsked = true;
                 ownerAskedAt = clock.millis();
                 SeriesPlacement moved;
@@ -1141,8 +1147,10 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 // A consulta gastou parte do prazo: confere de novo antes da tentativa.
                 continue;
             }
-            // Sem ter perguntado, a tentativa num nó que não responde deixa ao líder a mesma parte do prazo.
-            long attemptCeilingMs = unanswered ? remainingMs - remainingMs / PRIOR_ASK_SHARE : remainingMs;
+            // Sem ter perguntado, a tentativa deixa ao líder a mesma parte do prazo. Vale para qualquer nó: um que ninguém
+            // deu como inalcançável também pode não responder, e gastar o prazo todo nele impediria a pergunta.
+            long askReserveMs = mayAsk ? remainingMs / PRIOR_ASK_SHARE : 0L;
+            long attemptCeilingMs = askReserveMs >= MIN_ASK_RESERVE_MS ? remainingMs - askReserveMs : remainingMs;
             Duration attemptTimeout = Duration.ofMillis(
                     Math.max(1L, Math.min(requestTimeout.toMillis(), attemptCeilingMs)));
             try {

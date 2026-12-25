@@ -84,6 +84,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -587,6 +588,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     static final long FENCING_CHECK_TTL_MS = 2_000L;
     /** Última conferência de {@code write.fencing} de cada nó que não recusou. */
     private final ConcurrentMap<String, FencingMemo> fencingChecks = new ConcurrentHashMap<>();
+    /** Relógio monotônico da validade de {@link #fencingChecks}. */
+    private volatile LongSupplier fencingNanos = System::nanoTime;
+
+    /** Troca o relógio da validade das conferências da cerca: só para testes. */
+    void fencingNanosForTest(LongSupplier nanos) {
+        this.fencingNanos = Objects.requireNonNull(nanos, "nanos");
+    }
 
     /**
      * Política da cerca por escritor no cliente (8.16.0): {@code requireFencing} ({@code client.requireFencing}, D40)
@@ -612,7 +620,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         FencingAnswer answer = checkFencing(newOwner, maxWait);
         if (answer.support() == NodeCapabilities.Support.UNKNOWN) {
-            fencingChecks.put(newOwner, new FencingMemo(System.nanoTime(), false));
+            fencingChecks.put(newOwner, new FencingMemo(fencingNanos.getAsLong(), false));
         }
         return answer.refusal();
     }
@@ -632,7 +640,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             answer = FencingAnswer.UNKNOWN;
         }
         switch (answer.support()) {
-            case ADVERTISED -> fencingChecks.put(nodeId, new FencingMemo(System.nanoTime(), true));
+            case ADVERTISED -> fencingChecks.put(nodeId, new FencingMemo(fencingNanos.getAsLong(), true));
             case REFUSED -> fencingChecks.remove(nodeId);
             case UNKNOWN -> { }
         }
@@ -642,7 +650,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /** Conferência memorizada de {@code nodeId} ainda na validade, ou {@code null}. */
     private FencingMemo freshFencingMemo(String nodeId) {
         FencingMemo memo = fencingChecks.get(nodeId);
-        return memo != null && System.nanoTime() - memo.finishedAtNanos()
+        return memo != null && fencingNanos.getAsLong() - memo.finishedAtNanos()
                 < TimeUnit.MILLISECONDS.toNanos(FENCING_CHECK_TTL_MS) ? memo : null;
     }
 
