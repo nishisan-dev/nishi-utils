@@ -164,8 +164,12 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **O que não muda:** um nó que cai com séries ainda dele não tem saída automática. O cliente retém as escritas e
   repete a pergunta até o nó voltar. Se o líder não conhece a série, ela também fica retida
   (`NGRRD_CLIENT_OWNER_ABSENT`, WARN).
+- **Correção: dica de réplica atrasada com o líder fora.** Quando um nó aponta outro dono e a consulta ao líder para
+  desempatar falha, a série fica no dono que o líder já confirmou, e a consulta se repete. Antes, seguia a dica. Sem
+  dono confirmado, segue a última dica, como antes.
 - Marcadores novos: `NGRRD_CLIENT_OWNER_UNREACHABLE`, `NGRRD_CLIENT_OWNER_REACHABLE`,
-  `NGRRD_CLIENT_OWNER_UNREACHABLE_END` e `NGRRD_CLIENT_OWNER_MOVED` (INFO) e `NGRRD_CLIENT_OWNER_ABSENT` (WARN).
+  `NGRRD_CLIENT_OWNER_UNREACHABLE_END`, `NGRRD_CLIENT_OWNER_MOVED` e `NGRRD_CLIENT_OWNER_MOVE_REFUSED` (INFO) e
+  `NGRRD_CLIENT_OWNER_ABSENT` (WARN).
   Detalhes em [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#dono-inalcançável-no-cliente).
 
 #### Memória do buffer com o nó fora do ar

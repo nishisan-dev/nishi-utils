@@ -67,10 +67,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -325,8 +329,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
 
         @Override
-        public void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask) {
-            followKnownOwner(seriesKey, generation, ownerNodeId, ask, true);
+        public void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask,
+                Duration maxWait) {
+            followLeaderOwner(seriesKey, generation, ownerNodeId, ask, maxWait);
         }
 
         @Override
@@ -2406,6 +2411,46 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         deferSeries(buffers.computeIfAbsent(node, NodeBuffer::new), seriesKey, delayMs);
     }
 
+    /** Há um lote em voo para {@code node}, ou a resposta dele ainda está sendo aplicada — visível para testes. */
+    boolean batchInFlight(String node) {
+        NodeBuffer buf = buffers.get(node);
+        if (buf == null) {
+            return false;
+        }
+        buf.lock.lock();
+        try {
+            return !buf.inFlightKeys.isEmpty();
+        } finally {
+            buf.lock.unlock();
+        }
+    }
+
+    /** Destino anotado para a série em voo em {@code node}, ou {@code null} — visível para testes. */
+    String notedOwner(String node, String seriesKey) {
+        NodeBuffer buf = buffers.get(node);
+        SeriesRoute route = routes.get(seriesKey);
+        if (buf == null || route == null) {
+            return null;
+        }
+        buf.lock.lock();
+        try {
+            PendingMove noted = buf.pendingMoves.get(route);
+            return noted == null ? null : noted.to();
+        } finally {
+            buf.lock.unlock();
+        }
+    }
+
+    /** Há uma rodada de consulta de donos em curso — visível para testes. */
+    boolean ownerRoundActive() {
+        return ownerRoundRunning.get();
+    }
+
+    /** Reaberturas em execução agora — visível para testes. */
+    int activeReopens() {
+        return ((ThreadPoolExecutor) recoveryPool).getActiveCount();
+    }
+
     /** Maior ocupação da memória do nó desde o último {@link #resetQueueHighWater} — visível para testes. */
     long queueHighWater(String node) {
         NodeBuffer buf = buffers.get(node);
@@ -2932,14 +2977,32 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      */
     private void applyPendingMoves(String owner, List<PendingMove> moves) {
         Set<String> destinations = new HashSet<>();
+        int moved = 0;
+        int refused = 0;
         for (PendingMove move : moves) {
-            if (moveToOwner(move.route(), owner, move.to(), move.refusal(), move.ask(), move.byLeader())
-                    == MoveOutcome.MOVED) {
+            MoveOutcome outcome = moveToOwner(move.route(), owner, move.to(), move.refusal(), move.ask(),
+                    move.byLeader());
+            if (outcome == MoveOutcome.MOVED) {
+                moved++;
                 destinations.add(move.to());
+            } else if (outcome == MoveOutcome.REFUSED) {
+                refused++;
             }
         }
         for (String destination : destinations) {
             scheduleFlush(destination, buffers.get(destination));
+        }
+        logMoves(owner, moved, refused);
+    }
+
+    /** Séries que saíram de fato de {@code node}, e à parte as que a cerca impediu de sair. */
+    private static void logMoves(String node, int moved, int refused) {
+        if (moved > 0) {
+            LOGGER.info("NGRRD_CLIENT_OWNER_MOVED nó=" + node + " séries=" + moved);
+        }
+        if (refused > 0) {
+            LOGGER.info("NGRRD_CLIENT_OWNER_MOVE_REFUSED nó=" + node + " séries=" + refused
+                    + ": o dono novo não anuncia write.fencing; as séries com época ficam terminais");
         }
     }
 
@@ -3506,6 +3569,50 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
+    /**
+     * Dono informado pelo líder a um handle. Se for preciso conferir {@code write.fencing} do dono novo, o que pode
+     * esperar por uma leitura no líder, o movimento é feito numa thread à parte e quem chama espera no máximo
+     * {@code maxWait}; estourado, ele continua sozinho e conclui depois. O número de ordem {@code ask} resolve o que
+     * chegar nesse meio tempo.
+     */
+    private void followLeaderOwner(String seriesKey, String generation, String owner, long ask, Duration maxWait) {
+        if (!needsFencingCheck(seriesKey, owner)) {
+            followKnownOwner(seriesKey, generation, owner, ask, true);
+            return;
+        }
+        Future<?> move;
+        try {
+            move = ownerRoundPool.submit(() -> followKnownOwner(seriesKey, generation, owner, ask, true));
+        } catch (RejectedExecutionException shutDown) {
+            // Dispatcher fechado: não há mais escrita a levar.
+            return;
+        }
+        try {
+            move.get(Math.max(0L, maxWait.toMillis()), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException stillChecking) {
+            LOGGER.log(Level.FINE, () -> "Conferência de write.fencing em " + owner + " para " + seriesKey
+                    + " passou do prazo da operação; as escritas seguem quando ela terminar");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException e) {
+            LOGGER.log(Level.WARNING, "Falha ao levar as escritas de " + seriesKey + " para " + owner, e.getCause());
+        }
+    }
+
+    /** A rota tem época e {@code owner} é outro nó: movê-la passa por {@link #fencingRefusal}, que pode bloquear. */
+    private boolean needsFencingCheck(String seriesKey, String owner) {
+        SeriesRoute route = routes.get(seriesKey);
+        if (route == null) {
+            return false;
+        }
+        route.lock.lock();
+        try {
+            return route.writerEpoch > 0 && !owner.equals(route.owner);
+        } finally {
+            route.lock.unlock();
+        }
+    }
+
     /** Dono descoberto pelo handle ({@link OwnerReachability}): leva as escritas pendentes para ele, se for outro. */
     private void followKnownOwner(String seriesKey, String generation, String owner, long ask, boolean byLeader) {
         SeriesRoute route = routes.get(seriesKey);
@@ -3563,13 +3670,19 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         startOwnerRounds();
     }
 
-    /** Início de um episódio de nó inalcançável. Sob {@code buf.lock}. */
+    /**
+     * Início de um episódio de nó inalcançável. O intervalo mínimo entre rodadas do mesmo nó vale também entre dois
+     * episódios: um líder que alternasse o dono a cada resposta não vira um laço rápido de ida e volta. Sob
+     * {@code buf.lock}.
+     */
     private void startEpisodeLocked(NodeBuffer buf, long now) {
+        OwnerRoundTiming timing = ownerRoundTiming;
         buf.unreachableEpisode = unreachableEpisodes.incrementAndGet();
         buf.ownerRounds = 0;
         // No fechamento não há atraso a espalhar: o orçamento é curto.
-        buf.firstRoundAtMs = closing ? now
-                : now + ThreadLocalRandom.current().nextLong(ownerRoundTiming.firstDelayMaxMs() + 1);
+        long firstRoundAtMs = closing ? now
+                : now + ThreadLocalRandom.current().nextLong(timing.firstDelayMaxMs() + 1);
+        buf.firstRoundAtMs = Math.max(firstRoundAtMs, buf.lastRoundEndMs + timing.minGapMs());
         buf.unreachable = true;
     }
 
@@ -3608,12 +3721,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             for (NodeBuffer buf : buffers.values()) {
                 buf.lock.lock();
                 try {
-                    if (buf.unreachable) {
-                        buf.ownerRounds = 0;
-                        buf.firstRoundAtMs = now;
-                    } else if (buf.consecutiveFailures > 0) {
+                    if (!buf.unreachable) {
+                        if (buf.consecutiveFailures == 0) {
+                            continue;
+                        }
                         startEpisodeLocked(buf, now);
                     }
+                    // Uma vez por fechamento, sem esperar nem o intervalo desde a rodada anterior.
+                    buf.ownerRounds = 0;
+                    buf.firstRoundAtMs = now;
                 } finally {
                     buf.lock.unlock();
                 }
@@ -3704,22 +3820,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             boolean untilDone = isLeaving(node);
             int pageSize = ownerRoundPageSize;
-            int moved = 0;
             for (int start = 0, pages = 0; start < due.size(); start += pageSize, pages++) {
                 if ((pages >= OWNER_ROUND_PAGES && !untilDone) || !buf.unreachable
                         || buf.unreachableEpisode != episode || ownerRoundPool.isShutdown()) {
                     break;
                 }
-                int pageMoved = askOwners(node, buf, episode,
+                int elsewhere = askOwners(node, buf, episode,
                         due.subList(start, Math.min(start + pageSize, due.size())));
-                if (pageMoved < 0) {
+                if (elsewhere < 0) {
                     break;
                 }
-                moved += pageMoved;
-                untilDone |= pageMoved > 0;
-            }
-            if (moved > 0) {
-                LOGGER.info("NGRRD_CLIENT_OWNER_MOVED nó=" + node + " séries=" + moved);
+                untilDone |= elsewhere > 0;
             }
         } finally {
             buf.lock.lock();
@@ -3776,9 +3887,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * Pergunta ao líder o dono das séries de {@code page} e aplica a resposta. Devolve quantas mudaram de dono (ou
-     * ficaram com o movimento anotado), ou {@code -1} se a página falhou, o prazo do fechamento acabou ou o nó voltou a
-     * responder no meio: nesses casos nada é aplicado.
+     * Pergunta ao líder o dono das séries de {@code page} e aplica a resposta. Devolve quantas têm outro dono (movidas,
+     * com o movimento anotado ou recusadas pela cerca), ou {@code -1} se a página falhou, o prazo do fechamento acabou
+     * ou o nó voltou a responder no meio: nesses casos nada é aplicado.
      */
     private int askOwners(String node, NodeBuffer buf, long episode, List<SeriesRoute> page) {
         long maxWaitMs = Math.min(OWNER_LOOKUP_MAX_WAIT.toMillis(), retryPolicy.timeout().toMillis());
@@ -3815,6 +3926,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /** Aplica a resposta {@code found} da consulta {@code ask}; devolve quantas séries têm outro dono. */
     private int applyOwnerAnswers(String node, List<SeriesRoute> page, Map<String, SeriesPlacement> found, long ask) {
         int moved = 0;
+        int noted = 0;
+        int refused = 0;
         int absent = 0;
         String absentExample = null;
         // D9: uma conferência de write.fencing por destino por página, fora de qualquer lock.
@@ -3842,22 +3955,26 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             NgrrdClusterException refusal = route.writerEpoch <= 0 ? null
                     : refusals.computeIfAbsent(owner, to -> Optional.ofNullable(fencingRefusal(route, node, to)))
                             .orElse(null);
-            MoveOutcome outcome = moveToOwner(route, node, owner, refusal, ask, true);
-            if (outcome == MoveOutcome.MOVED) {
-                destinations.add(owner);
-            }
-            if (outcome != MoveOutcome.KEPT) {
-                moved++;
+            switch (moveToOwner(route, node, owner, refusal, ask, true)) {
+                case MOVED -> {
+                    moved++;
+                    destinations.add(owner);
+                }
+                // Contada só quando sair de fato, no fim do lote em voo (applyPendingMoves).
+                case NOTED -> noted++;
+                case REFUSED -> refused++;
+                case KEPT -> { }
             }
         }
         for (String destination : destinations) {
             scheduleFlush(destination, buffers.get(destination));
         }
+        logMoves(node, moved, refused);
         if (absent > 0 && allowLog(lastOwnerRoundAbsentLogMs)) {
             LOGGER.warning("NGRRD_CLIENT_OWNER_ABSENT nó=" + node + " séries=" + absent + " exemplo=" + absentExample
                     + ": o líder não conhece a série; as escritas ficam retidas até o nó voltar ou o cliente fechar");
         }
-        return moved;
+        return moved + noted + refused;
     }
 
     private void noteAsked(SeriesRoute route, long episode) {
@@ -3994,7 +4111,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if ((last == Long.MIN_VALUE || now - last >= RETRY_LOG_INTERVAL_MS)
                 && lastOwnerLookupFailureLogMs.compareAndSet(last, now)) {
             LOGGER.warning("Falha ao confirmar no líder o dono de " + seriesCount + " série(s) com dicas de"
-                    + " WRONG_OWNER contraditórias; seguindo a última dica com backoff: " + failure);
+                    + " WRONG_OWNER contraditórias; seguindo o último dono confirmado ou, sem ele, a última dica, com"
+                    + " backoff: " + failure);
         }
         LOGGER.log(Level.FINE, "Falha na consulta de dono ao líder", failure);
     }
@@ -4002,10 +4120,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /**
      * Aplica a resposta do líder a uma série pausada por dicas contraditórias: {@code ACTIVE(X)} reroteia
      * para X e fixa X como dono confirmado do episódio; {@code MIGRATING} vai para a origem com o backoff
-     * de {@code MIGRATING}; ausente invalida o placement e reabre. Falha da consulta segue a última dica
-     * recebida, com o backoff por série: sem autoridade, ficar no nó que deu a dica contraditória prenderia a
-     * série ali para sempre se ele não for o dono (ex.: o dono real com réplica atrasada, que depois se
-     * atualiza). Cada nova contradição volta a consultar o líder, que desempata assim que responder.
+     * de {@code MIGRATING}; ausente invalida o placement e reabre. Falha da consulta, sempre com o backoff por
+     * série ({@link #ownerWithoutLeader}): se o líder já confirmou um dono neste episódio, a série fica nele, porque a
+     * dica de um nó com a réplica atrasada não vence a palavra do líder; sem dono confirmado, segue a última dica
+     * recebida, porque ficar no nó que deu a dica contraditória prenderia a série ali para sempre se ele não for o dono
+     * (ex.: o dono real com réplica atrasada, que depois se atualiza). Cada nova contradição volta a consultar o líder,
+     * que desempata assim que responder.
      * Se a rota já aceitou a resposta de uma consulta posterior a {@code ask}, esta não decide nada: a série só volta a
      * ficar pronta no dono atual, com backoff. Depois do descarte final do {@code close()}, não faz nada além de
      * liberar a flag de consulta.
@@ -4030,7 +4150,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         try {
             knownOwner = route.owner;
             SeriesPlacement confirmedPlacement = failure == null && found != null ? found.get(seriesKey) : null;
-            candidate = failure != null ? route.lastHint
+            candidate = failure != null ? ownerWithoutLeader(route)
                     : confirmedPlacement == null ? null : confirmedPlacement.ownerNodeId();
         } finally {
             route.lock.unlock();
@@ -4052,11 +4172,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 String target = null;
                 long targetDelay = 0L;
                 if (failure != null) {
-                    String hint = route.lastHint;
-                    if (hint == null || hint.equals(current)) {
+                    String fallback = ownerWithoutLeader(route);
+                    if (fallback == null || fallback.equals(current)) {
                         delayMs = deferSeries(currentBuf, seriesKey, backoffMs);
                     } else {
-                        target = hint;
+                        target = fallback;
                         targetDelay = backoffMs;
                     }
                 } else if (ask < route.leaderAsk) {
@@ -4080,6 +4200,10 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 } else {
                     // MIGRATING: a origem responde MIGRATING até o fim da cópia (backoff de MIGRATING por série).
                     String source = placement.ownerNodeId();
+                    if (!source.equals(route.confirmedOwner)) {
+                        // Palavra mais nova do líder: o dono confirmado antes não vale mais nem como último recurso.
+                        route.confirmedOwner = null;
+                    }
                     if (source.equals(current)) {
                         delayMs = deferSeries(currentBuf, seriesKey, -1);
                         flushOwner = source;
@@ -4138,6 +4262,14 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         } else {
             triggerRetryAfter(flushOwner, Duration.ofMillis(delayMs));
         }
+    }
+
+    /**
+     * Para onde vai a série quando a consulta ao líder falha: o dono que ele já confirmou neste episódio ou, sem
+     * nenhum, a última dica de nó ({@code null} = nenhuma). Sob {@code route.lock}.
+     */
+    private static String ownerWithoutLeader(SeriesRoute route) {
+        return route.confirmedOwner != null ? route.confirmedOwner : route.lastHint;
     }
 
     /** Fechamento em curso: libera a série pausada sem consulta, com o backoff de {@code MIGRATING}. */

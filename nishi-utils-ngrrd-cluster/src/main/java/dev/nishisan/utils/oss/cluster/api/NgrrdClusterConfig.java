@@ -68,7 +68,11 @@ import java.util.function.Function;
  * @param leaderWaitTimeout         prazo de espera por um líder eleito (conexão e resolução de placement)
  * @param closeTimeout              orçamento TOTAL (não por handle) para {@code close()} drenar os
  *                                  buffers de escrita antes de desistir; handles que não couberem no
- *                                  prazo fecham sem flush, e a amostra descartada é logada em ERROR
+ *                                  prazo fecham sem flush, e a amostra descartada é logada em ERROR.
+ *                                  Use um valor maior que {@code requestTimeout}: um lote já enviado a um
+ *                                  nó que parou de responder só falha no fim do {@code requestTimeout}, e
+ *                                  antes disso as escritas dele não seguem para o dono novo; se o prazo do
+ *                                  fechamento acabar primeiro, elas são descartadas e contadas como falha
  * @param catalogLookupBatchSize    número máximo de chaves por chamada de {@code ngrrd.catalog.lookup}/
  *                                  {@code ngrrd.series.exists.batch} ao líder — lotes maiores são
  *                                  paginados em chamadas sequenciais (ver {@code NgrrdClusterClient#exists}/

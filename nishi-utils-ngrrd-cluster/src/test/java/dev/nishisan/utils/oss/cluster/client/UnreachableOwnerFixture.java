@@ -33,6 +33,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,9 +56,13 @@ final class UnreachableOwnerFixture {
     }
 
     static SeriesPlacement placement(String owner, PlacementState state) {
+        return placement(owner, state, "g");
+    }
+
+    static SeriesPlacement placement(String owner, PlacementState state, String generation) {
         boolean migrating = state == PlacementState.MIGRATING;
         return new SeriesPlacement(owner, migrating ? B : null, state, migrating ? "m-1" : null, 0L, 0L, null, false,
-                null, "g", null);
+                null, generation, null);
     }
 
     /** Trava de uso único: quem chega espera {@link #open}, e o teste espera a chegada com {@link #awaitEntered}. */
@@ -91,6 +96,8 @@ final class UnreachableOwnerFixture {
         final Map<String, Deque<SeriesStatus>> scripted = new ConcurrentHashMap<>();
         /** Dono informado por um nó num {@code WRONG_OWNER}. */
         final Map<String, String> hint = new ConcurrentHashMap<>();
+        /** Geração da série em {@code nó/série}: escrita de outra recebe {@code SERIES_DELETED}. Ausente = qualquer uma. */
+        final Map<String, String> generations = new ConcurrentHashMap<>();
         private final Map<String, Gate> gates = new ConcurrentHashMap<>();
         private final Map<String, AtomicInteger> calls = new ConcurrentHashMap<>();
         private final Map<String, List<Long>> delivered = new LinkedHashMap<>();
@@ -123,13 +130,22 @@ final class UnreachableOwnerFixture {
                 throw new NgrrdClusterException(failure, "nó fora do ar: " + node);
             }
             Map<String, List<Long>> bySeries = new LinkedHashMap<>();
+            Set<String> deadGeneration = new HashSet<>();
             for (SeriesWrite write : ((WriteBatchRequest) body).writes()) {
                 bySeries.computeIfAbsent(write.seriesKey(), ignored -> new ArrayList<>()).add(write.tsEpochMs());
+                String current = generations.get(node + "/" + write.seriesKey());
+                if (current != null && !current.equals(write.generationId())) {
+                    deadGeneration.add(write.seriesKey());
+                }
             }
             Map<String, SeriesStatus> status = new LinkedHashMap<>();
             Map<String, String> owners = new LinkedHashMap<>();
             synchronized (this) {
                 bySeries.forEach((key, timestamps) -> {
+                    if (deadGeneration.contains(key)) {
+                        status.put(key, SeriesStatus.SERIES_DELETED);
+                        return;
+                    }
                     Deque<SeriesStatus> script = scripted.get(node + "/" + key);
                     SeriesStatus next = script == null ? null : script.pollFirst();
                     if (next == null || next == SeriesStatus.OK) {

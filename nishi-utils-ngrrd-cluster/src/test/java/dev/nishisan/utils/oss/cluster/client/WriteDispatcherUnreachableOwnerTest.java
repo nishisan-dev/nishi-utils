@@ -33,6 +33,7 @@ import dev.nishisan.utils.oss.cluster.client.WriteDispatcher.OwnerRoundTiming;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesWrite;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -43,11 +44,19 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
@@ -70,6 +79,8 @@ class WriteDispatcherUnreachableOwnerTest {
     private static final String X = "series-x";
     private static final String Y = "series-y";
     private static final String GENERATION = "g";
+    private static final String MOVED = "NGRRD_CLIENT_OWNER_MOVED";
+    private static final String MOVE_REFUSED = "NGRRD_CLIENT_OWNER_MOVE_REFUSED";
     private static final RetryPolicy RETRY =
             new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(40));
     /** Rodadas a cada 50 ms, sem atraso na primeira; o episódio abre na segunda falha seguida. */
@@ -83,10 +94,17 @@ class WriteDispatcherUnreachableOwnerTest {
 
     private final FakeNodes nodes = new FakeNodes();
     private final FakeLeader leader = new FakeLeader();
+    private final MoveLogs logs = new MoveLogs();
     private WriteDispatcher dispatcher;
+
+    @BeforeEach
+    void setUp() {
+        logs.logger.addHandler(logs);
+    }
 
     @AfterEach
     void tearDown() {
+        logs.logger.removeHandler(logs);
         if (dispatcher != null) {
             long orderViolations = dispatcher.spillOrderViolations();
             long ceilingViolations = dispatcher.spillCeilingViolations();
@@ -200,15 +218,14 @@ class WriteDispatcherUnreachableOwnerTest {
     }
 
     @Test
-    void falhaCurtaSemEstouroDePrazoNaoConsultaOLider() throws Exception {
+    void falhaCurtaSemEstouroDePrazoNaoConsultaOLider() {
         newDispatcher();
         dispatcher.ownerRoundTimingForTest(NEVER_BY_COUNT);
         nodes.down.put(A, ErrorCode.REMOTE_ERROR);
         leader.owner(B);
         open(X);
         write(X, 1, 3);
-        Await.untilTrue("várias falhas em A", AWAIT, () -> nodes.calls(A) >= 5);
-        Thread.sleep(100L);
+        Await.untilTrue("várias falhas em A", AWAIT, () -> nodes.calls(A) >= 10);
         assertEquals(0, leader.lookups.get());
 
         nodes.down.remove(A);
@@ -221,12 +238,14 @@ class WriteDispatcherUnreachableOwnerTest {
         newDispatcher();
         Gate held = unreachableWithBatchInFlight();
         leader.owner(B);
+        Await.untilTrue("movimento anotado", AWAIT, () -> B.equals(dispatcher.notedOwner(A, X)));
         awaitMoreLookups(2);
-        Thread.sleep(50L);
         assertTrue(nodes.delivered(B, X).isEmpty(), "com o lote em voo, nada sai do lugar");
+        assertEquals(0L, logs.series(MOVED), "anotado ainda não é movimento");
 
         held.open();
         awaitDelivered(B, X, 1, 3);
+        Await.untilTrue("movimento efetivo no log", AWAIT, () -> logs.series(MOVED) == 1L);
         assertEquals(0L, dispatcher.samplesFailed());
     }
 
@@ -258,8 +277,8 @@ class WriteDispatcherUnreachableOwnerTest {
         leaderFails();
         Gate held = unreachableWithBatchInFlight();
         OwnerReachability reachability = dispatcher.reachability();
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
-        Thread.sleep(50L);
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), AWAIT);
+        assertEquals(B, dispatcher.notedOwner(A, X));
         assertTrue(nodes.delivered(B, X).isEmpty(), "com o lote em voo, nada sai do lugar");
 
         held.open();
@@ -320,8 +339,7 @@ class WriteDispatcherUnreachableOwnerTest {
 
         leader.owner(A);
         nodes.down.remove(A);
-        awaitMoreLookups(2);
-        Thread.sleep(50L);
+        Await.untilTrue("volta anotada", AWAIT, () -> A.equals(dispatcher.notedOwner(B, X)));
         assertTrue(nodes.delivered(A, X).isEmpty(), "com o lote em voo em B, nada sai do lugar");
 
         held.open();
@@ -335,8 +353,8 @@ class WriteDispatcherUnreachableOwnerTest {
         leaderFails();
         Gate held = unreachableWithBatchInFlight();
         OwnerReachability reachability = dispatcher.reachability();
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
-        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk());
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), AWAIT);
+        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk(), AWAIT);
 
         int callsBefore = nodes.calls(A);
         held.open();
@@ -365,8 +383,8 @@ class WriteDispatcherUnreachableOwnerTest {
         OwnerReachability reachability = dispatcher.reachability();
         long older = reachability.nextAsk();
         long newer = reachability.nextAsk();
-        reachability.leaderConfirmed(X, GENERATION, B, newer);
-        reachability.leaderConfirmed(X, GENERATION, A, older);
+        reachability.leaderConfirmed(X, GENERATION, B, newer, AWAIT);
+        reachability.leaderConfirmed(X, GENERATION, A, older, AWAIT);
         if (held != null) {
             held.open();
         }
@@ -450,6 +468,56 @@ class WriteDispatcherUnreachableOwnerTest {
         assertTrue(dispatcher.ownerLookups() >= 1, "a dica contraditória é conferida no líder");
     }
 
+    /** Como o anterior, com o líder fora do ar em cada consulta: vale o dono que ele já confirmou, e não a dica. */
+    @Test
+    void comOLiderForaADicaDeReplicaNaoVenceODonoConfirmado() throws Exception {
+        newDispatcher();
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        leader.owner(B);
+        nodes.hint.put(B, A);
+        nodes.script(B, X, SeriesStatus.WRONG_OWNER, SeriesStatus.WRONG_OWNER, SeriesStatus.WRONG_OWNER);
+        Gate atB = nodes.holdNext(B);
+        open(X);
+        write(X, 1, 3);
+        atB.awaitEntered();
+        leaderFails();
+        int callsToA = nodes.calls(A);
+        long lookups = dispatcher.ownerLookups();
+        atB.open();
+
+        awaitDelivered(B, X, 1, 3);
+        assertEquals(callsToA, nodes.calls(A), "a série não voltou a A");
+        assertTrue(dispatcher.ownerLookups() >= lookups + 3, "cada contradição consulta de novo");
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    /** Aqui a dica estava certa: o líder moveu a série para A, e só se sabe disso quando ele volta a responder. */
+    @Test
+    void comOLiderDeVoltaASerieSegueParaODonoQueEleMoveu() throws Exception {
+        newDispatcher();
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        leader.owner(B);
+        nodes.hint.put(B, A);
+        SeriesStatus[] refusals = new SeriesStatus[10_000];
+        Arrays.fill(refusals, SeriesStatus.WRONG_OWNER);
+        nodes.script(B, X, refusals);
+        Gate atB = nodes.holdNext(B);
+        open(X);
+        write(X, 1, 3);
+        atB.awaitEntered();
+        leaderFails();
+        nodes.down.remove(A);
+        long lookups = dispatcher.ownerLookups();
+        atB.open();
+        Await.untilTrue("consultas repetidas sem resposta", AWAIT, () -> dispatcher.ownerLookups() >= lookups + 3);
+        assertTrue(nodes.delivered(A, X).isEmpty(), "sem a palavra do líder, a série fica em B");
+
+        leader.owner(A);
+        awaitDelivered(A, X, 1, 3);
+        assertTrue(nodes.delivered(B, X).isEmpty());
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
     // ------------------------------------------------------------------ reabertura em curso (M2)
 
     @Test
@@ -505,13 +573,13 @@ class WriteDispatcherUnreachableOwnerTest {
         write(X, 1, 1);
         stuck.awaitEntered();
         // A reabertura começa com a resposta do lote ainda sendo aplicada: um movimento anotado aí seria descartado.
-        Thread.sleep(200L);
+        Await.untilTrue("resposta de A aplicada", AWAIT, () -> !dispatcher.batchInFlight(A));
         OwnerReachability reachability = dispatcher.reachability();
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), AWAIT);
         awaitDelivered(B, X, 1, 1);
         // Pelo mesmo motivo: a resposta de B ainda pode estar sendo aplicada.
-        Thread.sleep(200L);
-        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk());
+        Await.untilTrue("resposta de B aplicada", AWAIT, () -> !dispatcher.batchInFlight(B));
+        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk(), AWAIT);
 
         Gate held = nodes.holdNext(A);
         write(X, 2, 2);
@@ -519,7 +587,7 @@ class WriteDispatcherUnreachableOwnerTest {
         write(X, 3, 3);
         stuck.open();
         assertTrue(finished.await(30, TimeUnit.SECONDS));
-        Thread.sleep(200L);
+        Await.untilTrue("fim da reabertura aplicado", AWAIT, () -> dispatcher.activeReopens() == 0);
         held.open();
         Await.untilTrue("X segue em A sem a pausa da reabertura antiga", Duration.ofSeconds(8),
                 () -> nodes.delivered(A, X).size() == 2);
@@ -739,7 +807,7 @@ class WriteDispatcherUnreachableOwnerTest {
         leader.owner(B);
         lookup.open();
         Await.untilTrue("consulta respondida", AWAIT, () -> leader.lookups.get() >= 1);
-        Thread.sleep(50L);
+        Await.untilTrue("rodada terminada", AWAIT, () -> !dispatcher.ownerRoundActive());
         write(X, 4, 5);
         awaitDelivered(A, X, 1, 5);
         assertTrue(nodes.delivered(B, X).isEmpty(), "resposta de um episódio que já terminou");
@@ -765,6 +833,31 @@ class WriteDispatcherUnreachableOwnerTest {
 
         nodes.down.remove(A);
         Await.untilTrue("geração nova em A", AWAIT, () -> nodes.delivered(A, X).equals(List.of(10L)));
+    }
+
+    /**
+     * Série apagada e recriada em B com amostras da geração antiga presas em A: elas seguem para B com a geração delas,
+     * B as recusa e contam como falha. Nenhuma entra na série nova.
+     */
+    @Test
+    void amostrasDaGeracaoAntigaNaoEntramNaSerieRecriadaEmOutroNo() {
+        newDispatcher();
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        nodes.generations.put(B + "/" + X, "g2");
+        leader.rule = key -> placement(B, PlacementState.ACTIVE, "g2");
+        open(X);
+        write(X, 1, 3);
+
+        Await.untilTrue("as da geração antiga falham", AWAIT, () -> dispatcher.samplesFailed() == 3L);
+        assertTrue(nodes.delivered(B, X).isEmpty());
+        NgrrdClusterException deleted = assertThrows(NgrrdClusterException.class, () -> write(X, 4, 4));
+        assertEquals(ErrorCode.SERIES_DELETED, deleted.code());
+
+        dispatcher.beginGeneration(X, "g2", B);
+        dispatcher.enqueue(B, new SeriesWrite(X, "in", 10L, 10d, "g2"));
+        Await.untilTrue("geração nova em B", AWAIT, () -> !nodes.delivered(B, X).isEmpty());
+        assertEquals(List.of(10L), nodes.delivered(B, X));
+        assertEquals(3L, dispatcher.samplesFailed());
     }
 
     @Test
@@ -805,6 +898,37 @@ class WriteDispatcherUnreachableOwnerTest {
         NgrrdClusterException refused = assertThrows(NgrrdClusterException.class, () -> write(Y, 4, 4));
         assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, refused.code());
         assertTrue(nodes.delivered(B, Y).isEmpty());
+        Await.untilTrue("log do movimento e da recusa", AWAIT,
+                () -> logs.series(MOVED) >= 1L && logs.series(MOVE_REFUSED) >= 1L);
+        assertEquals(1L, logs.series(MOVED), "a recusada não conta como movida");
+        assertEquals(1L, logs.series(MOVE_REFUSED));
+    }
+
+    /** A conferência presa não segura a leitura além do prazo dela, e o movimento sai quando a conferência termina. */
+    @Test
+    void conferenciaDaCercaNaThreadDaLeituraRespeitaOPrazo() throws Exception {
+        newDispatcher();
+        leaderFails();
+        Gate check = new Gate();
+        dispatcher.fencingPolicy(false, nodeId -> {
+            check.pass();
+            return null;
+        });
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        dispatcher.beginGeneration(X, GENERATION, A, new Object(), 5L);
+        write(X, 1, 3);
+        OwnerReachability reachability = dispatcher.reachability();
+
+        long startedAt = System.nanoTime();
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), Duration.ofMillis(200));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+        assertTrue(elapsedMs < 10_000L, "voltou em " + elapsedMs + " ms");
+        check.awaitEntered();
+        assertTrue(nodes.delivered(B, X).isEmpty(), "sem a conferência, a série com época não sai do lugar");
+
+        check.open();
+        awaitDelivered(B, X, 1, 3);
+        assertEquals(0L, dispatcher.samplesFailed());
     }
 
     @Test
@@ -913,5 +1037,35 @@ class WriteDispatcherUnreachableOwnerTest {
         writes.extract(X);
         assertFalse(writes.isPausedBy(X, second));
         assertFalse(writes.isPausedBy(X, null));
+    }
+
+    /** Soma o {@code séries=} dos marcadores de movimento do dispatcher. */
+    private static final class MoveLogs extends Handler {
+        private static final Pattern SERIES = Pattern.compile("^(NGRRD_CLIENT_OWNER_\\w+) .*séries=(\\d+)");
+
+        private final Logger logger = Logger.getLogger(WriteDispatcher.class.getName());
+        private final Map<String, Long> seriesByMarker = new ConcurrentHashMap<>();
+
+        long series(String marker) {
+            return seriesByMarker.getOrDefault(marker, 0L);
+        }
+
+        @Override
+        public void publish(LogRecord record) {
+            Matcher matcher = SERIES.matcher(String.valueOf(record.getMessage()));
+            if (matcher.find()) {
+                seriesByMarker.merge(matcher.group(1), Long.parseLong(matcher.group(2)), Long::sum);
+            }
+        }
+
+        @Override
+        public void flush() {
+            // Nada em buffer.
+        }
+
+        @Override
+        public void close() {
+            // Nada a liberar.
+        }
     }
 }

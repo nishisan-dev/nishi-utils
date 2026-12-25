@@ -17,6 +17,8 @@
 
 package dev.nishisan.utils.oss.cluster.client;
 
+import java.time.Duration;
+
 /**
  * O que {@link RemoteSeriesHandle} e {@link WriteDispatcher} trocam sobre donos inalcançáveis: o handle pergunta se o
  * envio de escritas já deu o nó como inalcançável e avisa o dono que descobriu, para as escritas pendentes da série
@@ -37,7 +39,8 @@ interface OwnerReachability {
         }
 
         @Override
-        public void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask) {
+        public void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask,
+                Duration maxWait) {
         }
 
         @Override
@@ -57,8 +60,11 @@ interface OwnerReachability {
     /**
      * O líder respondeu {@code ACTIVE(ownerNodeId)} para a série, na consulta {@code ask}. Vale também para o dono
      * atual, que cancela um movimento anotado por uma consulta anterior. Nunca chamar sob lock.
+     *
+     * @param maxWait o que resta do prazo da operação: teto da espera pela conferência de {@code write.fencing} do dono
+     *                novo, numa série com época; estourado, as escritas seguem depois, sem segurar quem chamou
      */
-    void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask);
+    void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask, Duration maxWait);
 
     /**
      * {@code ownerNodeId} aceitou o {@code OPEN} da geração {@code generation}, com o placement resolvido depois de

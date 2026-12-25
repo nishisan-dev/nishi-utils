@@ -24,7 +24,9 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
+import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
 import dev.nishisan.utils.oss.cluster.protocol.Commands;
+import dev.nishisan.utils.oss.cluster.protocol.OpenRequest;
 import dev.nishisan.utils.oss.cluster.protocol.ReadPresetResponse;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatus;
 import dev.nishisan.utils.oss.cluster.protocol.SeriesStatusResponse;
@@ -72,6 +74,9 @@ class RemoteSeriesUnreachableOwnerTest {
     /** Resposta do líder; {@code null} = ausente. */
     private SeriesPlacement atLeader = placement(B, PlacementState.ACTIVE);
     private RuntimeException leaderFailure;
+    /** Quanto o relógio anda em cada consulta ao líder. */
+    private long leaderDelayMs;
+    private NodeCapabilities capabilities = CapabilityFixtures.advertisingAll();
 
     @Test
     void leituraComPrazoEstouradoPerguntaAoLiderESegueParaODonoNovo() {
@@ -84,6 +89,18 @@ class RemoteSeriesUnreachableOwnerTest {
         assertEquals(List.of(A, B, B), callsTo(Commands.READ_PRESET), "a segunda leitura já vai ao dono novo");
         assertEquals(List.of(Duration.ofMillis(RPC_TIMEOUT_MS)), leaderBudgets);
         assertEquals(List.of("leader " + B), reachability.events, "o dispatcher é avisado para levar as escritas");
+    }
+
+    /** Leitura de 10 s: 1 s da tentativa em A e 3 s da consulta ao líder deixam 6 s para a conferência da cerca. */
+    @Test
+    void avisoAoDispatcherLevaSoOQueRestaDoPrazoDaOperacao() {
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+        leaderDelayMs = 3_000L;
+
+        handle.readPreset("day");
+
+        assertEquals(List.of(Duration.ofSeconds(6)), reachability.budgets);
     }
 
     @Test
@@ -190,6 +207,35 @@ class RemoteSeriesUnreachableOwnerTest {
         assertEquals(List.of(B), callsTo(Commands.READ_PRESET));
     }
 
+    /** Reabertura com época: a cerca do dono informado pelo líder é conferida antes de o OPEN sair para ele. */
+    @Test
+    void reaberturaComEpocaNaoSegueParaDonoNovoSemACerca() {
+        capabilities = CapabilityFixtures.advertisingByNode(Map.of(A, StorageCapabilities.ALL,
+                B, Set.of(StorageCapabilities.OPEN_CREATE_IF_MISSING)));
+        RemoteSeriesHandle handle = openHandleWithEpoch();
+        down.add(A);
+
+        assertFalse(handle.reopen());
+
+        assertEquals(List.of(A), callsTo(Commands.OPEN), "nenhum OPEN com época em B");
+        assertFalse(handle.isOpen(), "a recusa da cerca é terminal");
+        NgrrdClusterException refused = assertThrows(NgrrdClusterException.class, () -> handle.readPreset("day"));
+        assertEquals(ErrorCode.UNSUPPORTED_BY_NODE, refused.code());
+    }
+
+    @Test
+    void reaberturaComEpocaSegueParaDonoNovoComACerca() {
+        RemoteSeriesHandle handle = openHandleWithEpoch();
+        down.add(A);
+
+        assertTrue(handle.reopen());
+
+        assertEquals(List.of(A, B), callsTo(Commands.OPEN));
+        assertEquals(List.of("leader " + B, "opened " + B), reachability.events);
+        assertTrue(handle.isOpen());
+        assertEquals(5L, handle.writerEpoch());
+    }
+
     @Test
     void fechamentoPulaOCloseDeNoInalcancavel() {
         RemoteSeriesHandle handle = openHandle(true);
@@ -209,12 +255,21 @@ class RemoteSeriesUnreachableOwnerTest {
         return handle;
     }
 
+    private RemoteSeriesHandle openHandleWithEpoch() {
+        RemoteSeriesHandle handle = newHandle(true);
+        handle.initialWriterEpoch(5L);
+        handle.open();
+        calls.clear();
+        reachability.events.clear();
+        return handle;
+    }
+
     private RemoteSeriesHandle newHandle(boolean writable) {
         RemoteSeriesHandle handle = new RemoteSeriesHandle("series", "yaml", "hash", Map.of(),
                 Ngrrd.OpenOptions.defaults().withCreateIfMissing(writable), new Lookup(), new Rpc(), new Buffer(),
                 new RetryPolicy(Duration.ofSeconds(10), Duration.ofMillis(5), Duration.ofMillis(10)),
                 Duration.ofMillis(RPC_TIMEOUT_MS), Duration.ofSeconds(5), clock, (key, closed) -> { },
-                CapabilityFixtures.advertisingAll(), () -> false);
+                capabilities, () -> false);
         handle.reachability(reachability);
         return handle;
     }
@@ -243,7 +298,9 @@ class RemoteSeriesUnreachableOwnerTest {
             if (type == ReadPresetResponse.class) {
                 return type.cast(new ReadPresetResponse(SeriesStatus.OK, target.value(), Map.of(), null));
             }
-            return type.cast(new SeriesStatusResponse(SeriesStatus.OK, target.value(), null, Boolean.TRUE));
+            Long epoch = body instanceof OpenRequest open ? open.writerEpoch() : null;
+            return type.cast(new SeriesStatusResponse(SeriesStatus.OK, target.value(), null, Boolean.TRUE,
+                    epoch == null ? null : Boolean.TRUE, epoch));
         }
 
         @Override
@@ -271,6 +328,7 @@ class RemoteSeriesUnreachableOwnerTest {
         @Override
         public SeriesPlacement resolveExistingAtLeader(String seriesKey, Duration maxWait) {
             leaderBudgets.add(maxWait);
+            clock.advance(leaderDelayMs);
             if (leaderFailure != null) {
                 throw leaderFailure;
             }
@@ -312,6 +370,8 @@ class RemoteSeriesUnreachableOwnerTest {
     private static final class RecordingReachability implements OwnerReachability {
         final Set<String> unreachable = new TreeSet<>();
         final List<String> events = new ArrayList<>();
+        /** Prazo restante recebido em cada {@link #leaderConfirmed}. */
+        final List<Duration> budgets = new ArrayList<>();
         private long asks;
 
         @Override
@@ -325,8 +385,10 @@ class RemoteSeriesUnreachableOwnerTest {
         }
 
         @Override
-        public void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask) {
+        public void leaderConfirmed(String seriesKey, String generation, String ownerNodeId, long ask,
+                Duration maxWait) {
             events.add("leader " + ownerNodeId);
+            budgets.add(maxWait);
         }
 
         @Override
