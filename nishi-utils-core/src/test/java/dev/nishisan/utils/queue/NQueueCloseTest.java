@@ -219,7 +219,7 @@ class NQueueCloseTest {
         queue.offer("em-disco");
         queue.testSetIoHook((step, completed) -> {
             if (step == QueueIoProbe.Step.DATA_WRITE && !completed) {
-                throw new OutOfMemoryError("simulado");
+                throw new InternalError("simulado");
             }
         });
         NQueueFaults.stageInMemory(queue);
@@ -227,7 +227,7 @@ class NQueueCloseTest {
 
         IOException failure = assertThrows(IOException.class, queue::close);
         assertTrue(failure.getMessage().startsWith("1 "), failure.getMessage());
-        assertInstanceOf(OutOfMemoryError.class, failure.getCause());
+        assertInstanceOf(InternalError.class, failure.getCause());
         queue.testSetIoHook(null);
         assertThrows(ClosedChannelException.class, queue::sync, "os arquivos foram fechados na mesma chamada");
         queue.close();

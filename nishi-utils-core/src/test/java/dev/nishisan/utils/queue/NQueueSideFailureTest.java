@@ -245,7 +245,8 @@ class NQueueSideFailureTest {
             if (refused.get() < times) {
                 refused.incrementAndGet();
                 if (error) {
-                    throw new OutOfMemoryError("unable to create native thread (simulado)");
+                    // Não OutOfMemoryError, que é o real: se escapasse, o JUnit encerraria a JVM sem dizer o teste.
+                    throw new InternalError("unable to create native thread (simulado)");
                 }
                 throw new RejectedExecutionException("recusa simulada");
             }
