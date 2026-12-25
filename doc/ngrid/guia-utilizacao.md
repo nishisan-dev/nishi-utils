@@ -946,6 +946,18 @@ sequência parada e a causa. Elas não foram gravadas e podem ser repetidas. As 
 resultado desconhecido e são aplicadas quando o disco voltar. A mesma recusa aparece, sem erro de disco, quando 10.000
 operações do tópico esperam aplicação.
 
+**O que mudou em relação à 8.15.0.** Exemplo com o disco do líder fora e quatro escritas seguidas no mesmo tópico:
+
+| | 8.15.0 | 8.16.0 |
+|---|---|---|
+| Primeira escrita | aceita, falha na hora com o erro de disco | aceita e repetida; se o disco não volta no prazo da operação, quem escreveu recebe `TimeoutException`, e o líder continua repetindo |
+| Três seguintes | aceitas, falham uma a uma na hora com o erro de disco | recusadas na chamada com `LeaderSyncingException`, que traz o erro de disco como causa |
+| Quando o disco volta | o líder fica sem as quatro; os seguidores as têm | o líder aplica a primeira em até 1 s e volta a aceitar escritas sozinho, salvo com `reason=io-error-permanent` (abaixo) |
+
+Ou seja, o tópico fica indisponível para escrita enquanto o disco do líder falha, em vez de aceitar escritas que o líder
+perde. Quem escreve deve tratar `LeaderSyncingException` como "tente de novo mais tarde", e `TimeoutException` como
+resultado desconhecido: não repita sem conferir, porque a escrita será aplicada.
+
 **Como reconhecer.** O log do nó traz:
 
 - `NGRID_APPLY_LANE_STALLED topic= seq= role= reason= sinceMs= attempts= queued= refused= cause=` (SEVERE), no máximo uma
@@ -993,6 +1005,44 @@ nesse nó:
 A parada termina quando o disco volta, quando um snapshot do tópico é instalado com sucesso ou quando o nó é parado. Se o nó
 voltar a liderar ainda parado, só esse tópico recusa escritas. Um pedido de handback feito a um líder com tópico parado é
 recusado com `local apply stalled for [...]` e repetido pelo candidato mais tarde.
+
+### Vazão, fila e fechamento com a aplicação em ordem
+
+Vale com a aplicação local no líder ligada (`leaderLocalApply(true)`, o padrão). Com ela desligada nada disto muda: o
+líder confirma a escrita sem aplicá-la.
+
+**Vazão de um tópico.** Uma operação de cada vez: no máximo 1 ÷ tempo do `apply`, qualquer que seja o número de
+escritores. A 8.15.0 chegava a quatro vezes isso, aplicando fora de ordem. Medido uma vez por versão, com escritores que
+esperam cada resultado:
+
+| `apply` | Tópicos | Escritores | 8.15.0 | 8.16.0 |
+|---|---|---|---|---|
+| 10 ms | 1 | 1 | 95 escritas/s | 96 escritas/s |
+| 10 ms | 1 | 8 | 393 escritas/s (20 ms cada) | 98 escritas/s (81 ms cada) |
+| 10 ms | 4 | 8 | 394 escritas/s | 393 escritas/s |
+
+Só perde vazão quem tem vários escritores num mesmo tópico com `apply` lento. Dividir as escritas entre tópicos recupera
+a vazão, porque eles não disputam entre si.
+
+**Fila.** Com 10.000 operações do tópico à espera de aplicação, a próxima escrita é recusada na chamada, com
+`LeaderSyncingException`, e não fica no op-log. A 8.15.0 não tinha limite. Uma operação que espera mais que o prazo
+falha com `TimeoutException` para quem escreveu e é aplicada mesmo assim, como antes.
+
+**Fechamento.** `stop()` e `close()` esperam a fila do líder esvaziar, por até 5 s no total. Medido com o nó liderando:
+
+| Situação | 8.15.0 | 8.16.0 |
+|---|---|---|
+| um `apply` de 3 s em curso | cerca de 5 ms | cerca de 2,7 s |
+| um `apply` de 3 s em curso e outro na fila | `stop()` até 13 ms, `close()` até 18 ms | 5,0 s |
+| um `apply` que nunca volta, nem interrompido | `stop()` até 6 ms, `close()` 3,0 s | `stop()` 5,0 s, `close()` 8,0 s |
+
+A 8.15.0 não esperava: quem tinha escrito recebia erro, inclusive na operação em curso. Agora a que termina dentro do
+prazo é confirmada. Ajuste o tempo que o seu script ou orquestrador dá para o processo parar. Se o prazo de 5 s estoura:
+
+- a parada não é marcada como limpa, e o próximo start refaz os tópicos por snapshot de outro nó;
+- quem espera as operações que sobraram recebe erro. Elas estão no op-log;
+- `close()` interrompe a thread do tópico e espera mais 3 s por ela. `stop()` sozinho não a interrompe. Se o `apply`
+  nunca volta, a thread fica viva, mas não impede a JVM de sair.
 
 ### Escrever dentro do `apply`
 

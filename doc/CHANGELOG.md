@@ -36,6 +36,12 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   seguidores é assíncrona. Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor
   recebê-la, e um líder novo pode assumir atrasado. `quorum` e `strictConsistency` não alteram a confirmação. A
   documentação anterior afirmava confirmação por quórum.
+- **Disco do líder falhando deixa o tópico indisponível para escrita (mudança de comportamento).** A escrita que não
+  consegue ser aplicada é repetida até o disco voltar: quem a fez recebe `TimeoutException` ao fim do prazo da operação,
+  e as seguintes do mesmo tópico são recusadas na chamada com `LeaderSyncingException`. Quando o disco volta, o líder
+  aplica a pendente em até 1 s e volta a aceitar escritas sozinho. A 8.15.0 aceitava todas, falhava uma a uma na hora
+  com o erro de disco, e o líder ficava sem elas para sempre, enquanto os seguidores as tinham. Ver "Tópico parado por
+  falha ao aplicar no líder" no guia do NGrid.
 
 #### Mudanças de API visíveis ao usuário
 - `open` com `WriterOptions` e `createIfMissing=false` passa a lançar `IllegalArgumentException` (a cerca exige
@@ -261,8 +267,16 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   descartado e pedido de novo se preciso, em vez de ser aplicado por cima das escritas do nó promovido. O nó só volta a
   aceitar escritas depois de conferir, no momento de soltar cada tópico, que não sobrou nada do líder anterior por
   aplicar.
-- **A parada do líder espera a aplicação do que já está no op-log**, por até 5 s. Se sobrar operação por aplicar, o
-  marcador de parada limpa não é gravado e o próximo start refaz os tópicos pelo líder.
+- **A parada do líder espera a aplicação do que já está no op-log**, por até 5 s (mudança de comportamento). Com um
+  `apply` de 3 s em curso, o fechamento passou de 5 ms para 2,7 s. Com um `apply` que nunca volta, nem interrompido,
+  `close()` passou de 3 s para 8 s e `stop()` de poucos milissegundos para 5 s; a thread do tópico fica viva, sem
+  impedir a JVM de sair. Se sobrar operação por aplicar, o marcador de parada limpa não é gravado e o próximo start
+  refaz os tópicos pelo líder.
+- **Vazão de um tópico com `apply` lento e vários escritores:** com a aplicação no líder ligada, um tópico aplica uma
+  operação de cada vez, e não mais até quatro. Com `apply` de 10 ms e 8 escritores no mesmo tópico, a vazão medida caiu
+  de 393 para 98 escritas/s. Com um escritor, ou com as escritas divididas em 4 tópicos, ficou igual. Acima de 10.000
+  escritas do tópico à espera de aplicação, a próxima é recusada na chamada com `LeaderSyncingException`; antes não
+  havia limite. Ver "Vazão, fila e fechamento com a aplicação em ordem" no guia do NGrid.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é

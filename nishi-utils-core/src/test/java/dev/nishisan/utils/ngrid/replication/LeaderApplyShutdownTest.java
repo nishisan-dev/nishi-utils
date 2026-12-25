@@ -26,7 +26,10 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -103,6 +106,48 @@ class LeaderApplyShutdownTest {
             assertTrue(write.isCompletedExceptionally());
             assertEquals(List.of(), handler.applied);
             assertTrue(RelayStore.isUncleanRestart(data.resolve("relay")));
+        }
+    }
+
+    /**
+     * O {@code apply} nunca volta e ignora a interrupção: 5 s para esvaziar a fila e mais 3 s para a thread terminar. O
+     * fechamento volta mesmo assim, a thread fica viva e a parada não é limpa.
+     */
+    @Test
+    void aplicacaoQueNuncaVoltaNemComInterrupcaoNaoSeguraOFechamento() throws Exception {
+        CountDownLatch never = new CountDownLatch(1);
+        AtomicReference<Thread> stuckThread = new AtomicReference<>();
+        AtomicInteger interruptions = new AtomicInteger();
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, Duration.ofSeconds(30), TOPIC)) {
+            node.handler(TOPIC).during("stuck", () -> {
+                stuckThread.set(Thread.currentThread());
+                while (true) {
+                    try {
+                        never.await();
+                        return null;
+                    } catch (InterruptedException e) {
+                        interruptions.incrementAndGet();
+                    }
+                }
+            });
+            CompletableFuture<ReplicationResult> write = node.write(TOPIC, "stuck");
+            CompletableFuture<ReplicationResult> queued = node.write(TOPIC, "queued");
+            TopicHoldTestSupport.awaitCondition(() -> stuckThread.get() != null, 5_000, "o apply deve começar");
+
+            long start = System.nanoTime();
+            assertNull(closeAsync(node).get(30, TimeUnit.SECONDS));
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+            assertTrue(elapsedMs >= 7_500 && elapsedMs < 12_000, () -> "fechou em " + elapsedMs + " ms");
+            assertEquals(1, interruptions.get());
+            assertTrue(stuckThread.get().isAlive(), "ninguém consegue terminar a thread presa");
+            assertTrue(stuckThread.get().isDaemon(), "ela não impede a JVM de sair");
+            assertTrue(write.isCompletedExceptionally());
+            assertTrue(queued.isCompletedExceptionally());
+            assertEquals(List.of(), node.handler(TOPIC).applied);
+            assertTrue(RelayStore.isUncleanRestart(data.resolve("relay")));
+        } finally {
+            never.countDown();
         }
     }
 
