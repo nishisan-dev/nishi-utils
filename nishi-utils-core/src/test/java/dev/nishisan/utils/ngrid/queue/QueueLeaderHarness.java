@@ -66,9 +66,9 @@ final class QueueLeaderHarness implements AutoCloseable {
     final QueueClusterService<String> service;
     final DistributedQueue<String> queue;
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-    private final LocalTransport transport = new LocalTransport();
-    private final ClusterCoordinator coordinator;
-    private final ReplicationManager replicationManager;
+    final Transport transport = new LocalTransport();
+    final ClusterCoordinator coordinator;
+    final ReplicationManager replicationManager;
 
     QueueLeaderHarness(Path dir, NQueue.Options options) throws IOException {
         coordinator = new ClusterCoordinator(transport, ClusterCoordinatorConfig.defaults(), scheduler);

@@ -176,6 +176,10 @@ class DistributedQueuePollRetryTest {
         FollowerTransport deposed = new FollowerTransport();
         ClusterCoordinator deposedView = followerCoordinator(deposed);
         ReplicationManager replication = new ReplicationManager() {
+            @Override
+            public Duration operationTimeout() {
+                return Duration.ofSeconds(2);
+            }
         };
         DistributedMap<String, Long> offsets = new DistributedMap<>(deposed, deposedView,
                 new MapClusterService<>(replication, "map:offsets", null), "offsets");

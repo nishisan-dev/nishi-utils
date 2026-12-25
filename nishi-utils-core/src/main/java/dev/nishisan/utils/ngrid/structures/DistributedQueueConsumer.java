@@ -26,8 +26,11 @@ import java.util.Optional;
 /**
  * Cursor-oriented consumer view over a distributed queue.
  *
- * <p>Delivery is best effort: an element may be delivered more than once, and {@link #poll()} may skip one. Use
- * one consumer at a time for each {@code groupId}/{@code consumerId}.
+ * <p>Delivery is best effort: an element may be delivered more than once, and {@link #poll()} may skip one.
+ *
+ * <p>Consumers with the same {@code groupId}/{@code consumerId} share one cursor, and each element goes to one of
+ * them. The leader serves their calls one at a time, in order of arrival, so more of them do not read faster. The
+ * offers and the consumers with another identity do not wait for them.
  *
  * @param <T> the element type
  */
@@ -53,7 +56,11 @@ public final class DistributedQueueConsumer<T> {
      * element: if the process ends in between, it is not delivered again.
      *
      * <p>If the cursor cannot be written, the call fails, and the leader keeps the element for the next poll of
-     * this consumer. An element is skipped, at most one per call, in two cases:
+     * this consumer. When the time runs out, the outcome is unknown: the cursor may still be written later. That
+     * never moves it backwards, and the next poll on the same leader delivers the same element. If the time runs
+     * out while the call waits for the earlier ones of this consumer, nothing was read or changed.
+     *
+     * <p>An element is skipped, at most one per call, in two cases:
      * <ul>
      *   <li>the call was made on a follower and the answer of the leader was lost (timeout or lost
      *       connection): the leader had already advanced the cursor;</li>
@@ -83,7 +90,10 @@ public final class DistributedQueueConsumer<T> {
         return queue.peek(cursor);
     }
 
-    /** Returns the position of the next record to read; 0 for a consumer that never read. */
+    /**
+     * Returns the position of the next record to read; 0 for a consumer that never read. On the leader, after a
+     * {@link #poll()} that failed, it is the position of the element that the next one delivers.
+     */
     public long position() {
         return queue.position(cursor);
     }
@@ -94,7 +104,12 @@ public final class DistributedQueueConsumer<T> {
      * error, and {@link #position()} still returns the previous position. To read the queue again, open a
      * consumer with a {@code consumerId} never used, which starts at the oldest record kept by the retention.
      *
+     * <p>On the node where it is called, it waits for the poll of this consumer that is under way, and applies to
+     * the following ones. If it fails, the outcome is unknown: the position may still be written later.
+     *
      * @param offset position of the next record to read
+     * @throws IllegalStateException if the time ran out before the poll under way finished, in which case
+     *                               nothing changed, or if the position could not be written
      */
     public void seek(long offset) {
         queue.seek(cursor, offset);

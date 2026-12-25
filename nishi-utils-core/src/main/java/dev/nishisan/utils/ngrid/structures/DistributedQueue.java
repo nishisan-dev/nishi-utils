@@ -220,8 +220,7 @@ public final class DistributedQueue<T>
     Optional<T> poll(QueueConsumerCursor cursor) {
         recordIngressWrite();
         if (coordinator.isLeader()) {
-            Long hintOffset = queueService.getCurrentOffset(cursor.offsetStoreKey());
-            return queueService.poll(cursor, hintOffset);
+            return queueService.poll(cursor); // no hint: read before its turn, it could undo a seek
         }
         queueService.syncOffsetsIfNeeded();
         Long offsetHint = queueService.getCurrentOffset(cursor.offsetStoreKey());

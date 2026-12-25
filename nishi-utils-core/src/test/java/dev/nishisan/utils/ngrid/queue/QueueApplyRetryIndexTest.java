@@ -42,6 +42,10 @@ class QueueApplyRetryIndexTest {
     @ValueSource(booleans = { false, true })
     void repeticaoDaAplicacaoGravaNoIndiceSeguinte(boolean buffer) throws Exception {
         try (QueueClusterService<String> service = new QueueClusterService<>(tempDir, "q", new ReplicationManager() {
+            @Override
+            public Duration operationTimeout() {
+                return Duration.ofSeconds(2);
+            }
         }, NQueue.Options.defaults().withMemoryBuffer(buffer)
                 .withRetentionPolicy(NQueue.Options.RetentionPolicy.TIME_BASED)
                 .withRetentionTime(Duration.ofHours(1)))) {

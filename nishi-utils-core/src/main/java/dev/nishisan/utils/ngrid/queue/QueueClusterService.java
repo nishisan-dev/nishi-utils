@@ -69,7 +69,10 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     private long pollsOnEmptyQueue;
     private long lastEmptyQueueWarning;
     private static final int MAX_UNDELIVERED = 1024;
-    /** Records whose poll failed while the offset was being written, by consumer. Lives only on the leader. */
+    /**
+     * Records whose poll failed while the offset was being written, by consumer. Lives only on the leader. Only
+     * whoever has the turn of the consumer writes its entry, except for {@link #forgetUndelivered()}.
+     */
     private final java.util.concurrent.ConcurrentMap<String, Undelivered> undelivered =
             new java.util.concurrent.ConcurrentHashMap<>();
     /**
@@ -80,14 +83,16 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     private final java.util.concurrent.ConcurrentMap<QueueReplicationCommand, Removal<T>> removals =
             new java.util.concurrent.ConcurrentHashMap<>();
     /**
-     * The turn of a destructive poll, from reading the head until it is known whether the head was removed:
-     * another poll reading in between would deliver the same item, and its removal would take the next one.
-     * Only destructive polls take it, and always before any other lock. It is held while waiting for the
-     * replication, so nothing that the replication, a leadership change, a snapshot or {@link #close()} does
-     * may ever need it. Fair, or a consumer that polls in a loop would leave the others without a turn until
-     * their time runs out.
+     * Taken by everything that moves the offset of a consumer in this node, by its key: a poll, from reading the
+     * offset until the new one is written, a {@code seek}, and a {@code peek} that skips discarded records.
      */
-    private final ReentrantLock pollTurn = new ReentrantLock(true);
+    private final ConsumerTurns turns = new ConsumerTurns();
+    /**
+     * All the destructive polls share one turn, from reading the head until it is known whether the head was
+     * removed: another poll reading in between would deliver the same item, and its removal would take the next
+     * one. Not a valid consumer key.
+     */
+    private static final String DESTRUCTIVE_POLLS = "";
     /** The removal whose poll failed without knowing its outcome, or {@code null}. Lives only on the leader. */
     private final java.util.concurrent.atomic.AtomicReference<Removal<T>> unresolvedPoll =
             new java.util.concurrent.atomic.AtomicReference<>();
@@ -221,25 +226,42 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     }
 
     public Optional<T> poll(QueueConsumerCursor cursor, Long hintOffset) {
+        return pollRecord(cursor, hintOffset).map(QueueRecord::value);
+    }
+
+    private Optional<QueueRecord<T>> pollRecord(QueueConsumerCursor cursor, Long hintOffset) {
         ensureLeaderReady();
         LOGGER.fine(() -> String.format("poll: consumer=%s, retentionPolicy=%s, queueName=%s",
                 cursor != null ? cursor.offsetStoreKey() : null, queue.getRetentionPolicy(), queueName));
         ensureLogicalCursorSupported(cursor);
         // A DELETE_ON_CONSUME queue ignores the legacy consumer and removes the item, as plain queues do.
         if (cursor == null || queue.getRetentionPolicy() != NQueue.Options.RetentionPolicy.TIME_BASED) {
-            return pollDestructive();
+            return pollDestructive().map(item -> new QueueRecord<>(-1, item));
         }
-        clientLock.lock();
-        operationLock.lock();
+        return pollCursor(cursor, hintOffset);
+    }
+
+    /**
+     * Runs an operation with the turn of a consumer, and with no lock.
+     *
+     * @throws IllegalStateException if the operation timeout ran out before the turn came, or this node stopped
+     *                               leading meanwhile
+     */
+    private <R> R inTurn(String consumerKey, java.util.function.Supplier<R> operation) {
+        int forgotten = forgottenPolls.get();
+        turns.acquire(consumerKey, replicationManager.operationTimeout().toNanos());
         try {
-            return pollCursor(cursor, hintOffset);
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to read from queue", e);
+            ensureNotForgotten(forgotten);
+            return operation.get();
         } finally {
-            if (operationLock.isHeldByCurrentThread()) {
-                operationLock.unlock();
-            }
-            clientLock.unlock();
+            turns.release(consumerKey);
+        }
+    }
+
+    private void ensureNotForgotten(int forgotten) {
+        if (forgotten != forgottenPolls.get()) {
+            throw new IllegalStateException("Queue " + queueName + " was closed, replaced or led by another node"
+                    + " while this call waited; nothing was read or changed");
         }
     }
 
@@ -258,7 +280,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         long deadline = System.nanoTime() + replicationManager.operationTimeout().toNanos();
         boolean interrupted = Thread.interrupted();
         try {
-            interrupted |= awaitPollTurn(deadline);
+            turns.acquire(DESTRUCTIVE_POLLS, deadline - System.nanoTime());
             try {
                 while (true) {
                     Optional<T> earlier = takeUnresolved(deadline);
@@ -271,10 +293,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
                     clientLock.lock();
                     operationLock.lock();
                     try {
-                        if (forgotten != forgottenPolls.get()) {
-                            throw new IllegalStateException("Queue " + queueName + " was closed, replaced or led by"
-                                    + " another node while this poll waited; nothing was removed");
-                        }
+                        ensureNotForgotten(forgotten);
                         Removal<T> failing = unresolvedPoll.get();
                         if (failing != null && !failing.isFailing()) {
                             continue; // its outcome became known since takeUnresolved()
@@ -300,36 +319,12 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
                     return awaitRemoval(removal, forgotten);
                 }
             } finally {
-                pollTurn.unlock();
+                turns.release(DESTRUCTIVE_POLLS);
             }
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
-        }
-    }
-
-    /**
-     * Waits for the polls that arrived earlier and takes {@link #pollTurn}.
-     *
-     * @return whether the thread was interrupted meanwhile; the status is left cleared
-     */
-    private boolean awaitPollTurn(long deadline) {
-        boolean interrupted = false;
-        while (true) {
-            try {
-                if (pollTurn.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
-                    return interrupted;
-                }
-            } catch (InterruptedException e) {
-                interrupted = true;
-                continue;
-            }
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IllegalStateException("Timed out waiting for the earlier polls of queue " + queueName
-                    + "; nothing was removed");
         }
     }
 
@@ -432,44 +427,77 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     }
 
     /**
-     * Reads the next record of a group and advances its offset. Runs under {@code clientLock}, which keeps the
-     * polls of this leader in series, and releases {@code operationLock} before writing the offset.
+     * Reads the next record of a group and advances its offset, one poll of the group at a time. The offset is
+     * written with no lock held: the offers of this queue and the other groups go on, even if the write takes
+     * until its time runs out.
      *
      * <p>
      * Only a record that cannot be deserialized is skipped. If the offset cannot be confirmed, the poll fails
-     * without delivering, and the record is remembered: the offset may have been written, and the next poll of
-     * the group has to deliver this record, not the following one.
+     * without delivering, and the record is remembered: the offset may have been written, or be written later,
+     * and the next poll of the group has to deliver this record, not the following one.
      */
-    private Optional<T> pollCursor(QueueConsumerCursor cursor, Long hintOffset) throws IOException {
+    private Optional<QueueRecord<T>> pollCursor(QueueConsumerCursor cursor, Long hintOffset) {
         String consumerKey = cursor.offsetStoreKey();
+        return inTurn(consumerKey, () -> {
+            int forgotten = forgottenPolls.get();
+            CursorRead read = readNext(consumerKey, hintOffset);
+            if (read == null) {
+                return Optional.empty();
+            }
+            dev.nishisan.utils.queue.NQueueRecord record = read.result().getRecord();
+            long index = record.meta().getIndex();
+            Optional<T> item;
+            try {
+                item = deserialize(record);
+            } catch (IllegalStateException e) {
+                LOGGER.log(Level.SEVERE, "Skipping record " + index + " of queue " + queueName
+                        + ", which cannot be deserialized", e);
+                item = Optional.empty();
+            }
+            ensureCanRemember(consumerKey);
+            try {
+                ensureNotForgotten(forgotten); // reading the offset may have taken a while
+                // The offset only moves forward, so repeating the write is harmless.
+                repeatWhileInterrupted(() -> safeUpdateOffset(consumerKey, index + 1));
+            } catch (RuntimeException | Error e) {
+                undelivered.put(consumerKey, new Undelivered(index, read.storedOffset()));
+                if (forgotten != forgottenPolls.get()) {
+                    undelivered.remove(consumerKey); // another node led meanwhile, or the state was replaced
+                }
+                throw e;
+            }
+            undelivered.remove(consumerKey);
+            cacheReadPosition(consumerKey, index + 1, read.result().getNextOffset(), read.generation());
+            return item.map(value -> new QueueRecord<>(index, value));
+        });
+    }
+
+    /**
+     * The next record of a consumer, which is the one that a failed poll left behind, if there is one. Called in
+     * the turn of the consumer.
+     *
+     * @return {@code null} if there is none
+     */
+    private CursorRead readNext(String consumerKey, Long hintOffset) {
+        // Before operationLock: a node that just stopped leading asks the new leader.
         long storedOffset = getCurrentOffset(consumerKey);
-        long generation = layoutGeneration();
-        Optional<dev.nishisan.utils.queue.NQueueReadResult> result = readUndelivered(consumerKey, storedOffset);
-        if (result.isEmpty()) {
-            result = resolveReadResult(cursor, hintOffset, true, generation);
-        }
-        if (result.isEmpty()) {
-            return Optional.empty();
-        }
-        long index = result.get().getRecord().meta().getIndex();
-        Optional<T> item;
+        operationLock.lock();
         try {
-            item = deserialize(result.get().getRecord());
-        } catch (IllegalStateException e) {
-            LOGGER.log(Level.SEVERE, "Skipping record " + index + " of queue " + queueName
-                    + ", which cannot be deserialized", e);
-            item = Optional.empty();
+            long generation = layoutGeneration();
+            Optional<dev.nishisan.utils.queue.NQueueReadResult> result = readUndelivered(consumerKey, storedOffset);
+            if (result.isEmpty()) {
+                result = resolveReadResult(consumerKey, storedOffset, hintOffset, generation);
+            }
+            return result.map(read -> new CursorRead(read, storedOffset, generation)).orElse(null);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read from queue", e);
+        } finally {
+            operationLock.unlock();
         }
-        rememberUndelivered(consumerKey, index, storedOffset);
-        // The offers of this queue wait for operationLock in the pool that applies the offset: holding it here
-        // would stop the node until the write times out. Nothing read above depends on it any more: the item
-        // is in memory, and a cached position is checked against the index before being used.
-        operationLock.unlock();
-        // The offset only moves forward, so repeating the write is harmless.
-        repeatWhileInterrupted(() -> safeUpdateOffset(consumerKey, index + 1));
-        undelivered.remove(consumerKey);
-        cacheReadPosition(consumerKey, index + 1, result.get().getNextOffset(), generation);
-        return item;
+    }
+
+    /** What was read when the stored offset of the consumer was {@code storedOffset}. */
+    private record CursorRead(dev.nishisan.utils.queue.NQueueReadResult result, long storedOffset, long generation) {
     }
 
     /** The record a failed poll left undelivered, unless the group was repositioned or retention discarded it. */
@@ -491,12 +519,11 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     }
 
     /** Called before the offset moves: past the limit, dropping an entry later would lose its record. */
-    private void rememberUndelivered(String consumerKey, long index, long storedOffset) {
+    private void ensureCanRemember(String consumerKey) {
         if (undelivered.size() >= MAX_UNDELIVERED && !undelivered.containsKey(consumerKey)) {
             throw new IllegalStateException("Queue " + queueName + " already has " + MAX_UNDELIVERED
                     + " consumers whose offset could not be written; poll refused");
         }
-        undelivered.put(consumerKey, new Undelivered(index, storedOffset));
     }
 
     /**
@@ -552,40 +579,19 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         Objects.requireNonNull(cursor, "cursor");
         ensureTimeBasedRetention();
         ensureLeaderReady();
-        clientLock.lock();
-        operationLock.lock();
-        try {
-            // The record the next poll delivers, which may be one that a failed poll left behind.
-            String consumerKey = cursor.offsetStoreKey();
-            long generation = layoutGeneration();
-            Optional<dev.nishisan.utils.queue.NQueueReadResult> result = readUndelivered(consumerKey,
-                    getCurrentOffset(consumerKey));
-            if (result.isEmpty()) {
-                result = resolveReadResult(cursor, null, true, generation);
-            }
-            if (result.isEmpty()) {
+        String consumerKey = cursor.offsetStoreKey();
+        return inTurn(consumerKey, () -> {
+            CursorRead read = readNext(consumerKey, null);
+            if (read == null) {
                 return Optional.empty();
             }
-            Optional<T> item = deserialize(result.get().getRecord());
-            long index = result.get().getRecord().meta().getIndex();
-            if (skipsDiscardedRecords(consumerKey, index)) {
-                operationLock.unlock(); // see pollCursor
-                safeUpdateOffset(consumerKey, index);
+            Optional<T> item = deserialize(read.result().getRecord());
+            long index = read.result().getRecord().meta().getIndex();
+            if (index > read.storedOffset()) {
+                safeUpdateOffset(consumerKey, index); // retention discarded the record the consumer was at
             }
             return item;
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to peek queue cursor", e);
-        } finally {
-            if (operationLock.isHeldByCurrentThread()) {
-                operationLock.unlock();
-            }
-            clientLock.unlock();
-        }
-    }
-
-    /** Whether retention discarded the record the consumer was at, so that it moves on to {@code index}. */
-    private boolean skipsDiscardedRecords(String consumerKey, long index) {
-        return index > getCurrentOffset(consumerKey);
+        });
     }
 
     public Optional<T> peek() {
@@ -605,7 +611,11 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     public long position(QueueConsumerCursor cursor) {
         Objects.requireNonNull(cursor, "cursor");
         ensureTimeBasedRetention();
-        return getCurrentOffset(cursor.offsetStoreKey());
+        String consumerKey = cursor.offsetStoreKey();
+        long stored = getCurrentOffset(consumerKey);
+        // The offset may have been written by a poll that failed: its record is still the next one.
+        Undelivered pending = undelivered.get(consumerKey);
+        return pending != null && stored == pending.index() + 1 ? pending.index() : stored;
     }
 
     public void seek(QueueConsumerCursor cursor, long offset) {
@@ -614,8 +624,12 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             throw new IllegalArgumentException("offset must be >= 0");
         }
         ensureTimeBasedRetention();
-        readPositionCache.remove(cursor.offsetStoreKey());
-        forceOffset(cursor.offsetStoreKey(), offset);
+        // In the turn of the consumer: a poll under way has read its record, and would write the offset after it
+        // on top of this one.
+        inTurn(cursor.offsetStoreKey(), () -> {
+            forceOffset(cursor.offsetStoreKey(), offset);
+            return null;
+        });
     }
 
     // ... existing waitForReplication ...
@@ -623,6 +637,8 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     private static class LocalOffsetStore implements OffsetStore {
         private final Path storagePath;
         private final java.util.Map<String, Long> offsets = new java.util.concurrent.ConcurrentHashMap<>();
+        /** Consumers with different keys write at the same time, each one the whole file. */
+        private final ReentrantLock saveLock = new ReentrantLock();
 
         LocalOffsetStore(Path storagePath) {
             this.storagePath = storagePath;
@@ -677,10 +693,13 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         }
 
         private void save() {
+            saveLock.lock();
             try (java.io.ObjectOutputStream oos = new java.io.ObjectOutputStream(Files.newOutputStream(storagePath))) {
                 oos.writeObject(new java.util.HashMap<>(offsets));
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "Failed to save offsets", e);
+            } finally {
+                saveLock.unlock();
             }
         }
     }
@@ -708,12 +727,14 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
 
     private void forceOffset(String consumerKey, long offset) {
         readPositionCache.remove(consumerKey);
-        undelivered.remove(consumerKey);
         if (distributedOffsetStore != null) {
             distributedOffsetStore.forceOffset(consumerKey, offset);
             pendingOffsetSync.set(false);
         }
         localOffsetStore.forceOffset(consumerKey, offset);
+        // Only now, or a seek that failed would lose the record; and only if the consumer moved past it, because
+        // the cluster ignores a position that is not ahead of its own.
+        undelivered.computeIfPresent(consumerKey, (key, pending) -> offset > pending.index() ? null : pending);
     }
 
     public void syncOffsetsIfNeeded() {
@@ -1114,30 +1135,18 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
      * @return the next record, or empty
      */
     public Optional<QueueRecord<T>> pollRecord(NodeId consumerId, Long hintOffset) {
-        Optional<T> val = poll(QueueConsumerCursor.legacy(consumerId), hintOffset);
-        if (val.isEmpty())
-            return Optional.empty();
-        long current = getCurrentOffset(QueueConsumerCursor.legacy(consumerId).offsetStoreKey());
-        return Optional.of(new QueueRecord<>(current - 1, val.get()));
+        return pollRecord(QueueConsumerCursor.legacy(consumerId), hintOffset);
     }
 
     public Optional<QueueRecord<T>> pollRecord(String consumerKey, Long hintOffset) {
-        QueueConsumerCursor cursor = QueueConsumerCursor.fromOffsetStoreKey(consumerKey);
-        Optional<T> val = poll(cursor, hintOffset);
-        if (val.isEmpty()) {
-            return Optional.empty();
-        }
-        long current = getCurrentOffset(cursor.offsetStoreKey());
-        return Optional.of(new QueueRecord<>(current - 1, val.get()));
+        return pollRecord(QueueConsumerCursor.fromOffsetStoreKey(consumerKey), hintOffset);
     }
 
     private Optional<dev.nishisan.utils.queue.NQueueReadResult> resolveReadResult(
-            QueueConsumerCursor cursor,
+            String consumerKey,
+            long storedOffset,
             Long hintOffset,
-            boolean allowFastForward,
             long generation) throws IOException {
-        String consumerKey = cursor.offsetStoreKey();
-        long storedOffset = getCurrentOffset(consumerKey);
         long nextIndex = storedOffset;
         if (hintOffset != null && hintOffset > storedOffset) {
             LOGGER.fine(() -> "Forwarding offset for " + consumerKey + " from " + storedOffset + " to hint "
@@ -1153,7 +1162,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             result.ifPresent(read -> cacheReadPosition(consumerKey, requestedIndex, read.getOffset(),
                     generation));
         }
-        if (result.isPresent() || !allowFastForward) {
+        if (result.isPresent()) {
             return result;
         }
 

@@ -257,6 +257,17 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   antes, o `poll` lança `IllegalStateException`, e nada foi removido. Até atualizar, um só consumidor por fila evita o
   defeito.
   <!-- PENDENTE: frase sobre quem é afetado (versões e configurações), a cargo da coordenação. -->
+- **`poll()` em fila `TIME_BASED` com produtores ao mesmo tempo:** no líder, o `poll` segurava a fila inteira enquanto
+  gravava o cursor. Os `offer` e os outros consumidores esperavam por ele, e a gravação esperava pelos `offer`: o prazo
+  estourava, e o item era pulado. Agora só as chamadas do mesmo `groupId`/`consumerId` esperam umas pelas outras, e
+  vários consumidores podem usar o mesmo par: cada item vai para um deles. Se o prazo acaba antes da vez, a chamada
+  lança `IllegalStateException` sem ler nem mudar nada.
+- **`seek()` ao mesmo tempo que um `poll()` do mesmo consumidor:** o `seek` espera o `poll` em curso terminar e vale
+  para os seguintes. Quando a fila guarda os cursores só no nó (`queueDirectory`), o `poll` em curso podia desfazer um
+  `seek` para trás. Um `seek` que falha não descarta mais o item que um `poll` anterior deixou por entregar.
+- **Prazo estourado na gravação do cursor:** o resultado é desconhecido, porque a gravação pode ser aplicada depois.
+  Ela não leva o cursor para trás. Enquanto o líder é o mesmo, o `poll` seguinte nele traz o mesmo item, e `position()`
+  devolve a posição desse item.
 - **POLL replicado:** não bloqueia mais a fila quando a encontra vazia. Com `expireAfterWrite`, o seguidor só descarta
   os vencidos que estão antes do item que o líder entregou. Antes descartava tudo o que tivesse vencido nele, e um
   seguidor atrasado podia remover também um item que ninguém consumiu.
