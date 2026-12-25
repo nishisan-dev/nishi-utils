@@ -375,17 +375,23 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 continue;
             }
             String candidateOwner = placement.ownerNodeId();
-            if (!writable) {
-                if (cachedOwner != null && !cachedOwner.advertises(StorageCapabilities.OPEN_CREATE_IF_MISSING)) {
-                    // Um nó que saiu do cluster não tem mais status: sem isto, a conferência abaixo o esperaria até o
-                    // fim do prazo.
-                    relocated = cachedOwner.relocatedAtLeader();
-                    if (relocated != null) {
-                        continue;
+            try {
+                if (!writable) {
+                    if (cachedOwner != null) {
+                        relocated = cachedOwner.relocatedUnlessAdvertised(StorageCapabilities.OPEN_CREATE_IF_MISSING);
+                        if (relocated != null) {
+                            continue;
+                        }
                     }
+                    // Dono de versão anterior ignoraria createIfMissing=false e criaria a série.
+                    capabilities.require(candidateOwner, StorageCapabilities.OPEN_CREATE_IF_MISSING,
+                            retry.remaining());
                 }
-                // Dono de versão anterior ignoraria createIfMissing=false e criaria a série.
-                capabilities.require(candidateOwner, StorageCapabilities.OPEN_CREATE_IF_MISSING, retry.remaining());
+            } catch (NgrrdClusterException e) {
+                if (cachedOwner != null) {
+                    cachedOwner.discardUnlessConfirmed(e);
+                }
+                throw e;
             }
             String knownOwner = owner();
             if (epoch > 0 && (mode != OpenMode.REOPEN || (knownOwner != null && !candidateOwner.equals(knownOwner)))) {
@@ -745,19 +751,31 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 }
                 throw absent;
             } catch (NgrrdClusterException e) {
-                long remainingMs = retry.deadline.remainingMs(null);
-                if (remainingMs <= 0 && retry.deadline.extended()) {
-                    throw retry.deadline.maintenanceTimeout(e);
-                }
-                if (retry.deadline.singleAttempt() || remainingMs <= 0 || e.code() == ErrorCode.CLOSED
-                        || e.code() == ErrorCode.UNSUPPORTED_BY_NODE) {
+                if (e.code() == ErrorCode.UNSUPPORTED_BY_NODE && retry.deadline.remainingMs(null) > 0) {
                     throw e;
                 }
-                LOGGER.log(Level.FINE, e, () -> "Falha ao confirmar no líder a geração de " + seriesKey + " (cache: "
-                        + stale.generationId() + ", handle: " + generation + "); repetindo dentro do prazo");
-                sleepQuietly(Duration.ofMillis(Math.min(remainingMs, retryPolicy.backoffFor(attempt).toMillis())));
+                pauseBeforeAskingAgain(e, attempt, stale, retry);
             }
         }
+    }
+
+    /**
+     * Espera antes de repetir a consulta ao líder que falhou com {@code failure}, ou a lança se não há repetição: prazo
+     * esgotado (o de manutenção, se foi estendido), tentativa única ou {@code CLOSED}.
+     */
+    private void pauseBeforeAskingAgain(NgrrdClusterException failure, int attempt, SeriesPlacement cached,
+            OperationRetry retry) {
+        long remainingMs = retry.deadline.remainingMs(null);
+        if (remainingMs <= 0 && retry.deadline.extended()) {
+            throw retry.deadline.maintenanceTimeout(failure);
+        }
+        if (retry.deadline.singleAttempt() || remainingMs <= 0 || failure.code() == ErrorCode.CLOSED) {
+            throw failure;
+        }
+        LOGGER.log(Level.FINE, failure, () -> "Falha ao confirmar no líder o placement de " + seriesKey + " (cache: "
+                + cached.generationId() + " em " + cached.ownerNodeId() + ", handle: " + generation
+                + "); repetindo dentro do prazo");
+        sleepQuietly(Duration.ofMillis(Math.min(remainingMs, retryPolicy.backoffFor(attempt).toMillis())));
     }
 
     /**
@@ -1312,7 +1330,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
      * insistiria nele até o fim do prazo, e a seguinte também.
      *
      * <p>Pertence a uma volta do laço de {@link #open(OperationRetry, long, OpenMode)}. O líder é consultado uma vez;
-     * só uma falha da própria consulta permite outra, na falha de transporte seguinte.</p>
+     * só uma falha da própria consulta permite outra, na falha de transporte seguinte ou na volta seguinte da espera pelo
+     * status do dono ({@link #relocatedUnlessAdvertised}).</p>
      */
     private final class CachedOwnerCheck {
         private final SeriesPlacement cached;
@@ -1320,15 +1339,41 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
         private boolean confirmed;
         /** Placement do líder, quando não é o do cache. */
         private SeriesPlacement relocated;
+        /** Falha da última consulta ao líder; sem uso depois de {@link #confirmed}. */
+        private NgrrdClusterException lookupFailure;
 
         private CachedOwnerCheck(SeriesPlacement cached, OperationRetry retry) {
             this.cached = cached;
             this.retry = retry;
         }
 
-        /** Se o dono anuncia {@code capability}, esperando no máximo {@code requestTimeout} por um status dele. */
+        /**
+         * Espera o dono anunciar {@code capability}, alternando com a consulta ao líder: um nó que saiu do cluster não
+         * publica mais status, e só o líder diz para onde a série foi. Cada volta espera no máximo {@code requestTimeout}
+         * pelo status e, se a consulta falhar, dorme o backoff da política, até o prazo da operação. Numa tentativa
+         * única de reabertura há só uma volta, sem espera pelo status.
+         *
+         * @return o placement do líder, se diverge do cache; {@code null} se o dono anuncia a capacidade ou se o líder o
+         *         confirmou, e então quem chama a confere no dono com o prazo que resta
+         * @throws NgrrdClusterException a última falha da consulta, no fim do prazo, ou as de {@link #relocatedAtLeader}
+         */
+        private SeriesPlacement relocatedUnlessAdvertised(String capability) {
+            for (int attempt = 1;; attempt++) {
+                retry.remaining();
+                if (advertises(capability)) {
+                    return null;
+                }
+                SeriesPlacement other = relocatedAtLeader();
+                if (confirmed) {
+                    return other;
+                }
+                pauseBeforeAskingAgain(lookupFailure, attempt, cached, retry);
+            }
+        }
+
         private boolean advertises(String capability) {
-            return capabilities.probe(cached.ownerNodeId(), capability, shortWait())
+            Duration maxWait = retry.deadline.singleAttempt() ? Duration.ZERO : shortWait();
+            return capabilities.probe(cached.ownerNodeId(), capability, maxWait)
                     == NodeCapabilities.Support.ADVERTISED;
         }
 
@@ -1351,7 +1396,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
                 throw absent;
             } catch (NgrrdClusterException e) {
                 LOGGER.log(Level.FINE, e, () -> "Falha ao confirmar no líder o dono de " + seriesKey + " (cache: "
-                        + cached.ownerNodeId() + "); seguindo com ele");
+                        + cached.ownerNodeId() + ")");
+                lookupFailure = e;
                 return null;
             }
             confirmed = true;
@@ -1362,13 +1408,19 @@ public final class RemoteSeriesHandle implements NgrrdHandle, WriterContext {
             return relocated;
         }
 
+        /** O {@code OPEN} falhou: {@link #discardUnlessConfirmed}, só se o dono não chegou a responder. */
+        private void discardIfUnreachable(NgrrdClusterException failure) {
+            if (TransportRetry.isTransportFailure(failure)) {
+                discardUnlessConfirmed(failure);
+            }
+        }
+
         /**
          * A abertura falhou sem alcançar o dono nem confirmá-lo no líder: a próxima não parte da mesma entrada. Se outra
-         * thread já gravou uma mais nova, ela fica.
+         * thread já gravou uma mais nova, ela fica. Uma reabertura adiada nem chegou a tentar, e não descarta nada.
          */
-        private void discardIfUnreachable(NgrrdClusterException failure) {
-            if (!confirmed && TransportRetry.isTransportFailure(failure)
-                    && !(failure instanceof OperationDeadline.ReopenDeferredException)) {
+        private void discardUnlessConfirmed(NgrrdClusterException failure) {
+            if (!confirmed && !(failure instanceof OperationDeadline.ReopenDeferredException)) {
                 resolver.invalidateIfUnchanged(seriesKey, cached);
             }
         }
