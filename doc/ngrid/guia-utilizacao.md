@@ -957,7 +957,9 @@ operações do tópico esperam aplicação.
   quando a thread que aplica o tópico morre por um erro da JVM, como falta de memória, e outra assume em cerca de 1 s. A
   operação em curso não é pulada. Investigue a causa, que vem no log;
 - `NGRID_LEADER_APPLY_FAILED topic= seq=` (SEVERE), quando o erro não é de disco. Essa operação não é repetida: quem chamou
-  recebe o erro, os seguidores a aplicam se conseguirem, e o líder pode ficar diferente deles.
+  recebe o erro, os seguidores a aplicam se conseguirem, e o líder pode ficar diferente deles;
+- `NGRID_APPLY_REENTRANT_WAIT topic= seq=` (SEVERE), uma vez por tópico, quando o handler espera, dentro do `apply`, uma
+  escrita do próprio tópico. Ver "Escrever dentro do `apply`" abaixo.
 
 **O que fazer.**
 
@@ -990,6 +992,32 @@ nesse nó:
 A parada termina quando o disco volta, quando um snapshot do tópico é instalado com sucesso ou quando o nó é parado. Se o nó
 voltar a liderar ainda parado, só esse tópico recusa escritas. Um pedido de handback feito a um líder com tópico parado é
 recusado com `local apply stalled for [...]` e repetido pelo candidato mais tarde.
+
+### Escrever dentro do `apply`
+
+Vale para quem implementa um `ReplicationHandler`. O líder aplica as escritas de um tópico uma de cada vez, na ordem do
+op-log. O `apply` pode iniciar outra escrita, que é aplicada na vez dela, mas não pode esperar, direta ou indiretamente,
+o resultado de uma escrita no mesmo tópico: ela só é aplicada depois que o `apply` atual termina. Em outro tópico pode,
+desde que os tópicos não acabem esperando um pelo outro.
+
+**Até a 8.15.0 essa espera funcionava** enquanto sobrasse uma das quatro threads que aplicavam as escritas do nó, e
+falhava pelo prazo da operação quando não sobrava. A partir da 8.16.0:
+
+- `get()` ou `join()`, no `apply`, sobre uma escrita do mesmo tópico ainda não aplicada lança `IllegalStateException` na
+  hora. Vale também para os futuros derivados dela (`thenApply`, `orTimeout`) e para as continuações, que podem rodar na
+  thread que aplica o tópico. Um resultado já pronto volta normalmente;
+- se a exceção sai do `apply`, a escrita de fora falha para quem a fez, com `NGRID_LEADER_APPLY_FAILED` no log. Os
+  seguidores a aplicam, e o líder fica sem ela. A escrita de dentro já tinha sido aceita e é aplicada em todos;
+- a espera por outra thread, por `CompletableFuture.allOf` ou `anyOf`, e o ciclo entre tópicos não são detectados. O
+  tópico para até o prazo da operação e, se a aplicação passar de 10 s, aparece como
+  `NGRID_APPLY_LANE_STALLED reason=slow-apply`.
+
+**Como corrigir.** Não espere: deixe a escrita de dentro seguir e trate o resultado numa continuação que não bloqueie,
+ou faça a segunda escrita fora do `apply`, depois que a primeira terminar.
+
+**Com erro de disco.** Se o `apply` falha por disco, o líder o repete. Uma escrita que ele já tinha feito não é
+desfeita, e a que ele tenta fazer durante a repetição é recusada com `LeaderSyncingException`, porque o tópico está
+parado. Se essa recusa sai do `apply`, a operação falha como acima e o tópico volta a andar.
 
 ### Nós que já divergiram
 

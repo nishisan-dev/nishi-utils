@@ -39,6 +39,23 @@ public interface ReplicationHandler {
     /**
      * Applies a single replicated operation.
      *
+     * <p>The operations of one topic are applied one at a time, in sequence order. On the leader, this method may start
+     * another write, which is accepted and applied in its turn, but since 8.16.0 it must not wait, directly or
+     * indirectly, for the result of a write of the same topic: that write is applied only after this method returns.
+     * Waiting on the calling thread for the future that {@link ReplicationManager#replicate(String, Object)} returned
+     * fails at once with an {@link IllegalStateException}. Waiting for a write of another topic is allowed, as long as
+     * the topics do not end up waiting for each other. A wait through another thread or through
+     * {@link java.util.concurrent.CompletableFuture#allOf} and {@code anyOf}, and a cycle between topics, are not
+     * detected: they hold the topic until the operation times out, and an apply that takes too long is logged as
+     * {@code NGRID_APPLY_LANE_STALLED reason=slow-apply}.
+     *
+     * <p>What this method throws on the leader fails the operation for whoever wrote it, but not for the followers: the
+     * op-log has the operation and they apply it. The leader is left without it, and logs
+     * {@code NGRID_LEADER_APPLY_FAILED} with the topic and the sequence. A storage failure (an {@link
+     * java.io.IOException}, wrapped or not) is the exception: the leader repeats the operation until it goes through.
+     * This method may therefore run more than once for the same operation, and a write it starts is repeated or, while
+     * the topic is stopped, refused.
+     *
      * @param operationId the operation identifier
      * @param payload     the operation payload
      * @throws Exception if the operation cannot be applied

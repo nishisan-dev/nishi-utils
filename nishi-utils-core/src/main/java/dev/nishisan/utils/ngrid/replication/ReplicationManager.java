@@ -1203,6 +1203,13 @@ public class ReplicationManager
         return config.operationTimeout();
     }
 
+    /**
+     * Replicates an operation. Equivalent to {@link #replicate(String, Object, Integer)} with no quorum override.
+     *
+     * @param topic   the replication topic
+     * @param payload the payload applied locally and shipped to followers
+     * @return a future completed when the operation commits on the leader
+     */
     public CompletableFuture<ReplicationResult> replicate(String topic, Object payload) {
         return replicate(topic, payload, null);
     }
@@ -1213,6 +1220,15 @@ public class ReplicationManager
      * <p>{@code quorumOverride} is accepted, but does not change write confirmation: in {@code RELAY_STREAM}, the only
      * follower ingest mode, a write is confirmed once applied to the leader's durable op-log, and replication to
      * followers is asynchronous.
+     *
+     * <p>A {@link ReplicationHandler#apply} may call this method, but it must not wait, directly or indirectly, for the
+     * result of a write of its own topic, which is applied only after that {@code apply} returns (8.16.0). The same
+     * goes for a dependent stage of the returned future, which may run on the thread that applies the topic. On that
+     * thread, {@code get} and {@code join} on an unfinished write of the topic, or on a future derived from it by its
+     * own methods, throw {@link IllegalStateException}. A result already known is returned as usual, and so is one of
+     * another topic, as long as the topics do not wait for each other. Waits through another thread or through
+     * {@link CompletableFuture#allOf} and {@link CompletableFuture#anyOf}, and cycles between topics, are not detected
+     * and last until the operation times out.
      *
      * @param topic          the replication topic
      * @param payload        the payload applied locally and shipped to followers

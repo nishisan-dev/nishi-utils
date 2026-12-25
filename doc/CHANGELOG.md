@@ -44,6 +44,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `UNSUPPORTED_BY_NODE`.
 - `NGridNode.acceptLeaderLineage(...)` (resultado `ReplicationManager.LineageAcceptResult`): saída manual do hold de
   tópico, com pré-condições explícitas (líder esperado e posição local esperada) e registro de quem pediu.
+- **`ReplicationHandler.apply` não pode esperar, direta ou indiretamente, o resultado de uma escrita no mesmo tópico**;
+  em outro tópico pode, desde que não feche ciclo. É mudança de comportamento em relação à 8.15, em que essa espera
+  funcionava enquanto sobrasse thread de aplicação. Agora ela lança `IllegalStateException` na hora, e o log marca
+  `NGRID_APPLY_REENTRANT_WAIT` uma vez por tópico. A escrita de dentro continua aceita e é aplicada na vez dela. Se a
+  exceção sai do `apply`, a escrita de fora falha para quem a fez e o líder fica sem ela (`NGRID_LEADER_APPLY_FAILED`),
+  enquanto os seguidores a aplicam. A espera por outra thread, por `CompletableFuture.allOf`/`anyOf` e o ciclo entre
+  tópicos vão até o prazo da operação e aparecem no aviso de aplicação lenta. Ver "Escrever dentro do `apply`" no guia
+  do NGrid.
 
 #### Alertas, estados e sinais novos para o operador
 - Alertas do NGrid: `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL); `TOPIC_HELD_AGAINST_LEADER` (WARNING), que
@@ -232,7 +240,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   aplicavam a operação e o líder ficava sem ela. A mesma recusa vale quando 10.000 operações do tópico esperam
   aplicação. O log marca a parada com `NGRID_APPLY_LANE_STALLED` (no máximo uma linha por minuto e por tópico) e a volta
   com `NGRID_APPLY_LANE_RESUMED`. Um erro que não é de disco continua falhando só a operação, agora com
-  `NGRID_LEADER_APPLY_FAILED`.
+  `NGRID_LEADER_APPLY_FAILED`. Isso inclui a recusa de uma escrita feita dentro do `apply` com o tópico parado, que traz
+  o erro de disco como causa.
 - **Escrita recusada pelo op-log não fica mais aplicada no líder:** a repetição periódica e a saída de um par podiam
   aplicar e confirmar uma operação antes de ela estar no op-log.
 - **Nó que deixa de liderar termina as próprias escritas antes de seguir o líder novo:** enquanto houver operação do
