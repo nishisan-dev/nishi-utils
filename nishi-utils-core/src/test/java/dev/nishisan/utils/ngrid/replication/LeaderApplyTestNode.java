@@ -73,6 +73,8 @@ final class LeaderApplyTestNode implements AutoCloseable {
     private final Map<String, GatedHandler> handlers;
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
 
+    /** Último líder de que o {@link ReplicationManager} já foi avisado, e não só o que o coordenador escolheu. */
+    private volatile NodeId announcedLeader;
     private volatile long rivalWatermark;
     private volatile boolean rivalLeads;
     private volatile ScheduledFuture<?> rivalHeartbeats;
@@ -114,6 +116,8 @@ final class LeaderApplyTestNode implements AutoCloseable {
         LeaderApplyTestNode node = new LeaderApplyTestNode(data, operationTimeout, leaderLocalApply, settings,
                 handlers);
         node.manager.start();
+        // Depois do manager, que se registra ao iniciar: quando este aviso chega, ele já tratou a mudança.
+        node.coordinator.addLeadershipListener(leader -> node.announcedLeader = leader);
         node.coordinator.start();
         TopicHoldTestSupport.awaitCondition(
                 () -> node.coordinator.isLeader() && !node.manager.isLeaderSyncing(), 15_000,
@@ -167,17 +171,19 @@ final class LeaderApplyTestNode implements AutoCloseable {
         }
         rivalWatermark = RIVAL_WATERMARK;
         TopicHoldTestSupport.awaitCondition(() -> !coordinator.isLeader()
-                && RIVAL.equals(coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null)), 15_000,
+                && RIVAL.equals(coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null))
+                && RIVAL.equals(announcedLeader), 15_000,
                 "o nó deve ceder a liderança ao rival que está à frente");
         rivalLeads = true;
     }
 
-    /** Derruba o rival e espera este nó liderar de novo. */
+    /** Derruba o rival e espera este nó liderar de novo, com a replicação já avisada e o portão dela decidido. */
     void promoteAgain() throws InterruptedException {
         rivalHeartbeats.cancel(true);
         rivalHeartbeats = null;
         transport.disconnect(RIVAL);
-        TopicHoldTestSupport.awaitCondition(coordinator::isLeader, 20_000, "o nó sozinho deve voltar a liderar");
+        TopicHoldTestSupport.awaitCondition(() -> coordinator.isLeader() && LOCAL.equals(announcedLeader), 20_000,
+                "o nó sozinho deve voltar a liderar");
     }
 
     /** O rival pede o handback até o nó congelar a produção. */
