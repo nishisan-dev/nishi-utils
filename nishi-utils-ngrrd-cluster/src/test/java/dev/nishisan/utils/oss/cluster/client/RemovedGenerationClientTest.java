@@ -203,6 +203,59 @@ class RemovedGenerationClientTest {
         assertTrue(client.resolver().placementCached(KEY).isEmpty(), "geração apagada voltou ao cache");
     }
 
+    /** Sem handle nem lápide: só a resposta do líder diz que a geração da rota acabou. */
+    @Test
+    void ausenciaNoLiderComLoteEmVooNaoDeixaAGeracaoVoltarAoCache() {
+        NgrrdHandle handle = openWritable("g1");
+        batchGate = new CountDownLatch(1);
+        handle.write("in_octets", new Sample(1L, 1d));
+        await(batchHeld);
+        ((RemoteSeriesHandle) handle).discard();
+
+        atLeader = null;
+        client.resolver().resolveExistingAtLeader(List.of(KEY), AWAIT);
+        assertTrue(client.dispatcher().hasRoute(KEY), "o lote em voo segura a rota");
+        batchGate.countDown();
+        Await.untilTrue("rota sai", AWAIT, () -> !client.dispatcher().hasRoute(KEY));
+
+        assertTrue(client.resolver().placementCached(KEY).isEmpty(), "geração ausente no líder voltou ao cache");
+    }
+
+    @Test
+    void presencaConfirmadaPeloLiderDeixaARotaVoltarAoCache() {
+        NgrrdHandle handle = openWritable("g1");
+        handle.write("in_octets", new Sample(1L, 1d));
+        handle.flush();
+        client.resolver().resolveExistingAtLeader(List.of(KEY), AWAIT);
+        assertTrue(client.dispatcher().hasRoute(KEY));
+        client.resolver().invalidate(KEY);
+
+        ((RemoteSeriesHandle) handle).discard();
+        Await.untilTrue("rota sai", AWAIT, () -> !client.dispatcher().hasRoute(KEY));
+
+        assertEquals("g1", client.resolver().placementCached(KEY).orElseThrow().generationId());
+    }
+
+    /** A resposta "ausente" é de antes da recriação: a rota da geração nova segue valendo. */
+    @Test
+    void ausenciaRespondidaAntesDaRecriacaoNaoMarcaARotaNova() {
+        atLeader = null;
+        NgrrdHandle[] recreated = new NgrrdHandle[1];
+        duringLookup = () -> {
+            recreated[0] = openWritable("g2");
+            recreated[0].write("in_octets", new Sample(1L, 1d));
+            recreated[0].flush();
+        };
+        client.resolver().resolveExistingAtLeader(List.of(KEY), AWAIT);
+        assertTrue(client.dispatcher().hasRoute(KEY));
+        client.resolver().invalidate(KEY);
+
+        ((RemoteSeriesHandle) recreated[0]).discard();
+        Await.untilTrue("rota sai", AWAIT, () -> !client.dispatcher().hasRoute(KEY));
+
+        assertEquals("g2", client.resolver().placementCached(KEY).orElseThrow().generationId());
+    }
+
     @Test
     void deleteComLoteEmVooNaoDeixaAGeracaoVoltarAoCacheDepoisDeALapideSair() {
         NgrrdHandle handle = openWritable("g1");

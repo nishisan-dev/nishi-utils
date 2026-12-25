@@ -66,7 +66,7 @@ class SharedRouteCacheTest {
         RetryPolicy retry = new RetryPolicy(Duration.ofSeconds(5), Duration.ofMillis(5), Duration.ofMillis(40));
         resolver = new PlacementResolver(cache, fixture.rpc, retry, fixture.clock, new CatalogLookupClient(
                 fixture.rpc, retry, fixture.clock, 100, CapabilityFixtures.advertisingAll()));
-        resolver.generationDeletedListener(fixture.dispatcher::noteGenerationDeleted);
+        resolver.liveRoutes(fixture.dispatcher::routeGeneration, fixture.dispatcher::noteGenerationDeleted);
     }
 
     @AfterEach

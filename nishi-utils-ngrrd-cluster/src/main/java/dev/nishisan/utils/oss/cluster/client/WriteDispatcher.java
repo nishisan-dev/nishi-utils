@@ -1614,6 +1614,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
+    /** Geração da rota viva de {@code key}, ou {@code null} se a série não tem rota. Não trava a rota. */
+    String routeGeneration(String key) {
+        SeriesRoute route = routes.get(key);
+        return route == null ? null : route.generation;
+    }
+
     /**
      * O cliente soube que a geração {@code generation} de {@code key} foi apagada. A rota viva dela, se houver, guarda
      * isso e não devolve a geração ao cache quando sair: um lote em voo pode segurá-la até depois de a resposta do líder

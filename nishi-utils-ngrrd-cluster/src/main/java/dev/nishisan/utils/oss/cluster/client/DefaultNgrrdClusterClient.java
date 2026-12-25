@@ -289,7 +289,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
                         ? WriteDispatcher.SpillSettings.of(cfg) : null);
         dispatcher.routeCache(routeCache);
-        resolver.generationDeletedListener(dispatcher::noteGenerationDeleted);
+        resolver.liveRoutes(dispatcher::routeGeneration, dispatcher::noteGenerationDeleted);
         // 8.16 (T9): manutenção lida da réplica local de ngrrd.nodes, com cache de 1 s por nó.
         ClientMaintenance maintenance = new ClientMaintenance(
                 new CatalogNodeMaintenanceView(catalog::nodeStatusLocal, Clock.systemUTC()),
