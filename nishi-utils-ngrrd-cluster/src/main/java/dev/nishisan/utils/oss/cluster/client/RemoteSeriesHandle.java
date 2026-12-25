@@ -1216,7 +1216,6 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
     private SeriesPlacement askMovedOwner(String target, long remainingMs) {
         long maxWaitMs = Math.min(remainingMs,
                 Math.min(requestTimeout.toMillis(), WriteDispatcher.OWNER_LOOKUP_MAX_WAIT.toMillis()));
-        long startedAt = clock.millis();
         long ask = reachability.nextAsk();
         SeriesPlacement placement;
         try {
@@ -1243,8 +1242,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             return null;
         }
         if (generation != null) {
-            reachability.leaderConfirmed(seriesKey, generation, confirmed, ask,
-                    Duration.ofMillis(Math.max(0L, remainingMs - (clock.millis() - startedAt))));
+            reachability.leaderConfirmed(seriesKey, generation, confirmed, ask);
         }
         if (confirmed.equals(target)) {
             return null;
@@ -1335,8 +1333,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             return;
         }
         if (confirmed.state() == PlacementState.ACTIVE) {
-            reachability.leaderConfirmed(seriesKey, generation, confirmed.ownerNodeId(), ask,
-                    Duration.ofMillis(Math.max(0L, retry.deadline.remainingMs(null))));
+            reachability.leaderConfirmed(seriesKey, generation, confirmed.ownerNodeId(), ask);
         } else {
             reachability.leaderWithoutOwner(seriesKey, generation, ask);
         }

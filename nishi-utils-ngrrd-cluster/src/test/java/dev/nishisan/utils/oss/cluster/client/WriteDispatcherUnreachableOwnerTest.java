@@ -281,7 +281,7 @@ class WriteDispatcherUnreachableOwnerTest {
         leaderFails();
         Gate held = unreachableWithBatchInFlight();
         OwnerReachability reachability = dispatcher.reachability();
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), AWAIT);
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
         assertEquals(B, dispatcher.notedOwner(A, X));
         assertTrue(nodes.delivered(B, X).isEmpty(), "com o lote em voo, nada sai do lugar");
 
@@ -299,7 +299,7 @@ class WriteDispatcherUnreachableOwnerTest {
         long ask = reachability.nextAsk();
         reachability.opened(X, "outra-geracao", B, ask);
         assertNull(dispatcher.notedOwner(A, X), "outra geração não move");
-        reachability.leaderConfirmed(X, "outra-geracao", B, ask, AWAIT);
+        reachability.leaderConfirmed(X, "outra-geracao", B, ask);
         assertNull(dispatcher.notedOwner(A, X), "nem com a palavra do líder");
 
         reachability.opened(X, GENERATION, B, ask);
@@ -376,8 +376,8 @@ class WriteDispatcherUnreachableOwnerTest {
         leaderFails();
         Gate held = unreachableWithBatchInFlight();
         OwnerReachability reachability = dispatcher.reachability();
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), AWAIT);
-        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk(), AWAIT);
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
+        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk());
 
         int callsBefore = nodes.calls(A);
         held.open();
@@ -396,7 +396,7 @@ class WriteDispatcherUnreachableOwnerTest {
         Gate held = unreachableWithBatchInFlight();
         boolean migrating = answer == NoMove.MIGRATING;
         OwnerReachability reachability = dispatcher.reachability();
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), AWAIT);
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
         assertEquals(B, dispatcher.notedOwner(A, X));
         if (byRound) {
             leader.rule = key -> migrating ? placement(A, PlacementState.MIGRATING) : null;
@@ -429,7 +429,7 @@ class WriteDispatcherUnreachableOwnerTest {
         write(X, 1, 3);
         page.awaitEntered();
         Gate atB = nodes.holdNext(B);
-        reachability.leaderConfirmed(X, GENERATION, B, older, AWAIT);
+        reachability.leaderConfirmed(X, GENERATION, B, older);
         atB.awaitEntered();
 
         page.open();
@@ -459,8 +459,8 @@ class WriteDispatcherUnreachableOwnerTest {
         OwnerReachability reachability = dispatcher.reachability();
         long older = reachability.nextAsk();
         long newer = reachability.nextAsk();
-        reachability.leaderConfirmed(X, GENERATION, B, newer, AWAIT);
-        reachability.leaderConfirmed(X, GENERATION, A, older, AWAIT);
+        reachability.leaderConfirmed(X, GENERATION, B, newer);
+        reachability.leaderConfirmed(X, GENERATION, A, older);
         if (held != null) {
             held.open();
         }
@@ -682,11 +682,11 @@ class WriteDispatcherUnreachableOwnerTest {
         // A reabertura começa com a resposta do lote ainda sendo aplicada: um movimento anotado aí seria descartado.
         Await.untilTrue("resposta de A aplicada", AWAIT, () -> !dispatcher.batchInFlight(A));
         OwnerReachability reachability = dispatcher.reachability();
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), AWAIT);
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
         awaitDelivered(B, X, 1, 1);
         // Pelo mesmo motivo: a resposta de B ainda pode estar sendo aplicada.
         Await.untilTrue("resposta de B aplicada", AWAIT, () -> !dispatcher.batchInFlight(B));
-        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk(), AWAIT);
+        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk());
 
         Gate held = nodes.holdNext(A);
         write(X, 2, 2);
@@ -1050,9 +1050,9 @@ class WriteDispatcherUnreachableOwnerTest {
         assertEquals(1L, logs.series(MOVE_REFUSED));
     }
 
-    /** A conferência presa não segura a leitura além do prazo dela, e o movimento sai quando a conferência termina. */
+    /** A conferência presa não segura quem avisou, e o movimento sai quando ela termina. */
     @Test
-    void conferenciaDaCercaNaThreadDaLeituraRespeitaOPrazo() throws Exception {
+    void conferenciaDaCercaNaoSeguraQuemAvisouODonoNovo() throws Exception {
         newDispatcher();
         leaderFails();
         Gate check = new Gate();
@@ -1066,7 +1066,7 @@ class WriteDispatcherUnreachableOwnerTest {
         OwnerReachability reachability = dispatcher.reachability();
 
         long startedAt = System.nanoTime();
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), Duration.ofMillis(200));
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
         assertTrue(elapsedMs < 10_000L, "voltou em " + elapsedMs + " ms");
         check.awaitEntered();
@@ -1101,7 +1101,7 @@ class WriteDispatcherUnreachableOwnerTest {
 
         for (int round = 0; round < 2; round++) {
             for (String key : keys) {
-                reachability.leaderConfirmed(key, GENERATION, B, reachability.nextAsk(), Duration.ofMillis(1));
+                reachability.leaderConfirmed(key, GENERATION, B, reachability.nextAsk());
             }
         }
         check.awaitEntered();
@@ -1131,9 +1131,9 @@ class WriteDispatcherUnreachableOwnerTest {
         }
         OwnerReachability reachability = dispatcher.reachability();
 
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), Duration.ofMillis(1));
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
         check.awaitEntered();
-        reachability.leaderConfirmed(Y, GENERATION, B, reachability.nextAsk(), Duration.ofMillis(1));
+        reachability.leaderConfirmed(Y, GENERATION, B, reachability.nextAsk());
         check.open();
 
         Await.untilTrue("as duas recusadas", AWAIT, () -> dispatcher.samplesFailed() == 2L);
@@ -1158,7 +1158,7 @@ class WriteDispatcherUnreachableOwnerTest {
     }
 
     @Test
-    void conferenciaDaCercaRecebeOPrazoDaOperacaoEODoFechamento() {
+    void conferenciaCompartilhadaTemPrazoFixoEODoFechamento() {
         newDispatcher();
         leaderFails();
         RecordingFencing fencing = new RecordingFencing();
@@ -1168,12 +1168,12 @@ class WriteDispatcherUnreachableOwnerTest {
         }
         OwnerReachability reachability = dispatcher.reachability();
 
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), Duration.ofMillis(700));
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
         Await.untilTrue("primeira conferência", AWAIT, () -> fencing.budgets.size() == 1);
-        assertEquals(Duration.ofMillis(700), fencing.budgets.get(0));
+        assertEquals(WriteDispatcher.OWNER_LOOKUP_MAX_WAIT, fencing.budgets.get(0));
 
         dispatcher.beginClosing(Duration.ofMillis(300));
-        reachability.leaderConfirmed(Y, GENERATION, "storage-c", reachability.nextAsk(), AWAIT);
+        reachability.leaderConfirmed(Y, GENERATION, "storage-c", reachability.nextAsk());
         Await.untilTrue("segunda conferência", AWAIT, () -> fencing.budgets.size() == 2);
         assertTrue(fencing.budgets.get(1).toMillis() <= 300L, "restava do fechamento: " + fencing.budgets.get(1));
     }
@@ -1191,27 +1191,6 @@ class WriteDispatcherUnreachableOwnerTest {
         awaitDelivered(B, X, 1, 3);
         assertTrue(fencing.budgets.get(0).compareTo(WriteDispatcher.OWNER_LOOKUP_MAX_WAIT) <= 0,
                 "prazo da página: " + fencing.budgets.get(0));
-    }
-
-    /** "Desconhecido" por falta de prazo não vale para a série seguinte, que pode ter tempo de saber. */
-    @Test
-    void conferenciaQueGastouOPrazoNaoEMemorizada() {
-        newDispatcher();
-        leaderFails();
-        RecordingFencing fencing = new RecordingFencing();
-        dispatcher.fencingPolicy(false, fencing);
-        List<String> keys = List.of(X, Y, "series-z");
-        for (String key : keys) {
-            dispatcher.beginGeneration(key, GENERATION, A, new Object(), 5L);
-        }
-        OwnerReachability reachability = dispatcher.reachability();
-
-        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk(), Duration.ZERO);
-        Await.untilTrue("X movida", AWAIT, () -> fencing.budgets.size() == 1);
-        reachability.leaderConfirmed(Y, GENERATION, B, reachability.nextAsk(), AWAIT);
-        assertEquals(2, fencing.budgets.size(), "sem prazo, a primeira não respondeu pela segunda");
-        reachability.leaderConfirmed("series-z", GENERATION, B, reachability.nextAsk(), AWAIT);
-        assertEquals(2, fencing.budgets.size(), "a segunda foi memorizada");
     }
 
     /** Um número limitado de consultas prévias ao mesmo tempo por nó, somados todos os handles do cliente. */
