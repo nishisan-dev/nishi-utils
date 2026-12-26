@@ -474,6 +474,26 @@ class WriteDispatcherUnreachableOwnerTest {
         assertTrue(nodes.delivered(A, X).isEmpty());
     }
 
+    /** A consulta de desempate de uma dica contraditória demora, e um handle traz antes a resposta de uma mais nova. */
+    @Test
+    void respostaAntigaDoDesempateNaoSobrepoeAMaisNova() throws Exception {
+        String c = "storage-c";
+        newDispatcher();
+        nodes.script(A, X, SeriesStatus.WRONG_OWNER);
+        nodes.hint.put(A, A);
+        leader.owner(c);
+        Gate tieBreak = leader.holdNext();
+        open(X);
+        write(X, 1, 1);
+        tieBreak.awaitEntered();
+        OwnerReachability reachability = dispatcher.reachability();
+        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk());
+
+        tieBreak.open();
+        awaitDelivered(A, X, 1, 1);
+        assertEquals(0, nodes.calls(c));
+    }
+
     @Test
     void idaEVoltaComSpillMantemContagemEOrdem() {
         newDispatcher(20, 5, BufferFullPolicy.SPILL);
@@ -546,10 +566,15 @@ class WriteDispatcherUnreachableOwnerTest {
         assertTrue(dispatcher.ownerLookups() >= 1, "a dica contraditória é conferida no líder");
     }
 
-    /** Como o anterior, com o líder fora do ar em cada consulta: vale o dono que ele já confirmou, e não a dica. */
-    @Test
-    void comOLiderForaADicaDeReplicaNaoVenceODonoConfirmado() throws Exception {
+    /**
+     * Como o anterior, com o líder fora do ar em cada consulta: vale o dono que ele já confirmou, e não a dica. Também
+     * se chegar atrasada a resposta sem dono de uma consulta anterior à que o confirmou.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void comOLiderForaADicaDeReplicaNaoVenceODonoConfirmado(boolean staleAnswer) throws Exception {
         newDispatcher();
+        long older = dispatcher.reachability().nextAsk();
         nodes.down.put(A, ErrorCode.REMOTE_ERROR);
         leader.owner(B);
         nodes.hint.put(B, A);
@@ -559,6 +584,9 @@ class WriteDispatcherUnreachableOwnerTest {
         write(X, 1, 3);
         atB.awaitEntered();
         leaderFails();
+        if (staleAnswer) {
+            dispatcher.reachability().leaderWithoutOwner(X, GENERATION, older);
+        }
         int callsToA = nodes.calls(A);
         long lookups = dispatcher.ownerLookups();
         atB.open();
@@ -824,6 +852,23 @@ class WriteDispatcherUnreachableOwnerTest {
         assertEquals(0L, dispatcher.samplesFailed());
     }
 
+    /** Sem o sinal antecipado do cliente, o próprio fechamento do dispatcher abre o episódio na primeira falha. */
+    @Test
+    void fechamentoDiretoDoDispatcherTambemConsulta() {
+        newDispatcher();
+        dispatcher.ownerRoundTimingForTest(NEVER_BY_COUNT);
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        leader.owner(B);
+        open(X);
+        write(X, 1, 30);
+        Await.untilTrue("A já falhou", AWAIT, () -> nodes.calls(A) >= 1);
+
+        dispatcher.close(Duration.ofSeconds(10));
+
+        assertEquals(range(1, 30), nodes.delivered(B, X));
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
     @Test
     void fechamentoComSpillDoNoForaDoArEntregaAoDonoNovo() {
         newDispatcher(10, 5, BufferFullPolicy.SPILL);
@@ -858,12 +903,16 @@ class WriteDispatcherUnreachableOwnerTest {
         stuck.open();
     }
 
-    /** O envio preso é interrompido no fim do orçamento e devolve o lote a tempo de entrar no descarte. */
-    @Test
-    void loteInterrompidoPeloFechamentoEContadoComoFalha() throws Exception {
+    /**
+     * O envio preso é interrompido no fim do orçamento e devolve o lote, na hora ou um pouco depois, a tempo de entrar
+     * na conta que o fechamento deixa pronta ao voltar.
+     */
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 300L})
+    void loteInterrompidoPeloFechamentoEContadoComoFalha(long afterInterruptMs) throws Exception {
         newDispatcher(1_000, 1, BufferFullPolicy.BLOCK);
         open(X);
-        Gate stuck = nodes.holdNext(A);
+        Gate stuck = nodes.holdNextReturningAfterInterrupt(A, afterInterruptMs);
         nodes.down.put(A, ErrorCode.REMOTE_ERROR);
         write(X, 1, 3);
         stuck.awaitEntered();
@@ -1332,6 +1381,74 @@ class WriteDispatcherUnreachableOwnerTest {
         assertEquals(0L, dispatcher.samplesFailed());
     }
 
+    /** Respostas da mesma série, em qualquer ordem de chegada, à espera da mesma conferência: vale a mais nova. */
+    @Test
+    void naMesmaConferenciaValeARespostaMaisNovaDaSerie() throws Exception {
+        newDispatcher();
+        leaderFails();
+        Gate check = new Gate();
+        dispatcher.fencingPolicy(false, nodeId -> {
+            check.pass();
+            return null;
+        });
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        dispatcher.beginGeneration(X, GENERATION, A, new Object(), 5L);
+        write(X, 1, 3);
+        OwnerReachability reachability = dispatcher.reachability();
+        long first = reachability.nextAsk();
+        long older = reachability.nextAsk();
+        reachability.leaderConfirmed(X, GENERATION, B, first);
+        check.awaitEntered();
+        // A resposta do meio confirma A: as de B anteriores a ela já não valem.
+        reachability.leaderConfirmed(X, GENERATION, A, reachability.nextAsk());
+        reachability.leaderConfirmed(X, GENERATION, B, reachability.nextAsk());
+        reachability.leaderConfirmed(X, GENERATION, B, older);
+
+        check.open();
+        awaitDelivered(B, X, 1, 3);
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    /** Séries que chegam uma após a outra, muitas delas no instante em que uma conferência termina: todas saem. */
+    @Test
+    void serieQueChegaNoFimDeUmaConferenciaNaoFicaParaTras() {
+        newDispatcher();
+        leaderFails();
+        RecordingFencing fencing = new RecordingFencing();
+        // Sem capacidade confirmada, nada é memorizado: cada série entra na conferência em curso ou inicia outra.
+        fencing.answer = FencingAnswer.UNKNOWN;
+        dispatcher.fencingPolicy(false, fencing);
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        int series = 500;
+        for (int i = 0; i < series; i++) {
+            dispatcher.beginGeneration("s-" + i, GENERATION, A, new Object(), 5L);
+            write("s-" + i, 1, 1);
+        }
+        OwnerReachability reachability = dispatcher.reachability();
+        for (int i = 0; i < series; i++) {
+            reachability.leaderConfirmed("s-" + i, GENERATION, B, reachability.nextAsk());
+        }
+
+        Await.untilTrue("todas em B", AWAIT, () -> dispatcher.samplesSent() == series);
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    /** Enquanto a resposta do nó que voltou é aplicada, ele ainda conta como inalcançável; depois, não. */
+    @Test
+    void episodioSoTerminaComOLoteAplicado() throws Exception {
+        newDispatcher();
+        List<Boolean> unreachableWhileApplying = new CopyOnWriteArrayList<>();
+        dispatcher.seriesSucceededListener(
+                key -> unreachableWhileApplying.add(dispatcher.reachability().unreachable(A)));
+        Gate held = unreachableWithBatchInFlight();
+        nodes.down.remove(A);
+        held.open();
+
+        awaitDelivered(A, X, 1, 3);
+        Await.untilTrue("fim do episódio", AWAIT, () -> !dispatcher.reachability().unreachable(A));
+        assertTrue(unreachableWhileApplying.getFirst());
+    }
+
     /** A rodada é uma só para todos os nós: a conferência presa do dono novo de A não atrasa as séries de C. */
     @Test
     void conferenciaPresaDeUmDestinoNaoSeguraARodadaDosOutrosNos() throws Exception {
@@ -1423,6 +1540,22 @@ class WriteDispatcherUnreachableOwnerTest {
         Await.untilTrue("todas em B", AWAIT, () -> dispatcher.samplesSent() == series);
         assertEquals(0L, dispatcher.samplesFailed());
         assertTrue(nodes.delivered(A, "s-0").isEmpty());
+    }
+
+    /** Uma volta por todas as séries leva mais que o intervalo de cada uma: as já perguntadas não passam à frente. */
+    @Test
+    void rodizioNaoDeixaSerieSemPergunta() {
+        int series = 100;
+        newDispatcher();
+        dispatcher.ownerRoundPageSize(1);
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        leader.owner(A);
+        for (int i = 0; i < series; i++) {
+            open("s-" + i);
+            write("s-" + i, 1, 1);
+        }
+
+        Await.untilTrue("todas perguntadas", AWAIT, () -> leader.asked.size() == series);
     }
 
     @Test

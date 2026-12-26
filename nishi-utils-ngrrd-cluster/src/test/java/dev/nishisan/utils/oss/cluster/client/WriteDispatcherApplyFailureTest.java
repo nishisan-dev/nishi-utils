@@ -39,6 +39,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.stream.LongStream;
 
 import static dev.nishisan.utils.oss.cluster.client.UnreachableOwnerFixture.A;
@@ -85,6 +88,11 @@ class WriteDispatcherApplyFailureTest {
 
     /** X (1 a 3) e Y (1 a 3) saem no mesmo lote, X primeiro: um lote anterior fica preso até as seis entrarem. */
     private void sendTogether() throws InterruptedException {
+        holdTogether().open();
+    }
+
+    /** Como {@link #sendTogether}, com o lote de X e Y já retirado do buffer e preso no nó até a trava abrir. */
+    private Gate holdTogether() throws InterruptedException {
         for (String key : List.of(FIRST, X, Y)) {
             dispatcher.beginGeneration(key, GENERATION, A);
         }
@@ -96,7 +104,10 @@ class WriteDispatcherApplyFailureTest {
                 write(key, ts);
             }
         }
+        Gate together = nodes.holdNext(A);
         held.open();
+        together.awaitEntered();
+        return together;
     }
 
     private void write(String key, long ts) {
@@ -104,7 +115,11 @@ class WriteDispatcherApplyFailureTest {
     }
 
     private void awaitDeliveredOnce(String node, String key) {
-        List<Long> expected = LongStream.rangeClosed(1, 3).boxed().toList();
+        awaitDeliveredOnce(node, key, 3);
+    }
+
+    private void awaitDeliveredOnce(String node, String key, long last) {
+        List<Long> expected = LongStream.rangeClosed(1, last).boxed().toList();
         Await.untilTrue(key + " em " + node, AWAIT, () -> nodes.delivered(node, key).size() >= expected.size());
         dispatcher.flushSeriesSync(key, A, AWAIT);
         assertEquals(expected, nodes.delivered(node, key));
@@ -143,15 +158,59 @@ class WriteDispatcherApplyFailureTest {
         assertEquals(4L, dispatcher.samplesSent());
     }
 
-    /** A falha vem antes de as amostras de X terem destino: elas voltam à frente do buffer. */
+    /** A falha vem antes de as amostras de X terem destino: elas voltam à frente das que entraram depois. */
     @Test
     void falhaAntesDoDestinoDevolveAsAmostrasEmOrdem() throws Exception {
         leader.invalidateFailure.set(new IllegalStateException("simulado"));
         nodes.script(A, X, SeriesStatus.WRONG_OWNER);
-        sendTogether();
+        Gate together = holdTogether();
+        write(X, 4);
+        write(X, 5);
+        together.open();
 
-        awaitDeliveredOnce(A, X);
+        awaitDeliveredOnce(A, X, 5);
         awaitDeliveredOnce(A, Y);
+        assertEquals(9L, dispatcher.samplesSent());
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
+    /**
+     * O log da falha de X também lança e interrompe a aplicação: só Y, que ainda não tinha começado, volta ao buffer
+     * nessa saída. X já tinha voltado.
+     */
+    @Test
+    void falhaNoLogDaAplicacaoNaoRepeteASerieJaDevolvida() throws Exception {
+        leader.invalidateFailure.set(new IllegalStateException("simulado"));
+        nodes.script(A, X, SeriesStatus.WRONG_OWNER);
+        nodes.script(A, Y, SeriesStatus.MIGRATING);
+        AtomicBoolean thrown = new AtomicBoolean();
+        Handler failing = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record.getMessage().startsWith("Falha ao aplicar a resposta de " + A)
+                        && thrown.compareAndSet(false, true)) {
+                    throw new IllegalStateException("simulado");
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        Logger logger = Logger.getLogger(WriteDispatcher.class.getName());
+        logger.addHandler(failing);
+        try {
+            sendTogether();
+            awaitDeliveredOnce(A, X);
+            awaitDeliveredOnce(A, Y);
+        } finally {
+            logger.removeHandler(failing);
+        }
+        assertTrue(thrown.get());
         assertEquals(7L, dispatcher.samplesSent());
         assertEquals(0L, dispatcher.samplesFailed());
     }

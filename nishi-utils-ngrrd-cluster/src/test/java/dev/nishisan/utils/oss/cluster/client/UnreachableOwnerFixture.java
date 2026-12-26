@@ -44,6 +44,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -71,13 +72,16 @@ final class UnreachableOwnerFixture {
         private final CountDownLatch entered = new CountDownLatch(1);
         private final CountDownLatch released = new CountDownLatch(1);
         private final boolean ignoringInterrupts;
+        /** Tempo que quem espera ainda leva para sair depois de interrompido. */
+        private final long afterInterruptMs;
 
         Gate() {
-            this(false);
+            this(false, 0L);
         }
 
-        private Gate(boolean ignoringInterrupts) {
+        private Gate(boolean ignoringInterrupts, long afterInterruptMs) {
             this.ignoringInterrupts = ignoringInterrupts;
+            this.afterInterruptMs = afterInterruptMs;
         }
 
         void pass() {
@@ -89,6 +93,7 @@ final class UnreachableOwnerFixture {
             try {
                 released.await(60, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(afterInterruptMs));
                 Thread.currentThread().interrupt();
             }
         }
@@ -139,7 +144,14 @@ final class UnreachableOwnerFixture {
 
         /** Como {@link #holdNext}, com uma chamada que não reage à interrupção da thread. */
         Gate holdNextIgnoringInterrupts(String node) {
-            Gate gate = new Gate(true);
+            Gate gate = new Gate(true, 0L);
+            gates.put(node, gate);
+            return gate;
+        }
+
+        /** Como {@link #holdNext}, com uma chamada que reage à interrupção {@code afterInterruptMs} depois dela. */
+        Gate holdNextReturningAfterInterrupt(String node, long afterInterruptMs) {
+            Gate gate = new Gate(false, afterInterruptMs);
             gates.put(node, gate);
             return gate;
         }
