@@ -31,6 +31,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   (padrão nos storage nodes), a volta do nó preferido congela a escrita no líder interino até a cópia ser instalada.
   Parar outro nó nesse intervalo era o caminho do líder que assumia com cópia velha, corrigido nesta versão (ver
   "Correções"). Detalhes em [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#espere-a-devolução-da-liderança).
+- **Devolução da liderança que não cabe no prazo espera cada vez mais.** Quando a cópia não termina dentro de
+  `handoverMaxDuration`, ou o interino não esvazia a fila de aplicação local a tempo de conceder, o líder interino volta
+  a servir e só aceita novo pedido do mesmo nó depois de 60 s, 2 min, 4 min e assim por diante, até 1 hora. Antes repetia
+  a cada 60 s, para sempre, com a escrita congelada em cada tentativa. Aviso novo: `NGRID_HANDBACK_DEADLINE_MISSED`
+  (`WARNING`, `SEVERE` a partir do terceiro seguido).
 - **`CLOSE` não revoga mais a reabertura automática** da série no nó.
 - **Nó em manutenção** não recebe séries novas, não entra no rebalanceamento e recusa `drain` até o
   `maintenance <nó> --off`.

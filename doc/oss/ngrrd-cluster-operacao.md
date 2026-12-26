@@ -1611,6 +1611,29 @@ Essa conferência só olha para quem concedeu. Ela **não** cobre um terceiro n�
 acorda no meio da devolução: se ele se elege enquanto o interino segue líder com a escrita congelada, a devolução
 conclui assim mesmo e apaga o que ele confirmou.
 
+##### Devolução que não cabe no prazo
+
+Cada tentativa de devolução congela a escrita e começa do zero. Se ela não termina a tempo, o interino volta a servir,
+nada confirmado se perde, e ele registra uma destas linhas:
+
+```
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=copy handoverMaxDurationMs=... served={...} notFullyServed=[...]: ...
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=local-applies grantDeadlineMs=... pendingByTopic={...}: ...
+```
+
+- A espera até aceitar outro pedido **do mesmo nó** dobra a cada estouro seguido: 60 s, 2 min, 4 min, até 1 hora. O nó
+  preferido continua pedindo a cada 60 s; a recusa (`handback cooling down`) não congela a escrita nem refaz a cópia.
+- Só o estouro do prazo conta. As outras causas de aborto mantêm a espera de 60 s.
+- A contagem volta ao início quando uma devolução conclui, quando o interino perde a liderança ou é reiniciado, e
+  quando outro nó recebe a devolução. Ela fica só na memória do interino: reiniciar o nó preferido não a zera.
+- A partir do terceiro estouro seguido a linha sai como `SEVERE`.
+- `reason=copy`: a cópia não coube em `handoverMaxDuration`. Aumente o prazo da devolução em **todos** os nós, ou baixe
+  a prioridade do nó que não consegue recebê-la. `served` mostra quantos blocos de cada tópico saíram, e
+  `notFullyServed`, os tópicos que não terminaram.
+- `reason=local-applies`: antes de conceder, o interino precisa terminar de aplicar as escritas que já aceitou, e não
+  terminou. Aumentar o prazo da devolução **não** resolve. `pendingByTopic` mostra em que tópicos e quantas operações
+  faltavam: reduza a escrita neles, ou corrija o disco ou o handler lento do interino.
+
 - **Manutenção no rolling.** `maintenance` é atendido pelo **líder** e exige dele a capacidade `node.maintenance`;
   o efeito no cliente (retenção sem `WARNING` e prazo estendido) só existe em cliente 8.16. Neste rolling, com o
   líder e os clientes ainda na 8.15, o comando falha com `UNSUPPORTED_BY_NODE` e a parada de cada nó se comporta
