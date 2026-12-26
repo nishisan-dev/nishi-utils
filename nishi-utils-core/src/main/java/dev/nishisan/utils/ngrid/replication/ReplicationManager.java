@@ -389,6 +389,12 @@ public class ReplicationManager
     static final String HANDBACK_VECTOR_MISMATCH_MARKER = "NGRID_HANDBACK_VECTOR_MISMATCH";
     /** Log marker of a handback attempt abandoned because its GRANT expired (8.16.0). */
     static final String HANDBACK_GRANT_EXPIRED_MARKER = "NGRID_HANDBACK_GRANT_EXPIRED";
+    /** Log marker of a handback that missed its deadline (8.16.0). */
+    static final String HANDBACK_OVERRUN_MARKER = "NGRID_HANDBACK_DEADLINE_MISSED";
+    /** Reason of the ABORT a candidate sends when its own deadline expires; read by the incumbent. */
+    private static final String CANDIDATE_TIMED_OUT = "candidate timed out";
+    /** Ceiling of the wait between handbacks that keep missing their deadline (8.16.0). */
+    static final Duration MAX_OVERRUN_WAIT = Duration.ofHours(1);
     private static final String HANDOVER_FROZEN =
             "Leader is frozen for an affinity handback (snapshot handover in progress), write rejected";
     private static final String MANDATE_ENDED = "the mandate that granted it ended";
@@ -408,6 +414,10 @@ public class ReplicationManager
     private volatile Map<String, Long> handbackGrantedFrontiers = Map.of();
     private volatile long handbackStartedMs;
     private volatile long handbackCooldownUntilMs;
+    /** INTERIM-LEADER side: consecutive handbacks to one candidate that missed the deadline; {@code null} when none. */
+    private volatile HandoverOverruns handoverOverruns;
+    /** INTERIM-LEADER side: what each topic of the handback in flight already served. */
+    private final Map<String, ServedChunks> handoverServed = new ConcurrentHashMap<>();
     private final Set<HandoverListener> handoverListeners = new java.util.concurrent.CopyOnWriteArraySet<>();
 
     // User-level broadcast messaging (broadcastMessage API): best-effort fire-and-forget messages
@@ -1647,6 +1657,10 @@ public class ReplicationManager
         if (!chunk.hasMore()) {
             activeSyncWatermark.remove(syncKey);
             handler.releaseSnapshotSession(syncKey);
+        }
+
+        if (handbackRole.get() == HandbackRole.LEADER_SERVING && message.source().equals(handbackPeer)) {
+            handoverServed.put(payload.topic(), new ServedChunks(payload.chunkIndex() + 1, !chunk.hasMore()));
         }
 
         SyncResponsePayload responsePayload = new SyncResponsePayload(payload.topic(), seq, payload.chunkIndex(),
@@ -4498,6 +4512,7 @@ public class ReplicationManager
         NodeId localId = transport.local().nodeId();
         NodeId previousLeader = lastLeader.getAndSet(newLeader);
         if (!localId.equals(newLeader)) {
+            handoverOverruns = null; // a handback concluded, or the leadership was lost: the next mandate starts over
             // Lock order (8.16.0): this listener runs under the coordinator's leaderComputationLock, and the snapshot
             // cutover holds snapshotLifecycleLock while it reaches the coordinator. The chains are invalidated here and
             // abandoned without waiting for that lock: right away if it is free, otherwise off this thread, each only
@@ -5088,7 +5103,11 @@ public class ReplicationManager
             sendHandbackAbort(candidate, "leader still draining");
             return;
         }
-        if (System.currentTimeMillis() < handbackCooldownUntilMs) {
+        HandoverOverruns overruns = handoverOverruns;
+        boolean backingOff = overruns != null && overruns.candidate().equals(candidate)
+                && System.currentTimeMillis() < overruns.retryAtMs();
+        if (backingOff || System.currentTimeMillis() < handbackCooldownUntilMs) {
+            // Neither freezes nor serves: a refused candidate keeps the copy it has and keeps following the stream.
             sendHandbackAbort(candidate, "handback cooling down");
             return;
         }
@@ -5106,6 +5125,10 @@ public class ReplicationManager
         }
         handbackPeer = candidate;
         handbackStartedMs = System.currentTimeMillis();
+        handoverServed.clear();
+        if (overruns != null && !overruns.candidate().equals(candidate)) {
+            handoverOverruns = null;
+        }
         // Stop-the-world: freeze production immediately. replicate() now rejects, so nothing gets a
         // sequence above the watermark we capture after the app drains.
         handoverFreezing.set(true);
@@ -5136,11 +5159,13 @@ public class ReplicationManager
         if (handbackRole.get() != HandbackRole.LEADER_PREPARING) {
             return; // aborted during the (possibly long) flush
         }
-        if (!awaitLocalAppliesDrained()) {
+        LocalAppliesDrain drain = awaitLocalAppliesDrained();
+        if (drain != LocalAppliesDrain.DONE) {
             if (handbackRole.get() == HandbackRole.LEADER_PREPARING) {
                 LOGGER.warning(() -> "Affinity handback: local applies still pending at the grant deadline;"
                         + " aborting and retaining leadership (issue tems#9, D11)");
-                abortHandover("pending local applies");
+                finishHandoverAbort("pending local applies", true,
+                        drain == LocalAppliesDrain.DEADLINE_MISSED ? describePendingLocalApplies() : null);
             }
             return;
         }
@@ -5188,25 +5213,62 @@ public class ReplicationManager
      * operation timeout. Short polling off the transport thread (this runs on the replication executor),
      * no monitor held.
      *
-     * @return {@code true} when nothing is left to apply; {@code false} on the deadline, on interruption,
-     *         or when the handback was aborted meanwhile
+     * @return whether nothing is left to apply, the deadline passed first, or the wait itself ended (interruption, or
+     *         the handback was aborted meanwhile)
      */
-    private boolean awaitLocalAppliesDrained() {
+    private LocalAppliesDrain awaitLocalAppliesDrained() {
         long now = System.currentTimeMillis();
         long deadline = Math.min(handbackStartedMs + config.handoverRequestTimeout().toMillis() / 2L,
                 now + config.operationTimeout().toMillis());
         while (hasPendingLocalApplies()) {
-            if (handbackRole.get() != HandbackRole.LEADER_PREPARING || System.currentTimeMillis() >= deadline) {
-                return false;
+            if (handbackRole.get() != HandbackRole.LEADER_PREPARING) {
+                return LocalAppliesDrain.INTERRUPTED;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                return LocalAppliesDrain.DEADLINE_MISSED;
             }
             try {
                 Thread.sleep(5L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return false;
+                return LocalAppliesDrain.INTERRUPTED;
             }
         }
-        return handbackRole.get() == HandbackRole.LEADER_PREPARING;
+        return handbackRole.get() == HandbackRole.LEADER_PREPARING
+                ? LocalAppliesDrain.DONE : LocalAppliesDrain.INTERRUPTED;
+    }
+
+    private enum LocalAppliesDrain { DONE, DEADLINE_MISSED, INTERRUPTED }
+
+    /** The accepted operations this node has not applied yet, per topic, and what to do about them. */
+    private String describePendingLocalApplies() {
+        Map<String, Integer> pendingByTopic = new TreeMap<>();
+        for (PendingOperation operation : pending.values()) {
+            if (!operation.isDone() && !operation.isLocallyApplied()) {
+                pendingByTopic.merge(operation.topic, 1, Integer::sum);
+            }
+        }
+        // An operation that timed out left `pending` and may still be applying: whichever count is higher.
+        localAppliesInFlightByTopic.forEach((topic, inFlight) -> {
+            if (!inFlight.isEmpty()) {
+                pendingByTopic.merge(topic, inFlight.size(), Math::max);
+            }
+        });
+        return "reason=local-applies grantDeadlineMs="
+                + Math.min(config.handoverRequestTimeout().toMillis() / 2L, config.operationTimeout().toMillis())
+                + " pendingByTopic=" + pendingByTopic + ": this node did not finish applying the writes it had already"
+                + " accepted before the grant deadline (the lower of half of handoverRequestTimeout and the replication"
+                + " operation timeout). Reduce the writes to these topics, or fix the slow disk or handler";
+    }
+
+    /** What was copied to the candidate before the deadline, and what to do about it. */
+    private String describeUnfinishedCopy() {
+        Set<String> notServed = new TreeSet<>(handoverFrozenByTopic.keySet());
+        notServed.removeIf(topic -> handoverServed.getOrDefault(topic, ServedChunks.NONE).last());
+        return "reason=copy handoverMaxDurationMs=" + config.handoverMaxDuration().toMillis() + " served="
+                + new TreeMap<>(handoverServed) + " notFullyServed=" + notServed + ": the copy does not fit the handback"
+                + " deadline. Raise handoverMaxDuration and handoverSnapshotTimeout on EVERY node, or lower the priority"
+                + " of the candidate";
     }
 
     /** CANDIDATE side: handover granted — arm bootstrap for all topics and pull the full snapshot. */
@@ -5643,7 +5705,10 @@ public class ReplicationManager
             if (now - handbackStartedMs > config.handoverMaxDuration().toMillis()) {
                 LOGGER.warning(() -> "Affinity handback exceeded max duration; aborting and retaining"
                         + " leadership (candidate " + candidate + " did not complete in time)");
-                abortHandover("handover timed out");
+                // Local applies can take every thread of the executor, and then the preparation does not even start.
+                finishHandoverAbort("handover timed out", true,
+                        role == HandbackRole.LEADER_PREPARING && hasPendingLocalApplies()
+                                ? describePendingLocalApplies() : describeUnfinishedCopy());
                 return;
             }
             boolean candidateActive = candidate != null && coordinator.activeMembers().stream()
@@ -5679,7 +5744,7 @@ public class ReplicationManager
                 // (INSTALLING), leave it: the normal path still installs the incumbent's snapshot, and
                 // with the role cleared completeSnapshotCutover will not assert leadership.
                 if (peer != null) {
-                    sendHandbackAbort(peer, "candidate timed out");
+                    sendHandbackAbort(peer, CANDIDATE_TIMED_OUT);
                 }
                 clearCandidateHandback("candidate-side timeout", true);
             }
@@ -5688,13 +5753,21 @@ public class ReplicationManager
 
     /** INTERIM-LEADER abort: un-freeze, resume production, retain leadership, arm cooldown, notify peer. */
     private void abortHandover(String reason) {
-        finishHandoverAbort(reason, true);
+        finishHandoverAbort(reason, true, null);
     }
 
-    private void finishHandoverAbort(String reason, boolean notifyPeer) {
+    /**
+     * @param deadlineMissed what did not fit when the handback ran out of time, on either side; {@code null} when it was
+     *                       interrupted by anything else
+     */
+    private void finishHandoverAbort(String reason, boolean notifyPeer, String deadlineMissed) {
         NodeId peer = handbackPeer;
+        long spentMs = System.currentTimeMillis() - handbackStartedMs;
         if (!releaseHandover()) {
             return; // the COMPLETE, a leader change or another abort ended it first
+        }
+        if (deadlineMissed != null && peer != null) {
+            backOffAfterOverrun(peer, spentMs, deadlineMissed);
         }
         if (notifyPeer && peer != null) {
             sendHandbackAbort(peer, reason);
@@ -5705,6 +5778,47 @@ public class ReplicationManager
             } catch (Throwable t) {
                 LOGGER.log(Level.WARNING, "onHandoverAborted listener failed", t);
             }
+        }
+    }
+
+    /**
+     * INTERIM-LEADER side (8.16.0): a handback that missed its deadline froze production for nothing, and the next one
+     * starts over, so it most likely misses it too. The wait before accepting that candidate again doubles
+     * with each consecutive miss. Kept in memory only, and only here: the candidate keeps asking at its usual pace.
+     */
+    private void backOffAfterOverrun(NodeId candidate, long spentMs, String detail) {
+        HandoverOverruns previous = handoverOverruns;
+        int streak = previous != null && previous.candidate().equals(candidate) ? previous.streak() + 1 : 1;
+        Duration wait = overrunWait(config.handoverCooldown(), streak);
+        handoverOverruns = new HandoverOverruns(candidate, streak, System.currentTimeMillis() + wait.toMillis());
+        if (!coordinator.isLeader()) {
+            handoverOverruns = null; // the leadership went away in between: its notification may have come first
+        }
+        LOGGER.log(streak >= 3 ? Level.SEVERE : Level.WARNING, () -> HANDBACK_OVERRUN_MARKER + " candidate=" + candidate
+                + " consecutive=" + streak + " spentMs=" + spentMs + " nextAttemptInMs=" + wait.toMillis() + " " + detail
+                + ". Writes were refused meanwhile and are accepted again");
+    }
+
+    /** Wait after {@code streak} consecutive misses: the cooldown, doubled each time, up to {@link #MAX_OVERRUN_WAIT}. */
+    static Duration overrunWait(Duration cooldown, int streak) {
+        Duration ceiling = cooldown.compareTo(MAX_OVERRUN_WAIT) > 0 ? cooldown : MAX_OVERRUN_WAIT;
+        Duration wait = cooldown;
+        for (int miss = 1; miss < streak && wait.compareTo(ceiling) < 0; miss++) {
+            wait = wait.multipliedBy(2);
+        }
+        return wait.compareTo(ceiling) > 0 ? ceiling : wait;
+    }
+
+    private record HandoverOverruns(NodeId candidate, int streak, long retryAtMs) {
+    }
+
+    /** Snapshot chunks served to the candidate for one topic. */
+    private record ServedChunks(int count, boolean last) {
+        private static final ServedChunks NONE = new ServedChunks(0, false);
+
+        @Override
+        public String toString() {
+            return count + (last ? " chunks (all)" : " chunks");
         }
     }
 
@@ -5790,7 +5904,9 @@ public class ReplicationManager
         LOGGER.warning(() -> "Affinity handback aborted by peer " + message.source() + ": " + reason
                 + " (issue tems#9, D11)");
         if (role == HandbackRole.LEADER_PREPARING || role == HandbackRole.LEADER_SERVING) {
-            finishHandoverAbort("aborted by candidate: " + reason, false); // do not echo an abort back
+            // Do not echo an abort back.
+            finishHandoverAbort("aborted by candidate: " + reason, false,
+                    CANDIDATE_TIMED_OUT.equals(reason) ? describeUnfinishedCopy() : null);
         } else {
             clearCandidateHandback("aborted by leader", true);
         }

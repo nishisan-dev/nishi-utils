@@ -281,6 +281,18 @@ class StaleHandbackGrantTest {
         assertFollowerWithoutCutover();
     }
 
+    @Test
+    void pedidoRecusadoNaoArmaCopiaNemTiraOCandidatoDoStream() throws Exception {
+        startCandidate();
+        awaitRequest();
+        transport.deliver(ClusterMessage.request(MessageType.HANDBACK_ABORT, "handback", INTERIM.nodeId(),
+                PREFERRED.nodeId(), new HandbackAbortPayload("handback cooling down")));
+        await(() -> !manager.isHandbackInProgress(), "a recusa encerra a tentativa");
+        await(() -> sent(MessageType.HANDBACK_REQUEST).size() == 2, "o candidato pede de novo na espera de sempre");
+        assertTrue(sent(MessageType.SYNC_REQUEST).isEmpty(), "a recusa não refaz a cópia");
+        assertTrue(advertisedWatermark() >= 0L, "o candidato continua com o que tem");
+    }
+
     // -------------------------------------------------------------- lado de quem concedeu
 
     @Test
