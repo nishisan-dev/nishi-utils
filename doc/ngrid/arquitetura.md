@@ -453,15 +453,17 @@ Ele deixa de ser ambíguo quando chega uma prova mais forte: um `needSnapshot` c
 O tópico só aparece em `getTopicHoldStatuses()` no estado `BOOTSTRAP_PENDING` quando o bootstrap está **parado**. São duas condições ao mesmo tempo:
 
 - está armado há mais que **G**;
-- não houve progresso de instalação nos últimos **G**, e nenhum chunk novo está em gravação há 60 s ou menos.
+- não houve progresso de instalação nos últimos **G**, e nenhum chunk que chegou pela primeira vez desde o arme está em gravação há 60 s ou menos.
 
 **G** é o prazo do vigia de sync parado, `ReplicationManager.SYNC_STUCK_TIMEOUT_MS`: 15 s, sem chave de configuração.
 
-**Progresso** é receber um chunk de snapshot além do maior já recebido desde o arme. Por isso uma instalação que recomeça do zero em laço não avança e aparece depois de G, mesmo recebendo chunks. Já uma instalação rotineira que progride nunca aparece. O máximo é contado por arme: um arme novo zera o progresso do anterior.
+**Progresso** é receber um chunk de snapshot além do maior já recebido desde o arme. Só conta o chunk que chega pela primeira vez, tenha ele sido gravado ou não. Por isso uma instalação que recomeça do zero em laço não avança e aparece depois de G, mesmo recebendo chunks, inclusive quando o laço vem de um chunk que sempre falha ao gravar. Já uma instalação rotineira que progride nunca aparece. O máximo é contado por arme: um arme novo zera o progresso do anterior.
 
-**Chunk lento de gravar.** Um chunk já recebido e ainda não gravado conta como progresso por até 60 s, e o fim da gravação dele também é progresso. O tempo corre desde a chegada do chunk, então inclui a espera por uma das 4 threads da replicação. Passados os 60 s, o tópico aparece. Um chunk já gravado desde o arme, que volta a ser gravado porque a instalação recomeçou, não conta.
+**Chunk lento de gravar.** Um chunk que chega pela primeira vez desde o arme conta como progresso por até 60 s enquanto não termina de gravar, e o fim da gravação dele também é progresso. O tempo corre desde a chegada do chunk, então inclui a espera por uma das 4 threads da replicação. Passados os 60 s, o tópico aparece. Um chunk que chega de novo porque a instalação recomeçou não conta, tenha sido gravado antes ou não: enquanto ele grava, o tópico continua aparecendo.
 
 O vigia de sync parado não derruba a instalação por causa de um chunk em gravação, por mais que demore: o prazo dele corre só entre chunks, quando uma resposta pode ter se perdido. Ele avisa com `NGRID_SNAPSHOT_CHUNK_SLOW topic= chunk= elapsedMs= action=wait cause=slow-disk-or-many-topics` (WARNING) a partir de 15 s, no máximo uma vez por minuto por tópico. A causa é disco lento neste nó ou muitos tópicos sendo copiados ao mesmo tempo. O líder guarda a transferência por 60 s sem pedido: um chunk que passe disso faz a cópia do tópico recomeçar do chunk 0.
+
+**Falta de thread para gravar.** Se o nó não consegue criar a thread que gravaria o chunk, a cópia é abandonada na hora e o log mostra `Cannot schedule snapshot chunk <n> for <tópico>; copy abandoned` (SEVERE). O primeiro novo pedido é imediato; no meio da cópia, pode esperar o vigia de sync parado (15 s). Se a falha se repete antes de uma cópia terminar, os pedidos seguintes esperam 5 s cada um, porque cada pedido abre uma captura nova no líder.
 
 O checkpoint final da instalação (`onSnapshotInstalled`, que num mapa grande ou num disco lento pode durar mais que G) também é progresso enquanto roda. O vigia de sync parado e a regra do status usam a mesma verificação, então só existe uma noção de "parado". Se o checkpoint falha, o tópico continua armado e aparece.
 
