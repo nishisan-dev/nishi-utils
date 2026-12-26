@@ -141,7 +141,13 @@ de linhagem (`counter-scale desync symptom`) **desaparece** após o handback (cu
    pede de novo depois do cooldown, sem assumir com cópia velha. No interino, a linha correspondente é `leadership lost before
    candidate ... completed`. Repetido a cada tentativa, investigue por que o interino perde a liderança durante a cópia
    (heartbeats sem processar, pausa de GC, rede). Não reinicie outro nó enquanto uma devolução estiver em curso.
-4. Para desligar o handback e voltar ao caminho legado (D10b): `affinityHandbackMode=false` (a config
+4. Se aparecer `NGRID_HANDBACK_DEADLINE_MISSED` no interino (8.16.0): ele segue líder, e a espera até a próxima tentativa
+   do mesmo nó dobra a cada estouro seguido, até 1 h. Com `reason=copy`, a cópia não coube em `handoverMaxDuration`:
+   aumente `handoverMaxDuration` e `handoverSnapshotTimeout` em **todos** os nós, ou baixe a prioridade do candidato.
+   Com `reason=local-applies`, o interino não terminou de aplicar o que já tinha aceitado (`pendingByTopic`): reduza a
+   escrita nesses tópicos, ou corrija o disco ou o handler lento. O prazo dessa etapa é o menor entre metade de
+   `handoverRequestTimeout` e o prazo da operação de replicação.
+5. Para desligar o handback e voltar ao caminho legado (D10b): `affinityHandbackMode=false` (a config
    reativa `leaderPauseOnReclaim`).
 
 ---
