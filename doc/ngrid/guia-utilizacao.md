@@ -1055,8 +1055,9 @@ Medido com os prazos padrão, três nós, um tópico e `apply` de 50 ms:
 | 400 operações na fila e nenhuma escrita nova (3 vezes) | passa na 1ª tentativa, 13 s sem aceitar escrita | aborta na 1ª após 15 s; passa na 2ª, 60 s depois, com mais 0,15 s |
 | escrita contínua, que mantém 400 na fila | passa na 1ª tentativa, 13 s sem aceitar escrita | aborta nas 3 tentativas observadas, com 15 s sem aceitar escrita em cada |
 
-Nas duas versões, os dois nós que trocaram a liderança ficaram com todas as escritas confirmadas. A 8.15.0 esvaziava a
-fila mais depressa porque aplicava operações em paralelo, fora de ordem.
+Nas duas versões, nenhuma escrita confirmada se perdeu. A 8.15.0 esvaziava a fila até quatro vezes mais depressa porque
+aplicava operações em paralelo, fora de ordem. Ela também não conclui acima do limite dela: com escrita contínua mantendo
+1.600 na fila, abortou nas 3 tentativas observadas, com 20 s sem aceitar escrita em cada.
 
 Se o log do líder repete `local applies still pending at the grant deadline`:
 
