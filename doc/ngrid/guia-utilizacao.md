@@ -787,6 +787,16 @@ o resto de outro. Os dois números voltam a zero quando o nó reinicia, e o que 
 aviso. Leitura das linhas, conferência e casos fora da cobertura:
 [runbook](../runbooks/unstable_leader.md#o-que-pode-ter-sido-descartado).
 
+### Seguidor diferente do líder (8.16.0)
+
+Atraso 0 não garante conteúdo igual: depois de uma troca de líder, um seguidor pode ter outra operação na mesma
+sequência. Ao voltar e a cada troca de líder, ele compara a última operação que tinha com a do líder. Se forem
+diferentes, emite
+`NGRID_LEADER_DIVERGENCE` em WARNING e soma em `ReplicationManager.getLeaderDivergenceCount()`. Vale um alarme para
+qualquer valor acima de zero: nada é corrigido automaticamente. Zero não prova que as réplicas são iguais, porque só a
+última sequência é comparada. O que fazer:
+[runbook](../runbooks/unstable_leader.md#seguidor-diferente-do-líder-ngrid_leader_divergence).
+
 ### Alert Engine
 
 O `NGridAlertEngine` monitora condições operacionais e dispara alertas automaticamente:

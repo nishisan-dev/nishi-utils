@@ -219,6 +219,38 @@ A linha da cessão sai antes de a cópia ser instalada. Se o vencedor cair nesse
 que tinha, aquele descarte não acontece, e as escritas continuam contando para a próxima cópia até um seguidor
 buscá-las.
 
+#### Seguidor diferente do líder: `NGRID_LEADER_DIVERGENCE`
+
+Desde a 8.16.0. Em vez de instalar uma cópia, o antigo líder, ou um seguidor que recebeu dele mais do que o novo líder
+tinha, passa a seguir o novo pelo stream. As sequências continuam, o atraso fica em 0, e o conteúdo dos dois é
+diferente. Ao voltar e a cada troca de líder, o seguidor compara a **última** operação que tinha com a do líder na mesma
+sequência, uma vez por tópico:
+
+```
+NGRID_LEADER_DIVERGENCE node=node-b leader=node-a topic=map:orders seq=10003 localEpoch=12 leaderEpoch=13 localOperationId=<uuid> leaderOperationId=<uuid> (the last operation this node held is not the one the leader holds at that sequence, so their contents differ. Nothing was changed; this node keeps following)
+```
+
+- **É só aviso.** O nó continua seguindo, elegível, e **continua diferente** até alguém agir. O acumulado é
+  `ReplicationManager.getLeaderDivergenceCount()`: qualquer valor acima de zero merece alarme.
+- **O que fazer:** o conteúdo que vale é o do líder atual. Antes de descartar o do seguidor, conferir se há nele escrita
+  confirmada que o líder não tem. Depois, refazer o seguidor a partir de uma cópia completa do líder, **um nó por vez**,
+  esperando cada um ficar em dia, e nunca no líder.
+- `NGRID_LEADER_DIVERGENCE_UNVERIFIED ... reason=<motivo>` (INFO, uma vez por tópico e mandato) diz que **não deu para
+  comparar**. Não quer dizer que são iguais:
+
+| `reason` | Por quê |
+|:---|:---|
+| `leaderPruned` | o log do líder já não tem a sequência, ou começou depois dela (acabou de instalar uma cópia) |
+| `leaderHasNoRecord` | o líder respondeu sem a operação |
+| `noLocalRecord` | este nó não tem o registro no próprio log (acabou de instalar uma cópia, por exemplo) |
+| `leaderBehind` / `leaderDraining` | o líder ainda não chegou à sequência; a comparação continua pendente e pode avisar depois |
+| `localRewound` | este nó voltou atrás na sequência antes de comparar |
+| `noAnswer` | o líder não respondeu |
+| `notAsked` | o mandato acabou antes de a pergunta sair |
+
+Zero avisos **não prova** que as réplicas são iguais. A comparação não vê divergência antiga seguida de operações comuns
+(o que já divergiu antes da 8.16.0, por exemplo), nem a escrita que só o líder aplicou e não está no log dele.
+
 ### Cenário F: Volta do líder por afinidade com `affinityHandbackMode` (D11)
 
 Com o handback orquestrado ligado (default no Cardinal), a volta do líder preferido NÃO usa os gates
@@ -261,6 +293,7 @@ de linhagem (`counter-scale desync symptom`) **desaparece** após o handback (cu
 | `averageConvergenceTimeMs` | `NGridOperationalSnapshot.averageConvergenceTimeMs()` |
 | RTT per-node | `NGridStatsSnapshot.rttMsByNode()` |
 | Cessões por dois líderes | `ReplicationManager.getDualLeaderYieldCount()` |
+| Divergências com o líder detectadas (alarme se > 0) | `ReplicationManager.getLeaderDivergenceCount()` |
 | Máximo de escritas confirmadas que cópias instaladas podem ter apagado (não é contagem; pode ser zero) | `ReplicationManager.getLocalWritesDiscardedUpperBound()` |
 
 ---
