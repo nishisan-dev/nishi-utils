@@ -41,7 +41,9 @@ import java.util.logging.Logger;
 
 /**
  * Checkpoint local periódico das séries sujas do storage node ({@code ngrrd.checkpoint}, 8.14.0, opt-in).
- * Torna a durabilidade das escritas independente do {@code FLUSH}/{@code CHECKPOINT} remoto do cliente.
+ * Faz o checkpoint das escritas sem depender do {@code FLUSH}/{@code CHECKPOINT} remoto do cliente. Em série
+ * {@code FSYNC}, o checkpoint força o disco; em {@code OS_CACHE}, só grava no cache do sistema, e o fsync ocorre no
+ * fechamento do handle.
  *
  * <h2>Ciclo</h2>
  *

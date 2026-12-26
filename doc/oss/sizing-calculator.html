@@ -735,6 +735,7 @@ spec:
   time:
     baseStepSec: 300
     timestampAlignment: epoch
+    # lateSamplePolicy: validada, mas nao aplicada pelo writer (amostra de passo anterior e sempre descartada)
     lateSamplePolicy:
       maxLatenessSec: 600
       onLate: "bucket_if_possible"

@@ -14,7 +14,8 @@ import dev.nishisan.utils.oss.api.TimestampAlignment;
  *
  * @param baseStepSec        step base (PDP) em segundos; ex.: 300 (5 min)
  * @param timestampAlignment alinhamento dos buckets — atualmente apenas EPOCH
- * @param lateSamplePolicy   política para amostras fora do step
+ * @param lateSamplePolicy   política para amostras fora do step (declarada e validada;
+ *                           o writer não a aplica, ver {@link LateSamplePolicy})
  * @param missingValue       representação de valor ausente; o valor literal "NaN"
  *                           é o padrão e deixa NaN nos pontos consolidados
  */

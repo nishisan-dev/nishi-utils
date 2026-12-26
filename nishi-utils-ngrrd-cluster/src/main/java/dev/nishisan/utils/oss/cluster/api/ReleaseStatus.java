@@ -31,7 +31,8 @@ public enum ReleaseStatus {
      * {@code CHECKPOINT} confirmou, se pedido). Em {@code MARKS}, uma falha que uma marca aberta ANTES do release já
      * colheu foi reportada por essa marca e não aparece aqui; marcas criadas durante o release não colhem as falhas
      * da série liberada. Durabilidade: sem checkpoint, ACK do dono sem fsync, a mesma garantia de uma marca de escrita;
-     * com checkpoint, fsync confirmado no dono.
+     * com checkpoint, em série {@code FSYNC} o dono confirma o fsync; em {@code OS_CACHE} o checkpoint só grava no
+     * cache do sistema, e o fsync ocorre no fechamento do handle no nó.
      */
     RELEASED,
 

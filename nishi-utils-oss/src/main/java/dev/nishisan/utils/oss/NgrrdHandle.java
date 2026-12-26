@@ -53,7 +53,10 @@ import java.util.concurrent.CompletableFuture;
  *
  * <p>{@link #close()} faz shutdown ordenado: materializa o CDP em progresso,
  * torna o objeto da série durável e encerra a thread do writer. O handle não
- * deve ser usado após {@code close()}.</p>
+ * deve ser usado após {@code close()}. Em série
+ * {@link dev.nishisan.utils.oss.api.Durability#OS_CACHE} é no fechamento que
+ * ocorre o {@code fsync}: o {@link #checkpoint()} dela só grava no cache do
+ * sistema.</p>
  */
 public interface NgrrdHandle extends AutoCloseable {
 
@@ -67,15 +70,20 @@ public interface NgrrdHandle extends AutoCloseable {
     void flush();
 
     /**
-     * Materializa o CDP em progresso como parcial e torna o objeto da série
-     * durável (fsync no disco / PUT no S3), mantendo o estado vivo. Semântica
-     * rrdtool-like: o dado fica legível antes do passo do RRA fechar.
+     * Materializa o CDP em progresso como parcial, mantendo o estado vivo.
+     * Semântica rrdtool-like: o dado fica legível antes do passo do RRA fechar.
      *
-     * <p>É um no-op de durabilidade quando nenhuma amostra foi aplicada desde o
-     * último force (idle-skip): a série já está durável naquele estado, então a
-     * re-emissão parcial (byte-idêntica) e o {@code fsync}/{@code PUT} são
-     * pulados. Não há perda de visibilidade — o slot em progresso já reflete o
-     * último estado materializado.</p>
+     * <p>Em série {@link dev.nishisan.utils.oss.api.Durability#FSYNC} (padrão),
+     * também torna o objeto da série durável (fsync no disco / PUT no S3). Em
+     * {@link dev.nishisan.utils.oss.api.Durability#OS_CACHE} (não aceita no S3),
+     * só grava no cache do sistema, e o {@code fsync} ocorre no
+     * {@link #close()}.</p>
+     *
+     * <p>É um no-op quando nenhuma amostra foi aplicada desde o último
+     * checkpoint (idle-skip): a re-emissão parcial seria byte-idêntica, então
+     * ela e o {@code fsync}/{@code PUT} são pulados. Não há perda de
+     * visibilidade — o slot em progresso já reflete o último estado
+     * materializado.</p>
      */
     void checkpoint();
 

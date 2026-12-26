@@ -494,7 +494,9 @@ else { log.warn("não entregues: {}", r.notReleased()); }
 **Durabilidade.** Sem `checkpoint`, `RELEASED` tem a mesma garantia de uma marca de escrita: **ACK do
 dono, sem fsync**. Uma queda abrupta do nó logo depois pode perder as últimas amostras; o checkpoint
 local periódico do nó (seção 6.7) só limita essa janela quando `ngrrd.checkpoint` está ligado no nó
-(desligado por padrão); sem ele, a janela não tem esse limite. Com `checkpoint: true`, a garantia é **fsync confirmado no dono**, ao custo de uma RPC por série. Sem
+(desligado por padrão); sem ele, a janela não tem esse limite. Com `checkpoint: true`, a garantia é **fsync confirmado no dono**, ao custo de uma RPC por série. Essa garantia
+vale para série `FSYNC`: em `OS_CACHE`, nem o `CHECKPOINT` nem o checkpoint local fazem `fsync`
+([o que se perde numa queda](ngrrd-cluster-operacao.md#queda-com-fsync-e-com-os_cache-o-que-se-perde)). Sem
 `checkpoint` nem `closeOnNode`, o custo do release é só local (dreno e limpeza), sem RPC por série.
 
 **Prazo e concorrência.** O `timeout` vale para dreno, checkpoint e `CLOSE`, mas **não** inclui a espera
@@ -516,7 +518,9 @@ simultâneos somam seus tetos.
   acontece depois de o callback de revogação de A terminar. O `release` precisa caber nesse callback:
   use `timeout` **menor** que o prazo do grupo (`max.poll.interval.ms` ou equivalente), com folga.
 - **Reescrita depois do offset.** B reprocessa a partir do offset confirmado. Amostras que A já tinha
-  gravado depois desse offset são reescritas; com o mesmo timestamp, vale a `lateSamplePolicy` da série.
+  gravado depois desse offset são reescritas. A `lateSamplePolicy` da série não é aplicada: amostra de um passo-base
+  anterior ao que está aberto na coluna é sempre descartada, sem erro, qualquer que seja a política declarada, e
+  amostra do passo ainda aberto é aplicada de novo.
 - **Limite: entrega sem cerca na 8.15.** Se A estourar o prazo e o grupo reatribuir P, A e B podem
   escrever ao mesmo tempo, e vale o último escritor. Desde a 8.16.0, B fecha essa janela abrindo as séries com
   `WriterOptions.epoch(client.acquireWriterEpoch(scope))`: o dono passa a responder `FENCED` às escritas de A
@@ -686,7 +690,8 @@ o TTL global, uma série de passo longo era fechada (e, portanto, recebia um che
 cada passo; com o TTL estendido, ela deixa de receber esse checkpoint. **Sem `ngrrd.checkpoint` ligado e
 sem `CHECKPOINT`/`CLOSE` do cliente**, essas séries só ganham checkpoint no despejo por
 `maxOpenHandles` ou no shutdown do nó. Se a durabilidade dessas séries dependia do fechamento por
-ociosidade, ligue o checkpoint local (seção 6.7) ou volte a `handleIdleTtlStepFactor: 0`.
+ociosidade, ligue o checkpoint local (seção 6.7) ou volte a `handleIdleTtlStepFactor: 0`. Em `OS_CACHE`, o
+checkpoint local não substitui o fechamento: só o fechamento faz `fsync`.
 
 **Contadores de churn e `NOT_OPEN` (8.15.0).** O fechamento por ociosidade e o despejo LRU **não**
 geram `NOT_OPEN`: a definição continua conhecida e a autocura reabre a série. O custo real de um TTL
@@ -942,6 +947,11 @@ espera. `READ`, `READ_PRESET`, `OPEN`, `CLOSE` e `WRITE_BATCH` não mudam. Os st
 agora carregam o próprio `ReentrantLock` (`CoordinationLocks.newStripe()`): adquiri-los não passa
 mais pelo monitor global do `CoordinationLocks`.
 
+**Durabilidade do checkpoint.** O `fsync` só acontece em série `FSYNC`. Em `OS_CACHE`, o checkpoint local e o
+`CHECKPOINT`/`FLUSH` remotos gravam no cache do sistema e não chamam `fsync`; o fechamento do handle e a imagem
+instalada no destino de uma migração chamam. O que se perde numa queda, por modo, está na
+[operação](ngrrd-cluster-operacao.md#queda-com-fsync-e-com-os_cache-o-que-se-perde).
+
 **Checkpoint local (`ngrrd.checkpoint`, opt-in).** Com `enabled: true`, o nó faz o checkpoint das
 séries sujas por conta própria e o flush periódico remoto do coordinator fica dispensável (ver a
 [operação](ngrrd-cluster-operacao.md#checkpoint-local-e-fim-do-comboio-do-flush-8140)).
@@ -1010,7 +1020,8 @@ valores estão em **milissegundos truncados**: um p99 abaixo de 1 ms aparece com
 **Falha de checkpoint no close.** Ao fechar um handle (`CLOSE` remoto, ociosidade, LRU, shutdown do
 nó), o registry faz checkpoint e close. Uma falha desse checkpoint final só é logada
 (`closeQuietly`, `WARNING`): o cliente que pediu o `CLOSE` recebe `OK` e não fica sabendo da falha.
-Quem precisa de confirmação de durabilidade deve pedir `CHECKPOINT` antes do `CLOSE`.
+Quem precisa de confirmação de durabilidade deve pedir `CHECKPOINT` antes do `CLOSE` (a confirmação só é de
+`fsync` em série `FSYNC`).
 
 ## 7. Placement (`LeastLoadedPlacementPolicy`)
 
@@ -1562,7 +1573,8 @@ faz o cliente convergir para o líder real: a convergência é da eleição do N
   migração (8.16.0) protege as séries migradas; as séries **sem** marca seguem expostas a essa regressão na coleta
   de órfãs, como antes da 8.16. O registrador de época não depende do catálogo.
 - **Durabilidade do `release` sem checkpoint.** `RELEASED` sem `checkpoint: true` é ACK do dono, sem
-  fsync (seção 5.3): uma queda abrupta do nó logo depois pode perder as últimas amostras.
+  fsync (seção 5.3): uma queda abrupta do nó logo depois pode perder as últimas amostras. Em série `OS_CACHE`,
+  `checkpoint: true` também não faz `fsync`.
 
 ### 13.2. Vermelho conhecido deste módulo
 

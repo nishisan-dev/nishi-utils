@@ -36,6 +36,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   seguidores é assíncrona. Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor
   recebê-la, e um líder novo pode assumir atrasado. `quorum` e `strictConsistency` não alteram a confirmação. A
   documentação anterior afirmava confirmação por quórum.
+- **`OS_CACHE` e o checkpoint (correção de documentação, sem mudança de comportamento):** em série `OS_CACHE`, o
+  checkpoint local e o `CHECKPOINT`/`FLUSH` remotos (inclusive `release` com `checkpoint: true`) não chamam `fsync`. A
+  documentação anterior descrevia a escrita como durável depois do ciclo local, sem essa ressalva. O que se perde em
+  queda do processo e da máquina está em
+  [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#queda-com-fsync-e-com-os_cache-o-que-se-perde).
 
 #### Mudanças de API visíveis ao usuário
 - `open` com `WriterOptions` e `createIfMissing=false` passa a lançar `IllegalArgumentException` (a cerca exige
