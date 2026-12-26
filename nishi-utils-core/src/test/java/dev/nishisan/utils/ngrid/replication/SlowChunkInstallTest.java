@@ -48,6 +48,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -59,6 +61,7 @@ import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCon
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -389,6 +392,73 @@ class SlowChunkInstallTest {
         awaitCondition(() -> frontier() == 50L, 20_000, "a cópia conclui");
     }
 
+    /**
+     * Receber um bloco novo não apaga o maior já instalado: o bloco 1 chega e falha ao gravar, a cópia recomeça, e o
+     * bloco 0 gravado de novo continua não sendo progresso.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void blocoRegravadoDepoisDeFalhaDoSeguinteNaoContaComoProgresso() throws Exception {
+        Gate gate = new Gate("yyy-leader-0", 2);
+        AtomicInteger writesOfChunkOne = new AtomicInteger();
+        handler.beforeWrite = chunk -> {
+            if (chunk.equals("yyy-leader-1") && writesOfChunkOne.getAndIncrement() == 0) {
+                throw new IllegalStateException("gravação interrompida pelo teste");
+            }
+            gate.accept(chunk);
+        };
+
+        needSnapshot(TOPIC);
+        gate.awaitEntered();
+
+        assertEquals(2, handler.resets.get());
+        awaitCondition(() -> manager.getTopicHoldStatuses().containsKey(TOPIC), 2 * G_MS + 1_000L,
+                "o bloco regravado aparece");
+        gate.open();
+        awaitCondition(() -> frontier() == 50L, 20_000, "a cópia conclui");
+    }
+
+    /**
+     * Sem thread nativa para gravar o primeiro bloco: a cadeia é abandonada na hora, e a cópia pedida depois conclui
+     * sem esperar o vigia. O nó não fica marcado com uma instalação falha, porque nada foi apagado.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void semThreadParaOPrimeiroBlocoACopiaRecomecaEConclui() throws Exception {
+        ClusterMessage request = holdFirstRequestOf(0);
+
+        answerWithoutThreads(request);
+
+        assertFalse(hasChain(), "a cadeia ficou presa sem ninguém para gravar o bloco");
+        assertFalse(((Set<?>) field("failedSnapshotInstalls").get(manager)).contains(TOPIC));
+        long deadline = System.currentTimeMillis() + 10_000L;
+        while (frontier() != 50L && System.currentTimeMillis() < deadline) {
+            needSnapshot(TOPIC);
+            Thread.sleep(100);
+        }
+        assertEquals(50L, frontier(), "a cópia não recomeçou");
+        assertEquals(0, logs.countAny(STUCK_LOG), "a cópia só recomeçou pelo vigia");
+        assertEquals(1, handler.resets.get());
+        assertEquals(chunksOf(LEADER), handler.entries);
+    }
+
+    /**
+     * Sem thread nativa no meio da cópia: nem a restauração do tópico pode ser agendada, então o vigia o libera no
+     * prazo dele, e a cópia recomeça sozinha e conclui.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void semThreadNoMeioDaCopiaOVigiaLiberaEACopiaConclui() throws Exception {
+        ClusterMessage request = holdFirstRequestOf(1);
+
+        answerWithoutThreads(request);
+
+        assertFalse(hasChain(), "a cadeia ficou presa sem ninguém para gravar o bloco");
+        awaitCondition(() -> frontier() == 50L, 4 * G_MS + 5_000L, "a cópia recomeça e conclui");
+        assertEquals(2, handler.resets.get());
+        assertEquals(chunksOf(LEADER), handler.entries);
+    }
+
     // ------------------------------------------------------------------ apoio
 
     private interface LeaderScript {
@@ -447,6 +517,31 @@ class SlowChunkInstallTest {
         script = (leader, request) -> request.payload(SyncRequestPayload.class).chunkIndex() == 1
                 && lostAt.compareAndSet(0L, System.currentTimeMillis()) ? null : chunkOf(leader, request);
         return lostAt;
+    }
+
+    /** Pede a cópia e devolve o primeiro pedido do bloco dado, ainda sem resposta. */
+    private ClusterMessage holdFirstRequestOf(int chunk) throws InterruptedException {
+        AtomicReference<ClusterMessage> held = new AtomicReference<>();
+        script = (leader, request) -> request.payload(SyncRequestPayload.class).chunkIndex() == chunk
+                && held.compareAndSet(null, request) ? null : chunkOf(leader, request);
+        needSnapshot(TOPIC);
+        awaitCondition(() -> held.get() != null, 10_000, "o bloco " + chunk + " é pedido");
+        return held.get();
+    }
+
+    /** Entrega a resposta com o pool da replicação sem conseguir criar threads. */
+    private void answerWithoutThreads(ClusterMessage request) throws ReflectiveOperationException {
+        ThreadPoolExecutor pool = (ThreadPoolExecutor) field("executor").get(manager);
+        assertTrue(pool.getPoolSize() < REPLICATION_WORKERS, "o pool já criou todas as threads: nada falharia");
+        ThreadFactory original = pool.getThreadFactory();
+        pool.setThreadFactory(task -> {
+            throw new OutOfMemoryError("sem thread nativa (teste)");
+        });
+        try {
+            assertThrows(OutOfMemoryError.class, () -> answer(request, chunkOf(LEADER, request)));
+        } finally {
+            pool.setThreadFactory(original);
+        }
     }
 
     private void heartbeats() {
