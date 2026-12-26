@@ -66,6 +66,10 @@ public final class NGridNodeBuilder {
     private boolean leaderPauseOnReclaim = false;
     private Duration bootDiscoveryWindow;
     private boolean affinityHandbackMode = false;
+    /** {@code null} until set: the {@link NGridConfig.Builder} default applies. */
+    private Duration handoverMaxDuration;
+    /** {@code null} until set: the {@link NGridConfig.Builder} default applies. */
+    private Duration handoverSnapshotTimeout;
     private java.util.List<String> priorityTopics = java.util.List.of();
     private int priority = 0;
     private Set<String> roles = Collections.emptySet();
@@ -377,6 +381,58 @@ public final class NGridNodeBuilder {
     }
 
     /**
+     * Upper bound of an affinity handback on the side that <b>serves and grants</b> it (the interim
+     * leader), passed through to {@link NGridConfig.Builder#handoverMaxDuration(Duration)}. The interim
+     * leader rejects replicated writes from the moment it accepts the request until the handback
+     * completes or this bound expires; on expiry it aborts, keeps the leadership and accepts writes again.
+     * Only relevant with {@link #affinityHandbackMode(boolean)} enabled.
+     * <p>
+     * Use the same value here and in {@link #handoverSnapshotTimeout(Duration)}, on every node: the two
+     * bounds run on different nodes, and any node may play either role.
+     * <p>
+     * When not called, the {@link NGridConfig.Builder} default applies. The value is validated by
+     * {@link NGridConfig.Builder} when the node starts.
+     *
+     * @param duration the maximum handback duration
+     * @return this builder
+     * @since 8.16.0
+     */
+    public NGridNodeBuilder handoverMaxDuration(Duration duration) {
+        this.handoverMaxDuration = Objects.requireNonNull(duration, "handoverMaxDuration");
+        return this;
+    }
+
+    /**
+     * Upper bound of an affinity handback on the side that <b>requests and copies</b> (the returning,
+     * higher-affinity candidate), passed through to
+     * {@link NGridConfig.Builder#handoverSnapshotTimeout(Duration)}. Counted from the request; on expiry the
+     * candidate abandons the attempt and stays a follower.
+     * Only relevant with {@link #affinityHandbackMode(boolean)} enabled.
+     * <p>
+     * Use the same value here and in {@link #handoverMaxDuration(Duration)}, on every node. <b>This one must
+     * never be longer than the interim leader's {@code handoverMaxDuration}</b>: the interim leader would
+     * expire first and accept writes again, and if its abort message is lost the candidate still completes
+     * the installation and takes the leadership with the older copy — two leaders, and loss of writes the
+     * interim leader already confirmed. If it is shorter nothing is lost, but if the candidate's abort message
+     * is lost the interim leader keeps rejecting writes until its own bound expires.
+     * <p>
+     * To raise the value on a running cluster, restart the nodes one at a time from the lowest to the highest
+     * leadership affinity; to reduce it, from the highest to the lowest. Wait for any handback in progress to
+     * finish before each restart.
+     * <p>
+     * When not called, the {@link NGridConfig.Builder} default applies. The value is validated by
+     * {@link NGridConfig.Builder} when the node starts.
+     *
+     * @param duration the snapshot installation timeout
+     * @return this builder
+     * @since 8.16.0
+     */
+    public NGridNodeBuilder handoverSnapshotTimeout(Duration duration) {
+        this.handoverSnapshotTimeout = Objects.requireNonNull(duration, "handoverSnapshotTimeout");
+        return this;
+    }
+
+    /**
      * Builds and starts the node.
      * <p>
      * If no data directory is specified, the build will fail for
@@ -406,6 +462,13 @@ public final class NGridNodeBuilder {
                 .bootDiscoveryWindow(bootDiscoveryWindow)
                 .affinityHandbackMode(affinityHandbackMode)
                 .priorityTopics(priorityTopics);
+
+        if (handoverMaxDuration != null) {
+            builder.handoverMaxDuration(handoverMaxDuration);
+        }
+        if (handoverSnapshotTimeout != null) {
+            builder.handoverSnapshotTimeout(handoverSnapshotTimeout);
+        }
 
         if (dataDir != null) {
             builder.dataDirectory(dataDir);

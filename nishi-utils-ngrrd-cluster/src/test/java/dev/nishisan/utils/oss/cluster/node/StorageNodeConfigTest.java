@@ -122,6 +122,72 @@ class StorageNodeConfigTest {
     }
 
     @Test
+    void prazoDaDevolucaoTemPadraoDeCentoEVinteSegundosEEConfiguravel(@TempDir Path base) {
+        assertEquals(Duration.ofSeconds(120), minimal(base).build().handbackTimeout());
+        assertEquals(StorageNodeConfig.DEFAULT_HANDBACK_TIMEOUT, minimal(base).build().handbackTimeout());
+        assertEquals(Duration.ofSeconds(300),
+                minimal(base).handbackTimeout(Duration.ofSeconds(300)).build().handbackTimeout());
+        assertThrows(NullPointerException.class, () -> minimal(base).handbackTimeout(null).build());
+    }
+
+    @Test
+    void prazoDaDevolucaoAteTrintaSegundosERecusadoCitandoAChaveEOValor(@TempDir Path base) {
+        for (Duration invalid : new Duration[] {Duration.ofSeconds(30), Duration.ofSeconds(1), Duration.ZERO,
+                Duration.ofSeconds(-1)}) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> minimal(base).handbackTimeout(invalid).build(), "valor " + invalid);
+            assertTrue(error.getMessage().contains("ngrrd.handback.timeout"), error.getMessage());
+            assertTrue(error.getMessage().endsWith(": " + invalid), error.getMessage());
+        }
+        assertEquals(Duration.ofMillis(30_001),
+                minimal(base).handbackTimeout(Duration.ofMillis(30_001)).build().handbackTimeout());
+    }
+
+    @Test
+    void prazoDaDevolucaoAcimaDoPadraoTemDeSerMenorQueODaMigracao(@TempDir Path base) {
+        for (Duration invalid : new Duration[] {Duration.ofMinutes(10), Duration.ofMinutes(11)}) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> minimal(base).handbackTimeout(invalid).build(), "valor " + invalid);
+            assertTrue(error.getMessage().contains("ngrrd.handback.timeout"), error.getMessage());
+            assertTrue(error.getMessage().contains("ngrrd.rebalance.migrationTimeout (PT10M)"), error.getMessage());
+            assertTrue(error.getMessage().endsWith(": " + invalid), error.getMessage());
+        }
+        assertEquals(Duration.ofSeconds(599),
+                minimal(base).handbackTimeout(Duration.ofSeconds(599)).build().handbackTimeout());
+        assertEquals(Duration.ofMinutes(11), minimal(base).handbackTimeout(Duration.ofMinutes(11))
+                .migrationTimeout(Duration.ofMinutes(20)).build().handbackTimeout());
+    }
+
+    @Test
+    void prazoDaDevolucaoAcimaDeUmaHoraERecusadoCitandoAChaveEOValor(@TempDir Path base) {
+        assertEquals(Duration.ofHours(1), minimal(base).migrationTimeout(Duration.ofHours(2))
+                .handbackTimeout(Duration.ofHours(1)).build().handbackTimeout());
+
+        // O último valor não cabe em milissegundos: sem o teto, o prazo nunca seria avaliado.
+        for (Duration invalid : new Duration[] {Duration.ofSeconds(3601), Duration.ofSeconds(Long.MAX_VALUE - 1)}) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> minimal(base).migrationTimeout(Duration.ofSeconds(Long.MAX_VALUE))
+                            .handbackTimeout(invalid).build(), "valor " + invalid);
+            assertTrue(error.getMessage().contains("ngrrd.handback.timeout"), error.getMessage());
+            assertTrue(error.getMessage().contains("PT1H"), error.getMessage());
+            assertTrue(error.getMessage().endsWith(": " + invalid), error.getMessage());
+        }
+    }
+
+    @Test
+    void migracaoComPrazoCurtoContinuaSubindoSemAChaveDaDevolucao(@TempDir Path base) {
+        StorageNodeConfig withoutKey = minimal(base).migrationTimeout(Duration.ofSeconds(60)).build();
+        assertEquals(Duration.ofSeconds(60), withoutKey.migrationTimeout());
+        assertEquals(Duration.ofSeconds(120), withoutKey.handbackTimeout());
+
+        // O limite superior é só de quem sobe o prazo: abaixo ou igual ao padrão, a migração curta não o recusa.
+        assertEquals(Duration.ofSeconds(90), minimal(base).migrationTimeout(Duration.ofSeconds(60))
+                .handbackTimeout(Duration.ofSeconds(90)).build().handbackTimeout());
+        assertThrows(IllegalArgumentException.class, () -> minimal(base).migrationTimeout(Duration.ofSeconds(60))
+                .handbackTimeout(Duration.ofSeconds(121)).build());
+    }
+
+    @Test
     void seriesObjectPrefixDefaultVemDoOssNaoDeUmLiteral(@TempDir Path base) {
         // MÉDIO-6 do Refuter: o default não pode ser um literal duplicado aqui — precisa vir do próprio
         // ObjectNaming do oss (que hoje resolve para "series").
@@ -202,13 +268,15 @@ class StorageNodeConfigTest {
                 c.placementInspectTimeout(), c.volumeWriteMode());
 
         assertEquals(LocalCheckpointSettings.disabled(), legacy.localCheckpoint());
+        assertEquals(Duration.ofSeconds(120), legacy.handbackTimeout());
         assertEquals(c.volumeWriteMode(), legacy.volumeWriteMode());
         assertEquals(c.nodeId(), legacy.nodeId());
     }
 
     @Test
     void construtorDeCompatibilidadeDa8150DeixaADefinicaoPersistidaNoPadrao(@TempDir Path base) {
-        StorageNodeConfig c = minimal(base).definitions(DefinitionSettings.disabled()).build();
+        StorageNodeConfig c = minimal(base).definitions(DefinitionSettings.disabled())
+                .handbackTimeout(Duration.ofSeconds(300)).build();
         StorageNodeConfig legacy = new StorageNodeConfig(c.nodeId(), c.host(), c.port(), c.seed(), c.peers(),
                 c.dataDir(), c.priority(), c.volumeDir(), c.volumeName(), c.shardCount(), c.segmentBytes(),
                 c.initialShardCapacityBytes(), c.capacityBytes(), c.statusReportInterval(), c.nodeStatusStaleAfter(),
@@ -223,6 +291,7 @@ class StorageNodeConfigTest {
 
         assertEquals(DefinitionSettings.defaults(), legacy.definitions());
         assertEquals(WriterFencing.UnfencedWrites.REJECT, legacy.unfencedWrites());
+        assertEquals(Duration.ofSeconds(120), legacy.handbackTimeout());
         assertEquals(DefinitionSettings.defaults(), minimal(base).build().definitions());
         assertEquals(c.handleIdleTtlStepFactor(), legacy.handleIdleTtlStepFactor());
     }

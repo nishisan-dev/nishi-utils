@@ -191,6 +191,15 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `ngrid.lineage`), com prévia que mostra o hold ambíguo, o aceite pendente e o bootstrap parado. Marcador
   `NGRRD_NGRID_LINEAGE`.
 
+#### Prazo da devolução de liderança
+- Chave opcional **`ngrrd.handback.timeout`** (`StorageNodeConfig.handbackTimeout`, padrão `120s`, sem mudança para
+  quem não a usa): prazo da devolução de liderança ao nó de maior afinidade, para catálogos cuja cópia não cabe em
+  120 s. Um valor só vale para os dois lados, quem concede e quem copia; use o mesmo em todos os nós. A subida falha
+  se ele for `<= 30s`, se passar de `1h` ou se, acima do padrão, não for menor que `ngrrd.rebalance.migrationTimeout`.
+  Durante a devolução a escrita replicada fica recusada, então o prazo é também o teto dessa pausa; o
+  `client.retryTimeout` dos clientes precisa ser maior. Como medir, a ordem de reinício e o que ajustar junto:
+  [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#prazo-da-devolução-de-liderança-ngrrdhandbacktimeout).
+
 #### Marcadores de log novos
 - Custódia: `NGRRD_CUSTODY_*`, `NGRRD_FINISH_IDENTITY_MISMATCH`, `NGRRD_MIGRATION_BACKOFF`,
   `NGRRD_DRAIN_BLOCKED_CUSTODY`, `NGRRD_MIGRATE_COMMIT_*`, `NGRRD_SERIES_KEY_SLASH`.
@@ -212,6 +221,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `computeIfAbsent` no relay e no `ResendLogStore`, para não prender carriers de virtual threads. Fetch pendente do
   seguidor com prazo, sem reenvio.
 - `NQueue` pode ser fechada sem a compactação final.
+- `NGridNodeBuilder` ganha `handoverMaxDuration(Duration)` e `handoverSnapshotTimeout(Duration)`, os prazos da
+  devolução de liderança em quem concede e em quem copia. Antes só o `NGridConfig.Builder` os expunha. Sem as
+  chamadas, o padrão continua 120 s.
 
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the

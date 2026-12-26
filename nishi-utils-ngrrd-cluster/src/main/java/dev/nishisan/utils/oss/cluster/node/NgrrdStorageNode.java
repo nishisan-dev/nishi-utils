@@ -294,6 +294,9 @@ public final class NgrrdStorageNode implements Closeable {
                     // a cauda do perdedor (flips do catálogo já confirmados sumiam e a série migrada era
                     // recriada vazia na origem — achado do RebalanceClusterTest com log FINE).
                     .affinityHandbackMode(cfg.affinityHandbackMode())
+                    // Um valor só para os dois lados da devolução: quem serve e quem copia desistem no mesmo prazo.
+                    .handoverMaxDuration(cfg.handbackTimeout())
+                    .handoverSnapshotTimeout(cfg.handbackTimeout())
                     // Issue #178: entre dois sobreviventes com fronteiras incomparáveis (cada um com uma op
                     // que o outro não tem), o CATÁLOGO decide — perder uma op de status (`ngrrd.nodes`,
                     // regravada a cada tick) é irrelevante; perder um flip do catálogo perde uma migração.
