@@ -402,8 +402,11 @@ class WriteDispatcherStalledNodeTest {
         assertTrue(dispatcher.nodeStalled(A));
         clock.advance(SWEEP_CHECK_MS);
 
-        Await.untilTrue("geração antiga de x fora do spill", AWAIT, () -> spill.liveSamples() == 2L * BATCH);
-        assertEquals(2L * BATCH, dispatcher.spilledPending("y"), "y fica");
+        // Outro envio a A pode falhar aqui: com a memória vazia por um instante, o reabastecimento leva um lote de y do
+        // spill para ela, então o que resta de y no spill não é fixo. Com a geração antiga ainda lá, o spill tem mais que
+        // o que resta de y. Que nada de y se perde, a entrega no fim prova.
+        Await.untilTrue("geração antiga de x fora do spill", AWAIT,
+                () -> spill.liveSamples() == dispatcher.spilledPending("y"));
         assertEquals(rounds, dispatcher.samplesFailed(), "a geração antiga, contada uma vez, na troca");
 
         cluster.down.remove(A);
