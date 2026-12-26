@@ -2169,8 +2169,10 @@ Resumo das decisões que valem para o operador:
   nele, divergem. Se a cauda não importa, aceite a linhagem do líder nesses nós; se importa, pare o líder.
 - **Quanto esperar pelo sinal.** `ngridHeld=`/`ngridHoldDiverged=` aparecem no próximo `NGRRD_NODE_STATUS`
   (`statusReportInterval`, padrão 10 s). `ngridBootstrapPending=` só depois de o tópico ficar **parado** por mais de
-  15 s (`SYNC_STUCK_TIMEOUT_MS` do core, sem chave): conte até ~25 s antes de concluir que não há nada. A prévia do
-  `ngrid-accept-leader-lineage` lê o nó na hora e mostra o estado depois dos 15 s.
+  15 s (`SYNC_STUCK_TIMEOUT_MS` do core, sem chave): conte até ~25 s antes de concluir que não há nada. Com um bloco
+  da cópia ainda em gravação, que conta como progresso por até 60 s, conte até ~70 s; nesse caso o log do nó tem
+  `NGRID_SNAPSHOT_CHUNK_SLOW topic= chunk= elapsedMs=` a partir de 15 s (disco lento ou muitos tópicos copiando
+  juntos). A prévia do `ngrid-accept-leader-lineage` lê o nó na hora e segue os mesmos 15 s e 60 s.
 - **A4, hold não confiável deixa o nó inelegível.** Um tópico armado para bootstrap por motivo não confiável
   (`UNCLEAN`, `MISSING_STATE`, `INSTALL_STARTED`) contra um líder que responde rótulo 0 fica armado: o nó recusa o
   snapshot vazio e não é elegível a líder enquanto o tópico não instalar. Visível como `BOOTSTRAP_PENDING` (e em

@@ -1368,7 +1368,9 @@ ao operador do ngrrd por três caminhos:
   snapshot (o nó não é elegível a líder até lá), já incluídos em `ngrid.topicsHeldAgainstLeader`. O quinto,
   `ngrid.topicsBootstrapPending`, também só deste módulo e também incluído nos segurados, conta os tópicos com o
   bootstrap **parado** (`BOOTSTRAP_PENDING`): armado, por qualquer motivo, há mais de 15 s e sem progresso da
-  instalação nos últimos 15 s (o prazo `SYNC_STUCK_TIMEOUT_MS` do core, sem chave de configuração). Uma instalação
+  instalação nos últimos 15 s (o prazo `SYNC_STUCK_TIMEOUT_MS` do core, sem chave de configuração). Um bloco da cópia
+  ainda em gravação conta como progresso por até 60 s; a partir de 15 s o nó avisa no log com
+  `NGRID_SNAPSHOT_CHUNK_SLOW` (disco lento ou muitos tópicos copiando juntos). Uma instalação
   rotineira que avança nunca aparece; o nó não é elegível a líder enquanto o tópico não instala;
 - os mesmos valores no fim da linha `NGRRD_NODE_STATUS`: `ngridHeld=`, `ngridHoldDiverged=`,
   `ngridHandbackBlocked=`, `ngridAcceptPending=` e `ngridBootstrapPending=`;
@@ -1467,8 +1469,10 @@ ngrid-accept-leader-lineage storage-2 --topic map:ngrrd.catalog --expect-leader 
 - **Bootstrap parado (`BOOTSTRAP_PENDING`).** Um tópico armado para bootstrap, por qualquer motivo, que passa de
   15 s sem progresso da instalação (prazo `SYNC_STUCK_TIMEOUT_MS` do core, sem chave de configuração) aparece em
   `ngridBootstrapPending=` no `NGRRD_NODE_STATUS` e na prévia, com o motivo (`motivo do bootstrap X`). Antes dos
-  15 s, ou enquanto a instalação avança, nada aparece: espere esse tempo antes de concluir que está parado. O que
-  fazer depende do motivo:
+  15 s, ou enquanto a instalação avança, nada aparece: espere esse tempo antes de concluir que está parado. Se o
+  log do nó tem `NGRID_SNAPSHOT_CHUNK_SLOW` para o tópico, a cópia espera um bloco lento (disco lento ou muitos tópicos copiando
+  juntos) e o tópico só aparece depois de 60 s nesse bloco: olhe o disco do nó antes de aceitar a linhagem do líder.
+  O que fazer depende do motivo:
   - motivo **não confiável** (`UNCLEAN`, `MISSING_STATE`, `INSTALL_STARTED`): se o líder não tem o tópico, ele
     responde o snapshot com rótulo 0 e o nó o recusa (`NGRID_LEADER_MISSING_TOPIC ... action=hold` no log do nó). Aí
     aceitar a linhagem do líder resolve: a prévia sai com `0` e o `--confirm` instala o tópico vazio do líder. Se o
