@@ -195,6 +195,7 @@ class LeaderApplyCrossTopicWriteTest {
 
             node.handler(STALLED).heal("stuck");
             stuck.get(10, TimeUnit.SECONDS);
+            node.awaitNothingPending(); // até lá a fila de duas posições ainda está cheia
             node.write(STALLED, "after").get(10, TimeUnit.SECONDS);
             assertEquals(List.of("stuck", "from-t1", "from-t2", "after"), node.handler(STALLED).applied);
         }

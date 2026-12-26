@@ -33,7 +33,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -176,7 +175,7 @@ class LeaderApplyOrderTest {
             TopicHoldTestSupport.awaitCondition(() -> node.frontier(TOPIC) == 3L, 10_000,
                     "as operações expiradas ainda são aplicadas, na vez delas");
             assertEquals(List.of("before", "slow", "behind"), handler.applied);
-            assertFalse(node.hasTrackedApplies());
+            node.awaitNothingPending();
             assertEquals(3L, node.snapshotLabel(TOPIC));
         }
     }

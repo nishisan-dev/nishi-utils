@@ -146,8 +146,7 @@ class LeaderApplyReentrancyTest {
             assertEquals(List.of("inner", "after"), handler.applied, "a de dentro entra na vez dela, e o tópico anda");
             assertEquals(1, handler.attempts("outer"), "a de fora não é repetida");
             assertEquals(3L, node.frontier(TOPIC));
-            assertEquals(0, node.manager.getPendingOperationsCount());
-            assertFalse(node.hasTrackedApplies());
+            node.awaitNothingPending();
             assertTrue(log.contains(Level.SEVERE, "NGRID_LEADER_APPLY_FAILED topic=" + TOPIC + " seq=1"),
                     "o líder ficou sem uma escrita que os seguidores aplicam: o log diz qual");
         }

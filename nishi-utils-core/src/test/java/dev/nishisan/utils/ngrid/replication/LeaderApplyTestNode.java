@@ -268,11 +268,21 @@ final class LeaderApplyTestNode implements AutoCloseable {
 
     /** Se alguma aplicação local do líder está registrada como em voo. */
     @SuppressWarnings("unchecked")
-    boolean hasTrackedApplies() throws ReflectiveOperationException {
-        Field field = ReplicationManager.class.getDeclaredField("localAppliesInFlightByTopic");
-        field.setAccessible(true);
-        Map<String, NavigableSet<Long>> tracked = (Map<String, NavigableSet<Long>>) field.get(manager);
-        return tracked.values().stream().anyMatch(sequences -> !sequences.isEmpty());
+    boolean hasTrackedApplies() {
+        try {
+            Field field = ReplicationManager.class.getDeclaredField("localAppliesInFlightByTopic");
+            field.setAccessible(true);
+            Map<String, NavigableSet<Long>> tracked = (Map<String, NavigableSet<Long>>) field.get(manager);
+            return tracked.values().stream().anyMatch(sequences -> !sequences.isEmpty());
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Quem escreveu recebe o resultado pouco antes de a operação sair das contas do nó. */
+    void awaitNothingPending() throws InterruptedException {
+        TopicHoldTestSupport.awaitCondition(() -> manager.getPendingOperationsCount() == 0 && !hasTrackedApplies(),
+                10_000, "nenhuma operação deve ficar pendente");
     }
 
     @Override

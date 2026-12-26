@@ -189,7 +189,9 @@ class DemotedLeaderApplyTest {
                     "a fila que estava atrás não adia o snapshot nem entra sobre ele");
             assertEquals(1, TopicHoldTestSupport.syncRequests(node.transport, TOPIC), "bastou um pedido");
             assertFalse(node.hasTrackedApplies());
-            assertEquals(10L, node.manager.getRelayStreamCursor(TOPIC));
+            // A instalação muda a fronteira antes do cursor.
+            TopicHoldTestSupport.awaitCondition(() -> node.manager.getRelayStreamCursor(TOPIC) == 10L, 10_000,
+                    "o cursor recomeça no rótulo do snapshot");
         }
     }
 
