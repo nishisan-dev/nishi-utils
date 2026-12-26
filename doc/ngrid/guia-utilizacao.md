@@ -1028,7 +1028,10 @@ a vazão, porque eles não disputam entre si.
 `LeaderSyncingException`, e não fica no op-log. A 8.15.0 não tinha limite. Uma operação que espera mais que o prazo
 falha com `TimeoutException` para quem escreveu e é aplicada mesmo assim, como antes.
 
-**Fechamento.** `stop()` e `close()` esperam a fila do líder esvaziar, por até 5 s no total. Medido com o nó liderando:
+**Fechamento.** `stop()` e `close()` esperam a fila do líder esvaziar, por até 5 s somando todos os tópicos. `close()`
+ainda espera até 3 s pelas threads que não terminaram: um `apply` preso soma cerca de 8 s ao fechamento. Outras tarefas
+presas podem somar mais, como já podiam: um `onHandoverPrepare` da aplicação e as threads que aplicam o que vem do líder
+quando o nó é seguidor. Medido com o nó liderando:
 
 | Situação | 8.15.0 | 8.16.0 |
 |---|---|---|

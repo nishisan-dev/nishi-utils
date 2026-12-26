@@ -36,12 +36,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   seguidores é assíncrona. Uma escrita confirmada pode se perder numa queda abrupta do líder antes de algum seguidor
   recebê-la, e um líder novo pode assumir atrasado. `quorum` e `strictConsistency` não alteram a confirmação. A
   documentação anterior afirmava confirmação por quórum.
-- **Disco do líder falhando deixa o tópico indisponível para escrita (mudança de comportamento).** A escrita que não
+- **Com o disco do líder falhando, o tópico deixa de aceitar escritas (mudança de comportamento).** A escrita que não
   consegue ser aplicada é repetida até o disco voltar: quem a fez recebe `TimeoutException` ao fim do prazo da operação,
   e as seguintes do mesmo tópico são recusadas na chamada com `LeaderSyncingException`. Quando o disco volta, o líder
   aplica a pendente em até 1 s e volta a aceitar escritas sozinho. A 8.15.0 aceitava todas, falhava uma a uma na hora
-  com o erro de disco, e o líder ficava sem elas para sempre, enquanto os seguidores as tinham. Ver "Tópico parado por
-  falha ao aplicar no líder" no guia do NGrid.
+  com o erro de disco, e o líder ficava sem elas para sempre, enquanto os seguidores as tinham. A exceção é o handler
+  que escreve em outro tópico antes de tocar o disco: ali o tópico continua aceitando, e o líder perde uma operação
+  atrás da outra enquanto o disco falha, como na 8.15.0. Ver "Tópico parado por falha ao aplicar no líder" no guia do
+  NGrid.
 
 #### Mudanças de API visíveis ao usuário
 - `open` com `WriterOptions` e `createIfMissing=false` passa a lançar `IllegalArgumentException` (a cerca exige
