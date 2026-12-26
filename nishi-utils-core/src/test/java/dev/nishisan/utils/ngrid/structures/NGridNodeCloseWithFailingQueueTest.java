@@ -43,14 +43,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * O fechamento do nó informa a fila que não fechou direito, fecha todo o resto e não marca o encerramento como
- * limpo: a posição aplicada já conta os itens que a fila não gravou, e um seguidor que confiasse nela ficaria sem eles.
+ * O fechamento do nó informa a fila que não fechou direito e fecha todo o resto. Uma fila que falha não tira a marca
+ * de encerramento limpo, como na v8.15.0: os itens dela que estavam só em memória não voltam. Sem a marca, o nó
+ * descartaria também os mapas e as filas que fecharam bem e, com todos os nós em falha, não haveria de onde copiar.
  */
 class NGridNodeCloseWithFailingQueueTest {
 
@@ -69,6 +69,7 @@ class NGridNodeCloseWithFailingQueueTest {
         List<NQueue<Serializable>> storages = new ArrayList<>();
         try {
             awaitLeader(node);
+            awaitBootstrapReleased(node);
             node.getMap(MAP_NAME, String.class, String.class).put("k", "v");
             // A ordem em que close() percorre as filas: a do meio é a que falha.
             names = new ArrayList<>(node.getQueueNames());
@@ -87,7 +88,7 @@ class NGridNodeCloseWithFailingQueueTest {
 
         IOException failure = assertThrows(IOException.class, node::close);
         assertTrue(failure.getMessage().startsWith("1 elements"), failure.getMessage());
-        assertFalse(Files.exists(cleanMarker()), "sem o marcador, o próximo início busca o estado com o líder");
+        assertTrue(Files.exists(cleanMarker()), "a fila que falhou não tira a marca de encerramento limpo");
 
         NQueueFaults.clear(storages.get(1));
         for (NQueue<Serializable> storage : storages) {
@@ -190,7 +191,7 @@ class NGridNodeCloseWithFailingQueueTest {
     }
 
     /**
-     * Espera a retomada após o encerramento sem marcador terminar. O nó recém-eleito só dispensa a busca do
+     * Espera terminar a retomada de um nó que subiu sem o marcador, como na primeira subida. O nó recém-eleito só dispensa a busca do
      * estado na volta seguinte da aplicação de cada tópico (até 100 ms); fechado antes disso, ele não marca o
      * encerramento como limpo, de propósito, e o teste mediria essa janela em vez do fechamento das filas.
      */

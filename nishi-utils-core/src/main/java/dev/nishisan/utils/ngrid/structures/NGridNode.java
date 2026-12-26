@@ -958,14 +958,12 @@ public final class NGridNode implements Closeable {
             return;
         }
         IOException first = null;
-        boolean queuesClosed = true;
         for (Map.Entry<String, DistributedQueue<Serializable>> entry : queues.entrySet()) {
             try {
                 entry.getValue().close();
             } catch (IOException | RuntimeException e) {
                 // Every queue is closed no matter which one failed: the rest of this method depends on it.
                 LOGGER.log(Level.WARNING, "Failed to close queue " + entry.getKey(), e);
-                queuesClosed = false;
                 if (first == null) {
                     first = e instanceof IOException io ? io : new IOException("Failed to close queue "
                             + entry.getKey(), e);
@@ -1009,10 +1007,8 @@ public final class NGridNode implements Closeable {
         }
         // 8.10.1: only now is the handlers' durable state (the NMap WALs) drained; a kill before this
         // point leaves no clean marker, so the next start bootstraps instead of trusting an incomplete WAL.
-        // The same goes for a queue that failed to close: elements it had confirmed in memory may be missing
-        // from its log, while the applied position already counts them.
         if (replicationManager != null) {
-            replicationManager.markCleanShutdownIfEligible(mapServicesFailure == null && queuesClosed);
+            replicationManager.markCleanShutdownIfEligible(mapServicesFailure == null);
         }
         if (virtualThreadStallProbe != null) {
             virtualThreadStallProbe.close();
