@@ -85,6 +85,25 @@ public class ReplicationManager
     // one-tick-per-op on leader commit) and could not be compared across roles or topics.
     /** Operations produced by this node since it last took leadership (revisão #178: fresh-leader yield). */
     private final java.util.concurrent.atomic.AtomicLong producedSinceElection = new java.util.concurrent.atomic.AtomicLong();
+    /**
+     * 8.16.0: what this node appended to its op-log in the current leadership term, per topic. Diagnostic only
+     * ({@code NGRID_DUAL_LEADER_TAIL_DISCARDED}). Kept apart from {@code producedSinceElection}, which feeds the
+     * election, is not per topic and also counts emissions whose op-log append failed. Replaced when the node leaves
+     * leadership, not on promotion: a write accepted before the promotion finishes belongs to the new term.
+     */
+    private volatile LeaderTermTally leaderTermTally = new LeaderTermTally();
+    /**
+     * Epoch this node was elected with. Read at the election because, by the time it yields, the coordinator may
+     * already have adopted the rival's epoch. Guarded by the coordinator's {@code leaderComputationLock}.
+     */
+    private long leaderTermEpoch;
+    /** From the yield hook until the demotion that follows it, on the same thread. Same guard as above. */
+    private boolean dualLeaderYieldUnreported;
+    /**
+     * 8.16.0: writes this node produced as leader and what each follower is known to hold of them. Diagnostic only
+     * ({@code NGRID_SNAPSHOT_MAY_DISCARD_LOCAL_WRITES}).
+     */
+    private final OwnWriteLedger ownWriteLedger = new OwnWriteLedger();
     private final java.util.concurrent.atomic.AtomicLong leadershipGeneration = new java.util.concurrent.atomic.AtomicLong();
     private final Set<String> syncingTopics = ConcurrentHashMap.newKeySet();
     // Janitor state: timestamp (millis) of the LAST sync activity per topic — updated on every
@@ -485,6 +504,11 @@ public class ReplicationManager
     // an ingestion artifact (or legacy on-disk damage) and the missing range still lives in the leader's
     // durable op-log — re-fetching it is orders of magnitude cheaper than a snapshot bootstrap.
     private final java.util.concurrent.atomic.AtomicLong relayRefetchCount = new java.util.concurrent.atomic.AtomicLong(
+            0);
+    // Dual-leader yields of this node, and the most local writes the installed copies may have erased (8.16.0).
+    private final java.util.concurrent.atomic.AtomicLong dualLeaderYieldCount = new java.util.concurrent.atomic.AtomicLong(
+            0);
+    private final java.util.concurrent.atomic.AtomicLong localWritesDiscardedUpperBound = new java.util.concurrent.atomic.AtomicLong(
             0);
     // Rate-limit for the not-the-leader fetch refusal warning (issue tems#9, D9).
     private volatile long lastFetchRefusalLogMs = 0L;
@@ -1300,6 +1324,8 @@ public class ReplicationManager
                                 + "); write not durable in the stream source"));
                 return;
             }
+            leaderTermTally.record(operation.topic, seq); // before the commit: never below what was confirmed
+            ownWriteLedger.produced(operation.topic, seq);
 
             // RELAY_STREAM does NOT push: the leader records the op in its durable op-log (the binlog,
             // appended above and indexed in completeOperation) and followers PULL it as a sequential
@@ -1605,6 +1631,7 @@ public class ReplicationManager
         if (!chunk.hasMore()) {
             activeSyncWatermark.remove(syncKey);
             handler.releaseSnapshotSession(syncKey);
+            ownWriteLedger.snapshotServed(message.source(), payload.topic(), seq);
         }
 
         SyncResponsePayload responsePayload = new SyncResponsePayload(payload.topic(), seq, payload.chunkIndex(),
@@ -1777,6 +1804,7 @@ public class ReplicationManager
                                 if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);
                                 return;
                             }
+                            long localBeforeCutover = currentLeaderTopicSequence(topic); // the cutover re-anchors it
                             boolean completedBootstrap = completeSnapshotCutover(topic, payload.sequence(),
                                     install.handbackAttempt != 0L);
                             Runnable afterCutover = AFTER_SNAPSHOT_CUTOVER_FOR_TEST;
@@ -1784,6 +1812,8 @@ public class ReplicationManager
                                 afterCutover.run();
                             }
                             handler.onSnapshotCommitted();
+                            reportLocalWritesAtRisk(topic, source, localBeforeCutover, payload.sequence(),
+                                    install.handbackAttempt != 0L);
                             physicalSnapshotInstalls.remove(topic, install);
                             finishSyncChain(topic);
                             LOGGER.info(() -> "Sync completed for " + topic + ". Final sequence: " + payload.sequence());
@@ -1828,6 +1858,28 @@ public class ReplicationManager
                 snapshotLifecycleLock.unlock();
             }
         }
+    }
+
+    /**
+     * Warns that the copy just installed may have erased writes this node confirmed as leader (8.16.0). The single
+     * point where every install ends (handback, dual-leader yield, resync), so one episode is counted once. Silent for
+     * a node that was only behind. Memory only; decides nothing.
+     */
+    private void reportLocalWritesAtRisk(String topic, NodeId source, long local, long installed, boolean handback) {
+        OwnWriteLedger.AtRisk atRisk = ownWriteLedger.replacedBySnapshotOf(source, topic);
+        if (atRisk.sequences().isEmpty()) {
+            return;
+        }
+        long atMost = atRisk.sequences().count();
+        localWritesDiscardedUpperBound.addAndGet(atMost);
+        LOGGER.warning(() -> "NGRID_SNAPSHOT_MAY_DISCARD_LOCAL_WRITES node=" + transport.local().nodeId() + " topic="
+                + topic + " source=" + source + " sourceEpoch=" + coordinator.getTrackedLeaderEpoch() + " atMost="
+                + atMost + " seq=[" + atRisk.sequences() + "] local=" + local + " installed=" + installed
+                + " sourceReportedUpTo=" + (atRisk.sourceReportedUpTo() < 0L ? "unknown" : atRisk.sourceReportedUpTo())
+                + " handback=" + handback + ": at most " + atMost + " locally confirmed writes MAY have been discarded"
+                + " (upper bound, not a count; the actual number may be zero, since the last report of the source may"
+                + " lag behind what it holds, by up to one stream batch (" + config.relayStreamFetchBatch()
+                + ") per term)");
     }
 
     private boolean isCurrentSnapshotInstall(String topic, SnapshotInstall install) {
@@ -3895,6 +3947,7 @@ public class ReplicationManager
         String topic = request.topic();
         long from = Math.max(1L, request.fromSequence());
         int maxBatch = Math.min(Math.max(1, request.maxBatch()), config.resendLogReadBatchMax());
+        ownWriteLedger.fetchReceived(message.source(), topic, from);
 
         ResendLog log = store.logFor(topic);
         long oldest = log.oldestSequence();
@@ -3917,6 +3970,9 @@ public class ReplicationManager
             noteFollowerAheadDetectedByLeader(message.source(), topic, from - 1L, hwm);
         }
 
+        if (!frames.isEmpty()) {
+            ownWriteLedger.batchServed(message.source(), topic, from, from + frames.size() - 1L);
+        }
         RelayStreamBatchPayload batch = new RelayStreamBatchPayload(topic, from, frames, hwm, oldest, needSnapshot);
         transport.send(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream",
                 transport.local().nodeId(), message.source(), batch));
@@ -4114,6 +4170,36 @@ public class ReplicationManager
      */
     public long getRelayRefetchCount() {
         return relayRefetchCount.get();
+    }
+
+    /**
+     * Number of times this node ceded leadership to a higher-affinity rival in a dual-leader resolution, each one
+     * logged as {@code NGRID_DUAL_LEADER_TAIL_DISCARDED} (8.16.0). Other ways of losing leadership do not count. The
+     * operations at stake enter {@link #getLocalWritesDiscardedUpperBound()} when the rival's copy is installed.
+     *
+     * @return the cumulative count of dual-leader yields since this instance was created
+     */
+    public long getDualLeaderYieldCount() {
+        return dualLeaderYieldCount.get();
+    }
+
+    /**
+     * The <b>most</b> writes this node confirmed as leader that the copies it installed afterwards may have erased,
+     * each install logged as {@code NGRID_SNAPSHOT_MAY_DISCARD_LOCAL_WRITES} (8.16.0). This is an upper bound, not a
+     * count: the actual number may be lower, or zero. The node only knows what the source of the copy holds from the
+     * last stream request it answered as leader, which may lag behind what the source already received (after a change
+     * of leader under continuous writes, by up to one {@code relayStreamFetchBatch} per topic and term), and operations appended but not confirmed yet
+     * enter too.
+     *
+     * <p>Every install that replaces local state enters here once, whatever led to it (handback, dual-leader yield,
+     * resync). Not covered: what this node produced before its last restart, even a clean one, and what the source
+     * reported to hold and lost afterwards (its host failed before syncing the relay to disk, or it installed the copy
+     * of another leader).
+     *
+     * @return the cumulative upper bound since this instance was created
+     */
+    public long getLocalWritesDiscardedUpperBound() {
+        return localWritesDiscardedUpperBound.get();
     }
 
     /**
@@ -4455,6 +4541,10 @@ public class ReplicationManager
         }
         NodeId localId = transport.local().nodeId();
         NodeId previousLeader = lastLeader.getAndSet(newLeader);
+        if (localId.equals(newLeader)) {
+            leaderTermEpoch = coordinator.getLeaderEpoch();
+            ownWriteLedger.termStarted();
+        }
         if (!localId.equals(newLeader)) {
             // Lock order (8.16.0): this listener runs under the coordinator's leaderComputationLock, and the snapshot
             // cutover holds snapshotLifecycleLock while it reaches the coordinator. The chains are invalidated here and
@@ -4495,6 +4585,7 @@ public class ReplicationManager
                 clearReclaimQuiesce();
             }
             failAllPending("Lost leadership to " + newLeader);
+            closeLeaderTermTally(newLeader);
             return;
         }
         if (!snapshotInstalls.isEmpty() || !physicalSnapshotInstalls.isEmpty()) {
@@ -4942,12 +5033,35 @@ public class ReplicationManager
             return;
         }
         dualLeaderYielding = true;
+        dualLeaderYieldUnreported = true; // reported by the demotion that follows (closeLeaderTermTally)
         for (String topic : handlers.keySet()) {
             armBootstrap(topic, BootstrapReason.YIELD);
         }
         LOGGER.warning(() -> "Dual-leader yield: topics " + handlers.keySet() + " marked for"
                 + " bootstrap resync; the locally produced dual-window tail will be discarded"
                 + " (issue tems#9, D10c)");
+    }
+
+    /**
+     * Closes the production tally of the term that just ended and, when it ended in a dual-leader yield, reports what
+     * is about to be discarded (8.16.0). Runs at the demotion and not in {@link #onDualLeaderYield}: between the two
+     * this node still answers as leader and confirms writes. Memory only; decides nothing.
+     *
+     * <p>A write that passed the leadership check and is only emitted from this point on is not in the report: it
+     * enters the next tally, or none.
+     */
+    private void closeLeaderTermTally(NodeId newLeader) {
+        LeaderTermTally ended = leaderTermTally;
+        leaderTermTally = new LeaderTermTally();
+        if (!dualLeaderYieldUnreported) {
+            return;
+        }
+        dualLeaderYieldUnreported = false;
+        long cededEpoch = leaderTermEpoch;
+        List<LeaderTermTally.TopicTail> tails = ended.tails();
+        dualLeaderYieldCount.incrementAndGet(); // the operations are counted once, by the install that follows
+        LOGGER.warning(() -> "NGRID_DUAL_LEADER_TAIL_DISCARDED node=" + transport.local().nodeId()
+                + " rival=" + newLeader + " epoch=" + cededEpoch + " " + LeaderTermTally.describe(tails));
     }
 
     /** Abort without handoff: release the pause and arm the re-engagement cooldown. */
@@ -5447,6 +5561,7 @@ public class ReplicationManager
             return;
         }
         {
+            ownWriteLedger.handedOver(topic);
             sequenceByTopic.computeIfAbsent(topic, k -> new java.util.concurrent.atomic.AtomicLong())
                     .set(watermark);
             acquireSequenceLock();
