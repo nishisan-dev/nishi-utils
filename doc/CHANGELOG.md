@@ -49,7 +49,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 #### Alertas, estados e sinais novos para o operador
 - Alertas do NGrid: `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL); `TOPIC_HELD_AGAINST_LEADER` (WARNING), que
   inclui o `BOOTSTRAP_PENDING` — tópico armado para bootstrap e parado, exposto depois de G = 15 s sem progresso de
-  instalação (o sinal pode levar até ~25 s para aparecer no `NGRRD_NODE_STATUS`).
+  instalação (o sinal pode levar até ~25 s para aparecer no `NGRRD_NODE_STATUS`; até ~70 s se houver um bloco da
+  cópia ainda em gravação, que conta como progresso por até 60 s).
 - `NGRRD_CUSTODY_COPY_RETAINED_STALE`: cópia marcada retida há mais de 1 h (no máximo um aviso a cada 10 min por nó).
 - `NGRRD_NODE_STATUS` ganha `ngridHeld=`, `ngridHoldDiverged=`, `ngridHandbackBlocked=`, `ngridAcceptPending=` e
   `ngridBootstrapPending=`.
@@ -218,11 +219,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Cópia de fila que recomeçava do zero para sempre em disco lento** (defeito anterior): a cópia de um tópico vai em
   blocos de 1000 itens, e a fila grava item a item. Quando um bloco levava mais de 15 s (mais de 15 ms por item), o
   vigia de cópia parada desistia dela com o bloco ainda em gravação, e a cópia voltava ao começo. O seguidor nunca
-  terminava de copiar, ficava sem poder liderar, e a devolução de liderança para ele estourava o prazo. Agora o vigia
-  só conta o tempo entre blocos: um bloco já recebido, em gravação ou à espera de uma thread, não derruba a cópia.
-  Uma resposta perdida entre blocos continua sendo detectada em 15 s.
-  - Aviso novo: `NGRID_SNAPSHOT_CHUNK_SLOW topic=... chunk=... elapsedMs=... action=wait` (WARNING), quando um bloco
-    passa de 15 s; no máximo um por minuto por tópico. É sinal de disco lento no nó que copia.
+  terminava de copiar e ficava sem poder liderar. Agora o vigia só conta o tempo entre blocos: um bloco já recebido,
+  em gravação ou à espera de uma thread, não derruba a cópia. Uma resposta perdida entre blocos continua sendo
+  detectada em 15 s. A devolução de liderança também copia os tópicos e mantém o prazo dela: só conclui se a cópia
+  couber nesse prazo.
+  - Aviso novo: `NGRID_SNAPSHOT_CHUNK_SLOW topic=... chunk=... elapsedMs=... action=wait
+    cause=slow-disk-or-many-topics` (WARNING), quando um bloco passa de 15 s; no máximo um por minuto por tópico. O
+    `elapsedMs` conta desde a chegada do bloco e inclui a espera por uma das 4 threads da replicação. O aviso indica
+    disco lento no nó que copia ou muitos tópicos sendo copiados ao mesmo tempo.
   - `BOOTSTRAP_PENDING`: um bloco em gravação conta como progresso por até 60 s. Depois disso o tópico aparece, para
     que uma gravação que não termina não fique escondida. Um bloco gravado de novo, porque a cópia recomeçou, não
     conta como progresso.
@@ -254,8 +258,12 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   (`NGRRD_CUSTODY_COPY_RETAINED`, depois `_STALE`); a saída é conferir a cadeia e rodar `custody A --release <série>`
   antes de qualquer `reconcile --adopt`/`--purge-orphans`.
 - O perfil `PRODUCTION` exige `strictConsistency=true`, que hoje não altera a confirmação da escrita.
-- Cópia de tópico em disco muito lento: o líder guarda a transferência por 60 s sem pedido. Se um único bloco levar mais
-  que isso para gravar (mais de 60 ms por item, numa fila), o bloco seguinte não é atendido e a cópia recomeça do zero.
+- Cópia de tópico com disco muito lento ou com muitos tópicos ao mesmo tempo: o líder guarda a transferência por 60 s
+  sem pedido. Se um bloco levar mais que isso entre chegar e terminar de gravar, o bloco seguinte não é atendido e a
+  cópia daquele tópico recomeça do zero. Contam a gravação (mais de 60 ms por item, numa fila) e a espera por uma das
+  4 threads da replicação, que todos os tópicos dividem. Medido com os prazos reduzidos a um décimo (15 s e
+  60 s viram 1,5 s e 6 s), 20 tópicos copiando juntos e blocos de 1,4 s: 28 transferências expiraram e recomeçaram, e
+  todos os tópicos terminaram em 40 s; antes da correção, nenhum terminou em 75 s.
 - Os listeners de troca de líder do NGrid ainda são avisados sob o lock do coordinator. A correção do travamento na
   promoção pós-bootstrap quebra o ciclo com a replicação, mas o corte do handback por afinidade ainda chama o
   coordinator com o lock do snapshot preso: ali o ciclo só é evitado porque a troca de líder não espera por esse
