@@ -1,0 +1,617 @@
+/*
+ *  Copyright (C) 2020-2026 Lucas Nishimura <lucas.nishimura at gmail.com>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>
+ */
+package dev.nishisan.utils.ngrid.replication;
+
+import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinator;
+import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinatorConfig;
+import dev.nishisan.utils.ngrid.cluster.transport.Transport;
+import dev.nishisan.utils.ngrid.common.ClusterMessage;
+import dev.nishisan.utils.ngrid.common.HeartbeatPayload;
+import dev.nishisan.utils.ngrid.common.MessageType;
+import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.ngrid.common.NodeInfo;
+import dev.nishisan.utils.ngrid.common.RelayStreamBatchPayload;
+import dev.nishisan.utils.ngrid.common.SyncRequestPayload;
+import dev.nishisan.utils.ngrid.common.SyncResponsePayload;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.logging.Level;
+
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 8.16.0: bloco de snapshot que leva mais para gravar do que o prazo do vigia de sync parado (fila com fsync por item
+ * num disco lento). O vigia abandonava a cadeia com o bloco ainda em gravação, o bloco seguinte não era pedido e a
+ * cópia recomeçava do zero para sempre. Um bloco em mãos não é uma resposta perdida: o vigia só avisa, e o prazo dele
+ * conta entre blocos.
+ *
+ * <p>O líder responde ao pedido de bloco dentro do próprio {@code send}, a resposta mais rápida possível: o bloco
+ * seguinte chega antes de a tarefa do anterior terminar.
+ */
+class SlowChunkInstallTest {
+
+    private static final String TOPIC = "queue:orders";
+    private static final NodeId LOCAL = NodeId.of("aaa-local");
+    private static final NodeId LEADER = NodeId.of("yyy-leader");
+    private static final NodeId OTHER = NodeId.of("zzz-other");
+    /** Prazo do vigia nos testes; ele roda a cada segundo. */
+    private static final long G_MS = 1_500L;
+    /** Duração de um bloco lento: o prazo, mais uma volta do vigia, com folga. */
+    private static final long SLOW_MS = 3_500L;
+    /** Tempo em que o vigia certamente passou depois do prazo. */
+    private static final long JANITOR_PASSED_MS = G_MS + 1_200L;
+    private static final int CHUNKS = 3;
+    private static final int REPLICATION_WORKERS = 4;
+    private static final String STUCK_LOG = "stuck without a chunk";
+    private static final String SLOW_LOG = "NGRID_SNAPSHOT_CHUNK_SLOW topic=" + TOPIC + " chunk=0 ";
+
+    @TempDir
+    Path directory;
+
+    private final SlowHandler handler = new SlowHandler();
+    private final List<CountDownLatch> latches = new CopyOnWriteArrayList<>();
+    /** Decide a resposta de um pedido de bloco; {@code null} é uma resposta perdida. */
+    private volatile LeaderScript script = (leader, request) -> chunkOf(leader, request);
+    private volatile NodeId assertingLeader = LEADER;
+    private volatile long epoch = 7L;
+    private ScheduledExecutorService scheduler;
+    private ScriptedTransport transport;
+    private ClusterCoordinator coordinator;
+    private ReplicationManager manager;
+    private TopicHoldTestSupport.LogCapture logs;
+    private long savedStuck;
+    private long savedAlert;
+    private long savedCooldown;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        savedStuck = ReplicationManager.SYNC_STUCK_TIMEOUT_MS;
+        savedAlert = ReplicationManager.SLOW_CHUNK_ALERT_MS;
+        savedCooldown = ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS;
+        ReplicationManager.SYNC_STUCK_TIMEOUT_MS = G_MS;
+        ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = 200L;
+        logs = TopicHoldTestSupport.LogCapture.attach();
+        scheduler = Executors.newScheduledThreadPool(3);
+        transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1, Set.of(), 50),
+                List.of(new NodeInfo(LEADER, "127.0.0.1", 2, Set.of(), 100),
+                        new NodeInfo(OTHER, "127.0.0.1", 3, Set.of(), 100)));
+        Transport answering = answeringTransport();
+        coordinator = new ClusterCoordinator(answering, ClusterCoordinatorConfig.of(Duration.ofMillis(100),
+                Duration.ofSeconds(60), Duration.ofSeconds(60), 2, null), scheduler);
+        manager = new ReplicationManager(answering, coordinator, ReplicationConfig.builder(1)
+                .strictConsistency(false).leaderLocalApply(false).affinityHandbackMode(true)
+                .handoverCooldown(Duration.ofSeconds(60)).handoverSnapshotTimeout(Duration.ofSeconds(60))
+                .dataDirectory(directory).build());
+        manager.registerHandler(TOPIC, handler);
+        manager.start();
+        coordinator.start();
+        scheduler.scheduleWithFixedDelay(this::heartbeats, 0, 100, TimeUnit.MILLISECONDS);
+        awaitCondition(() -> LEADER.equals(currentLeader()), 10_000, "adota o líder");
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        latches.forEach(CountDownLatch::countDown);
+        try {
+            manager.close();
+            coordinator.close();
+        } finally {
+            scheduler.shutdownNow();
+            logs.close();
+            ReplicationManager.SYNC_STUCK_TIMEOUT_MS = savedStuck;
+            ReplicationManager.SLOW_CHUNK_ALERT_MS = savedAlert;
+            ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = savedCooldown;
+        }
+    }
+
+    /** O defeito: três blocos, cada um mais lento que o prazo, terminam numa volta só. */
+    @Test
+    @Timeout(value = 90, unit = TimeUnit.SECONDS)
+    void blocoMaisLentoQueOPrazoNaoRecomecaACopia() throws Exception {
+        handler.beforeWrite = chunk -> sleep(SLOW_MS);
+
+        needSnapshot(TOPIC);
+
+        awaitCondition(() -> frontier() == 50L || handler.resets.get() > 1, 60_000, "a cópia termina ou recomeça");
+        assertEquals(1, handler.resets.get(), "a cópia recomeçou do zero");
+        assertEquals(chunksOf(LEADER), handler.entries);
+        assertEquals(1, chunkRequests(LEADER, 0));
+        assertEquals(0, logs.countAny(STUCK_LOG));
+    }
+
+    /**
+     * A premissa da correção: abandonar a cadeia com o bloco em gravação não adianta a cópia seguinte. O vigia pode
+     * até pedir outra, mas ela espera o mesmo lock de instalação: nada é apagado nem gravado até o bloco terminar.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void abandonarComBlocoEmGravacaoNaoAdiantaACopiaSeguinte() throws Exception {
+        Gate gate = holdOnce("yyy-leader-0");
+        needSnapshot(TOPIC);
+        gate.awaitEntered();
+
+        invoke("abandonSyncChain", new Class<?>[]{String.class}, TOPIC);
+        awaitCondition(() -> chunkRequests(LEADER, 0) >= 2, 10_000, "o vigia libera o tópico e outra cópia é pedida");
+        Thread.sleep(JANITOR_PASSED_MS);
+
+        assertEquals(1, handler.resets.get(), "a cópia seguinte começou com o bloco antigo ainda em gravação");
+        assertEquals(List.of(), handler.entries);
+        gate.open();
+        awaitCondition(() -> frontier() == 50L, 20_000, "a cópia seguinte conclui");
+        assertEquals(2, handler.resets.get());
+        assertEquals(chunksOf(LEADER), handler.entries);
+    }
+
+    /** O bloco lento não protege a cadeia da troca de líder: ela morre na hora e a cópia do líder novo conclui. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void trocaDeLiderNoMeioDoBlocoLentoMataACadeiaEANovaConclui() throws Exception {
+        Gate gate = holdOnce("yyy-leader-0");
+        needSnapshot(TOPIC);
+        gate.awaitEntered();
+
+        assertingLeader = OTHER;
+        epoch = 8L;
+        coordinator.acceptHandbackWinner(OTHER, 8L);
+        awaitCondition(() -> !hasChain(), 5_000, "a cadeia do líder antigo morre com o bloco ainda em gravação");
+        Thread.sleep(JANITOR_PASSED_MS);
+        assertEquals(OTHER, currentLeader());
+        assertEquals(1, handler.resets.get());
+        gate.open();
+
+        awaitCondition(() -> frontier() == 60L, 20_000, "a cópia do líder novo conclui");
+        assertEquals(chunksOf(OTHER), handler.entries);
+        assertEquals(2, handler.resets.get());
+        assertEquals(0, chunkRequests(LEADER, 1), "a cadeia antiga continuou depois da troca");
+        assertEquals(1, chunkRequests(OTHER, 0), "a cadeia nova foi abandonada por atividade da antiga");
+    }
+
+    /** O bloco lento não protege a cadeia do aborto da devolução: ela morre na hora e a cópia comum conclui. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void abortoDaDevolucaoNoMeioDoBlocoLentoMataACadeiaEANovaConclui() throws Exception {
+        becomeHandbackCandidate();
+        Gate gate = holdOnce("yyy-leader-0");
+        needSnapshot(TOPIC);
+        gate.awaitEntered();
+
+        invoke("clearCandidateHandback", new Class<?>[]{String.class, boolean.class}, "aborto do teste", true);
+        assertFalse(hasChain(), "a cadeia da devolução morre com o bloco ainda em gravação");
+        Thread.sleep(JANITOR_PASSED_MS);
+        assertEquals(1, handler.resets.get());
+        gate.open();
+
+        awaitCondition(() -> frontier() == 50L, 20_000, "a cópia comum conclui");
+        assertEquals(chunksOf(LEADER), handler.entries);
+        assertEquals(2, handler.resets.get());
+        assertEquals(2, chunkRequests(LEADER, 0), "a cadeia nova foi abandonada por atividade da antiga");
+        assertEquals(1, chunkRequests(LEADER, 1), "a cadeia da devolução continuou depois do aborto");
+        assertTrue(transport.sentOfType(MessageType.HANDBACK_COMPLETE).isEmpty());
+        assertFalse(coordinator.isLeader());
+    }
+
+    /** Resposta perdida entre blocos: o vigia ainda solta a cadeia, contado o prazo do fim do bloco. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void respostaPerdidaDepoisDeBlocoLentoAindaSoltaACadeiaNoPrazo() throws Exception {
+        AtomicLong lostAt = loseFirstAnswerOfChunkOne();
+        AtomicLong restartedAt = new AtomicLong();
+        AtomicInteger passes = new AtomicInteger();
+        handler.beforeReset = () -> {
+            if (passes.incrementAndGet() == 2) {
+                restartedAt.set(System.currentTimeMillis());
+            }
+        };
+        sleepOnce("yyy-leader-0");
+
+        needSnapshot(TOPIC);
+
+        awaitCondition(() -> frontier() == 50L, 30_000, "a cópia recomeça e conclui");
+        assertEquals(1, logs.count(Level.WARNING, STUCK_LOG));
+        assertEquals(2, handler.resets.get());
+        assertEquals(chunksOf(LEADER), handler.entries);
+        long waited = restartedAt.get() - lostAt.get();
+        assertTrue(waited >= G_MS - 50L, "o vigia não esperou o prazo depois do fim do bloco: " + waited + " ms");
+    }
+
+    /** Falha no meio de um bloco lento: a cadeia é refeita na hora, sem passar pelo vigia. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void falhaNoMeioDoBlocoLentoRefazACadeiaSemOVigia() throws Exception {
+        AtomicInteger writes = new AtomicInteger();
+        handler.beforeWrite = chunk -> {
+            if (chunk.equals("yyy-leader-1") && writes.getAndIncrement() == 0) {
+                sleep(SLOW_MS);
+                throw new IllegalStateException("gravação interrompida pelo teste");
+            }
+        };
+
+        needSnapshot(TOPIC);
+
+        awaitCondition(() -> frontier() == 50L, 30_000, "a cópia refeita conclui");
+        assertEquals(1, logs.count(Level.SEVERE, "Failed to install snapshot chunk"));
+        assertEquals(0, logs.countAny(STUCK_LOG), "o vigia agiu sobre uma cadeia que a falha já refez");
+        assertEquals(2, handler.resets.get());
+        assertEquals(2, chunkRequests(LEADER, 0));
+        assertEquals(chunksOf(LEADER), handler.entries);
+    }
+
+    /** Bloco recebido que espera uma thread livre (as outras filas gravam) também está em mãos, não perdido. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void blocoQueEsperaThreadLivreNaoRecomecaACopia() throws Exception {
+        ReplicationManager.SYNC_STUCK_TIMEOUT_MS = 2 * G_MS;
+        CountDownLatch release = latch();
+        CountDownLatch writing = new CountDownLatch(REPLICATION_WORKERS);
+        for (int i = 0; i < REPLICATION_WORKERS; i++) {
+            SlowHandler busy = new SlowHandler();
+            busy.beforeWrite = chunk -> {
+                writing.countDown();
+                await(release);
+            };
+            manager.registerHandler("queue:busy-" + i, busy);
+        }
+        AtomicReference<ClusterMessage> held = new AtomicReference<>();
+        script = (leader, request) -> {
+            SyncRequestPayload payload = request.payload(SyncRequestPayload.class);
+            if (payload.topic().equals(TOPIC) && payload.chunkIndex() == 1) {
+                held.set(request);
+                return null;
+            }
+            return chunkOf(leader, request);
+        };
+        needSnapshot(TOPIC);
+        awaitCondition(() -> held.get() != null, 10_000, "o bloco 1 é pedido");
+        script = (leader, request) -> chunkOf(leader, request);
+        for (int i = 0; i < REPLICATION_WORKERS; i++) {
+            needSnapshot("queue:busy-" + i);
+        }
+        assertTrue(writing.await(10, TimeUnit.SECONDS), "as outras filas ocupam todas as threads");
+        answer(held.get(), chunkOf(LEADER, held.get()));
+
+        Thread.sleep(2 * G_MS + 1_200L);
+        release.countDown();
+
+        awaitCondition(() -> frontier() == 50L || handler.resets.get() > 1, 20_000, "a cópia termina ou recomeça");
+        assertEquals(1, handler.resets.get(), "a cópia recomeçou do zero");
+        assertEquals(chunksOf(LEADER), handler.entries);
+    }
+
+    /** Um bloco lento é progresso enquanto grava e quando termina: a instalação que avança não aparece como parada. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void instalacaoComBlocosLentosNaoApareceComoParada() throws Exception {
+        handler.beforeWrite = chunk -> sleep(SLOW_MS);
+        script = (leader, request) -> {
+            if (request.payload(SyncRequestPayload.class).chunkIndex() == 0) {
+                return chunkOf(leader, request);
+            }
+            scheduler.schedule(() -> answer(request, chunkOf(leader, request)), G_MS / 2, TimeUnit.MILLISECONDS);
+            return null;
+        };
+
+        needSnapshot(TOPIC);
+
+        long deadline = System.currentTimeMillis() + 40_000L;
+        while (frontier() != 50L && System.currentTimeMillis() < deadline) {
+            assertNull(manager.getTopicHoldStatuses().get(TOPIC), "instalação que avança exposta como parada");
+            Thread.sleep(20);
+        }
+        assertEquals(50L, frontier());
+        assertEquals(1, handler.resets.get());
+    }
+
+    /** Gravação que não termina: o vigia avisa, espaçado, e o tópico aparece como parado, mas a cadeia fica. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void blocoQueNaoTerminaAvisaEVoltaAAparecerSemPerderACadeia() throws Exception {
+        long alertMs = 3_000L;
+        ReplicationManager.SLOW_CHUNK_ALERT_MS = alertMs;
+        Gate gate = holdOnce("yyy-leader-0");
+        long start = System.currentTimeMillis();
+        needSnapshot(TOPIC);
+        gate.awaitEntered();
+
+        awaitCondition(() -> logs.count(Level.WARNING, SLOW_LOG) == 1, 10_000, "o primeiro aviso sai");
+        long firstWarning = System.currentTimeMillis();
+        assertTrue(firstWarning - start >= G_MS, "aviso antes do prazo do vigia");
+        awaitCondition(() -> manager.getTopicHoldStatuses().containsKey(TOPIC), 10_000, "o tópico volta a aparecer");
+        assertTrue(System.currentTimeMillis() - start >= alertMs, "bloco em gravação exposto cedo demais");
+        assertEquals(ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING,
+                manager.getTopicHoldStatuses().get(TOPIC).state());
+        awaitCondition(() -> logs.count(Level.WARNING, SLOW_LOG) == 2, 10_000, "o segundo aviso sai");
+        long spacing = System.currentTimeMillis() - firstWarning;
+        assertTrue(spacing >= alertMs - 200L, "avisos com menos que o espaçamento: " + spacing + " ms");
+        gate.open();
+
+        awaitCondition(() -> frontier() == 50L, 10_000, "a cópia continua do ponto em que estava");
+        assertEquals(1, handler.resets.get());
+        assertTrue(manager.getTopicHoldStatuses().isEmpty());
+    }
+
+    /** Bloco já instalado desde o arme, gravado de novo porque a cópia recomeçou: não é progresso, e aparece. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void blocoRegravadoDepoisDeRecomecoNaoContaComoProgresso() throws Exception {
+        loseFirstAnswerOfChunkOne();
+        Gate gate = new Gate("yyy-leader-0", 2);
+        handler.beforeWrite = gate;
+
+        needSnapshot(TOPIC);
+        gate.awaitEntered();
+
+        assertEquals(2, handler.resets.get());
+        awaitCondition(() -> manager.getTopicHoldStatuses().containsKey(TOPIC), G_MS + 1_000L,
+                "o bloco regravado aparece");
+        gate.open();
+        awaitCondition(() -> frontier() == 50L, 20_000, "a cópia conclui");
+    }
+
+    // ------------------------------------------------------------------ apoio
+
+    private interface LeaderScript {
+        SyncResponsePayload answer(NodeId leader, ClusterMessage request);
+    }
+
+    /** Transporte cujo líder responde ao pedido de bloco dentro do {@code send}, conforme {@link #script}. */
+    private Transport answeringTransport() {
+        return (Transport) Proxy.newProxyInstance(Transport.class.getClassLoader(), new Class<?>[]{Transport.class},
+                (proxy, method, args) -> {
+                    Object result;
+                    try {
+                        result = method.invoke(transport, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                    if (method.getName().equals("send")) {
+                        ClusterMessage message = (ClusterMessage) args[0];
+                        if (message.type() == MessageType.SYNC_REQUEST) {
+                            answer(message, script.answer(message.destination(), message));
+                        }
+                    }
+                    return result;
+                });
+    }
+
+    private void answer(ClusterMessage request, SyncResponsePayload payload) {
+        if (payload != null) {
+            transport.deliver(new ClusterMessage(UUID.randomUUID(), request.messageId(), MessageType.SYNC_RESPONSE,
+                    request.qualifier(), request.destination(), LOCAL, payload, 5));
+        }
+    }
+
+    private static SyncResponsePayload chunkOf(NodeId leader, ClusterMessage request) {
+        SyncRequestPayload payload = request.payload(SyncRequestPayload.class);
+        int chunk = payload.chunkIndex();
+        return new SyncResponsePayload(payload.topic(), labelOf(leader), chunk, chunk < CHUNKS - 1,
+                List.of(leader.value() + "-" + chunk));
+    }
+
+    private static long labelOf(NodeId leader) {
+        return leader.equals(OTHER) ? 60L : 50L;
+    }
+
+    private static List<String> chunksOf(NodeId leader) {
+        List<String> all = new ArrayList<>();
+        for (int chunk = 0; chunk < CHUNKS; chunk++) {
+            all.add(leader.value() + "-" + chunk);
+        }
+        return all;
+    }
+
+    /** Perde a primeira resposta do bloco 1 e devolve o instante do pedido dela. */
+    private AtomicLong loseFirstAnswerOfChunkOne() {
+        AtomicLong lostAt = new AtomicLong();
+        script = (leader, request) -> request.payload(SyncRequestPayload.class).chunkIndex() == 1
+                && lostAt.compareAndSet(0L, System.currentTimeMillis()) ? null : chunkOf(leader, request);
+        return lostAt;
+    }
+
+    private void heartbeats() {
+        for (NodeId peer : List.of(LEADER, OTHER)) {
+            transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", peer, null,
+                    HeartbeatPayload.now(labelOf(assertingLeader), epoch, peer.equals(assertingLeader),
+                            Map.of(TOPIC, labelOf(assertingLeader)))));
+        }
+    }
+
+    /** O líder responde que o seguidor está abaixo da janela retida: o tópico pede um snapshot. */
+    private void needSnapshot(String topic) {
+        transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", LEADER, LOCAL,
+                new RelayStreamBatchPayload(topic, 1L, List.of(), 50L, 30L, true)));
+    }
+
+    private NodeId currentLeader() {
+        return coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null);
+    }
+
+    private long frontier() {
+        return manager.appliedFrontiers().byTopic().getOrDefault(TOPIC, 0L);
+    }
+
+    private int chunkRequests(NodeId leader, int chunk) {
+        return (int) transport.sentOfType(MessageType.SYNC_REQUEST).stream()
+                .filter(m -> leader.equals(m.destination()))
+                .map(m -> m.payload(SyncRequestPayload.class))
+                .filter(p -> p.topic().equals(TOPIC) && p.chunkIndex() == chunk).count();
+    }
+
+    private boolean hasChain() {
+        try {
+            return ((Map<?, ?>) field("snapshotInstalls").get(manager)).containsKey(TOPIC);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static Field field(String name) throws ReflectiveOperationException {
+        Field field = ReplicationManager.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    private void invoke(String name, Class<?>[] types, Object... args) throws ReflectiveOperationException {
+        Method method = ReplicationManager.class.getDeclaredMethod(name, types);
+        method.setAccessible(true);
+        method.invoke(manager, args);
+    }
+
+    /** Põe o nó no papel de candidato instalando a devolução, como depois de um GRANT. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void becomeHandbackCandidate() throws ReflectiveOperationException {
+        field("handbackAttempt").set(manager, 1L);
+        field("handbackPeer").set(manager, LEADER);
+        field("handbackStartedMs").set(manager, System.currentTimeMillis());
+        field("handbackGrantedEpoch").set(manager, epoch);
+        field("handbackRequiredTopics").set(manager, Set.of(TOPIC));
+        Class role = Class.forName(ReplicationManager.class.getName() + "$HandbackRole");
+        ((AtomicReference) field("handbackRole").get(manager)).set(Enum.valueOf(role, "CANDIDATE_INSTALLING"));
+    }
+
+    private CountDownLatch latch() {
+        CountDownLatch latch = new CountDownLatch(1);
+        latches.add(latch);
+        return latch;
+    }
+
+    /** Segura a primeira gravação do bloco dado até o teste abrir. */
+    private Gate holdOnce(String chunk) {
+        Gate gate = new Gate(chunk, 1);
+        handler.beforeWrite = gate;
+        return gate;
+    }
+
+    /** A primeira gravação do bloco dado leva {@link #SLOW_MS}. */
+    private void sleepOnce(String chunk) {
+        AtomicInteger writes = new AtomicInteger();
+        handler.beforeWrite = written -> {
+            if (written.equals(chunk) && writes.getAndIncrement() == 0) {
+                sleep(SLOW_MS);
+            }
+        };
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Segura a gravação número {@code nth} de um bloco, com o disco parado do ponto de vista do nó. */
+    private final class Gate implements Consumer<String> {
+        private final String chunk;
+        private final int nth;
+        private final AtomicInteger writes = new AtomicInteger();
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch opened = latch();
+
+        Gate(String chunk, int nth) {
+            this.chunk = chunk;
+            this.nth = nth;
+        }
+
+        @Override
+        public void accept(String written) {
+            if (written.equals(chunk) && writes.incrementAndGet() == nth) {
+                entered.countDown();
+                await(opened);
+            }
+        }
+
+        void awaitEntered() throws InterruptedException {
+            assertTrue(entered.await(15, TimeUnit.SECONDS), "a gravação do bloco " + chunk + " começa");
+        }
+
+        void open() {
+            opened.countDown();
+        }
+    }
+
+    /** Handler como o de uma fila: sem rollback, grava cada bloco no próprio {@code installSnapshot}. */
+    private static final class SlowHandler implements ReplicationHandler {
+        final List<String> entries = new CopyOnWriteArrayList<>();
+        final AtomicInteger resets = new AtomicInteger();
+        volatile Runnable beforeReset;
+        volatile Consumer<String> beforeWrite = chunk -> {
+        };
+
+        @Override
+        public boolean usesTransactionalSnapshotInstallation() {
+            return false;
+        }
+
+        @Override
+        public void apply(UUID operationId, Object payload) {
+        }
+
+        @Override
+        public void resetState() {
+            Runnable hook = beforeReset;
+            if (hook != null) {
+                hook.run();
+            }
+            resets.incrementAndGet();
+            entries.clear();
+        }
+
+        @Override
+        public void installSnapshot(Object snapshot) {
+            for (Object item : (List<?>) snapshot) {
+                beforeWrite.accept(String.valueOf(item));
+                entries.add(String.valueOf(item));
+            }
+        }
+    }
+}

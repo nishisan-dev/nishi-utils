@@ -87,10 +87,11 @@ public class ReplicationManager
     private final java.util.concurrent.atomic.AtomicLong producedSinceElection = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong leadershipGeneration = new java.util.concurrent.atomic.AtomicLong();
     private final Set<String> syncingTopics = ConcurrentHashMap.newKeySet();
-    // Janitor state: timestamp (millis) of the LAST sync activity per topic — updated on every
-    // SYNC_RESPONSE chunk received. The janitor releases a sync guard only when NO chunk has arrived
-    // for SYNC_STUCK_TIMEOUT_MS (a genuinely lost/hung sync), NOT merely because nextExpected has
-    // not advanced yet. A large multi-chunk (byte-sliced) snapshot legitimately takes many seconds
+    // Janitor state: timestamp (millis) of the LAST sync activity per topic — updated when the handling of
+    // a SYNC_RESPONSE chunk ends, whatever its outcome. The janitor releases a sync guard only when NO chunk
+    // has arrived for SYNC_STUCK_TIMEOUT_MS (a genuinely lost/hung sync), never while one is in hand
+    // (SnapshotInstall.chunkInHand, 8.16.0) and NOT merely because nextExpected has not advanced yet.
+    // A large multi-chunk (byte-sliced) snapshot legitimately takes many seconds
     // and only advances nextExpected on the FINAL chunk; keying the janitor on chunk arrival keeps
     // it from killing a healthy in-flight transfer mid-way (which would resetState the follower and
     // never converge).
@@ -101,6 +102,15 @@ public class ReplicationManager
      * Package-visible for tests.
      */
     static volatile long SYNC_STUCK_TIMEOUT_MS = 15_000L;
+    /**
+     * Snapshot chunk that takes long to install (8.16.0): minimum spacing of two warnings about it per topic, and how
+     * long a chunk in hand counts as progress for {@code BOOTSTRAP_PENDING}. It never abandons the transfer. Equal to
+     * the idle time the serving node keeps a snapshot session: past it the next chunk is no longer served and the
+     * transfer restarts, so a slower chunk is not progress. Package-visible for tests.
+     */
+    static volatile long SLOW_CHUNK_ALERT_MS = SnapshotSessionRegistry.DEFAULT_TTL_MS;
+    /** 8.16.0: last slow-chunk WARNING per topic (rate limit of {@link #SLOW_CHUNK_ALERT_MS}). */
+    private final Map<String, Long> lastSlowChunkWarnMs = new ConcurrentHashMap<>();
     // Watermark captured at chunk 0 of an in-flight snapshot, reused for all chunks of that snapshot
     // so a multi-chunk (byte-sliced) snapshot lands a consistent nextExpected on the follower.
     // Keyed by "<followerNodeId>::<topic>".
@@ -316,11 +326,21 @@ public class ReplicationManager
     private record SnapshotRequest(UUID requestId, NodeId source, int chunkIndex) { }
     private final Map<String, SnapshotRequest> snapshotRequests = new ConcurrentHashMap<>();
 
+    /** A snapshot chunk accepted from the leader and not fully handled yet (8.16.0), and since when. */
+    private record ChunkInHand(int chunkIndex, long sinceMs) {
+    }
+
     private static final class SnapshotInstall {
         final NodeId source;
         final long handbackAttempt;
         final long watermark;
         volatile boolean checkpointing;
+        /**
+         * The chunk being handled ({@code resetState}/{@code installSnapshot}, or the wait for a worker or for the
+         * topic's install lock), {@code null} between chunks. Written under {@code snapshotLifecycleLock}, the same
+         * lock of the janitor's decision: only between chunks can an answer be missing.
+         */
+        volatile ChunkInHand chunkInHand;
         volatile boolean started;
         volatile boolean failed;
         /**
@@ -1711,6 +1731,7 @@ public class ReplicationManager
         if (handler == null) return;
         NodeId source = message.source();
         SnapshotInstall install;
+        ChunkInHand chunk = new ChunkInHand(payload.chunkIndex(), System.currentTimeMillis());
         snapshotLifecycleLock.lock();
         try {
             SnapshotRequest expectedRequest = snapshotRequests.get(topic);
@@ -1747,6 +1768,7 @@ public class ReplicationManager
                 }
                 syncChainNextChunk.put(topic, payload.chunkIndex() + 1);
             }
+            install.chunkInHand = chunk;
         } finally {
             snapshotLifecycleLock.unlock();
         }
@@ -1762,7 +1784,6 @@ public class ReplicationManager
                     } finally {
                         snapshotLifecycleLock.unlock();
                     }
-                    lastSyncActivityByTopic.put(topic, System.currentTimeMillis());
                     noteInstallProgress(topic, payload.chunkIndex());
                     long currentApplied = Math.max(0L, currentNextExpected(topic) - 1L);
                     if (!relayPendingBootstrap.contains(topic) && payload.sequence() < currentApplied) {
@@ -1838,8 +1859,10 @@ public class ReplicationManager
                     if (payload.hasMore()) {
                         snapshotLifecycleLock.lock();
                         try {
-                            if (isCurrentSnapshotInstall(topic, install)
-                                && !requestSync(topic, payload.chunkIndex() + 1)) abandonSyncChain(topic);
+                            if (isCurrentSnapshotInstall(topic, install)) {
+                                noteChunkInstalled(topic, payload.chunkIndex());
+                                if (!requestSync(topic, payload.chunkIndex() + 1)) abandonSyncChain(topic);
+                            }
                         } finally {
                             snapshotLifecycleLock.unlock();
                         }
@@ -1899,7 +1922,13 @@ public class ReplicationManager
                         snapshotLifecycleLock.unlock();
                     }
                 } finally {
-                    install.checkpointing = false;
+                    snapshotLifecycleLock.lock();
+                    try {
+                        install.checkpointing = false;
+                        releaseChunkInHand(topic, install, chunk);
+                    } finally {
+                        snapshotLifecycleLock.unlock();
+                    }
                     lock.unlock();
                 }
             });
@@ -1912,6 +1941,17 @@ public class ReplicationManager
                 snapshotLifecycleLock.unlock();
             }
         }
+    }
+
+    /**
+     * Ends the handling of a chunk (8.16.0): the topic has sync activity as of now, so the janitor gives the next
+     * answer (of this chain, or of the one that replaces it) the whole {@link #SYNC_STUCK_TIMEOUT_MS}. The next chunk
+     * is requested before this point, so its answer may already be in hand: that one stays. Caller holds
+     * {@code snapshotLifecycleLock}.
+     */
+    private void releaseChunkInHand(String topic, SnapshotInstall install, ChunkInHand chunk) {
+        lastSyncActivityByTopic.put(topic, System.currentTimeMillis());
+        if (install.chunkInHand == chunk) install.chunkInHand = null;
     }
 
     private boolean isCurrentSnapshotInstall(String topic, SnapshotInstall install) {
@@ -2022,8 +2062,9 @@ public class ReplicationManager
         /**
          * The topic is armed to bootstrap (any {@code bootstrapReason}) and the bootstrap is stalled: armed for longer
          * than the sync stall timeout G and with no install progress (a snapshot chunk beyond the highest received since
-         * the arming) in the last G. The node is not eligible meanwhile. A routine install that keeps progressing never
-         * shows. For an untrusted reason a label-0 answer is refused and {@code acceptLeaderLineage} can accept that
+         * the arming, or the end of its installation) in the last G. The node is not eligible meanwhile. A routine
+         * install that keeps progressing never shows; a chunk still installing counts as progress for up to 60 s.
+         * For an untrusted reason a label-0 answer is refused and {@code acceptLeaderLineage} can accept that
          * leader's (empty) lineage.
          */
         BOOTSTRAP_PENDING
@@ -2104,7 +2145,10 @@ public class ReplicationManager
         // stalled: armed for longer than G and with no install progress in the last G (G = SYNC_STUCK_TIMEOUT_MS). A
         // routine install that keeps progressing never shows; an abandoned chain, an unanswered SYNC_REQUEST or an
         // install that restarts from scratch in a loop does. A final checkpoint in course is progress, as it is for the
-        // stuck-sync janitor (r6): both use isSnapshotCheckpointing, so there is one notion of "stalled".
+        // stuck-sync janitor (r6): both use isSnapshotCheckpointing, so there is one notion of "stalled". The same goes
+        // for a chunk in hand, except that it shows once it takes longer than SLOW_CHUNK_ALERT_MS (the janitor never
+        // gives up on it, so nothing else would tell a write that never ends) or if the chunk was already installed
+        // since the arming (an install that restarts from scratch).
         String leaderId = coordinator.leaderInfo().map(info -> info.nodeId().value()).orElse(null);
         long now = System.currentTimeMillis();
         long grace = SYNC_STUCK_TIMEOUT_MS;
@@ -2117,6 +2161,11 @@ public class ReplicationManager
                 continue;
             }
             InstallProgress progress = installProgressByTopic.get(topic);
+            ChunkInHand chunk = chunkInHand(topic);
+            if (chunk != null && now - chunk.sinceMs() <= SLOW_CHUNK_ALERT_MS
+                    && (progress == null || chunk.chunkIndex() > progress.maxInstalledChunk())) {
+                continue;
+            }
             long lastProgressMs = progress == null ? 0L : progress.atMs();
             if (now - bootstrapArmedAtMsByTopic.getOrDefault(topic, 0L) <= grace || now - lastProgressMs <= grace) {
                 continue; // not stalled: armed recently, or the install advanced recently
@@ -2138,8 +2187,17 @@ public class ReplicationManager
         return install != null && install.checkpointing;
     }
 
-    /** Highest snapshot chunk received for the current arming of a topic's bootstrap, and when it was first reached. */
-    private record InstallProgress(int maxChunk, long atMs) {
+    /** The chunk the topic's current snapshot install is handling, or {@code null} between chunks (8.16.0). */
+    private ChunkInHand chunkInHand(String topic) {
+        SnapshotInstall install = snapshotInstalls.get(topic);
+        return install == null ? null : install.chunkInHand;
+    }
+
+    /**
+     * Highest snapshot chunk received and highest one installed ({@code -1}: none) for the current arming of a topic's
+     * bootstrap, and when one of them last advanced.
+     */
+    private record InstallProgress(int maxChunk, int maxInstalledChunk, long atMs) {
     }
 
     /**
@@ -2148,8 +2206,22 @@ public class ReplicationManager
      */
     private void noteInstallProgress(String topic, int chunkIndex) {
         long now = System.currentTimeMillis();
-        installProgressByTopic.compute(topic, (key, current) -> current == null || chunkIndex > current.maxChunk()
-                ? new InstallProgress(chunkIndex, now) : current);
+        installProgressByTopic.compute(topic, (key, current) -> current == null
+                ? new InstallProgress(chunkIndex, -1, now)
+                : chunkIndex > current.maxChunk()
+                        ? new InstallProgress(chunkIndex, current.maxInstalledChunk(), now) : current);
+    }
+
+    /**
+     * Records that a chunk finished installing (8.16.0): a slow chunk is progress at its end too, or the topic would
+     * show as stalled until the next one arrives. Same rule: only beyond the highest installed since the arming.
+     */
+    private void noteChunkInstalled(String topic, int chunkIndex) {
+        long now = System.currentTimeMillis();
+        installProgressByTopic.compute(topic, (key, current) -> current == null
+                ? new InstallProgress(chunkIndex, chunkIndex, now)
+                : chunkIndex > current.maxInstalledChunk()
+                        ? new InstallProgress(Math.max(chunkIndex, current.maxChunk()), chunkIndex, now) : current);
     }
 
     /** Name of the reason the topic's bootstrap is armed for, or {@code null} when it is not armed (8.16.0). */
@@ -4127,6 +4199,11 @@ public class ReplicationManager
      * stale-sync that keeps being ignored — would keep {@code syncingTopics.add(topic)} returning
      * {@code false} forever, so gap detection could never request a fresh sync and the follower
      * would loop logging "Large gap" without ever recovering.
+     *
+     * <p>8.16.0: a chunk in hand is not a lost answer. Abandoning the chain while the handler still writes it does not
+     * help, because the next install waits for the same lock of {@code snapshotInstallLocks}; it only threw away the
+     * chunk, and a queue that needs longer than the timeout per chunk restarted from zero forever. So the janitor only
+     * warns.
      */
     private void checkStuckSyncs() {
         if (!running || coordinator.isLeader()) return;
@@ -4138,6 +4215,11 @@ public class ReplicationManager
                 // The checkpoint phase transition and this expiry decision use one lock.
                 // A healthy checkpoint cannot be invalidated by a stale inactivity observation.
                 if (isSnapshotCheckpointing(topic)) continue;
+                ChunkInHand chunk = chunkInHand(topic);
+                if (chunk != null) {
+                    warnSlowChunk(topic, chunk, now);
+                    continue;
+                }
                 long lastActivity = lastSyncActivityByTopic.computeIfAbsent(topic, k -> now);
                 if (now - lastActivity > SYNC_STUCK_TIMEOUT_MS) {
                     long stuckMs = now - lastActivity;
@@ -4152,6 +4234,21 @@ public class ReplicationManager
             }
         }
         lastSyncActivityByTopic.keySet().removeIf(t -> !syncingTopics.contains(t));
+    }
+
+    /** WARNING for a chunk in hand for longer than {@link #SYNC_STUCK_TIMEOUT_MS}, rate-limited per topic (8.16.0). */
+    private void warnSlowChunk(String topic, ChunkInHand chunk, long now) {
+        long elapsedMs = now - chunk.sinceMs();
+        if (elapsedMs <= SYNC_STUCK_TIMEOUT_MS) {
+            return;
+        }
+        Long last = lastSlowChunkWarnMs.get(topic);
+        if (last != null && now - last < SLOW_CHUNK_ALERT_MS) {
+            return;
+        }
+        lastSlowChunkWarnMs.put(topic, now);
+        LOGGER.warning(() -> "NGRID_SNAPSHOT_CHUNK_SLOW topic=" + topic + " chunk=" + chunk.chunkIndex()
+                + " elapsedMs=" + elapsedMs + " action=wait");
     }
 
     // ──────────────────────────────────────────────────────────
