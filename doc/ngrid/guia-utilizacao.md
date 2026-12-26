@@ -1089,6 +1089,9 @@ Prefira tocar o disco antes de escrever, em qualquer tópico: aí a falha aconte
 em vez de perdida no líder, e a escrita é aceita quando o disco volta. Com o disco ruim por muito tempo, um handler que
 escreve primeiro em outro tópico perde no líder uma operação atrás da outra, porque o tópico não para.
 
+**Não escreva a partir de outra thread do `apply`.** O líder não sabe que a escrita é daquela operação: com o disco
+fora, ele a repete, e cada tentativa grava outra cópia no destino. Com o disco fora por 3 s foram 10 cópias.
+
 **Escrever em outro tópico que está parado.** A escrita é aceita, espera na fila daquele tópico e é aplicada, na ordem,
 quando o disco dele voltar. Quem escreveu não para. Isso vale para o que é feito dentro do `apply`, inclusive na
 continuação de um futuro que já estava pronto. A continuação que roda depois, quando a escrita termina, conta como
