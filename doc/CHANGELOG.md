@@ -264,6 +264,14 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 
   O formato das mensagens não muda. Com nós 8.15 no cluster vale a proteção de cada lado que já está na 8.16; ver a
   limitação correspondente abaixo.
+- **Escrita confirmada que sumia no fim de uma devolução normal** (defeito anterior): ao receber o aviso de que o
+  preferido assumiu, o interino voltava a aceitar escritas um instante antes de deixar de liderar. Uma escrita que
+  caísse nessa janela era confirmada numa posição que o novo líder também ia usar: ela sumia nos outros nós, e o
+  interino ficava sem a escrita do novo líder. O mesmo valia para uma escrita que tinha passado pela conferência e
+  ainda não estava registrada quando o congelamento começou. Quem é atingido: clusters com o handback por afinidade
+  ligado que recebem escrita durante a devolução. Agora o interino só volta a aceitar escritas depois de descer, e cada
+  escrita confere de novo o congelamento, o lease e o mandato depois de registrada e antes de ser confirmada. A escrita
+  recusada devolve os mesmos erros de sempre (`LeaderSyncingException` ou `LeaseExpiredException`) e o cliente a repete no novo líder.
 - `ClusterCoordinator.assumeLeadershipForHandback(long)` fica obsoleto (`@Deprecated`): não confere se a concessão
   ainda vale. A biblioteca passa a usar `assumeLeadershipForHandback(long, NodeId, long)` com
   `leaderMandateGeneration(NodeId)`, ambos de uso interno.
@@ -286,6 +294,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - A conferência da concessão só olha para quem concedeu. Se ele continua líder, com a escrita congelada, e um terceiro
   nó, de prioridade maior, volta de uma parada e se elege no meio da devolução, a concessão continua válida: a devolução
   conclui e apaga o que esse terceiro nó confirmou.
+- Devolução da liderança abortada porque o preferido ficou fora do cluster: se ele já tinha terminado a cópia e o aviso
+  de conclusão dele chega depois do aborto, os dois podem liderar por alguns heartbeats, até a resolução de dois
+  líderes agir. O tratamento do aviso atrasado fica para uma próxima versão.
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
 - O `client.spill.maxBytesTotal` vale só na admissão: a soma dos spills pode passar dele em até dois pedaços por nó em
