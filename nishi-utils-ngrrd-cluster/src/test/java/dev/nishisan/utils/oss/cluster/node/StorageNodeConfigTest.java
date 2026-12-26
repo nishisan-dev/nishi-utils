@@ -159,6 +159,22 @@ class StorageNodeConfigTest {
     }
 
     @Test
+    void prazoDaDevolucaoAcimaDeUmaHoraERecusadoCitandoAChaveEOValor(@TempDir Path base) {
+        assertEquals(Duration.ofHours(1), minimal(base).migrationTimeout(Duration.ofHours(2))
+                .handbackTimeout(Duration.ofHours(1)).build().handbackTimeout());
+
+        // O último valor não cabe em milissegundos: sem o teto, o prazo nunca seria avaliado.
+        for (Duration invalid : new Duration[] {Duration.ofSeconds(3601), Duration.ofSeconds(Long.MAX_VALUE - 1)}) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> minimal(base).migrationTimeout(Duration.ofSeconds(Long.MAX_VALUE))
+                            .handbackTimeout(invalid).build(), "valor " + invalid);
+            assertTrue(error.getMessage().contains("ngrrd.handback.timeout"), error.getMessage());
+            assertTrue(error.getMessage().contains("PT1H"), error.getMessage());
+            assertTrue(error.getMessage().endsWith(": " + invalid), error.getMessage());
+        }
+    }
+
+    @Test
     void migracaoComPrazoCurtoContinuaSubindoSemAChaveDaDevolucao(@TempDir Path base) {
         StorageNodeConfig withoutKey = minimal(base).migrationTimeout(Duration.ofSeconds(60)).build();
         assertEquals(Duration.ofSeconds(60), withoutKey.migrationTimeout());

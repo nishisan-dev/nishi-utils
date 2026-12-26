@@ -378,6 +378,31 @@ class StorageNodeConfigYamlTest {
     }
 
     @Test
+    void prazoDaDevolucaoAcimaDeUmaHoraNoYamlImpedeASubida() {
+        String yaml = """
+                node:
+                  id: storage-0
+                  host: 127.0.0.1
+                  port: 9100
+                  dataDir: /var/ngrrd/storage-0/data
+                ngrrd:
+                  volume:
+                    dir: /var/ngrrd/storage-0/volume
+                    name: ngrrd
+                  rebalance:
+                    migrationTimeout: 2h
+                  handback:
+                    timeout: %s
+                """;
+
+        assertEquals(Duration.ofHours(1), StorageNodeConfig.fromYaml(yaml.formatted("1h"), NO_ENV).handbackTimeout());
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> StorageNodeConfig.fromYaml(yaml.formatted("3601s"), NO_ENV));
+        assertTrue(error.getMessage().contains("ngrrd.handback.timeout"), error.getMessage());
+        assertTrue(error.getMessage().endsWith(": PT1H1S"), error.getMessage());
+    }
+
+    @Test
     void volumeWriteModeELidoDoYamlSemDiferenciarCaixaEAusenteEMmap() {
         String base = """
                 node:

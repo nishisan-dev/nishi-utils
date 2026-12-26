@@ -203,8 +203,8 @@ import java.util.function.Function;
  *                                 líderes e perda de escrita confirmada. Para aumentar, reinicie um nó por vez, da
  *                                 menor para a maior afinidade; para diminuir, na ordem inversa. Durante a devolução o
  *                                 líder recusa escrita replicada, então este é também o teto dessa pausa. Tem de ser
- *                                 maior que 30 s (o prazo do próprio pedido) e, acima do default, menor que
- *                                 {@code migrationTimeout}
+ *                                 maior que 30 s (o prazo do próprio pedido), no máximo 1 h e, acima do default, menor
+ *                                 que {@code migrationTimeout}
  */
 public record StorageNodeConfig(
         String nodeId,
@@ -273,6 +273,12 @@ public record StorageNodeConfig(
      * não expõe. O prazo da devolução inteira tem de ser maior que ele.
      */
     private static final Duration HANDBACK_REQUEST_TIMEOUT = Duration.ofSeconds(30);
+
+    /**
+     * Teto de {@link #handbackTimeout()}. Um valor que não cabe em milissegundos estoura na conta do prazo no NGrid,
+     * a devolução nunca é abandonada e a escrita replicada fica parada para sempre.
+     */
+    private static final Duration MAX_HANDBACK_TIMEOUT = Duration.ofHours(1);
 
     /**
      * Construtor de compatibilidade (forma da 8.15.0), com {@code definitions} no padrão
@@ -924,6 +930,10 @@ public record StorageNodeConfig(
         if (handbackTimeout.compareTo(HANDBACK_REQUEST_TIMEOUT) <= 0) {
             throw new IllegalArgumentException("ngrrd.handback.timeout deve ser maior que " + HANDBACK_REQUEST_TIMEOUT
                     + " (o prazo do pedido de devolução): " + handbackTimeout);
+        }
+        if (handbackTimeout.compareTo(MAX_HANDBACK_TIMEOUT) > 0) {
+            throw new IllegalArgumentException("ngrrd.handback.timeout deve ser no máximo " + MAX_HANDBACK_TIMEOUT
+                    + ": " + handbackTimeout);
         }
         if (handbackTimeout.compareTo(DEFAULT_HANDBACK_TIMEOUT) > 0
                 && handbackTimeout.compareTo(migrationTimeout) >= 0) {

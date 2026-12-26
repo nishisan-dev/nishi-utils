@@ -1853,8 +1853,8 @@ ngrrd:
   antes ou siga a ordem de aumentar.
 - **O prazo é também o teto da pausa.** Durante a devolução o líder recusa a escrita replicada. Um prazo maior não
   alonga uma devolução que dá certo, mas alonga a pausa quando ela falha.
-- **A subida falha**, citando a chave e o valor, se o prazo for `<= 30s` ou se, acima de 120 s, não for menor que
-  `ngrrd.rebalance.migrationTimeout`.
+- **A subida falha**, citando a chave e o valor, se o prazo for `<= 30s`, se passar de `1h` ou se, acima de 120 s,
+  não for menor que `ngrrd.rebalance.migrationTimeout`.
 
 O que acontece durante a pausa:
 

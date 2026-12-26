@@ -182,9 +182,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Chave opcional **`ngrrd.handback.timeout`** (`StorageNodeConfig.handbackTimeout`, padrão `120s`, sem mudança para
   quem não a usa): prazo da devolução de liderança ao nó de maior afinidade, para catálogos cuja cópia não cabe em
   120 s. Um valor só vale para os dois lados, quem concede e quem copia; use o mesmo em todos os nós. A subida falha
-  se ele for `<= 30s` ou se, acima do padrão, não for menor que `ngrrd.rebalance.migrationTimeout`. Durante a
-  devolução a escrita replicada fica recusada, então o prazo é também o teto dessa pausa; o `client.retryTimeout` dos
-  clientes precisa ser maior. Como medir e o que ajustar junto:
+  se ele for `<= 30s`, se passar de `1h` ou se, acima do padrão, não for menor que `ngrrd.rebalance.migrationTimeout`.
+  Durante a devolução a escrita replicada fica recusada, então o prazo é também o teto dessa pausa; o
+  `client.retryTimeout` dos clientes precisa ser maior. Como medir, a ordem de reinício e o que ajustar junto:
   [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#prazo-da-devolução-de-liderança-ngrrdhandbacktimeout).
 
 #### Marcadores de log novos
