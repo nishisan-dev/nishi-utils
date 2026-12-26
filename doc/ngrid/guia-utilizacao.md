@@ -1103,6 +1103,20 @@ escrita de fora e é recusada, mesmo que rode na thread do tópico. Cuidados:
 - o limite de 10.000 operações continua valendo. Com a fila do outro tópico cheia, a escrita é recusada e, se a recusa
   sai do `apply`, a operação falha só no líder, com `NGRID_LEADER_APPLY_FAILED`. Os seguidores a aplicam.
 
+**Durante a devolução da liderança.** Antes de passar a liderança adiante (`affinityHandbackMode`), o líder para de
+aceitar escritas e termina de aplicar a fila. A escrita feita de dentro de um desses `apply` também é recusada, com
+`LeaderSyncingException`. Se a recusa sai do `apply`, a operação de fora falha só no líder, e os seguidores a aplicam. Já
+era assim, mas a 8.16.0 perde mais, porque tem mais operações na fila. Medido com 40 escritas feitas de uma vez num
+tópico, em que cada `apply` leva 50 ms e escreve em outro tópico:
+
+| O líder para de aceitar escritas | 8.15.0 | 8.16.0 |
+|---|---|---|
+| 200 ms depois da primeira | 24 a 28 falham no líder | 36 a 37 falham no líder |
+| com cerca de 30 por aplicar | 28 falham no líder | 30 falham no líder |
+
+Quem não escreve de dentro do `apply` não perde nada nessa troca. Para evitar a perda, faça a segunda escrita fora do
+`apply`.
+
 ### Nós que já divergiram
 
 Até a 8.15.0, o líder podia aplicar escritas próximas do mesmo tópico fora da ordem do op-log. O líder ficava com um valor

@@ -61,6 +61,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   sem ela (`NGRID_LEADER_APPLY_FAILED`), enquanto os seguidores a aplicam. A espera por outra thread, por
   `CompletableFuture.allOf`, por `anyOf` de dois ou mais futuros, por `minimalCompletionStage()` e o ciclo entre tópicos
   vão até o prazo da operação e aparecem no aviso de aplicação lenta. Ver "Escrever dentro do `apply`" no guia do NGrid.
+- **Escrita feita dentro do `apply` durante a devolução da liderança:** já era recusada, e a operação de fora já falhava
+  só no líder. A 8.16.0 perde mais nesse caso, porque tem mais operações na fila. Com 40 escritas de uma vez e `apply` de
+  50 ms, foram 36 a 37 contra 24 a 28 na 8.15.0. Quem não escreve de dentro do `apply` não é afetado.
 
 #### Alertas, estados e sinais novos para o operador
 - Alertas do NGrid: `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL); `TOPIC_HELD_AGAINST_LEADER` (WARNING), que
