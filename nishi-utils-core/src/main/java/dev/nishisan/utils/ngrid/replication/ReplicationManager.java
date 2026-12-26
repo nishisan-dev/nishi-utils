@@ -1689,9 +1689,9 @@ public class ReplicationManager
             snapshotLifecycleLock.unlock();
         }
         try {
+            java.util.concurrent.locks.ReentrantLock lock = snapshotInstallLocks.computeIfAbsent(topic,
+                key -> new java.util.concurrent.locks.ReentrantLock());
             executor.submit(() -> {
-                java.util.concurrent.locks.ReentrantLock lock = snapshotInstallLocks.computeIfAbsent(topic,
-                    key -> new java.util.concurrent.locks.ReentrantLock());
                 lock.lock();
                 try {
                     snapshotLifecycleLock.lock();
@@ -1838,36 +1838,44 @@ public class ReplicationManager
                         snapshotLifecycleLock.unlock();
                     }
                 } finally {
-                    snapshotLifecycleLock.lock();
                     try {
-                        install.checkpointing = false;
-                        releaseChunkInHand(topic, install, chunk);
+                        snapshotLifecycleLock.lock();
+                        try {
+                            install.checkpointing = false;
+                            releaseChunkInHand(topic, install, chunk);
+                        } finally {
+                            snapshotLifecycleLock.unlock();
+                        }
                     } finally {
-                        snapshotLifecycleLock.unlock();
+                        lock.unlock();
                     }
-                    lock.unlock();
                 }
             });
-        } catch (java.util.concurrent.RejectedExecutionException e) {
-            failedSnapshotInstalls.add(topic);
+        } catch (Throwable e) {
+            // Throwable (not just the rejection): the chunk is already in hand, so the janitor never acts on this chain,
+            // and an Error (no native thread left for the pool) would park the topic forever. No task runs: the chain
+            // is abandoned here. Only a started install is marked as failed then (abandonSyncChain).
+            boolean rejected = e instanceof java.util.concurrent.RejectedExecutionException;
+            if (rejected) failedSnapshotInstalls.add(topic);
             snapshotLifecycleLock.lock();
             try {
                 if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);
             } finally {
                 snapshotLifecycleLock.unlock();
             }
+            if (!rejected) throw e;
         }
     }
 
     /**
      * Ends the handling of a chunk (8.16.0): the topic has sync activity as of now, so the janitor gives the next
      * answer (of this chain, or of the one that replaces it) the whole {@link #SYNC_STUCK_TIMEOUT_MS}. The next chunk
-     * is requested before this point, so its answer may already be in hand: that one stays. Caller holds
-     * {@code snapshotLifecycleLock}.
+     * is requested before this point, so its answer may already be in hand: that one stays. The mark goes first: it
+     * must not outlive a failure to record the activity. Caller holds {@code snapshotLifecycleLock}.
      */
     private void releaseChunkInHand(String topic, SnapshotInstall install, ChunkInHand chunk) {
-        lastSyncActivityByTopic.put(topic, System.currentTimeMillis());
         if (install.chunkInHand == chunk) install.chunkInHand = null;
+        lastSyncActivityByTopic.put(topic, System.currentTimeMillis());
     }
 
     private boolean isCurrentSnapshotInstall(String topic, SnapshotInstall install) {
@@ -4152,7 +4160,11 @@ public class ReplicationManager
         lastSyncActivityByTopic.keySet().removeIf(t -> !syncingTopics.contains(t));
     }
 
-    /** WARNING for a chunk in hand for longer than {@link #SYNC_STUCK_TIMEOUT_MS}, rate-limited per topic (8.16.0). */
+    /**
+     * WARNING for a chunk in hand for longer than {@link #SYNC_STUCK_TIMEOUT_MS}, rate-limited per topic (8.16.0). The
+     * time counts from the arrival of the chunk, so it includes the wait for a replication worker: a slow disk here, or
+     * many topics being copied at once.
+     */
     private void warnSlowChunk(String topic, ChunkInHand chunk, long now) {
         long elapsedMs = now - chunk.sinceMs();
         if (elapsedMs <= SYNC_STUCK_TIMEOUT_MS) {
@@ -4164,7 +4176,7 @@ public class ReplicationManager
         }
         lastSlowChunkWarnMs.put(topic, now);
         LOGGER.warning(() -> "NGRID_SNAPSHOT_CHUNK_SLOW topic=" + topic + " chunk=" + chunk.chunkIndex()
-                + " elapsedMs=" + elapsedMs + " action=wait");
+                + " elapsedMs=" + elapsedMs + " action=wait cause=slow-disk-or-many-topics");
     }
 
     // ──────────────────────────────────────────────────────────
