@@ -452,9 +452,12 @@ Quando habilitado, durante o `start()`:
 - **`close()`**: encerra as fachadas e serviços, para o replicador, coordenação, scheduler e transporte (best-effort; se houver erro de IO, propaga o primeiro).
 - **`close()` com o disco de uma fila falhando**: numa fila com `withMemoryBuffer(true)`, os itens que só estavam em
   memória não são gravados, e o `close()` lança `IOException` com a quantidade. Os outros recursos são fechados mesmo
-  assim. Ao voltar, o nó busca o estado da fila com o líder e não pode liderar até terminar. Isso pode passar de 12 s, e
-  o cluster segue com outro líder. Com um só nó, não há de onde buscar, e esses itens ficam perdidos. Até a 8.15.0, o nó
-  voltava sem os itens, e eles sumiam do cluster quando ele liderava.
+  assim. Mesmo com falha em um nó só, itens já confirmados podem se perder ao religar: numa medição, 20 de 125. É o
+  mesmo comportamento da 8.15.0. Antes de religar:
+  1. Desligue o reinício automático e deixe o nó parado.
+  2. Copie a pasta `queues/` do nó. Se a falha atingiu mais de um nó, copie a de todos.
+  3. Só então religue. A ordem de religar não garante nada: a eleição segue a prioridade e o id do nó, não a quantidade
+     de itens de cada um.
 - **Boas práticas**:
   - Sempre use `try-with-resources` com `NGridNode`.
   - Evite reusar o mesmo `nodeId` em dois processos ao mesmo tempo.

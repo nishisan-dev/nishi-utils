@@ -273,15 +273,10 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
 - **Falha depois da gravação:** um ouvinte de estatística que lança ou uma compactação que não pode ser disparada não
   chega mais a quem chamou. Antes, o `offer` lançava com o item gravado e o `poll` lançava com o item consumido. Agora
   sai um `WARNING`, no máximo um por minuto.
-- **Nó do NGrid que fecha com o disco de uma fila falhando:** os itens já confirmados que só estavam no buffer em
-  memória (`withMemoryBuffer(true)`) não chegam ao disco. O nó marcava o encerramento como limpo mesmo assim. Ao voltar,
-  confiava na posição que já contava esses itens, e, quando liderava, eles sumiam do cluster. Agora o encerramento não é
-  marcado como limpo, e o nó busca o estado da fila com o líder antes de poder liderar. Só acontece com falha de disco
-  no fechamento.
-  - **Com um só nó**, não há de onde buscar: os itens que só estavam em memória continuam perdidos. O `close()` do nó
-    lança `IOException` com a quantidade.
-  - **O nó que volta assim não pode liderar por um tempo.** Nos testes com três nós, passou de 12 s em 2 de 10 execuções
-    numa rodada e em 3 de 10 em outra. O cluster segue com outro líder.
+- **Nó do NGrid que fecha com o disco de uma fila falhando:** o `close()` do nó lança `IOException` com a quantidade de
+  itens que não chegaram ao disco e fecha todos os outros recursos. **A perda ao religar continua igual à da 8.15.0:** os
+  itens já confirmados que só estavam no buffer em memória (`withMemoryBuffer(true)`) podem sumir do cluster, mesmo com
+  falha em um nó só. O que fazer antes de religar está no guia de utilização do NGrid.
 - **Fila distribuída:** `openConsumer().poll()` não pula mais o item quando a gravação do cursor falha ou é
   interrompida, nem trava com muitos produtores ao mesmo tempo. O `poll()` destrutivo não perde mais o item quando é
   interrompido ou estoura o prazo.
