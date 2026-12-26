@@ -209,10 +209,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     ressincronização). Um nó que só estava atrasado não avisa.
 
   Os números são o **máximo possível, não uma contagem**: o descarte real pode ser menor, ou zero, porque o nó só
-  conhece o que a origem tinha no último pedido dela. Dois acumulados novos em `ReplicationManager`:
-  `getDualLeaderYieldCount()` e `getLocalWritesDiscardedUpperBound()`; este soma só o que as cópias instaladas podem ter
-  apagado, uma vez por instalação. Tudo vive em memória e se perde quando o nó reinicia. Como ler, o que conferir e o que
-  fica de fora estão no [runbook](runbooks/unstable_leader.md#o-que-pode-ter-sido-descartado).
+  conhece o que a origem lhe confirmou, e ela pode ter mais. O excesso não tem limite fixo. Dois acumulados novos em
+  `ReplicationManager`: `getDualLeaderYieldCount()` e `getLocalWritesDiscardedUpperBound()`; este soma só o que as
+  cópias instaladas podem ter apagado, uma vez por instalação. Tudo vive em memória e se perde quando o nó reinicia.
+  Como ler, o que conferir e o que fica de fora estão no
+  [runbook](runbooks/unstable_leader.md#o-que-pode-ter-sido-descartado).
 
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the

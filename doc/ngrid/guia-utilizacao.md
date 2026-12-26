@@ -779,11 +779,12 @@ de liderar antes disso e depois instala a cópia de outro líder, essas escritas
 - `getDualLeaderYieldCount()`: vezes em que o nó cedeu numa disputa de dois líderes;
 - `getLocalWritesDiscardedUpperBound()`: o **máximo** de escritas que as cópias instaladas podem ter apagado.
 
-O segundo número não é uma contagem de perdas: o real pode ser menor, ou zero. O nó só sabe o que o outro tinha pelo
-último pedido de stream que recebeu dele, que pode estar atrasado. Por isso há aviso à toa: numa troca de líder limpa com
-escrita até o fim, seguida de uma cópia, a linha pode sair com até um lote (`relayStreamFetchBatch`, 512 por padrão) por
-tópico e por mandato sem que nada tenha se perdido. Os dois voltam a zero quando o nó reinicia, e o que ele
-produziu antes de reiniciar não gera aviso. Leitura das linhas, conferência e casos fora da cobertura:
+O segundo número não é uma contagem de perdas: o real pode ser menor, ou zero. O nó só sabe o que o outro lhe confirmou
+nos pedidos de stream, e ele pode ter mais. Por isso há aviso à toa, por exemplo numa troca de líder limpa com escrita
+até o fim, seguida de uma cópia. O excesso não tem limite fixo: só fica dentro de um lote (`relayStreamFetchBatch`, 512
+por padrão) quando a origem da cópia já estava em dia com este nó na troca. Com três nós ou mais, ela pode ter recebido
+o resto de outro. Os dois números voltam a zero quando o nó reinicia, e o que ele produziu antes de reiniciar não gera
+aviso. Leitura das linhas, conferência e casos fora da cobertura:
 [runbook](../runbooks/unstable_leader.md#o-que-pode-ter-sido-descartado).
 
 ### Alert Engine

@@ -127,8 +127,8 @@ confirmadas:** o nó respondeu sucesso a quem escreveu, e quem escreveu não rec
 WARNING acusam isso.
 
 **Os números são o máximo possível, não uma contagem. O descarte real pode ser menor, ou zero.** O nó só sabe o que o
-outro tinha pelo último pedido de stream que recebeu dele enquanto liderava, e esse reporte pode estar atrasado: o outro
-pode já ter recebido mais. Uma linha dessas é motivo para conferir, não prova de perda.
+outro lhe confirmou nos pedidos de stream que recebeu dele enquanto liderava, e o outro pode ter mais. Uma linha dessas
+é motivo para conferir, não prova de perda.
 
 **1. Ao ceder numa disputa de dois líderes: `NGRID_DUAL_LEADER_TAIL_DISCARDED`**, uma linha por cessão, no momento de
 ceder:
@@ -149,7 +149,7 @@ NGRID_DUAL_LEADER_TAIL_DISCARDED node=node-b rival=node-a epoch=12 discarded<=8 
 e cobre os três caminhos: devolução por afinidade (`handback=true`), disputa de dois líderes e ressincronização:
 
 ```
-NGRID_SNAPSHOT_MAY_DISCARD_LOCAL_WRITES node=node-a topic=map:orders source=node-b sourceEpoch=13 atMost=3 seq=[10006..10008] local=10015 installed=10020 sourceReportedUpTo=10005 handback=true: at most 3 locally confirmed writes MAY have been discarded (upper bound, not a count; the actual number may be zero, since the last report of the source may lag behind what it holds, by up to one stream batch (512) per term)
+NGRID_SNAPSHOT_MAY_DISCARD_LOCAL_WRITES node=node-a topic=map:orders source=node-b sourceEpoch=13 atMost=3 seq=[10006..10008] local=10015 installed=10020 sourceReportedUpTo=10005 handback=true: at most 3 locally confirmed writes MAY have been discarded (upper bound, not a count; the actual number may be zero, since the source may hold writes it never confirmed to this node)
 ```
 
 | Campo | Significado |
@@ -157,11 +157,11 @@ NGRID_SNAPSHOT_MAY_DISCARD_LOCAL_WRITES node=node-a topic=map:orders source=node
 | `source` / `sourceEpoch` | de quem veio a cópia / época do líder no momento da instalação |
 | `atMost` / `seq` | máximo de escritas em risco / as sequências delas, **na numeração deste nó** |
 | `local` / `installed` | posição do nó antes da cópia / posição da cópia. A cópia pode estar **à frente** e ainda assim apagar escritas: o outro líder numerou as dele nas mesmas sequências |
-| `sourceReportedUpTo` | até onde a origem disse ter as escritas deste nó; `unknown` se ela nunca disse, e então conta tudo o que o nó produziu |
+| `sourceReportedUpTo` | a maior sequência que a origem confirmou a este nó. Não é até onde ela tem: podem faltar outras abaixo dela, e pode haver mais acima. `unknown` se ela nunca confirmou nenhuma, e então conta tudo o que o nó produziu |
 
 Os acumulados desde a subida do nó estão em `ReplicationManager`: `getDualLeaderYieldCount()` (cessões) e
-`getLocalWritesDiscardedUpperBound()` (soma dos `atMost`, o máximo que as cópias instaladas podem ter apagado). A linha da
-cessão não entra na soma: as escritas dela contam uma vez, quando a cópia é instalada.
+`getLocalWritesDiscardedUpperBound()` (soma dos `atMost`, o máximo que as cópias instaladas podem ter apagado). A linha
+da cessão não entra na soma: as escritas dela contam uma vez, quando a cópia é instalada.
 
 **Réplicas iguais não provam que nada se perdeu.** Depois da cópia todos terminam com o mesmo conteúdo e atraso 0.
 Nenhuma comparação entre réplicas nem contagem de lacunas acusa a perda; o indício são estas linhas, no log do nó que
@@ -176,29 +176,48 @@ O que conferir depois:
    na mesma faixa.
 3. Se as linhas se repetem, há troca de líder ou dois líderes de forma recorrente: voltar ao diagnóstico deste runbook.
 
-**Quando o aviso é falso.** Numa troca limpa com escrita até o fim, a resposta ao último lote não chega a ser confirmada
-ao antigo líder. Se ele depois instalar uma cópia, mesmo dias mais tarde, avisa por esse lote: até
-`relayStreamFetchBatch` operações por tópico (512 por padrão), uma vez. Com reeleições sem cópia no meio, pode somar um
-lote por mandato. Sem escrita no fim do mandato o seguidor confirma em um ciclo de busca (50 ms por padrão) e não há
-aviso. A devolução por afinidade limpa também não deixa resto. O número só é muito maior do que isso quando
-`sourceReportedUpTo=unknown`, com uma origem que não seguia o nó enquanto ele liderava; ela pode ter recebido as escritas
-de outro nó.
+**Quando o aviso é falso.** O nó só conta como recebido o que a origem lhe confirmou, e o excesso **não tem limite
+fixo**. Os casos conhecidos:
+
+- **Troca limpa com escrita até o fim.** A resposta ao último lote não chega a ser confirmada ao antigo líder. Se ele
+  depois instalar uma cópia, mesmo dias mais tarde, avisa por esse lote. Se a origem já estava em dia com ele na troca,
+  o excesso fica em até `relayStreamFetchBatch` operações por tópico (512 por padrão); com reeleições sem cópia no meio,
+  soma um lote por mandato.
+- **Conexão com o seguidor caiu com um lote a caminho.** Esse lote deixa de contar como recebido, mesmo que tenha
+  chegado: o seguidor pode ter seguido outro líder no intervalo, e o pedido dele não diz de quem veio o que ele tem.
+- **Três nós ou mais.** A origem estava atrasada na troca e recebeu o resto de outro nó. O aviso conta tudo o que ela
+  não confirmou **a este nó**, que pode ser milhares de operações.
+- **`sourceReportedUpTo=unknown`.** A origem não seguia o nó enquanto ele liderava, e o aviso conta tudo o que ele
+  produziu.
+- **Devolução para um nó anterior à 8.8.** Ele não manda as posições por tópico, e o antigo líder não fica sabendo que a
+  cópia entregue contém as escritas dele: a cópia seguinte avisa por elas.
+
+Sem escrita no fim do mandato o seguidor em dia confirma em um ciclo de busca (50 ms por padrão) e não há aviso. A
+devolução por afinidade limpa, entre nós a partir da 8.8, também não deixa resto.
 
 O que as linhas **não** cobrem:
 
 - **O líder que reiniciou ou caiu, mesmo numa parada limpa.** A replicação é assíncrona: o que só ele tinha pode ser
   apagado pela cópia que ele instala na volta, e o registro do que ele produziu ficou na memória do processo anterior.
   Não há aviso.
-- **A cauda que se perde sem cópia nenhuma:** o líder que não volta, ou o antigo líder que segue outro pelo stream e fica
-  divergente.
-- **O que a origem disse ter e perdeu depois:** o seguidor confirma depois de gravar no relay, mas sem sincronizar com o
-  disco por padrão, e uma queda da máquina pode levar o fim. Também a origem que instalou, no intervalo, a cópia de um
-  terceiro. Nesses casos o máximo pode ficar **abaixo** do real.
+- **A cauda que se perde sem cópia nenhuma:** o líder que não volta, ou o antigo líder que segue outro pelo stream e
+  fica divergente.
+- **A cópia interrompida no meio.** A fila já foi esvaziada (o mapa volta ao que era), e o aviso só sai quando uma cópia
+  termina. Se o nó reiniciar antes disso, não sai.
+- **O que a origem confirmou e perdeu depois.** Ela confirma ao gravar no relay, antes de aplicar e, por padrão, sem
+  sincronizar com o disco. O fim pode sumir numa queda da máquina, ou por validade, com `relayExpireAfterWrite` ligado
+  (desligado por padrão). Também some quando a origem instala, no intervalo, a cópia de um terceiro.
+- **A origem que seguiu outro líder pelo stream, ou liderou sozinha, e voltou a pedir exatamente a sequência
+  seguinte à do lote a caminho.** O pedido não traz linhagem, e o lote conta como recebido. O nó recusa quando percebe a
+  desconexão, a reconexão ou que ela se afirmou líder; se nada disso chegou a ele, não tem como saber.
 - **A escrita que já tinha passado pela checagem de liderança e só foi gravada depois da troca de líder:** janela curta,
   fora da linha da cessão.
 
+Nos casos da origem, o máximo pode ficar **abaixo** do real.
+
 A linha da cessão sai antes de a cópia ser instalada. Se o vencedor cair nesse intervalo e o nó voltar a liderar com o
-que tinha, aquele descarte não acontece, e as escritas continuam contando para a próxima cópia até um seguidor buscá-las.
+que tinha, aquele descarte não acontece, e as escritas continuam contando para a próxima cópia até um seguidor
+buscá-las.
 
 ### Cenário F: Volta do líder por afinidade com `affinityHandbackMode` (D11)
 
