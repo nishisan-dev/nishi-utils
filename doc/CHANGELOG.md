@@ -285,9 +285,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   mesma limitação. As escritas admitidas nesse intervalo já foram aplicadas com a definição nova.
 
 ### Validação
-- `verify` dos três módulos publicáveis, já com o spill em pedaços, faixas e varredura (sem o `ngrid-test`, que exige
-  Docker): `nishi-utils-core`, 922 testes, 0 falhas, 0 erros e 9 ignorados; `nishi-utils-oss`, 354 testes, 0 falhas,
-  0 erros e nenhum ignorado; `nishi-utils-ngrrd-cluster`, 2.073 testes, 0 falhas, 0 erros e 6 ignorados.
+- `verify` dos três módulos publicáveis, já com o spill em pedaços, faixas e varredura e com o prazo configurável do handback (sem o `ngrid-test`, que exige
+  Docker): `nishi-utils-core`, 926 testes, 0 falhas, 0 erros e 9 ignorados; `nishi-utils-oss`, 354 testes, 0 falhas,
+  0 erros e nenhum ignorado; `nishi-utils-ngrrd-cluster`, 2.083 testes, 0 falhas, 0 erros e 6 ignorados.
 - Em rodadas anteriores a essa, com o `nishi-utils-core` igual ao da base,
   `UndeliverableRequestIntegrationTest` e `ReclaimQuiesceTest` falharam uma vez cada.
 - Instáveis conhecidas de `nishi-utils-ngrrd-cluster`, todas pré-existentes: `WriterEpochMirrorWriterTest` falhou 1
