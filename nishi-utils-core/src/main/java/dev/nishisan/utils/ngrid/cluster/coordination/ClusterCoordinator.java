@@ -38,6 +38,7 @@ import java.util.Comparator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -174,6 +175,12 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
     // the choreographed transition lands as a single clean leader change; the dual-leader resolver
     // remains the backstop once the handover clears (e.g. a lost completion message).
     private volatile java.util.function.BooleanSupplier handoverInProgressSupplier = () -> false;
+    /**
+     * Per peer, how many times this node saw its leadership mandate end (8.16.0). Raised under
+     * {@link #leaderComputationLock}; never removed nor reset, not even when the peer leaves, or a peer that
+     * returns could match the count of an earlier mandate. See {@link #leaderMandateGeneration(NodeId)}.
+     */
+    private final Map<NodeId, Long> mandateGenerations = new ConcurrentHashMap<>();
     /**
      * Whether the local leader has PRODUCED anything since it took leadership (revisão #178): while
      * it has not, yielding to a peer that holds newer state loses nothing. Defaults to {@code true}
@@ -1577,6 +1584,80 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
     }
 
     /**
+     * How many times this node saw the leadership mandate of {@code granter} end (8.16.0). A handback candidate
+     * captures it BEFORE sending the request, so a step-down that crosses the {@code HANDBACK_GRANT} on the wire is not
+     * missed, and hands it back to {@link #assumeLeadershipForHandback(long, NodeId, long)}: a different value means that
+     * the peer granted in a mandate that is over, even if it leads again.
+     *
+     * <p>What ends a mandate:
+     * <ul>
+     *   <li>a heartbeat of the peer that denies leadership;</li>
+     *   <li>a heartbeat of the peer that advertises no watermark ({@code -1}: its state is not safe to serve);</li>
+     *   <li>the peer announces its departure (LEAVE);</li>
+     *   <li>its disconnection is confirmed, after the grace of one heartbeat interval, or the peer is removed;</li>
+     *   <li>this node stops following it: for another leader, for none, or to lead itself.</li>
+     * </ul>
+     *
+     * <p>What does not:
+     * <ul>
+     *   <li>its epoch going up, be it a re-stamp above an observed term or the convergence to a higher one: a leader does
+     *       both without losing leadership, which is why the epoch cannot answer this question;</li>
+     *   <li>a connection that drops and returns within the disconnect grace: the mesh reshuffles its connections whenever
+     *       a node joins, and the handback would redo a full copy for nothing.</li>
+     * </ul>
+     *
+     * <p>The count never goes down, not even when the peer leaves and returns. It may go up more than once per mandate:
+     * only "equal or different" has a meaning.
+     *
+     * <p><b>Internal:</b> hook of the handback state machine wired by {@code NGridNode}; not meant for application code.
+     * Reads without the leadership lock; the check that decides runs under it, in the method above.
+     *
+     * @param granter the peer that leads and is asked to hand over
+     * @return the count, {@code 0} when no mandate of that peer was seen to end
+     */
+    public long leaderMandateGeneration(NodeId granter) {
+        return mandateGenerations.getOrDefault(granter, 0L);
+    }
+
+    private void endLeaderMandate(NodeId peer) {
+        leaderComputationLock.lock();
+        try {
+            mandateGenerations.merge(peer, 1L, Long::sum);
+        } finally {
+            leaderComputationLock.unlock();
+        }
+    }
+
+    /**
+     * CANDIDATE side of a handback (8.16.0): asserts local leadership only while the mandate that granted it is still in
+     * force. The check and the promotion run under the lock taken by every event that ends a mandate, so nothing this
+     * node has learned slips between them. A local node that already leads has nothing left to claim and is not refused.
+     *
+     * <p><b>Internal:</b> hook of the handback state machine wired by {@code NGridNode}; not meant for application code.
+     *
+     * @param grantedEpoch      the interim leader's epoch from the {@code HANDBACK_GRANT}
+     * @param granter           the interim leader that granted the handback
+     * @param mandateGeneration {@link #leaderMandateGeneration(NodeId)} captured before the request was sent
+     * @return the local leader epoch after assuming leadership (strictly above {@code grantedEpoch}), or empty when it was
+     *         refused: this node no longer follows {@code granter}, the mandate ended, or the local node is
+     *         leader-ineligible
+     */
+    public OptionalLong assumeLeadershipForHandback(long grantedEpoch, NodeId granter, long mandateGeneration) {
+        Objects.requireNonNull(granter, "granter");
+        leaderComputationLock.lock();
+        try {
+            boolean mandateInForce = granter.equals(leader.get())
+                    && leaderMandateGeneration(granter) == mandateGeneration;
+            if (!transport.local().isLeaderEligible() || !(isLeader() || mandateInForce)) {
+                return OptionalLong.empty();
+            }
+            return OptionalLong.of(promoteForHandback(grantedEpoch));
+        } finally {
+            leaderComputationLock.unlock();
+        }
+    }
+
+    /**
      * CANDIDATE side of a handback (issue tems#9, D11): asserts local leadership at a term strictly above
      * {@code grantedEpoch} (the incumbent's epoch carried in the grant) so the candidate's first leader
      * heartbeat fences the incumbent cleanly, then promotes the local node. Returns the new epoch.
@@ -1589,7 +1670,11 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
      * @param grantedEpoch the interim leader's epoch from the {@code HANDBACK_GRANT}
      * @return the local leader epoch after assuming leadership (strictly above {@code grantedEpoch}),
      *         or the current epoch, unchanged, if the local node is leader-ineligible
+     * @deprecated since 8.16.0: it does not check whether the grant still holds. With an incumbent that lost leadership
+     *             and was elected again since the grant, it takes leadership with a copy that misses the writes confirmed
+     *             in between. The library uses {@link #assumeLeadershipForHandback(long, NodeId, long)}.
      */
+    @Deprecated
     public long assumeLeadershipForHandback(long grantedEpoch) {
         leaderComputationLock.lock();
         try {
@@ -1598,12 +1683,17 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                         + transport.local().nodeId() + " is leader-ineligible (issue tems#9, D11)");
                 return leaderEpoch.get();
             }
-            leaderEpoch.updateAndGet(cur -> Math.max(cur, grantedEpoch));
-            updateLeader(transport.local().nodeId()); // increments to >= grantedEpoch+1, fires listeners
-            return leaderEpoch.get();
+            return promoteForHandback(grantedEpoch);
         } finally {
             leaderComputationLock.unlock();
         }
+    }
+
+    /** Promotes the local node above {@code grantedEpoch}. Call with {@link #leaderComputationLock} held. */
+    private long promoteForHandback(long grantedEpoch) {
+        leaderEpoch.updateAndGet(cur -> Math.max(cur, grantedEpoch));
+        updateLeader(transport.local().nodeId()); // increments to >= grantedEpoch+1, fires listeners
+        return leaderEpoch.get();
     }
 
     /**
@@ -2050,6 +2140,9 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
         if (!Objects.equals(previous, newLeaderId)) {
             // Increment epoch on leader change
             NodeId localNodeId = transport.local().nodeId();
+            if (previous != null) {
+                endLeaderMandate(previous);
+            }
             boolean wasLeader = previous != null && previous.equals(localNodeId);
             boolean isNowLeader = newLeaderId != null && newLeaderId.equals(localNodeId);
             if (isNowLeader || wasLeader) {
@@ -2259,6 +2352,7 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
             return;
         }
         boolean wasActive = removed.isActive();
+        endLeaderMandate(peerId);
         forgetPeerState(peerId);
         LOGGER.info(() -> "[" + transport.local().nodeId() + "] Member " + peerId + " left the cluster"
                 + (wasActive ? "" : " (already inactive)"));
@@ -2286,6 +2380,7 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                 + " announced its departure; confirming the disconnect without the grace");
         // A4: heartbeats of the leaving incarnation still in flight must not reactivate it.
         leavingUntilMs.put(peerId, Instant.now().toEpochMilli() + config.heartbeatTimeout().toMillis());
+        endLeaderMandate(peerId);
         confirmPeerDisconnect(peerId);
         announceLeadershipChange(); // revisão #178: fresh frontier for the election that may follow
     }
@@ -2335,6 +2430,7 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
             LOGGER.fine(() -> "Peer " + peerId + " reconnected within the disconnect grace; membership kept");
             return;
         }
+        endLeaderMandate(peerId);
         ClusterMember member = members.get(peerId);
         if (member != null && member.isActive()) {
             member.markInactive();
@@ -2390,6 +2486,13 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                     return;
                 }
                 lastHeartbeatStampMs.put(source, stamp);
+                if (!payload.leader() || payload.leaderHighWatermark() < 0L) {
+                    endLeaderMandate(source);
+                    if (Boolean.TRUE.equals(peerAssertsLeadership.get(source)) && source.equals(leader.get())) {
+                        LOGGER.info(() -> "Leader " + source + " no longer leads with data: leader=" + payload.leader()
+                                + " hwm=" + payload.leaderHighWatermark() + " epoch=" + payload.leaderEpoch());
+                    }
+                }
                 NodeInfo senderInfo = findPeerInfo(source).orElse(null);
                 if (senderInfo != null && senderInfo.port() > 0 && senderInfo.isLeaderEligible()) {
                     lastVoterHeartbeatMs = Instant.now().toEpochMilli(); // C9: a voter is talking to us

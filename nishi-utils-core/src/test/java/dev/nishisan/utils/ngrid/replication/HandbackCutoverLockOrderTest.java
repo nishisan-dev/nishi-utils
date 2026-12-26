@@ -171,7 +171,7 @@ class HandbackCutoverLockOrderTest {
         runHandbackCutover();
 
         assertEquals(List.of(OTHER), leadersSetByRival, "a rival deve mudar a visão de líder dentro da janela");
-        assertHandbackCompleteSent();
+        assertHandbackRefused();
     }
 
     @Test
@@ -200,8 +200,8 @@ class HandbackCutoverLockOrderTest {
 
         assertEquals(Arrays.asList(CANDIDATE, null), leadersSetByRival,
                 "a rival deve promover o nó e parar o coordinator, que notifica a saída da liderança");
-        // Não confere isLeader() no fim: o corte, que segue depois da rival, ainda chama
-        // assumeLeadershipForHandback, e hoje esse método promove mesmo um coordinator já parado.
+        // O corte, que segue depois da rival, não promove um coordinator já parado: ele não segue mais o interino.
+        assertHandbackRefused();
     }
 
     // ------------------------------------------------------------------ apoio
@@ -238,6 +238,17 @@ class HandbackCutoverLockOrderTest {
     private void assertHandbackCompleteSent() {
         assertFalse(transport.sentOfType(MessageType.HANDBACK_COMPLETE).isEmpty(),
                 "o corte do handback deve enviar o HANDBACK_COMPLETE");
+    }
+
+    /**
+     * O corte passou por {@code completeHandbackAsCandidate} e foi recusado sob o lock do coordinator: a rival tirou o
+     * interino da liderança vista pelo candidato, e o GRANT dele deixou de valer.
+     */
+    private void assertHandbackRefused() {
+        assertEquals(1, transport.sentOfType(MessageType.HANDBACK_ABORT).size(),
+                "o corte com o GRANT vencido deve avisar o interino");
+        assertTrue(transport.sentOfType(MessageType.HANDBACK_COMPLETE).isEmpty(), "e não pode concluir o handback");
+        assertFalse(coordinator.isLeader(), "nem assumir a liderança");
     }
 
     /** Sem isto, uma rival que não age dentro da janela deixaria um verde vazio. */

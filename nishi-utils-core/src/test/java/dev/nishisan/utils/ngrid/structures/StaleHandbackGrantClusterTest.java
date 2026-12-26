@@ -22,6 +22,7 @@ import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinator;
 import dev.nishisan.utils.ngrid.cluster.transport.TransportListener;
 import dev.nishisan.utils.ngrid.common.ClusterMessage;
 import dev.nishisan.utils.ngrid.common.HandbackGrantPayload;
+import dev.nishisan.utils.ngrid.common.HeartbeatPayload;
 import dev.nishisan.utils.ngrid.common.MessageType;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.ngrid.common.NodeInfo;
@@ -59,6 +60,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -89,6 +91,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li><b>Falta de votantes:</b> B deixa de receber os heartbeats (o coordenador sai da lista de ouvintes
  *       do transporte), desce como isolado e volta a ouvir. X segue vivo e preso na instalação, anunciando
  *       {@code -1}.</li>
+ *   <li><b>Seguidor depois do aborto:</b> como a falta de votantes, mas sem nova tentativa durante o teste: X
+ *       volta a seguidor completo de B, com todas as escritas confirmadas, sem reinício.</li>
  *   <li><b>Controle:</b> a mesma espera, sem troca de mandato; a devolução conclui na primeira
  *       tentativa.</li>
  * </ul>
@@ -152,7 +156,10 @@ class StaleHandbackGrantClusterTest {
     /** Se a aplicação em X escreve dentro do aviso de liderança. */
     private boolean writesOnPromotion = true;
     private final List<String> leadershipLog = new CopyOnWriteArrayList<>();
+    /** Marca do último heartbeat de X recebido por B; {@code -1} enquanto X não tem estado para servir. */
+    private final AtomicLong watermarkHeardFromX = new AtomicLong(Long.MIN_VALUE);
     private final InstallGate installGate = new InstallGate();
+    private Duration handoverCooldown = Duration.ofSeconds(3);
     // Referência forte: o LogManager guarda os loggers por referência fraca.
     private final Logger coordinatorLogger = Logger.getLogger(ClusterCoordinator.class.getName());
     private final Logger managerLogger = Logger.getLogger(ReplicationManager.class.getName());
@@ -236,6 +243,35 @@ class StaleHandbackGrantClusterTest {
         long reelectedEpoch = loseMandateWithoutVoters(grantedEpoch);
 
         finishStaleHandback("sem-votantes", grantedEpoch, reelectedEpoch);
+    }
+
+    @Test
+    @Timeout(value = 480, unit = TimeUnit.SECONDS)
+    void candidatoVoltaASeguidorCompletoDepoisDeDesfazerADevolucao() throws Exception {
+        handoverCooldown = Duration.ofMinutes(10); // nenhuma tentativa nova dentro do teste
+        startCatalogHandback();
+        long grantedEpoch = grantedEpochs.get(0);
+        long reelectedEpoch = loseMandateWithoutVoters(grantedEpoch);
+        NGridNode x = slotX.node();
+        NGridNode b = slotB.node();
+        awaitSetup(() -> countLedWrites(b, reelectedEpoch) >= MIN_CONFIRMED_WRITES, 60_000,
+                "B não confirmou escritas no mandato novo (época " + reelectedEpoch + ")");
+        b.transport().addListener(new HeartbeatWatermarkRecorder());
+
+        installGate.open();
+        boolean undone = awaitCondition(() -> !x.replicationManager().isHandbackInProgress(), 60_000);
+        boolean advertises = awaitCondition(() -> watermarkHeardFromX.get() >= 0L, 60_000);
+        stopWriters();
+        Map<String, List<String>> lost = awaitConfirmedWritesEverywhere();
+        logEvidence("seguidor", grantedEpoch, reelectedEpoch, countLedWrites(b, reelectedEpoch), 0L, lost);
+        assertAll(
+                () -> assertTrue(undone, "X deve desfazer a devolução"),
+                () -> assertTrue(advertises, "X não pode ficar preso anunciando -1"),
+                () -> assertTrue(b.coordinator().isLeader() && follows(x, infoB.nodeId()),
+                        () -> "X deve seguir B: " + describe()),
+                () -> assertEquals(List.of(grantedEpoch), grantedEpochs, "nenhuma tentativa nova"),
+                () -> assertEquals(0, promotions.get(), "X não assume"),
+                () -> assertEquals(Map.of(), summarize(lost), LOST_WRITES));
     }
 
     /** B continua de pé e enviando, mas não ouve ninguém por mais que o heartbeatTimeout; devolve a época nova. */
@@ -500,6 +536,24 @@ class StaleHandbackGrantClusterTest {
         });
     }
 
+    /** Guarda a marca de cada heartbeat de X que chega ao nó em que é registrado. */
+    private final class HeartbeatWatermarkRecorder implements TransportListener {
+        @Override
+        public void onPeerConnected(NodeInfo peer) {
+        }
+
+        @Override
+        public void onPeerDisconnected(NodeId peerId) {
+        }
+
+        @Override
+        public void onMessage(ClusterMessage message) {
+            if (message.type() == MessageType.HEARTBEAT && message.source().equals(infoX.nodeId())) {
+                watermarkHeardFromX.set(message.payload(HeartbeatPayload.class).leaderHighWatermark());
+            }
+        }
+    }
+
     /**
      * Guarda as linhas de liderança e, na cessão, compara as escritas já confirmadas com a cópia do
      * vencedor. A linha sai antes de o perdedor marcar o descarte, então o que falta ao vencedor aqui é o
@@ -512,6 +566,7 @@ class StaleHandbackGrantClusterTest {
         if (message.contains("Leader epoch changed") || message.contains("heard no voter")
                 || message.contains("refuses leadership and is not ahead") || message.contains("cutover complete at")
                 || message.contains("Yielding fresh leadership") || message.contains("Dual-leader resolved")
+                || message.contains("NGRID_HANDBACK_GRANT_EXPIRED") || message.contains("its GRANT is void")
                 || message.contains("Affinity handback aborted") || message.contains("Affinity handback (candidate)")) {
             leadershipLog.add(message);
         }
@@ -765,7 +820,7 @@ class StaleHandbackGrantClusterTest {
                 .handoverMaxDuration(Duration.ofSeconds(150))
                 .handoverSnapshotTimeout(Duration.ofSeconds(150))
                 .handoverRequestTimeout(Duration.ofSeconds(5))
-                .handoverCooldown(Duration.ofSeconds(3));
+                .handoverCooldown(handoverCooldown);
         for (String mapName : List.of(CATALOG_MAP, TRAILING_MAP)) {
             builder.addMap(MapConfig.builder(mapName).persistenceMode(NMapPersistenceMode.ASYNC_WITH_FSYNC).build());
         }
