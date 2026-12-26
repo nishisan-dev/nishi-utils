@@ -1948,7 +1948,20 @@ Como reconhecer:
   migração em curso para a série** (o catálogo não a mostra em `MIGRATING`); com o buffer cheio, `bufferedSamples` do
   nó parado na capacidade ou acima e `bufferByNode` com `bufferBlockedNanos` subindo;
 - no storage, `errorsByStatus[MIGRATING]` subindo; a mensagem da resposta diz a causa (`exclusão da geração ... não
-  confirmada`, `sem placement no líder` ou `o líder mostra a geração ...`).
+  confirmada`, `sem placement no líder` ou `o líder mostra a geração ...`);
+- no storage, o contador `seriesDelete.unconfirmed` (em `ngrrd-admin metrics <nó>`) e o WARN
+  `NGRRD_DELETED_UNCONFIRMED série= geraçãoPedido= geraçãoLocal= fase= resposta= dono= fonteDono=líder|réplica
+  suprimidos= ação=`, no máximo um por minuto por nó: cada aviso cita uma série, e `suprimidos` conta os pedidos
+  omitidos desde o anterior, desta ou de outras séries.
+
+Quando agir, pelos sinais do storage:
+
+- **Não aja** num aviso isolado, ou se `seriesDelete.unconfirmed` para de subir: é normal por instantes depois de
+  recriar uma série, de um restart ou de uma troca de líder, e a escrita segue sozinha.
+- **Aja em até 5 minutos** se o contador continua subindo e a série do aviso não está em migração: reabra-a na aplicação,
+  como descrito abaixo.
+- **Aja já** se, no cliente, `bufferBlockedNanos` do nó sobe: outras séries já estão travadas.
+- Com `dono=desconhecido`, resolva primeiro o líder: sem ele não há como decidir, e reabrir também falha.
 
 Quanto tempo há para agir: com `BLOCK`, as outras séries do nó travam quando as amostras retidas enchem o buffer, em
 cerca de `capacidade do buffer ÷ taxa de escrita da série apagada`.

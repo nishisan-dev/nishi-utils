@@ -1231,7 +1231,10 @@ chaves `localCheckpoint.*` (seção 6.7).
     (tentativas que falharam, por causa; `GENERATION_CONFLICT` desde a 8.16.0), `seriesDelete.recoveryAttempts`
     (chamadas vindas da recuperação), `seriesDelete.pending` (gauge: exclusões pendentes no último ciclo de
     recuperação) e, desde a 8.16.0, `seriesDelete.participantSkipped` (participantes pulados por não terem a
-    geração em exclusão) e `seriesDelete.conflicted` (gauge: exclusões pendentes em conflito de geração)
+    geração em exclusão), `seriesDelete.conflicted` (gauge: exclusões pendentes em conflito de geração) e
+    `seriesDelete.unconfirmed` (pedidos de escrita, leitura, `checkpoint` ou `flush` recusados sem prova de que a
+    geração deles foi apagada e sem outro dono a indicar; não conta `open`, e sem registro da série no
+    journal do nó conta só a escrita)
     (seção 6.5).
 - **Obsoletas:** as chaves `seriesDelete.<STATUS>` sem prefixo (contam **tentativas**, inclusive as da
   recuperação a cada ciclo, então uma exclusão presa as infla) continuam preenchidas na 8.15.x e saem na
