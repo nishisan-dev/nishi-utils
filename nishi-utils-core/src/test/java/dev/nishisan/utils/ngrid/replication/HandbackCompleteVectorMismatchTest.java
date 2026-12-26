@@ -172,6 +172,9 @@ class HandbackCompleteVectorMismatchTest {
             }, 10_000, "o incumbente deve ser rebaixado para o candidato");
 
             assertEquals(NODES_W, frontier(manager, NODES), "a fronteira de nodes não pode ser rebaixada");
+            // O cursor só existe depois da primeira volta da busca, que roda em outra thread; até lá lê 0.
+            awaitCondition(() -> manager.getRelayStreamCursor(NODES) != 0L, 10_000,
+                    "a busca deveria ter ancorado o cursor de nodes");
             assertEquals(NODES_W, manager.getRelayStreamCursor(NODES),
                     "o cursor de nodes fica na fronteira congelada, não no valor divergente");
             assertEquals(CATALOG_W, frontier(manager, CATALOG), "os tópicos coerentes seguem no valor congelado");
