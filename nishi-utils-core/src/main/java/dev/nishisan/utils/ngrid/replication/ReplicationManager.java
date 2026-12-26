@@ -32,6 +32,7 @@ import dev.nishisan.utils.ngrid.common.HandbackAbortPayload;
 import dev.nishisan.utils.ngrid.common.HandbackCompletePayload;
 import dev.nishisan.utils.ngrid.common.HandbackGrantPayload;
 import dev.nishisan.utils.ngrid.common.HandbackRequestPayload;
+import dev.nishisan.utils.ngrid.common.HeartbeatPayload;
 import dev.nishisan.utils.ngrid.common.MessageType;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.ngrid.common.TopicFrontiers;
@@ -506,10 +507,10 @@ public class ReplicationManager
     private final java.util.concurrent.atomic.AtomicLong relayRefetchCount = new java.util.concurrent.atomic.AtomicLong(
             0);
     // Dual-leader yields of this node, and the most local writes the installed copies may have erased (8.16.0).
-    private final java.util.concurrent.atomic.AtomicLong dualLeaderYieldCount = new java.util.concurrent.atomic.AtomicLong(
-            0);
-    private final java.util.concurrent.atomic.AtomicLong localWritesDiscardedUpperBound = new java.util.concurrent.atomic.AtomicLong(
-            0);
+    private final java.util.concurrent.atomic.AtomicLong dualLeaderYieldCount =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong localWritesDiscardedUpperBound =
+            new java.util.concurrent.atomic.AtomicLong();
     // Rate-limit for the not-the-leader fetch refusal warning (issue tems#9, D9).
     private volatile long lastFetchRefusalLogMs = 0L;
     // Total snapshot/sync requests this node has initiated (chunk 0). In RELAY_STREAM this stays flat
@@ -1530,7 +1531,7 @@ public class ReplicationManager
 
     @Override
     public void onPeerConnected(NodeInfo peer) {
-        // No-op
+        ownWriteLedger.followerInterrupted(peer.nodeId());
     }
 
     @Override
@@ -1539,6 +1540,7 @@ public class ReplicationManager
         // from the wait set and release the gate if it was the last one we were waiting on.
         knownActiveMembers.remove(peerId);
         followerAppliedByNode.remove(peerId);
+        ownWriteLedger.followerInterrupted(peerId);
         if (quiescingFor.remove(peerId)) {
             maybeReleaseJoinQuiesce();
         }
@@ -1580,6 +1582,9 @@ public class ReplicationManager
             handleHandbackComplete(message);
         } else if (message.type() == MessageType.HANDBACK_ABORT) {
             handleHandbackAbort(message);
+        } else if (message.type() == MessageType.HEARTBEAT
+                && message.payload(HeartbeatPayload.class).leader()) {
+            ownWriteLedger.followerInterrupted(message.source()); // diagnostic only; the coordinator acts on it
         }
     }
 
@@ -1877,9 +1882,8 @@ public class ReplicationManager
                 + atMost + " seq=[" + atRisk.sequences() + "] local=" + local + " installed=" + installed
                 + " sourceReportedUpTo=" + (atRisk.sourceReportedUpTo() < 0L ? "unknown" : atRisk.sourceReportedUpTo())
                 + " handback=" + handback + ": at most " + atMost + " locally confirmed writes MAY have been discarded"
-                + " (upper bound, not a count; the actual number may be zero, since the last report of the source may"
-                + " lag behind what it holds, by up to one stream batch (" + config.relayStreamFetchBatch()
-                + ") per term)");
+                + " (upper bound, not a count; the actual number may be zero, since the source may hold writes it never"
+                + " confirmed to this node)");
     }
 
     private boolean isCurrentSnapshotInstall(String topic, SnapshotInstall install) {
@@ -4186,15 +4190,17 @@ public class ReplicationManager
     /**
      * The <b>most</b> writes this node confirmed as leader that the copies it installed afterwards may have erased,
      * each install logged as {@code NGRID_SNAPSHOT_MAY_DISCARD_LOCAL_WRITES} (8.16.0). This is an upper bound, not a
-     * count: the actual number may be lower, or zero. The node only knows what the source of the copy holds from the
-     * last stream request it answered as leader, which may lag behind what the source already received (after a change
-     * of leader under continuous writes, by up to one {@code relayStreamFetchBatch} per topic and term), and operations appended but not confirmed yet
-     * enter too.
+     * count: the actual number may be lower, or zero. The node only knows what the source of the copy confirmed in the
+     * stream requests it made while this node led; what the source received without confirming, or got from another
+     * node, counts too, and so do operations appended but not confirmed to the caller yet. The excess has no fixed
+     * limit. It stays within one {@code relayStreamFetchBatch} only when the source was already up to date with this
+     * node when the leader changed.
      *
      * <p>Every install that replaces local state enters here once, whatever led to it (handback, dual-leader yield,
-     * resync). Not covered: what this node produced before its last restart, even a clean one, and what the source
-     * reported to hold and lost afterwards (its host failed before syncing the relay to disk, or it installed the copy
-     * of another leader).
+     * resync), once the copy is complete. Not covered: what this node produced before its last restart, even a clean
+     * one; what a copy interrupted midway already erased, until another one completes; and what the source confirmed
+     * and no longer holds (its host failed before syncing the relay to disk, {@code relayExpireAfterWrite} discarded it
+     * unapplied, or it installed the copy of another leader).
      *
      * @return the cumulative upper bound since this instance was created
      */
@@ -5561,7 +5567,7 @@ public class ReplicationManager
             return;
         }
         {
-            ownWriteLedger.handedOver(topic);
+            ownWriteLedger.handedOver(topic, watermark);
             sequenceByTopic.computeIfAbsent(topic, k -> new java.util.concurrent.atomic.AtomicLong())
                     .set(watermark);
             acquireSequenceLock();

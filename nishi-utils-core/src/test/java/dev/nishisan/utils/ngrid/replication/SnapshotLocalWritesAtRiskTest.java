@@ -17,6 +17,7 @@
 package dev.nishisan.utils.ngrid.replication;
 
 import dev.nishisan.utils.ngrid.common.NodeId;
+import dev.nishisan.utils.ngrid.common.OperationStatus;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -100,8 +101,9 @@ class SnapshotLocalWritesAtRiskTest {
             assertEquals(List.of(MARKER + " node=" + LOCAL + " topic=" + ORDERS + " source=" + INTERIM
                     + " sourceEpoch=" + interimEpoch + " atMost=3 seq=[10006..10008] local=10015 installed=10020"
                     + " sourceReportedUpTo=10005 handback=true: at most 3 locally confirmed writes MAY have been"
-                    + " discarded (upper bound, not a count; the actual number may be zero, since the last report of"
-                    + " the source may lag behind what it holds, by up to one stream batch (512) per term)"), logs.markers());
+                    + " discarded (upper bound, not a count; the actual number may be zero, since the source may hold"
+                    + " writes it never confirmed to this node)"),
+                    logs.markers());
             assertEquals(3L, node.manager.getLocalWritesDiscardedUpperBound());
             assertEquals(0L, node.manager.getDualLeaderYieldCount());
         }
@@ -138,8 +140,8 @@ class SnapshotLocalWritesAtRiskTest {
     }
 
     /**
-     * O falso aviso conhecido: a troca foi limpa, mas a confirmação do último lote não teve quem a recebesse. O teto
-     * passa do real pelo tamanho desse lote, e por nada mais.
+     * O falso aviso conhecido: a troca foi limpa, mas a confirmação do último lote não teve quem a recebesse. Com a
+     * origem em dia com este nó na troca, o teto passa do real pelo tamanho desse lote, e por nada mais.
      */
     @Test
     void trocaComEscritaAteOFimExcedeOPerdidoNoMaximoPorUmLote() throws Exception {
@@ -189,6 +191,99 @@ class SnapshotLocalWritesAtRiskTest {
             node.installCopyBecauseBehind(RIVAL, ORDERS, 1_000_000L);
 
             assertSilent(node);
+        }
+    }
+
+    /**
+     * A escrita passou pela checagem do congelamento antes do GRANT e só foi numerada depois: foi confirmada, e não
+     * está na cópia que o candidato levou.
+     */
+    @Test
+    void escritaConfirmadaAcimaDaCopiaEntregueAvisaNaCopiaSeguinte() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false, true)) {
+            node.awaitLeadership();
+            node.connectRival();
+            node.write(ORDERS, 5);
+            node.handBackTo(RIVAL, () -> {
+                ReplicationResult late = node.emitAdmittedWrite(ORDERS, () -> { }).get(10, TimeUnit.SECONDS);
+                assertEquals(OperationStatus.COMMITTED, late.status());
+            });
+
+            node.installCopyBecauseBehind(RIVAL, ORDERS, 10_050L);
+
+            assertOnlyMarker(" atMost=1 seq=[10006..10006] ");
+            assertEquals(1L, node.manager.getLocalWritesDiscardedUpperBound());
+        }
+    }
+
+    /** Quem escreveu já recebeu sucesso quando a cópia entra: a escrita tem de estar no teto antes de confirmar. */
+    @Test
+    void escritaEntraNoTetoAntesDeSerConfirmada() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
+            node.awaitLeadership();
+            node.connectRival();
+
+            node.emitAdmittedWrite(ORDERS, () -> {
+                node.follow(RIVAL);
+                node.installCopyBecauseBehind(RIVAL, ORDERS, 10_050L);
+            }).get(60, TimeUnit.SECONDS);
+
+            assertOnlyMarker(" atMost=1 seq=[10001..10001] ");
+        }
+    }
+
+    /** O seguidor caiu com um lote no caminho e volta com o cursor logo depois dele, que outro líder pode ter dado. */
+    @Test
+    void seguidorQueReconectaNaoConfirmaOLoteQueEstavaNoCaminho() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
+            node.awaitLeadership();
+            node.connectRival();
+            node.write(ORDERS, 4);
+            node.fetch(RIVAL, ORDERS, 10_001L, 2);
+            node.fetch(RIVAL, ORDERS, 10_003L, 2);
+            node.connectRival();
+            node.fetch(RIVAL, ORDERS, 10_005L, 2);
+            node.follow(RIVAL);
+
+            node.installCopyBecauseBehind(RIVAL, ORDERS, 10_050L);
+
+            assertOnlyMarker(" atMost=2 seq=[10003..10004] ", " sourceReportedUpTo=10002 ");
+        }
+    }
+
+    @Test
+    void seguidorQueCaiuNaoConfirmaOLoteQueEstavaNoCaminho() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
+            node.awaitLeadership();
+            node.connectRival();
+            node.write(ORDERS, 4);
+            node.fetch(RIVAL, ORDERS, 10_001L, 4);
+            node.manager.onPeerDisconnected(RIVAL);
+            node.fetch(RIVAL, ORDERS, 10_005L, 2);
+            node.follow(RIVAL);
+
+            node.installCopyBecauseBehind(RIVAL, ORDERS, 10_050L);
+
+            assertOnlyMarker(" atMost=4 seq=[10001..10004] ", " sourceReportedUpTo=unknown ");
+        }
+    }
+
+    /** Afirmar liderança basta: um líder não busca o stream de ninguém, então o cursor dele veio de outro lugar. */
+    @Test
+    void seguidorQueSeAfirmouLiderNaoConfirmaOLoteQueEstavaNoCaminho() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
+            node.awaitLeadership();
+            node.connect(INTERIM, 10);
+            node.write(ORDERS, 4);
+            node.fetch(INTERIM, ORDERS, 10_001L, 4);
+            node.leaderHeartbeat(INTERIM, APPLIED, 0L);
+            assertTrue(node.coordinator.isLeader(), "um par de menor afinidade não derruba o líder");
+            node.fetch(INTERIM, ORDERS, 10_005L, 2);
+            node.follow(INTERIM);
+
+            node.installCopyBecauseBehind(INTERIM, ORDERS, 10_050L);
+
+            assertOnlyMarker(" atMost=4 seq=[10001..10004] ", " sourceReportedUpTo=unknown ");
         }
     }
 

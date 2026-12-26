@@ -170,6 +170,23 @@ class DualLeaderDiscardedTailTest {
     }
 
     @Test
+    void trocaCombinadaDepoisDeUmaCessaoNaoContaComoCessao() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
+            node.awaitLeadership();
+            node.write(ORDERS, 4);
+            node.yieldToRival(0L);
+            node.loseRivalAndLeadAgain();
+            node.write(ORDERS, 2);
+
+            node.connectRival();
+            node.follow(RIVAL);
+
+            assertEquals("map:orders<=4 seq=10001..10004", logs.onlyMarker().topics());
+            assertEquals(1L, node.manager.getDualLeaderYieldCount());
+        }
+    }
+
+    @Test
     void escritaRecusadaPorFalhaNoOpLogNaoEntraNaContagem() throws Exception {
         try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
             node.awaitLeadership();

@@ -21,6 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** O que vale como reporte de um seguidor sobre as escritas deste nó. */
 class OwnWriteLedgerTest {
@@ -78,6 +79,77 @@ class OwnWriteLedgerTest {
         ledger.fetchReceived(OTHER, TOPIC, 11);
 
         assertAtRisk("1..10", -1L);
+    }
+
+    /** O seguidor já tinha pedido a partir de 5: o que havia abaixo pode ter vindo de outro líder. */
+    @Test
+    void confirmacaoNaoAlcancaOQueFoiProduzidoAntesDoLoteServido() {
+        ledger.batchServed(FOLLOWER, TOPIC, 5, 10);
+        ledger.fetchReceived(FOLLOWER, TOPIC, 11);
+
+        assertAtRisk("1..4", 10L);
+    }
+
+    @Test
+    void copiaServidaSoEConfirmadaPeloPedidoLogoDepoisDoRotulo() {
+        ledger.snapshotServed(FOLLOWER, TOPIC, 6);
+        ledger.fetchReceived(FOLLOWER, TOPIC, 3);
+
+        assertAtRisk("1..10", -1L);
+    }
+
+    @Test
+    void rotuloDeCopiaNaoAtravessaOMandato() {
+        ledger.snapshotServed(FOLLOWER, TOPIC, 6);
+        ledger.termStarted();
+        ledger.fetchReceived(FOLLOWER, TOPIC, 7);
+
+        assertAtRisk("1..10", -1L);
+    }
+
+    /** Com faixas demais o teto junta as mais antigas: conta a mais, mas não esquece nenhuma. */
+    @Test
+    void excessoDeFaixasNaoTiraEscritaDoTeto() {
+        for (long sequence = 12; sequence <= 612; sequence += 2) {
+            ledger.produced(TOPIC, sequence);
+        }
+
+        SequenceRanges sequences = ledger.replacedBySnapshotOf(FOLLOWER, TOPIC).sequences();
+
+        assertTrue(sequences.count() >= 10 + 301, () -> "faltou escrita no teto: " + sequences.count());
+        assertTrue(sequences.toString().startsWith("1.."), sequences::toString);
+        assertEquals(612L, sequences.last());
+    }
+
+    /** O cursor coincide, mas o seguidor pode ter avançado com outro líder enquanto não falava com este nó. */
+    @Test
+    void seguidorInterrompidoNaoConfirmaOLotePendente() {
+        ledger.batchServed(FOLLOWER, TOPIC, 1, 6);
+        ledger.fetchReceived(FOLLOWER, TOPIC, 7);
+        ledger.batchServed(FOLLOWER, TOPIC, 7, 10);
+        ledger.followerInterrupted(OTHER);
+        ledger.followerInterrupted(FOLLOWER);
+        ledger.fetchReceived(FOLLOWER, TOPIC, 11);
+
+        assertAtRisk("7..10", 6L);
+    }
+
+    @Test
+    void interrupcaoDeOutroSeguidorNaoApagaOPendente() {
+        ledger.batchServed(FOLLOWER, TOPIC, 1, 10);
+        ledger.followerInterrupted(OTHER);
+        ledger.fetchReceived(FOLLOWER, TOPIC, 11);
+
+        assertAtRisk("", 10L);
+    }
+
+    @Test
+    void devolucaoSoEsqueceAteACopiaEntregue() {
+        ledger.batchServed(FOLLOWER, TOPIC, 1, 10);
+        ledger.fetchReceived(FOLLOWER, TOPIC, 11);
+        ledger.handedOver(TOPIC, 8);
+
+        assertAtRisk("9..10", 8L);
     }
 
     private void assertAtRisk(String sequences, long reportedUpTo) {

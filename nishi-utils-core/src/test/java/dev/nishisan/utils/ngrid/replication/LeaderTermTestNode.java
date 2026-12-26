@@ -31,6 +31,8 @@ import dev.nishisan.utils.ngrid.common.RelayStreamFetchPayload;
 import dev.nishisan.utils.ngrid.common.SyncRequestPayload;
 
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -39,6 +41,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -128,6 +131,46 @@ final class LeaderTermTestNode implements AutoCloseable {
         }
     }
 
+    /**
+     * Uma escrita que já passou pela checagem de admissão e só agora é numerada, como a que perde a corrida com o
+     * congelamento. {@code onConfirmed} roda no instante da confirmação, na thread que confirma.
+     */
+    CompletableFuture<ReplicationResult> emitAdmittedWrite(String topic, TestStep onConfirmed) throws Exception {
+        Class<?> type = Class.forName(ReplicationManager.class.getName() + "$PendingOperation");
+        Constructor<?> constructor = type.getDeclaredConstructor(UUID.class, String.class, Object.class, long.class,
+                int.class);
+        constructor.setAccessible(true);
+        Object operation = constructor.newInstance(UUID.randomUUID(), topic, "v".getBytes(StandardCharsets.UTF_8),
+                coordinator.getLeaderEpoch(), 1);
+        invoke(operation, "ack", NodeId.class, LOCAL);
+        Method future = type.getDeclaredMethod("future");
+        future.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        CompletableFuture<ReplicationResult> confirmed = ((CompletableFuture<ReplicationResult>) future
+                .invoke(operation)).thenApply(result -> {
+                    try {
+                        onConfirmed.run();
+                        return result;
+                    } catch (Exception e) {
+                        throw new CompletionException(e);
+                    }
+                });
+        invoke(manager, "replicateToFollowers", type, operation);
+        return confirmed;
+    }
+
+    private static void invoke(Object target, String method, Class<?> parameterType, Object argument) throws Exception {
+        Method declared = target.getClass().getDeclaredMethod(method, parameterType);
+        declared.setAccessible(true);
+        declared.invoke(target, argument);
+    }
+
+    /** Um passo de teste que pode falhar. */
+    @FunctionalInterface
+    interface TestStep {
+        void run() throws Exception;
+    }
+
     void awaitLeadership() throws InterruptedException {
         awaitCondition(coordinator::isLeader, 20_000, "o nó não assumiu a liderança no prazo");
     }
@@ -187,8 +230,8 @@ final class LeaderTermTestNode implements AutoCloseable {
     /** O líder {@code source} manda pelo stream as operações {@code first..last}, que são dele. */
     void stream(NodeId source, String topic, int first, int last) {
         transport.deliver(ClusterMessage.request(MessageType.RELAY_STREAM_BATCH, "stream", source, LOCAL,
-                new RelayStreamBatchPayload(topic, first, TopicHoldTestSupport.frames(topic, 1L, source, first, last, "r"),
-                        last, 1L, false)));
+                new RelayStreamBatchPayload(topic, first,
+                        TopicHoldTestSupport.frames(topic, 1L, source, first, last, "r"), last, 1L, false)));
         assertEquals(last, manager.getRelayStreamCursor(topic), "as operações do líder deveriam ter entrado");
     }
 
@@ -232,7 +275,12 @@ final class LeaderTermTestNode implements AutoCloseable {
     }
 
     /** {@code candidate}, preferido, pede a devolução, instala a cópia que este nó serve e assume. */
-    void handBackTo(NodeId candidate) throws InterruptedException {
+    void handBackTo(NodeId candidate) throws Exception {
+        handBackTo(candidate, () -> { });
+    }
+
+    /** Como {@link #handBackTo(NodeId)}, com uma ação entre as cópias servidas e a posse do candidato. */
+    void handBackTo(NodeId candidate, TestStep beforeCutover) throws Exception {
         transport.deliver(ClusterMessage.request(MessageType.HANDBACK_REQUEST, "handback", candidate, LOCAL,
                 new HandbackRequestPayload(candidate, APPLIED, coordinator.getLeaderEpoch())));
         awaitCondition(() -> !transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), 10_000,
@@ -242,6 +290,7 @@ final class LeaderTermTestNode implements AutoCloseable {
         for (String topic : grant.frozenByTopic().keySet()) {
             serveCopyTo(candidate, topic);
         }
+        beforeCutover.run();
         transport.deliver(ClusterMessage.request(MessageType.HANDBACK_COMPLETE, "handback", candidate, LOCAL,
                 new HandbackCompletePayload(grant.frozenWatermark(), coordinator.getLeaderEpoch() + 1,
                         grant.frozenByTopic())));

@@ -24,20 +24,23 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Per topic, the writes this node produced as leader and what each follower reported to hold of them (8.16.0). Tells the
- * most that an installed copy may erase. Diagnostic and memory only: no decision reads it, nothing goes to disk or to the
- * wire, and a restart empties it.
+ * Per topic, the writes this node produced as leader and which of them each follower confirmed to hold (8.16.0). Tells
+ * the most that an installed copy may erase. Diagnostic and memory only: no decision reads it, nothing goes to disk or
+ * to the wire, and a restart empties it.
  *
- * <p>Comparing frontiers does not work: another leader may have reused the sequences, so a copy above the local position
- * can still lack these writes. The report used here is the follower's own stream request, received while this node leads:
- * asking for {@code n + 1} after being served up to {@code n} in the same term says it holds what it was served, since a
- * follower advances its cursor only after appending each entry to its relay, one request at a time. It exists in every
- * configuration, unlike {@code FOLLOWER_PROGRESS} (only sent with the quiesce options on) and the heartbeat frontier
- * (which may already be another leader's numbering). What was not reported counts as at risk.
+ * <p>Comparing frontiers does not work: another leader may have reused the sequences, so a copy above the local
+ * position can still lack these writes. The confirmation used here is the follower's own stream request, received while
+ * this node leads: asking for {@code n + 1} after being served up to {@code n} in the same term says it holds what it
+ * was served, since a follower advances its cursor only after appending each entry to its relay, one request at a time.
+ * It exists in every configuration, unlike {@code FOLLOWER_PROGRESS} (only sent with the quiesce options on) and the
+ * heartbeat frontier (which may already be another leader's numbering). What was not confirmed counts as at risk, even
+ * if the follower got it from another node; that excess has no fixed limit.
  *
- * <p>The bound can fall <b>below</b> the real loss when the follower no longer holds what it reported: its host lost
- * relay entries not yet synced to disk, or it installed the copy of another leader in between. A follower that comes back
- * asking for an older sequence while this node still leads has its report cut back.
+ * <p>The bound can fall <b>below</b> the real loss when the follower no longer holds what it confirmed: its host lost
+ * relay entries not yet synced to disk, the relay TTL discarded them before they were applied, or it installed the copy
+ * of another leader in between. A follower that comes back asking for an older sequence while this node still leads has
+ * its confirmation cut back. The request carries no lineage: a follower that advanced under another leader and comes
+ * back with the same cursor is told apart only when this node saw it disconnect, reconnect or claim leadership.
  */
 final class OwnWriteLedger {
 
@@ -84,7 +87,7 @@ final class OwnWriteLedger {
         }
     }
 
-    /** This node was elected: an answer pending from an earlier term proves nothing about what the follower holds now. */
+    /** This node was elected: an answer pending from an earlier term proves nothing about what the follower holds. */
     void termStarted() {
         for (TopicLedger ledger : byTopic.values()) {
             ledger.lock.lock();
@@ -97,8 +100,26 @@ final class OwnWriteLedger {
     }
 
     /**
-     * This leader was asked for {@code from} onwards: the follower holds what it had been served below that, and nothing
-     * from there on.
+     * The follower disconnected, reconnected or claims to lead: it may have advanced under another leader meanwhile, so
+     * its next request does not confirm what it had been served. Counts too much at worst.
+     */
+    void followerInterrupted(NodeId follower) {
+        for (TopicLedger ledger : byTopic.values()) {
+            ledger.lock.lock();
+            try {
+                Delivery delivery = ledger.deliveries.get(follower);
+                if (delivery != null) {
+                    delivery.forgetPending();
+                }
+            } finally {
+                ledger.lock.unlock();
+            }
+        }
+    }
+
+    /**
+     * This leader was asked for {@code from} onwards: the follower holds what it had been served below that, and
+     * nothing from there on.
      */
     void fetchReceived(NodeId follower, String topic, long from) {
         TopicLedger ledger = byTopic.get(topic);
@@ -127,8 +148,8 @@ final class OwnWriteLedger {
     }
 
     /**
-     * A copy served by {@code source} replaced the topic: returns the own writes the source never reported and forgets
-     * the topic, whose numbering now belongs to another lineage. Reported once, therefore.
+     * A copy served by {@code source} replaced the topic: returns the own writes the source never confirmed and
+     * forgets the topic, whose numbering now belongs to another lineage. Reported once, therefore.
      */
     AtRisk replacedBySnapshotOf(NodeId source, String topic) {
         SequenceRanges sequences = new SequenceRanges();
@@ -150,9 +171,26 @@ final class OwnWriteLedger {
         }
     }
 
-    /** The new leader installed this node's own copy of the topic: every own write is in its lineage. */
-    void handedOver(String topic) {
-        byTopic.remove(topic);
+    /**
+     * The new leader installed this node's own copy of the topic, taken at {@code watermark}: the own writes up to
+     * there are in its lineage. One numbered above it (admitted before the freeze, emitted after) is not, and stays at
+     * risk. The numbering restarts at the watermark, so what a follower confirmed above it no longer says anything.
+     */
+    void handedOver(String topic, long watermark) {
+        TopicLedger ledger = byTopic.get(topic);
+        if (ledger == null) {
+            return;
+        }
+        ledger.lock.lock();
+        try {
+            ledger.own.remove(0L, watermark);
+            for (Delivery delivery : ledger.deliveries.values()) {
+                delivery.held.remove(watermark + 1L, Long.MAX_VALUE - 1L);
+                delivery.forgetPending();
+            }
+        } finally {
+            ledger.lock.unlock();
+        }
     }
 
     private TopicLedger ledgerOf(String topic) {
@@ -161,8 +199,9 @@ final class OwnWriteLedger {
     }
 
     /**
-     * @param sequences          own writes the source never reported to hold
-     * @param sourceReportedUpTo highest sequence the source reported, or negative when it never reported any
+     * @param sequences          own writes the source never confirmed to hold
+     * @param sourceReportedUpTo highest sequence the source confirmed, or negative when it confirmed none; the source
+     *                           may lack some below it and hold others above it
      */
     record AtRisk(SequenceRanges sequences, long sourceReportedUpTo) {
     }
@@ -179,7 +218,7 @@ final class OwnWriteLedger {
     }
 
     private static final class Delivery {
-        /** Sequences of this node's lineage the follower proved to hold. */
+        /** Sequences of this node's lineage the follower confirmed to hold. */
         final SequenceRanges held = new SequenceRanges();
         /** Last batch served, not yet acknowledged by a fetch. */
         long servedFirst;
