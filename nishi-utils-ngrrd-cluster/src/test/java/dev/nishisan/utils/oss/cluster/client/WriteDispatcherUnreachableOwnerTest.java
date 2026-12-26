@@ -852,6 +852,34 @@ class WriteDispatcherUnreachableOwnerTest {
         assertEquals(0L, dispatcher.samplesFailed());
     }
 
+    /**
+     * O nó já falhou e o envio seguinte está preso: o sinal de fechamento consulta o líder na hora, sem esperar outra
+     * falha, e a série fora do lote em voo segue logo.
+     */
+    @Test
+    void sinalDeFechamentoConsultaSemEsperarOutraFalha() throws Exception {
+        newDispatcher();
+        dispatcher.ownerRoundTimingForTest(NEVER_BY_COUNT);
+        nodes.down.put(A, ErrorCode.REMOTE_ERROR);
+        leader.owner(B);
+        open(X, Y);
+        write(X, 1, 1);
+        // A segunda chamada só sai depois de a falha da primeira ter sido contada.
+        Await.untilTrue("A já falhou", AWAIT, () -> nodes.calls(A) >= 2);
+        Gate held = nodes.holdNext(A);
+        held.awaitEntered();
+        write(Y, 1, 3);
+        assertEquals(0, leader.lookups.get());
+
+        dispatcher.beginClosing(Duration.ofSeconds(60));
+
+        awaitDelivered(B, Y, 1, 3);
+        assertTrue(nodes.delivered(B, X).isEmpty(), "com o lote em voo, nada sai do lugar");
+        held.open();
+        awaitDelivered(B, X, 1, 1);
+        assertEquals(0L, dispatcher.samplesFailed());
+    }
+
     /** Sem o sinal antecipado do cliente, o próprio fechamento do dispatcher abre o episódio na primeira falha. */
     @Test
     void fechamentoDiretoDoDispatcherTambemConsulta() {
