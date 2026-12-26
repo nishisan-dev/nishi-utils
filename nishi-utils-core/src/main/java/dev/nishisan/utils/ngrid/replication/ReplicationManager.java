@@ -210,6 +210,12 @@ public class ReplicationManager
     private final Map<String, Long> bootstrapArmedAtMsByTopic = new ConcurrentHashMap<>();
     /** 8.16.0: install progress per topic for its current bootstrap arming (monitoring only). */
     private final Map<String, InstallProgress> installProgressByTopic = new ConcurrentHashMap<>();
+    /**
+     * 8.16.0: topics whose copy was abandoned because the replication pool could not take a chunk (no native thread
+     * left), and from when a new copy may be asked. The first abandon does not wait; the next ones, until a copy
+     * completes, wait {@link #SNAPSHOT_REQUEST_COOLDOWN_MS}: each request opens a new capture on the leader.
+     */
+    private final Map<String, Long> unscheduledCopyRetryAtMs = new ConcurrentHashMap<>();
     /** 8.16.0: serializes arming a bootstrap with recording its reason. */
     private final ReentrantLock bootstrapArmLock = new ReentrantLock();
     /** 8.16.0: label-0 snapshot answers refused over a topic this node holds, per topic. */
@@ -1864,11 +1870,24 @@ public class ReplicationManager
             // is abandoned here. Only a started install is marked as failed then (abandonSyncChain).
             boolean rejected = e instanceof java.util.concurrent.RejectedExecutionException;
             if (rejected) failedSnapshotInstalls.add(topic);
-            snapshotLifecycleLock.lock();
             try {
-                if (snapshotInstalls.get(topic) == install) abandonSyncChain(topic);
+                snapshotLifecycleLock.lock();
+                try {
+                    if (snapshotInstalls.get(topic) == install) {
+                        // Before the abandon, which lets the topic ask for another copy right away.
+                        long retryAtMs = System.currentTimeMillis() + SNAPSHOT_REQUEST_COOLDOWN_MS;
+                        unscheduledCopyRetryAtMs.merge(topic, 0L, (current, first) -> retryAtMs);
+                        abandonSyncChain(topic);
+                    }
+                } finally {
+                    snapshotLifecycleLock.unlock();
+                }
             } finally {
-                snapshotLifecycleLock.unlock();
+                // The transport drops what its handler throws: without this line the failure would leave no trace.
+                if (!rejected) {
+                    LOGGER.log(Level.SEVERE, "Cannot schedule snapshot chunk " + payload.chunkIndex() + " for " + topic
+                            + "; copy abandoned", e);
+                }
             }
             if (!rejected) throw e;
         }
@@ -2681,6 +2700,7 @@ public class ReplicationManager
         snapshotRequests.remove(topic);
         syncChainSource.remove(topic);
         syncChainNextChunk.remove(topic);
+        unscheduledCopyRetryAtMs.remove(topic);
         syncingTopics.remove(topic);
     }
 
@@ -2805,6 +2825,8 @@ public class ReplicationManager
      * stall seen after a dual-leader yield, whose bootstrap is armed while this node still answers
      * {@code isLeader()} and therefore resolves the sync target to itself.
      *
+     * <p>A new copy is not requested before {@link #unscheduledCopyRetryAtMs} (8.16.0).
+     *
      * @return {@code true} if the request was sent to a distinct leader
      */
     private boolean requestSync(String topic, int chunkIndex) {
@@ -2819,6 +2841,10 @@ public class ReplicationManager
             return false;
         }
         if (chunkIndex == 0) {
+            Long retryAtMs = unscheduledCopyRetryAtMs.get(topic);
+            if (retryAtMs != null && System.currentTimeMillis() < retryAtMs) {
+                return false; // the last copies found no thread to install them: ask again after the cooldown
+            }
             syncRequestCount.incrementAndGet();
             LOGGER.info(() -> "Lag detected (" + (coordinator.getTrackedLeaderHighWatermark() - getLastAppliedSequence())
                     + "). Requesting sync for " + topic);

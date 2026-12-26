@@ -87,6 +87,7 @@ class SlowChunkInstallTest {
     private static final long JANITOR_PASSED_MS = G_MS + 1_200L;
     private static final int CHUNKS = 3;
     private static final int REPLICATION_WORKERS = 4;
+    private static final String NO_THREAD_LOG = "Cannot schedule snapshot chunk";
     private static final String STUCK_LOG = "stuck without a chunk";
     private static final String SLOW_LOG = "NGRID_SNAPSHOT_CHUNK_SLOW topic=" + TOPIC + " chunk=0 ";
 
@@ -473,6 +474,7 @@ class SlowChunkInstallTest {
         }
         assertEquals(50L, frontier(), "a cópia não recomeçou");
         assertEquals(0, logs.countAny(STUCK_LOG), "a cópia só recomeçou pelo vigia");
+        assertEquals(1, logs.count(Level.SEVERE, NO_THREAD_LOG + " 0 for " + TOPIC), "a falha não foi registrada");
         assertEquals(1, handler.resets.get());
         assertEquals(chunksOf(LEADER), handler.entries);
     }
@@ -490,8 +492,51 @@ class SlowChunkInstallTest {
 
         assertFalse(hasChain(), "a cadeia ficou presa sem ninguém para gravar o bloco");
         awaitCondition(() -> frontier() == 50L, 4 * G_MS + 5_000L, "a cópia recomeça e conclui");
+        assertEquals(1, logs.count(Level.SEVERE, NO_THREAD_LOG + " 1 for " + TOPIC), "a falha não foi registrada");
         assertEquals(2, handler.resets.get());
         assertEquals(chunksOf(LEADER), handler.entries);
+    }
+
+    /**
+     * Falta de thread que dura, com o tópico armado: cada pedido abre uma captura no líder, então só o primeiro novo
+     * pedido é imediato e os seguintes esperam o intervalo. Quando as threads voltam, a cópia conclui.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void faltaDeThreadQueDuraEspacaOsPedidosAoLider() throws Exception {
+        ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = 1_000L;
+        answerLikeTheTransport();
+        AtomicInteger failures = failThreadCreation(Integer.MAX_VALUE);
+
+        manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.UNCLEAN);
+        Thread.sleep(3_500L);
+        int asked = chunkRequests(LEADER, 0);
+        failThreadCreation(0);
+
+        assertTrue(failures.get() >= 3, "a cópia deixou de ser pedida: " + failures.get());
+        assertTrue(asked <= 6, "pedidos do bloco 0 em 3,5 s: " + asked);
+        awaitCondition(() -> frontier() == 50L, 5_000L, "a cópia conclui quando as threads voltam");
+        assertEquals(1, handler.resets.get());
+        assertEquals(chunksOf(LEADER), handler.entries);
+    }
+
+    /** Falha isolada: o novo pedido é imediato, e também na próxima cópia, porque a conclusão zera a conta. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void faltaDeThreadIsoladaNaoAtrasaACopia() throws Exception {
+        ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = 20_000L;
+        Set<?> armed = (Set<?>) field("relayPendingBootstrap").get(manager);
+        answerLikeTheTransport();
+        for (int copy = 1; copy <= 2; copy++) {
+            AtomicInteger failures = failThreadCreation(1);
+            manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.UNCLEAN);
+            awaitCondition(() -> !armed.contains(TOPIC), 5_000L, "a cópia " + copy + " conclui");
+            assertEquals(1, failures.get());
+            assertEquals(copy, logs.count(Level.SEVERE, NO_THREAD_LOG + " 0 for " + TOPIC),
+                    "a cópia " + copy + " não passou pela falha");
+            assertEquals(copy, handler.resets.get());
+            assertEquals(chunksOf(LEADER), handler.entries);
+        }
     }
 
     // ------------------------------------------------------------------ apoio
@@ -620,6 +665,34 @@ class SlowChunkInstallTest {
         } finally {
             pool.setThreadFactory(original);
         }
+    }
+
+    /** Responde fora do {@code send} e descarta o que o tratamento da resposta lança, como o transporte real. */
+    private void answerLikeTheTransport() {
+        script = (leader, request) -> {
+            scheduler.submit(() -> answer(request, chunkOf(leader, request)));
+            return null;
+        };
+    }
+
+    /** Faz falhar as próximas {@code times} criações de thread do pool da replicação; devolve o contador de falhas. */
+    private AtomicInteger failThreadCreation(int times) throws ReflectiveOperationException {
+        ThreadPoolExecutor pool = (ThreadPoolExecutor) field("executor").get(manager);
+        // Uma vaga além das threads que o pool já tem: a próxima tarefa tenta criar uma.
+        int size = Math.max(REPLICATION_WORKERS, pool.getPoolSize() + 1);
+        pool.setMaximumPoolSize(size);
+        pool.setCorePoolSize(size);
+        AtomicInteger failures = new AtomicInteger();
+        pool.setThreadFactory(task -> {
+            if (failures.get() < times) {
+                failures.incrementAndGet();
+                throw new OutOfMemoryError("sem thread nativa (teste)");
+            }
+            Thread worker = new Thread(task, "ngrid-replication");
+            worker.setDaemon(true);
+            return worker;
+        });
+        return failures;
     }
 
     private void heartbeats() {
