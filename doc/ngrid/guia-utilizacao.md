@@ -1090,7 +1090,8 @@ em vez de perdida no líder, e a escrita é aceita quando o disco volta. Com o d
 escreve primeiro em outro tópico perde no líder uma operação atrás da outra, porque o tópico não para.
 
 **Não escreva a partir de outra thread do `apply`.** O líder não sabe que a escrita é daquela operação: com o disco
-fora, ele a repete, e cada tentativa grava outra cópia no destino. Com o disco fora por 3 s foram 10 cópias.
+fora, ele a repete, e cada tentativa grava outra cópia no destino. Com o disco fora por 3 s foram 10 cópias, em todos os
+nós. Na 8.15.0 era uma, porque a operação falhava na primeira tentativa e ficava faltando no líder.
 
 **Escrever em outro tópico que está parado.** A escrita é aceita, espera na fila daquele tópico e é aplicada, na ordem,
 quando o disco dele voltar. Quem escreveu não para. Isso vale para o que é feito dentro do `apply`, inclusive na
