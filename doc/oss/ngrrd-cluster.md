@@ -666,12 +666,13 @@ Repassados ao `NGridNodeBuilder` por baixo do `StorageNodeConfig`:
   watermark — é exatamente o cenário de perda de dados acima.
 - **`handbackTimeout` (`ngrrd.handback.timeout`, default 120 s, 8.16.0):** prazo da devolução de
   liderança acima. O NGrid tem um prazo em cada lado: `handoverMaxDuration`, em quem lidera e concede, e
-  `handoverSnapshotTimeout`, em quem pede e copia os mapas. Esta chave alimenta os dois. Como cada lado
-  usa o valor do próprio nó, entre nós com valores diferentes vale o **menor**: use o mesmo em todos. Do
-  pedido até o fim da devolução (ou até o prazo) o líder recusa toda escrita replicada, então o prazo é
-  também o teto dessa pausa. A subida falha, citando a chave e o valor, se ele for `<= 30s` (o prazo do
+  `handoverSnapshotTimeout`, em quem pede e copia os mapas. Esta chave alimenta os dois. Cada lado usa o
+  valor do próprio nó, então **use o mesmo em todos**: se quem copia tiver prazo maior que o de quem
+  concede e o aviso de desistência se perder, há dois líderes e perda de escrita confirmada. A ordem de
+  reinício para mudar o valor está no guia de operação. Do pedido até o fim da devolução (ou até o prazo)
+  o líder recusa toda escrita replicada, então o prazo é também o teto dessa pausa. A subida falha, citando a chave e o valor, se ele for `<= 30s` (o prazo do
   próprio pedido, `handoverRequestTimeout`) ou se, acima do padrão, não for menor que
-  `ngrrd.rebalance.migrationTimeout`. Quem não usa a chave não passa por essa segunda regra. O prazo do
+  `ngrrd.rebalance.migrationTimeout`. Quem não usa a chave não passa por essa última regra. O prazo do
   pedido (30 s) e o intervalo entre tentativas (60 s) não são configuráveis. Quando e como mudar:
   [guia de operação](ngrrd-cluster-operacao.md#prazo-da-devolução-de-liderança-ngrrdhandbacktimeout).
 - **`placementGraceAfterLeadership` (default 3 s, não exposto no YAML):** janela após este nó

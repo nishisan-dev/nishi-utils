@@ -1184,8 +1184,8 @@ Na 8.11.2 o handback é seguro nas duas pontas:
   não tiver o handler de um deles (os storages precisam declarar os mesmos mapas), aborta **na
   hora** com o log `GRANT names topics this node has no handler for [...]` e tenta de novo após o
   cooldown — corrija a configuração do candidato, pois cada tentativa congela a produção do líder por
-  alguns milissegundos; o prazo de `handoverSnapshotTimeout` (120 s) só se aplica a um snapshot que o
-  incumbente não entrega;
+  alguns milissegundos; o prazo de `handoverSnapshotTimeout` (120 s por padrão; desde a 8.16.0,
+  configurável por `ngrrd.handback.timeout`) só se aplica a um snapshot que não termina a tempo;
 - o nó não anuncia fronteira, não é elegível e não pede nem aceita handback enquanto `start()` não
   registrou o último mapa configurado (log `Replication handlers ready`);
 - o incumbente só reancora um tópico do seu vetor congelado, e só quando o cutover recebido é igual à
@@ -1809,17 +1809,25 @@ cópia pode não caber: a tentativa é abandonada, o líder interino continua, e
 Cada tentativa congela a escrita replicada, então uma devolução que nunca cabe no prazo vira uma pausa que se
 repete.
 
-**Só mude o prazo se a cópia não cabe nele.** O sinal é este aviso no nó que volta, com o prazo já esgotado:
+**Só mude o prazo se a cópia não cabe nele.** Os dois lados contam o próprio prazo, e quem estoura primeiro varia.
+Procure nos dois nós:
 
-```
-Affinity handback (candidate) timed out in CANDIDATE_INSTALLING with required topics not installed [...]
-```
+| Onde | Aviso no log |
+|---|---|
+| Nó que volta, se estourou primeiro | `Affinity handback (candidate) timed out in CANDIDATE_INSTALLING with required topics not installed [...]` |
+| Nó que lidera, se estourou primeiro | `Affinity handback exceeded max duration; aborting and retaining leadership (...)` |
+| Nó que volta, avisado pelo que lidera | `Affinity handback aborted by peer <nó>: handover timed out` |
 
 **Como escolher.** No log do nó que volta, meça o tempo entre `Affinity handback: GRANT received` e
 `Affinity handback: cutover complete`, numa devolução que terminou, e use **pelo menos o dobro**. O prazo conta
 desde o pedido, um pouco antes do `GRANT received`, e a folga cobre também isso. Se nenhuma devolução terminou,
-as linhas `Affinity handback: topic ... installed at` mostram quanto da cópia coube no prazo. Refaça a conta
-quando o catálogo crescer.
+as linhas `Sync completed for <tópico>. Final sequence: N`, depois do `GRANT received`, mostram os tópicos que
+couberam no prazo e em quanto tempo; os que faltaram estão na lista do aviso de prazo do nó que volta. Refaça a
+conta quando o catálogo crescer.
+
+Um `Sync for topic=... stuck without a chunk for ...` na mesma tentativa não é falta de prazo: depois de 15 s sem
+receber nada do líder, a cópia daquele tópico recomeça do início, dentro do mesmo prazo. Se ele se repete, o
+problema é a rede ou o líder, e aumentar o prazo só alonga a pausa.
 
 ```yaml
 ngrrd:
@@ -1827,11 +1835,22 @@ ngrrd:
     timeout: 300s        # padrão 120s
 ```
 
-- **O mesmo valor em todos os storage nodes.** Cada lado da devolução usa o prazo do próprio nó, e vale o menor
-  dos dois. Se o de quem copia for menor, ele desiste antes; se for maior, ele segue copiando de um líder que já
-  desistiu e voltou a aceitar escrita.
-- **Exige reinício**, um nó por vez, e um prazo maior só tem efeito quando todos os nós estiverem na 8.16 com a
-  chave. Até lá, vale o menor prazo entre os dois nós da devolução.
+- **O mesmo valor em todos os storage nodes. Valores diferentes podem perder dado.** Cada lado da devolução usa o
+  prazo do próprio nó:
+  - **quem volta com prazo maior que o de quem lidera: risco de perda.** O líder desiste primeiro e volta a aceitar
+    escrita. Se o aviso de desistência se perder na rede, o outro termina a cópia, já velha, e assume: ficam dois
+    líderes, e as escritas que o primeiro confirmou depois de desistir se perdem;
+  - **quem volta com prazo menor: sem perda.** Ele desiste primeiro. Se o aviso dele se perder, o líder segue
+    recusando escrita replicada até o próprio prazo.
+- **Mudar o valor exige reinício, e a ordem importa.** Ela garante que, no meio da troca, quem volta nunca tenha
+  prazo maior que o de quem lidera no lugar dele:
+  - **para aumentar**, da menor para a maior afinidade: o nó de maior afinidade (maior `node.priority`; com
+    prioridade igual, o maior `NodeId`) por **último**;
+  - **para diminuir**, na ordem inversa: o nó de maior afinidade **primeiro**.
+
+  Nos dois casos, reinicie um nó por vez. Se a volta de um nó iniciar uma devolução, só siga para o próximo depois
+  do `cutover complete` dele. Um nó anterior à 8.16 vale como 120 s: para usar um prazo maior, atualize todos
+  antes ou siga a ordem de aumentar.
 - **O prazo é também o teto da pausa.** Durante a devolução o líder recusa a escrita replicada. Um prazo maior não
   alonga uma devolução que dá certo, mas alonga a pausa quando ela falha.
 - **A subida falha**, citando a chave e o valor, se o prazo for `<= 30s` ou se, acima de 120 s, não for menor que
@@ -1839,16 +1858,20 @@ ngrrd:
 
 O que acontece durante a pausa:
 
-- **Seguem:** a escrita em série já aberta e a leitura, que não passam pelos mapas replicados.
+- **Seguem:** a escrita em série já aberta e a leitura, que não passam pelos mapas replicados. A exceção é a série
+  em migração (abaixo).
 - **Recusados, com nova tentativa do cliente até o prazo dele:** abrir, reabrir e criar série.
 - **Recusada com erro:** a exclusão pedida durante a pausa. Repita depois; a que já estava pendente segue sozinha.
-- **Migrações:** as novas são puladas. A que chega ao fim sem conseguir gravar a troca de dono fica `MIGRATING`,
-  com a origem intacta, e o próximo líder a resolve ao assumir. Se a devolução for **abandonada**, o líder não
-  muda, e essa série fica `MIGRATING` até a próxima troca de liderança. Isso já acontecia com 120 s.
+- **Recusados com erro:** `drain`, `activate` e `maintenance`, porque gravam o estado do nó num mapa replicado. Repita
+  o comando depois da pausa. Um nó que termina de drenar também só passa a `DRAINED` depois dela.
+- **Migrações:** as novas são puladas. A que termina, falha ou vence durante a pausa tenta gravar o desfecho por
+  cerca de 10 s. Se a pausa dura mais que isso, a série fica `MIGRATING`, sem perda, mas **as escritas dessa série
+  podem ficar paradas** (o cliente as mantém no buffer) até a próxima troca de líder, que a resolve. Se a devolução
+  dá certo, a troca vem logo; se ela é **abandonada**, o líder não muda e a série espera. Isso já acontecia com 120 s.
 
-Nenhum prazo abaixo faz perder dado já gravado ou travar o nó com uma devolução mais longa. Os que precisam
-acompanhar a chave estão marcados. O storage node não conhece a configuração do cliente, então **a relação com os
-prazos do cliente não é validada na subida**: confira-a à mão.
+Com o mesmo valor em todos os nós, nenhum prazo abaixo faz perder dado já gravado ou travar o nó com uma devolução
+mais longa. Os que precisam acompanhar a chave estão marcados. O storage node não conhece a configuração do cliente,
+então **a relação com os prazos do cliente não é validada na subida**: confira-a à mão.
 
 | Prazo (padrão) | Com a devolução em 120 s | Com a devolução em 300 s | Ajuste |
 |---|---|---|---|
@@ -1857,8 +1880,11 @@ prazos do cliente não é validada na subida**: confira-a à mão.
 | Cliente: `client.leaderWaitTimeout` (30 s) | criar série desiste antes do fim da pausa | igual | Só se a aplicação precisa criar série durante a pausa |
 | Cliente: `client.closeTimeout` (30 s) | fechar o cliente na pausa pode não entregar as séries que precisam reabrir | igual | Evite fechar clientes durante a devolução |
 | Cliente e nó: `requestTimeout` (20 s) | a recusa é imediata, não gasta o prazo | igual | Não |
-| `ngrrd.rebalance.migrationTimeout` (10 min) | não vence na pausa | não vence, mas sobra menos | **Sim.** Tem de ser maior que a chave (validado na subida) |
-| Reserva da migração no destino (igual ao `migrationTimeout`) | não vence | não vence | Acompanha o `migrationTimeout` |
+| `ngrrd.rebalance.migrationTimeout` (10 min) | conta desde o início da migração: uma que já corria pode vencer na pausa e ficar `MIGRATING` | igual, com mais chance de vencer | **Sim.** Tem de ser maior que a chave (validado na subida), o que não protege a migração que já corria |
+| Reserva da migração no destino (igual ao `migrationTimeout`) | a de uma migração que já corria pode vencer; a migração falha | igual, com mais chance de vencer | Acompanha o `migrationTimeout` |
+| Gravação do desfecho de uma migração (cerca de 10 s, fixo) | vence na pausa; a série fica `MIGRATING` | igual, por mais tempo | Não há. Evite rebalancear e drenar durante uma devolução |
+| `drain`, `activate`, `maintenance` | recusados com erro | igual, por mais tempo | Não. Repita depois da pausa |
+| Guarda da cópia sem progresso (15 s, fixa) | depois de 15 s sem receber nada, a cópia do tópico recomeça | igual; cabem mais recomeços no prazo | Não |
 | `ngrrd.nodeStatusStaleAfter` (50 s) | depois dele os nós parecem desatualizados, e criar série falha com `NO_STORAGE_NODE_AVAILABLE` até o próximo status | igual, por mais tempo | Não. Aumentá-lo atrasaria a detecção de um nó fora do ar |
 | Janela de 3 s depois de assumir a liderança | começa depois da pausa | igual | Não |
 | Custódia da migração (tentativas de 1 a 30 s, alerta aos 60 s) | repete até conseguir; o alerta pode aparecer | igual, por mais tempo | Não |

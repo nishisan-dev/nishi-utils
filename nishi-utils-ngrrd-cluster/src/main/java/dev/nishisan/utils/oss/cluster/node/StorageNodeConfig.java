@@ -198,10 +198,13 @@ import java.util.function.Function;
  * @param handbackTimeout          prazo da devolução de liderança ({@code ngrrd.handback.timeout}, 8.16), default
  *                                 {@link #DEFAULT_HANDBACK_TIMEOUT}. Um valor só alimenta os dois prazos do NGrid: o
  *                                 de quem serve e concede ({@code handoverMaxDuration}) e o de quem pede e copia
- *                                 ({@code handoverSnapshotTimeout}). Use o mesmo valor em todos os nós: entre nós com
- *                                 valores diferentes, vale o menor. Durante a devolução o líder recusa escrita
- *                                 replicada, então este é também o teto dessa pausa. Tem de ser maior que 30 s (o
- *                                 prazo do próprio pedido) e, acima do default, menor que {@code migrationTimeout}
+ *                                 ({@code handoverSnapshotTimeout}). Use o mesmo valor em todos os nós: se quem copia
+ *                                 tiver prazo maior que o de quem concede e o aviso de desistência se perder, há dois
+ *                                 líderes e perda de escrita confirmada. Para aumentar, reinicie um nó por vez, da
+ *                                 menor para a maior afinidade; para diminuir, na ordem inversa. Durante a devolução o
+ *                                 líder recusa escrita replicada, então este é também o teto dessa pausa. Tem de ser
+ *                                 maior que 30 s (o prazo do próprio pedido) e, acima do default, menor que
+ *                                 {@code migrationTimeout}
  */
 public record StorageNodeConfig(
         String nodeId,

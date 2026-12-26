@@ -409,9 +409,16 @@ public final class NGridNodeBuilder {
      * candidate abandons the attempt and stays a follower.
      * Only relevant with {@link #affinityHandbackMode(boolean)} enabled.
      * <p>
-     * Use the same value here and in {@link #handoverMaxDuration(Duration)}, on every node. If this one is
-     * shorter, the candidate gives up while the interim leader would still wait; if it is longer, the
-     * candidate keeps installing against a leader that already accepts writes again.
+     * Use the same value here and in {@link #handoverMaxDuration(Duration)}, on every node. <b>This one must
+     * never be longer than the interim leader's {@code handoverMaxDuration}</b>: the interim leader would
+     * expire first and accept writes again, and if its abort message is lost the candidate still completes
+     * the installation and takes the leadership with the older copy — two leaders, and loss of writes the
+     * interim leader already confirmed. If it is shorter nothing is lost, but if the candidate's abort message
+     * is lost the interim leader keeps rejecting writes until its own bound expires.
+     * <p>
+     * To raise the value on a running cluster, restart the nodes one at a time from the lowest to the highest
+     * leadership affinity; to reduce it, from the highest to the lowest. Wait for any handback in progress to
+     * finish before each restart.
      * <p>
      * When not called, the {@link NGridConfig.Builder} default applies. The value is validated by
      * {@link NGridConfig.Builder} when the node starts.
