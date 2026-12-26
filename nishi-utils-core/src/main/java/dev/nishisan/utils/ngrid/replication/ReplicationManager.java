@@ -389,6 +389,8 @@ public class ReplicationManager
     static final String HANDBACK_VECTOR_MISMATCH_MARKER = "NGRID_HANDBACK_VECTOR_MISMATCH";
     /** Log marker of a handback attempt abandoned because its GRANT expired (8.16.0). */
     static final String HANDBACK_GRANT_EXPIRED_MARKER = "NGRID_HANDBACK_GRANT_EXPIRED";
+    private static final String HANDOVER_FROZEN =
+            "Leader is frozen for an affinity handback (snapshot handover in progress), write rejected";
     private static final String MANDATE_ENDED = "the mandate that granted it ended";
     // INTERIM-LEADER production freeze: gates replicate() so nothing is produced above the frozen
     // watermark while the candidate installs the snapshot (defense in depth vs the app's consumer pause).
@@ -1211,6 +1213,7 @@ public class ReplicationManager
         if (stopped) {
             throw new IllegalStateException("ReplicationManager is shutting down; write rejected");
         }
+        long acceptedUnder = leadershipGeneration.get(); // before the leadership check: see refuseIfNoLongerServing
         if (!coordinator.isLeader()) {
             throw new IllegalStateException("Replication can only be initiated by the leader");
         }
@@ -1240,8 +1243,7 @@ public class ReplicationManager
             // watermark while the returning higher-affinity candidate installs a full snapshot and cuts
             // over. Nothing may get a sequence above the frozen watermark until the handover completes or
             // aborts — defense in depth even if the app's consumer pause races a straggler thread.
-            throw new LeaderSyncingException(
-                    "Leader is frozen for an affinity handback (snapshot handover in progress), write rejected");
+            throw new LeaderSyncingException(HANDOVER_FROZEN);
         }
         if (!coordinator.hasValidLease()) {
             throw new LeaseExpiredException("Leader lease expired, write rejected to prevent data divergence");
@@ -1256,11 +1258,42 @@ public class ReplicationManager
         pending.put(operationId, operation);
         log.put(operationId, new ReplicatedRecord(operationId, topic, wirePayload, OperationStatus.PENDING));
 
+        refuseIfNoLongerServing(operation, acceptedUnder);
+
         // Local node acknowledges receipt, but defers application until quorum
         operation.ack(transport.local().nodeId());
 
         replicateToFollowers(operation);
         return operation.future();
+    }
+
+    /**
+     * Repeats the gates of a write once it is visible in {@link #pending} (8.16.0). The handback freezes first and looks
+     * at {@link #pending} afterwards, and a write does the opposite, so one always sees the other: a write that stalled
+     * between the first check and here either holds the GRANT back or is refused, and never gets a sequence above the
+     * granted frontier. The order matters: the freeze is lifted only after this node stepped down, so "not frozen" read
+     * first makes the leadership read afterwards the current one.
+     *
+     * <p>The generation covers a node that stepped down and leads again meanwhile. Every leadership change notifies
+     * {@link #onLeaderChanged} under the coordinator's lock before the next one can start, so a second mandate is only
+     * visible with the generation already changed. The epoch cannot tell: it also rises within the same mandate.
+     *
+     * <p>Runs before the local acknowledgement, so nothing can commit the operation while it may still be refused.
+     */
+    private void refuseIfNoLongerServing(PendingOperation operation, long acceptedUnder) {
+        RuntimeException refusal;
+        if (handoverFreezing.get()) {
+            refusal = new LeaderSyncingException(HANDOVER_FROZEN);
+        } else if (!coordinator.hasValidLease() || leadershipGeneration.get() != acceptedUnder) {
+            refusal = new LeaseExpiredException("Leadership or its lease was lost while the write was being accepted,"
+                    + " write rejected to prevent data divergence");
+        } else {
+            return;
+        }
+        // No caller has the future yet: if another path already failed the operation, this refusal is the only outcome.
+        failOperation(operation, refusal);
+        log.remove(operation.operationId);
+        throw refusal;
     }
 
     private int requiredQuorum(Integer override) {
@@ -4490,13 +4523,9 @@ public class ReplicationManager
             if (!candidateTookOver && (role == HandbackRole.LEADER_PREPARING || role == HandbackRole.LEADER_SERVING)) {
                 abortHandoverOnLostLeadership(newLeader);
             }
-            if (candidateTookOver) {
-                Map<String, Long> frozenByTopic = handoverFrozenByTopic;
-                handoverFreezing.set(false);
-                handoverFrozenWatermark = -1L;
-                handoverFrozenByTopic = Map.of();
-                handbackRole.set(HandbackRole.NONE);
-                handbackPeer = null;
+            Map<String, Long> frozenByTopic = handoverFrozenByTopic;
+            if (candidateTookOver && handbackRole.compareAndSet(HandbackRole.LEADER_SERVING, HandbackRole.NONE)) {
+                clearHandover(); // the leadership is already gone here
                 reanchorAsDemotedIncumbent(frozenByTopic, frozenByTopic);
             }
             // C6: an in-flight fetch deadline against the OLD leader must not delay the first fetch to
@@ -5070,7 +5099,8 @@ public class ReplicationManager
             sendHandbackAbort(candidate, "candidate is not higher-affinity");
             return;
         }
-        if (!handbackRole.compareAndSet(HandbackRole.NONE, HandbackRole.LEADER_PREPARING)) {
+        if (handoverFreezing.get()
+                || !handbackRole.compareAndSet(HandbackRole.NONE, HandbackRole.LEADER_PREPARING)) {
             sendHandbackAbort(candidate, "handback already in progress");
             return;
         }
@@ -5432,11 +5462,12 @@ public class ReplicationManager
     /** INTERIM-LEADER side: candidate finished cutover and asserted leadership — demote cleanly. */
     private void handleHandbackComplete(ClusterMessage message) {
         HandbackCompletePayload payload = message.payload(HandbackCompletePayload.class);
-        if (handbackRole.get() != HandbackRole.LEADER_SERVING
-                || !message.source().equals(handbackPeer)) {
-            return;
-        }
         NodeId newLeader = message.source();
+        Map<String, Long> frozenByTopic = handoverFrozenByTopic;
+        if (!newLeader.equals(handbackPeer)
+                || !handbackRole.compareAndSet(HandbackRole.LEADER_SERVING, HandbackRole.NONE)) {
+            return; // not for this handback, or an abort or a leader change ended it first
+        }
         LOGGER.info(() -> "Affinity handback: candidate " + newLeader + " completed cutover at "
                 + payload.cutoverWatermark() + " (epoch " + payload.newEpoch() + "); demoting (issue tems#9, D11)");
         // Re-anchor our counters to the cutover watermark BEFORE demoting (issue tems#9, D11): the
@@ -5444,14 +5475,18 @@ public class ReplicationManager
         // incumbent keeps its pre-handback odometer base and reappears as a permanent lineage offset
         // (the counter-scale desync the new leader then logs forever). Runs before acceptHandbackWinner
         // so the first follower heartbeat already advertises W.
-        reanchorAsDemotedIncumbent(payload.cutoverByTopic(), handoverFrozenByTopic);
-        handoverFreezing.set(false);
-        handoverFrozenWatermark = -1L;
-        handoverFrozenByTopic = Map.of();
-        handbackRole.set(HandbackRole.NONE);
-        handbackPeer = null;
+        reanchorAsDemotedIncumbent(payload.cutoverByTopic(), frozenByTopic);
         // Step down to the winner promptly; the candidate's higher-epoch heartbeats are the backstop.
-        coordinator.acceptHandbackWinner(newLeader, payload.newEpoch());
+        try {
+            coordinator.acceptHandbackWinner(newLeader, payload.newEpoch());
+        } catch (RuntimeException e) {
+            // The leader is replaced first thing there, so this node no longer leads and must not stay frozen.
+            LOGGER.log(Level.SEVERE, "Affinity handback: error while stepping down to " + newLeader, e);
+        } finally {
+            // 8.16.0: only now, with the leadership gone. Un-freezing before let this node confirm writes above the
+            // cutover watermark, in sequences the new leader was about to use for others.
+            clearHandover();
+        }
         for (HandoverListener l : handoverListeners) {
             try {
                 l.onDemotedAfterHandover(newLeader);
@@ -5536,7 +5571,15 @@ public class ReplicationManager
             accepted.put(topic, cutover);
         });
         // Revisão #178 (C2): every topic re-anchors on ITS OWN cutover frontier.
-        accepted.forEach(this::reanchorTopicAsDemotedIncumbent);
+        accepted.forEach((topic, watermark) -> {
+            try {
+                reanchorTopicAsDemotedIncumbent(topic, watermark);
+            } catch (RuntimeException e) {
+                // The demotion goes on: keeping the leadership would be worse than an odometer left behind.
+                LOGGER.log(Level.SEVERE, "Affinity handback: topic " + topic + " was not re-anchored at " + watermark
+                        + "; this node steps down with its previous numbering for the topic (8.16.0)", e);
+            }
+        });
         LOGGER.info(() -> "Affinity handback: demoted incumbent re-anchored per topic " + accepted
                 + (accepted.size() == byTopic.size() ? "" : " (" + (byTopic.size() - accepted.size())
                         + " mismatching entries kept)") + " (issue tems#9, D11)");
@@ -5650,17 +5693,17 @@ public class ReplicationManager
 
     private void finishHandoverAbort(String reason, boolean notifyPeer) {
         NodeId peer = handbackPeer;
-        boolean wasFreezing = releaseHandover();
+        if (!releaseHandover()) {
+            return; // the COMPLETE, a leader change or another abort ended it first
+        }
         if (notifyPeer && peer != null) {
             sendHandbackAbort(peer, reason);
         }
-        if (wasFreezing) {
-            for (HandoverListener l : handoverListeners) {
-                try {
-                    l.onHandoverAborted(reason);
-                } catch (Throwable t) {
-                    LOGGER.log(Level.WARNING, "onHandoverAborted listener failed", t);
-                }
+        for (HandoverListener l : handoverListeners) {
+            try {
+                l.onHandoverAborted(reason);
+            } catch (Throwable t) {
+                LOGGER.log(Level.WARNING, "onHandoverAborted listener failed", t);
             }
         }
     }
@@ -5675,10 +5718,9 @@ public class ReplicationManager
      */
     private void abortHandoverOnLostLeadership(NodeId newLeader) {
         NodeId candidate = handbackPeer;
-        if (candidate == null) {
-            return; // aborted meanwhile
+        if (!releaseHandover() || candidate == null) {
+            return; // ended meanwhile
         }
-        releaseHandover();
         LOGGER.warning(() -> "Affinity handback: leadership lost before candidate " + candidate + " completed (now following "
                 + newLeader + "); its GRANT is void and the candidate is told to stop (8.16.0)");
         try {
@@ -5689,14 +5731,28 @@ public class ReplicationManager
         }
     }
 
-    /** Un-freezes production, clears the role and arms the cooldown; returns whether production was frozen. */
+    /**
+     * INTERIM-LEADER side: ends the handback without a cutover and arms the cooldown. The role is what decides who ends
+     * it (abort, leader change or COMPLETE).
+     *
+     * @return whether this call ended it; {@code false} when something else already had
+     */
     private boolean releaseHandover() {
-        boolean wasFreezing = handoverFreezing.getAndSet(false);
-        handoverFrozenWatermark = -1L;
-        handbackRole.set(HandbackRole.NONE);
-        handbackPeer = null;
+        if (!handbackRole.compareAndSet(HandbackRole.LEADER_PREPARING, HandbackRole.NONE)
+                && !handbackRole.compareAndSet(HandbackRole.LEADER_SERVING, HandbackRole.NONE)) {
+            return false;
+        }
         handbackCooldownUntilMs = System.currentTimeMillis() + config.handoverCooldown().toMillis();
-        return wasFreezing;
+        clearHandover();
+        return true;
+    }
+
+    /** Clears the handback state; production is released last, and only then is a new request accepted. */
+    private void clearHandover() {
+        handoverFrozenWatermark = -1L;
+        handoverFrozenByTopic = Map.of();
+        handbackPeer = null;
+        handoverFreezing.set(false);
     }
 
     private void clearCandidateHandback(String reason, boolean cooldown) {

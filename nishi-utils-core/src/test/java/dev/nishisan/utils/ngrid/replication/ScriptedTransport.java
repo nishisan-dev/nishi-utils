@@ -42,6 +42,8 @@ final class ScriptedTransport implements Transport {
     private final CopyOnWriteArraySet<TransportListener> listeners = new CopyOnWriteArraySet<>();
     private final ConcurrentHashMap<NodeId, Boolean> connected = new ConcurrentHashMap<>();
     private final List<ClusterMessage> sent = new CopyOnWriteArrayList<>();
+    /** Roda a cada {@link #local()}, na thread de quem chama: ponto de parada dentro do coordenador e da replicação. */
+    volatile Runnable onLocal;
 
     ScriptedTransport(NodeInfo local, List<NodeInfo> initialPeers) {
         this.local = local;
@@ -132,6 +134,10 @@ final class ScriptedTransport implements Transport {
 
     @Override
     public NodeInfo local() {
+        Runnable hook = onLocal;
+        if (hook != null) {
+            hook.run();
+        }
         return local;
     }
 
