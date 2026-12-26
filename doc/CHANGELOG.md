@@ -273,11 +273,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   mesma limitação. As escritas admitidas nesse intervalo já foram aplicadas com a definição nova.
 
 ### Validação
-- **Pendente para o spill.** Os números abaixo são anteriores à troca do armazenamento do spill por pedaços, faixas e
-  varredura. A versão final do spill e os testes novos dela ainda não foram executados.
-- `nishi-utils-ngrrd-cluster` (`verify`, testes unitários, sem reexecução de falhas): a rodada final, com as
-  correções da cobertura do spill, teve 1.898 testes, 0 falhas, 0 erros e 6 ignorados (benchmarks e
-  compatibilidade). A rodada da integração, antes delas, também passou limpa: 1.893 testes, 0 falhas, 6 ignorados.
+- `verify` dos três módulos publicáveis, já com o spill em pedaços, faixas e varredura (sem o `ngrid-test`, que exige
+  Docker): `nishi-utils-core`, 922 testes, 0 falhas, 0 erros e 9 ignorados; `nishi-utils-oss`, 354 testes, 0 falhas,
+  0 erros e nenhum ignorado; `nishi-utils-ngrrd-cluster`, 2.073 testes, 0 falhas, 0 erros e 6 ignorados.
+- Em rodadas anteriores a essa, com o `nishi-utils-core` igual ao da base,
+  `UndeliverableRequestIntegrationTest` e `ReclaimQuiesceTest` falharam uma vez cada.
 - Instáveis conhecidas de `nishi-utils-ngrrd-cluster`, todas pré-existentes: `WriterEpochMirrorWriterTest` falhou 1
   vez numa outra rodada do `verify`, por uma corrida do próprio teste (a classe não muda desde a versão anterior e,
   isolada, passou 60 de 60 na 8.16.0 e 60 de 60 na base); `WriteDispatcherSpillTest` (liberação do spill da geração
@@ -287,13 +287,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   teste, que lia antes de o writer aplicar o que já estava confirmado. Corrigido no teste, com `flush()` por série
   antes da leitura, sem perda de amostra; o evento original não foi instrumentado. O Javadoc de `flushAll()` e a
   referência do ngrrd-cluster passam a dizer que a confirmação não garante leitura imediata.
-- Perfil `ngrrd-cluster` (testes de cluster em processo): 62 testes, 1 falha: `WeightedGeometryClusterTest`, instável
-  conhecida da base; isolada, passou 3 de 3 na 8.16.0 e 3 de 3 na base.
-- `nishi-utils-core`: 912 testes, 2 falhas, 9 ignorados. As duas, `HalfOpenConnectionTest` e
-  `LegacyHandbackCompleteCrossTopicTest`, são instáveis sob carga; isoladas, passaram 3 de 3 nos dois lados. A
-  integração das correções do cluster não toca esse módulo.
-- `nishi-utils-oss`: 354 testes, sem falhas.
-- Escrita sem cerca, 8.16.0 × 8.15.0 (24 pares, em duas placas ARM): vazão −1,1% (IC95% −3,9% a +1,8%), `itP50`
+- Perfil `ngrrd-cluster` (testes de cluster em processo), rodado antes da troca do armazenamento do spill e não
+  repetido depois: 62 testes, 1 falha: `WeightedGeometryClusterTest`, instável conhecida da base; isolada, passou 3 de
+  3 na 8.16.0 e 3 de 3 na base.
+- Escrita sem cerca, 8.16.0 × 8.15.0 (24 pares, em duas placas ARM, medida antes da troca do armazenamento do spill): vazão −1,1% (IC95% −3,9% a +1,8%), `itP50`
   −1,2%, CPU das threads portadoras 0,0%. O enfileiramento no cliente (`enqP50`) sobe 6,9%, resíduo herdado que não
   está no caminho crítico da vazão.
 - [PENDENTE] Suíte de resiliência do core: trava num deadlock anterior à release (presente desde a 8.11.1), em
