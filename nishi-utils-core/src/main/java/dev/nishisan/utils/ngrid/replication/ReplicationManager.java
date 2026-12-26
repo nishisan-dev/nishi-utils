@@ -387,6 +387,9 @@ public class ReplicationManager
     private volatile boolean handlersReady = true;
     /** Log marker of a HANDBACK_COMPLETE vector entry that does not match the frozen frontier (8.11.2). */
     static final String HANDBACK_VECTOR_MISMATCH_MARKER = "NGRID_HANDBACK_VECTOR_MISMATCH";
+    /** Log marker of a handback attempt abandoned because its GRANT expired (8.16.0). */
+    static final String HANDBACK_GRANT_EXPIRED_MARKER = "NGRID_HANDBACK_GRANT_EXPIRED";
+    private static final String MANDATE_ENDED = "the mandate that granted it ended";
     // INTERIM-LEADER production freeze: gates replicate() so nothing is produced above the frozen
     // watermark while the candidate installs the snapshot (defense in depth vs the app's consumer pause).
     private final java.util.concurrent.atomic.AtomicBoolean handoverFreezing =
@@ -395,6 +398,12 @@ public class ReplicationManager
     private volatile long handoverFrozenWatermark = -1L;
     private volatile NodeId handbackPeer;        // candidate (on the leader) / interim leader (on the candidate)
     private volatile long handbackGrantedEpoch;  // candidate side: the incumbent's epoch from the GRANT
+    // CANDIDATE side (8.16.0): a GRANT is only worth the mandate that issued it. If the incumbent loses
+    // leadership and is elected again it serves unfrozen, so the copy installed here no longer covers what it
+    // confirmed to its writers. handbackGrantedFrontiers is the GRANT's frozen vector: a granted topic above it
+    // at the cutover holds data of another mandate.
+    private volatile long handbackMandateGeneration;
+    private volatile Map<String, Long> handbackGrantedFrontiers = Map.of();
     private volatile long handbackStartedMs;
     private volatile long handbackCooldownUntilMs;
     private final Set<HandoverListener> handoverListeners = new java.util.concurrent.CopyOnWriteArraySet<>();
@@ -1837,6 +1846,7 @@ public class ReplicationManager
             || (handbackRole.get() == HandbackRole.CANDIDATE_INSTALLING
             && handbackAttempt == install.handbackAttempt
             && install.source.equals(handbackPeer)
+            && !handbackMandateEnded()
             && System.currentTimeMillis() - handbackStartedMs <= config.handoverSnapshotTimeout().toMillis());
     }
 
@@ -2703,8 +2713,7 @@ public class ReplicationManager
                         + "; still waiting for " + missing + " before the cutover (8.11.2)");
                 return false;
             }
-            completeHandbackAsCandidate(watermark);
-            return false;
+            return !completeHandbackAsCandidate(watermark);
         }
         return true;
     }
@@ -4471,7 +4480,17 @@ public class ReplicationManager
             // already re-anchored and cleared the role before firing this, so this only runs when the
             // message did NOT arrive — closing the hole that would otherwise leave the demoted incumbent on
             // its pre-handback odometer base (the permanent lineage offset).
-            if (handbackRole.get() == HandbackRole.LEADER_SERVING && Objects.equals(newLeader, handbackPeer)) {
+            // 8.16.0: adopting the candidate is not enough. A node left without a leader also adopts it as the
+            // affinity winner while it is still installing; only a candidate that asserts leadership took over (the
+            // coordinator records the assertion of a heartbeat before it recomputes the leader). Any other way of
+            // losing leadership voids the GRANT, and the candidate is told so.
+            HandbackRole role = handbackRole.get();
+            boolean candidateTookOver = role == HandbackRole.LEADER_SERVING && Objects.equals(newLeader, handbackPeer)
+                    && coordinator.isAgreedLeaderHealthy();
+            if (!candidateTookOver && (role == HandbackRole.LEADER_PREPARING || role == HandbackRole.LEADER_SERVING)) {
+                abortHandoverOnLostLeadership(newLeader);
+            }
+            if (candidateTookOver) {
                 Map<String, Long> frozenByTopic = handoverFrozenByTopic;
                 handoverFreezing.set(false);
                 handoverFrozenWatermark = -1L;
@@ -5014,6 +5033,8 @@ public class ReplicationManager
             if (!handbackRole.compareAndSet(HandbackRole.NONE, HandbackRole.CANDIDATE_REQUESTING)) {
                 return;
             }
+            // 8.16.0: captured before the REQUEST, so a step-down that crosses the GRANT is not missed.
+            handbackMandateGeneration = coordinator.leaderMandateGeneration(leader.nodeId());
             handbackPeer = leader.nodeId();
             handbackStartedMs = System.currentTimeMillis();
             LOGGER.info(() -> "Affinity handback: requesting orchestrated handover from leader "
@@ -5108,7 +5129,14 @@ public class ReplicationManager
             frozenByTopic.put(servedTopic, topicFrontier(servedTopic));
         }
         handoverFrozenByTopic = Collections.unmodifiableMap(frozenByTopic);
-        handbackRole.set(HandbackRole.LEADER_SERVING);
+        if (!handbackRole.compareAndSet(HandbackRole.LEADER_PREPARING, HandbackRole.LEADER_SERVING)) {
+            return; // aborted while the frontiers were being frozen
+        }
+        if (!coordinator.isLeader()) {
+            // 8.16.0: leadership went away before there was a handback in flight for onLeaderChanged to abort.
+            abortHandoverOnLostLeadership(null);
+            return;
+        }
         String topic = primaryTopic();
         LOGGER.info(() -> "Affinity handback: granting handover to " + candidate + " at W=" + frozen
                 + " byTopic=" + frozenByTopic + " (issue tems#9, D11)");
@@ -5176,8 +5204,13 @@ public class ReplicationManager
             }
             handbackAttempt++;
             handbackGrantedEpoch = payload.leaderEpoch();
+            handbackGrantedFrontiers = payload.frozenByTopic();
         } finally {
             snapshotLifecycleLock.unlock();
+        }
+        if (handbackMandateEnded()) {
+            expireHandbackGrant(MANDATE_ENDED); // the incumbent stepped down while the GRANT was on its way
+            return;
         }
         if (!transport.local().isLeaderEligible()) {
             // Defense in depth (M0 role safety): a leader-ineligible node must never assume
@@ -5270,15 +5303,21 @@ public class ReplicationManager
         signalRelay(topic);
     }
 
-    /** CANDIDATE side: snapshot installed and cut over — assert leadership above the granted epoch. */
-    private void completeHandbackAsCandidate(long watermark) {
+    /**
+     * CANDIDATE side: snapshot installed and cut over — assert leadership above the granted epoch, unless the GRANT
+     * expired (8.16.0). A refused cutover leaves a plain follower: every topic installed so far is a prefix of the
+     * incumbent's lineage and keeps following the stream.
+     *
+     * @return whether this node took leadership
+     */
+    private boolean completeHandbackAsCandidate(long watermark) {
         long grantedEpoch = handbackGrantedEpoch;
         NodeId interimLeader = handbackPeer;
         // 8.11.2: keep the handback "in progress" through the promotion (CANDIDATE_PROMOTING). Clearing the
         // role here let the candidate tick observe "no handback, not leader yet" and send a second
         // REQUEST to the still-serving incumbent, aborted as "already in progress" with a full cooldown.
         if (!handbackRole.compareAndSet(HandbackRole.CANDIDATE_INSTALLING, HandbackRole.CANDIDATE_PROMOTING)) {
-            return; // aborted or timed out meanwhile: the role owner already cleared the attempt
+            return false; // aborted or timed out meanwhile: the role owner already cleared the attempt
         }
         LOGGER.info(() -> "Affinity handback: cutover complete at " + watermark
                 + "; asserting leadership above epoch " + grantedEpoch + " (issue tems#9, D11)");
@@ -5295,7 +5334,18 @@ public class ReplicationManager
                 cutoverByTopic.put(topic, frontier);
             }
         });
-        long newEpoch = coordinator.assumeLeadershipForHandback(grantedEpoch);
+        String aboveGrant = topicAboveGrant(cutoverByTopic);
+        if (aboveGrant != null) {
+            expireHandbackGrant(aboveGrant);
+            return false;
+        }
+        OptionalLong assumedEpoch = interimLeader == null ? OptionalLong.empty()
+                : coordinator.assumeLeadershipForHandback(grantedEpoch, interimLeader, handbackMandateGeneration);
+        if (assumedEpoch.isEmpty()) {
+            expireHandbackGrant(MANDATE_ENDED);
+            return false;
+        }
+        long newEpoch = assumedEpoch.getAsLong();
         if (interimLeader != null) {
             transport.send(ClusterMessage.request(MessageType.HANDBACK_COMPLETE, "handback",
                     transport.local().nodeId(), interimLeader,
@@ -5310,6 +5360,57 @@ public class ReplicationManager
         } catch (RejectedExecutionException e) {
             // Notification rejection cannot undo an already committed handover.
             LOGGER.log(Level.WARNING, "Promotion completed but listener dispatch was rejected", e);
+        }
+        return true;
+    }
+
+    /** Whether the mandate behind the current handback attempt ended since the REQUEST was sent (8.16.0). */
+    private boolean handbackMandateEnded() {
+        NodeId incumbent = handbackPeer;
+        return incumbent != null && coordinator.leaderMandateGeneration(incumbent) != handbackMandateGeneration;
+    }
+
+    /**
+     * Second barrier (8.16.0): a granted topic above the frontier frozen in the GRANT was installed from, or fed by, a
+     * later mandate. Catches an incumbent that was elected again without this node noticing, as long as it already
+     * produced. Skipped for a GRANT without the per-topic vector.
+     *
+     * @return the reason to refuse the cutover, or {@code null}
+     */
+    private String topicAboveGrant(Map<String, Long> cutoverByTopic) {
+        for (Map.Entry<String, Long> granted : handbackGrantedFrontiers.entrySet()) {
+            Long cutover = cutoverByTopic.get(granted.getKey());
+            if (cutover != null && cutover > granted.getValue()) {
+                return "topic " + granted.getKey() + " is at " + cutover + ", above the granted " + granted.getValue();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * CANDIDATE side (8.16.0): abandons an attempt whose GRANT expired — stays follower, tells the incumbent (which may
+     * still be frozen for this attempt) and retries after the usual cooldown. Logs one line per expired GRANT. Topics
+     * still pending keep their bootstrap armed and complete through the ordinary snapshot path.
+     */
+    private void expireHandbackGrant(String reason) {
+        snapshotLifecycleLock.lock();
+        try {
+            HandbackRole role = handbackRole.get();
+            if (role != HandbackRole.CANDIDATE_INSTALLING && role != HandbackRole.CANDIDATE_PROMOTING) {
+                return; // already completed or abandoned
+            }
+            NodeId incumbent = handbackPeer;
+            long grantedEpoch = handbackGrantedEpoch;
+            LOGGER.warning(() -> HANDBACK_GRANT_EXPIRED_MARKER + " incumbent=" + incumbent + " grantedEpoch="
+                    + grantedEpoch + " currentEpoch=" + coordinator.getLeaderEpoch() + " reason=" + reason
+                    + " action=stay-follower: the handback was undone, because the copy installed for it may miss writes"
+                    + " confirmed since; it will be requested again after the cooldown");
+            clearCandidateHandback("grant expired: " + reason, true);
+            if (incumbent != null) {
+                sendHandbackAbort(incumbent, "grant of epoch " + grantedEpoch + " expired: " + reason);
+            }
+        } finally {
+            snapshotLifecycleLock.unlock();
         }
     }
 
@@ -5517,6 +5618,10 @@ public class ReplicationManager
             // is not a wait that can hang; it finishes and clears the role itself.
             return;
         } else { // CANDIDATE_REQUESTING / CANDIDATE_INSTALLING
+            if (role == HandbackRole.CANDIDATE_INSTALLING && handbackMandateEnded()) {
+                expireHandbackGrant(MANDATE_ENDED);
+                return;
+            }
             long bound = role == HandbackRole.CANDIDATE_REQUESTING
                     ? config.handoverRequestTimeout().toMillis()
                     : config.handoverSnapshotTimeout().toMillis();
@@ -5545,11 +5650,7 @@ public class ReplicationManager
 
     private void finishHandoverAbort(String reason, boolean notifyPeer) {
         NodeId peer = handbackPeer;
-        boolean wasFreezing = handoverFreezing.getAndSet(false);
-        handoverFrozenWatermark = -1L;
-        handbackRole.set(HandbackRole.NONE);
-        handbackPeer = null;
-        handbackCooldownUntilMs = System.currentTimeMillis() + config.handoverCooldown().toMillis();
+        boolean wasFreezing = releaseHandover();
         if (notifyPeer && peer != null) {
             sendHandbackAbort(peer, reason);
         }
@@ -5562,6 +5663,40 @@ public class ReplicationManager
                 }
             }
         }
+    }
+
+    /**
+     * INTERIM-LEADER side (8.16.0): this node stopped leading with a handback in flight and the candidate did not take
+     * over. The GRANT dies with the mandate, so the candidate must stop installing. Runs on a leadership notification,
+     * under the coordinator's lock, so the message (a send may block on a connect) goes to the replication executor.
+     *
+     * <p>{@link HandoverListener#onHandoverAborted} is not called: it tells the application to resume because leadership
+     * was retained, and here it was not. The application resumes through the ordinary activation if this node leads again.
+     */
+    private void abortHandoverOnLostLeadership(NodeId newLeader) {
+        NodeId candidate = handbackPeer;
+        if (candidate == null) {
+            return; // aborted meanwhile
+        }
+        releaseHandover();
+        LOGGER.warning(() -> "Affinity handback: leadership lost before candidate " + candidate + " completed (now following "
+                + newLeader + "); its GRANT is void and the candidate is told to stop (8.16.0)");
+        try {
+            executor.submit(() -> sendHandbackAbort(candidate, "incumbent lost leadership"));
+        } catch (RejectedExecutionException e) {
+            // Closing: the candidate learns it from this node's departure.
+            LOGGER.log(Level.FINE, "Handback abort not announced: replication stopped", e);
+        }
+    }
+
+    /** Un-freezes production, clears the role and arms the cooldown; returns whether production was frozen. */
+    private boolean releaseHandover() {
+        boolean wasFreezing = handoverFreezing.getAndSet(false);
+        handoverFrozenWatermark = -1L;
+        handbackRole.set(HandbackRole.NONE);
+        handbackPeer = null;
+        handbackCooldownUntilMs = System.currentTimeMillis() + config.handoverCooldown().toMillis();
+        return wasFreezing;
     }
 
     private void clearCandidateHandback(String reason, boolean cooldown) {
