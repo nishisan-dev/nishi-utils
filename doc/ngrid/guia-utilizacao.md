@@ -1029,11 +1029,24 @@ a vazão, porque eles não disputam entre si.
 falha com `TimeoutException` para quem escreveu e é aplicada mesmo assim, como antes.
 
 **Devolução da liderança com fila longa.** Antes de passar a liderança adiante (`affinityHandbackMode`), o líder para de
-aceitar escritas e espera a fila de todos os tópicos esvaziar. O prazo é o menor entre metade de `handoverRequestTimeout`
-e o prazo da operação de replicação: 15 s no padrão. Se a fila não esvazia, a devolução é abortada, o líder volta a
-aceitar escritas e o nó preferido tenta de novo depois de um intervalo. Nenhuma escrita confirmada se perde.
+aceitar escritas e espera a fila de todos os tópicos esvaziar. A devolução só segue se o tópico mais atrasado aplicar a
+fila dele dentro do prazo:
 
-Calculado: em 15 s cabem cerca de 300 operações de 50 ms por tópico, ou 1.500 de 10 ms.
+> operações na fila × tempo do `apply` ≤ o menor entre metade de `handoverRequestTimeout` e `replicationOperationTimeout`
+
+No padrão são 30 s ÷ 2 = 15 s, e quem limita é `handoverRequestTimeout`. O tempo de um `onHandoverPrepare` da aplicação
+sai desses 15 s. Calculado para esse prazo:
+
+| `apply` | Operações de um tópico que cabem no prazo |
+|---|---|
+| 50 ms | cerca de 300 |
+| 10 ms | cerca de 1.500 |
+| 1 ms | cerca de 15.000, mais do que o limite de 10.000 da fila: cabe sempre |
+
+Se a fila não esvazia, a devolução é abortada, o líder volta a aceitar escritas e o nó preferido tenta de novo depois de
+um intervalo. Nenhuma escrita confirmada se perde. **Com escrita contínua que mantém a fila acima desse limite, a
+devolução não conclui até a escrita baixar.** O líder atual continua servindo entre as tentativas, e em cada uma recusa
+escritas até o fim do prazo.
 
 Medido com os prazos padrão, três nós, um tópico e `apply` de 50 ms:
 
@@ -1045,9 +1058,15 @@ Medido com os prazos padrão, três nós, um tópico e `apply` de 50 ms:
 Nas duas versões, os dois nós que trocaram a liderança ficaram com todas as escritas confirmadas. A 8.15.0 esvaziava a
 fila mais depressa porque aplicava operações em paralelo, fora de ordem.
 
-Se o aborto se repete, reduza a escrita no tópico, corrija o disco ou o `apply` lento, ou baixe a prioridade do nó
-preferido. Aumentar `handoverRequestTimeout` também resolve: use o mesmo valor em todos os nós, sabendo que cada
-tentativa pode passar mais tempo sem aceitar escritas.
+Se o log do líder repete `local applies still pending at the grant deadline`:
+
+- reduza a escrita no tópico, ou divida-a entre tópicos, que esvaziam em paralelo;
+- corrija o disco ou o `apply` lento;
+- se o nó preferido não precisa liderar, baixe a prioridade dele, e ele deixa de pedir a liderança;
+- ou aumente `handoverRequestTimeout` no `NGridConfig.Builder`, com o mesmo valor em todos os nós. Cada tentativa pode
+  então recusar escritas por mais tempo. Acima de 60 s, quem passa a limitar é `replicationOperationTimeout` (30 s no
+  padrão), que também precisa subir. A devolução inteira, com a cópia dos dados para o nó preferido, tem de caber em
+  `handoverMaxDuration` (120 s no padrão).
 
 **Fechamento.** `stop()` e `close()` esperam a fila do líder esvaziar, por até 5 s somando todos os tópicos. `close()`
 ainda espera até 3 s pelas threads que não terminaram: um `apply` preso soma cerca de 8 s ao fechamento. Outras tarefas
