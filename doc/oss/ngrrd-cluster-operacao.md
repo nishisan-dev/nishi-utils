@@ -1509,6 +1509,37 @@ A proteção do hold de tópico (seção [Hold de tópico do NGrid](#hold-de-tó
 Por nó, um de cada vez: pare o processo (`SIGTERM`), troque o jar, suba de novo e espere
 `NGRRD_STORAGE_NODE_STARTED`.
 
+#### Espere a devolução da liderança
+
+Com `affinityHandbackMode` ligado (o padrão nos storage nodes), o nó de maior afinidade pede a liderança de volta
+assim que sobe. O líder interino congela a escrita do NGrid (catálogo e demais mapas) enquanto o preferido instala a
+cópia; com catálogo grande isso leva minutos. **Não pare nem reinicie outro nó nesse intervalo.** Até a 8.15, se o
+interino perdesse a liderança e fosse reeleito durante a cópia, o preferido assumia com o estado antigo e as escritas
+confirmadas nesse meio-tempo podiam se perder. A 8.16 desfaz a devolução nesse caso, mas a proteção completa exige os
+dois nós na 8.16.
+
+Depois de subir o nó de maior afinidade, siga para o próximo só quando aparecer, no líder interino:
+
+```
+Affinity handback: candidate <nó> completed cutover at <W> (epoch <N>); demoting
+```
+
+e, no nó que voltou, `Affinity handback: cutover complete at <W>`; e quando os seguidores estiverem em dia (`CAT_LAG`
+pequeno e `ngridBootstrapPending=0`). A ordem dos nós continua a da lista acima.
+
+Se quem concede a devolução ainda é um nó 8.15 (a linha `granting handover to` no log dele), a proteção é parcial: não
+reinicie **nenhum** nó, nem ele, até a devolução terminar (linha acima) ou ser abortada (`Affinity handback aborted by
+peer`, ou `aborting and retaining leadership`).
+
+Se aparecer `Affinity handback aborted by peer ...: incumbent lost leadership` ou `NGRID_HANDBACK_GRANT_EXPIRED` no nó
+que voltou, a devolução foi desfeita: ele não assumiu com cópia velha, segue como seguidor e pede de novo em 60 s.
+Espere as linhas acima antes de seguir. O aviso repetido a cada tentativa indica que o interino perde a liderança
+durante a cópia: siga o runbook [Líder instável](../runbooks/unstable_leader.md).
+
+Essa conferência só olha para quem concedeu. Ela **não** cobre um terceiro nó, de prioridade maior, que estava parado e
+acorda no meio da devolução: se ele se elege enquanto o interino segue líder com a escrita congelada, a devolução
+conclui assim mesmo e apaga o que ele confirmou.
+
 - **Manutenção no rolling.** `maintenance` é atendido pelo **líder** e exige dele a capacidade `node.maintenance`;
   o efeito no cliente (retenção sem `WARNING` e prazo estendido) só existe em cliente 8.16. Neste rolling, com o
   líder e os clientes ainda na 8.15, o comando falha com `UNSUPPORTED_BY_NODE` e a parada de cada nó se comporta

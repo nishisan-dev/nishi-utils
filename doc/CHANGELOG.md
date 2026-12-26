@@ -27,6 +27,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Rollback só para a 8.15.** Todo registro do journal da 8.16 leva o carimbo `w`: a 8.15 o ignora, mas as versões
   anteriores rejeitam o campo. Quem está abaixo da 8.15 atualiza primeiro para a 8.15 e só depois para a 8.16.
   Época de escritor, vínculo de definição e custódia da migração não atravessam o rollback (ver o guia).
+- **Espere a devolução da liderança terminar antes de parar o próximo nó.** Com o handback por afinidade ligado
+  (padrão nos storage nodes), a volta do nó preferido congela a escrita no líder interino até a cópia ser instalada.
+  Parar outro nó nesse intervalo era o caminho do líder que assumia com cópia velha, corrigido nesta versão (ver
+  "Correções"). Detalhes em [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#espere-a-devolução-da-liderança).
 - **`CLOSE` não revoga mais a reabertura automática** da série no nó.
 - **Nó em manutenção** não recebe séries novas, não entra no rebalanceamento e recusa `drain` até o
   `maintenance <nó> --off`.
@@ -216,6 +220,29 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   intercalação dentro da janela: no fim do bootstrap, com promoção, troca de visão de líder e `close()`; no corte do
   handback por afinidade, com promoção, troca de visão de líder e promoção seguida da parada do coordinator.
 
+- **Líder que assumia com cópia velha na devolução da liderança** (defeito anterior): o nó preferido que volta pede a
+  liderança ao líder interino, que congela a escrita, concede a devolução e serve a cópia do estado. Se o interino
+  perdia a liderança durante a instalação (reinício, ou falta de contato com os votantes) e era eleito de novo, ele
+  voltava a confirmar escritas, mas a concessão antiga continuava valendo para o preferido. Ao terminar a cópia, o
+  preferido assumia com o estado de antes. Em parte dos casos o cluster percebia a diferença e a liderança voltava a
+  quem tinha tudo; nos outros, o interino cedia e as escritas confirmadas no intervalo se perdiam. Quem é atingido:
+  clusters com o handback por afinidade ligado em que outro nó para ou se isola enquanto o preferido ainda instala a
+  cópia, tipicamente numa atualização nó a nó em sequência rápida. Agora a concessão vale só para o mandato
+  de quem a deu:
+  - o preferido confere, a cada tópico instalado e no instante de assumir, se quem concedeu seguiu líder sem
+    interrupção, e se nenhum tópico instalado passou da fronteira concedida. Se não, desfaz a devolução, segue como
+    seguidor e pede de novo depois da espera de sempre (60 s). O nó deixa um `NGRID_HANDBACK_GRANT_EXPIRED` (WARNING)
+    com o motivo, a época da concessão e a atual, ou a linha `Affinity handback aborted by peer ...: incumbent lost
+    leadership` quando o aviso do interino, descrito a seguir, chega antes;
+  - o interino que perde a liderança com uma devolução em curso avisa o preferido e não trata mais "passei a seguir o
+    preferido" como "o preferido assumiu".
+
+  O formato das mensagens não muda. Com nós 8.15 no cluster vale a proteção de cada lado que já está na 8.16; ver a
+  limitação correspondente abaixo.
+- `ClusterCoordinator.assumeLeadershipForHandback(long)` fica obsoleto (`@Deprecated`): não confere se a concessão
+  ainda vale. A biblioteca passa a usar `assumeLeadershipForHandback(long, NodeId, long)` com
+  `leaderMandateGeneration(NodeId)`, ambos de uso interno.
+
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
   assíncrona (`RELAY_STREAM`, quórum efetivo 1). `quorum` e `strictConsistency` não alteram a confirmação. Uma
@@ -227,6 +254,13 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 ### Limitações conhecidas
 - Replicação assíncrona do NGrid: escrita confirmada pode se perder numa queda abrupta do líder; é a raiz das
   ressalvas do `FENCED` e da regressão do catálogo forte. Séries sem marca de custódia seguem expostas a ela.
+- Devolução da liderança com concessão vencida: se o interino perde a liderança e é reeleito tão rápido que nenhum
+  heartbeat dele chega ao preferido negando a liderança, quem protege é o aviso do próprio interino, que exige os dois
+  nós na 8.16. Com o interino ainda na 8.15, sobra a conferência da fronteira dos tópicos, que só acusa se ele já tiver
+  escrito antes de servir a cópia. Esperar a devolução terminar entre um nó e outro evita o caso.
+- A conferência da concessão só olha para quem concedeu. Se ele continua líder, com a escrita congelada, e um terceiro
+  nó, de prioridade maior, volta de uma parada e se elege no meio da devolução, a concessão continua válida: a devolução
+  conclui e apaga o que esse terceiro nó confirmou.
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
 - A admissão no spill pela soma dos spills (`client.spill.maxBytesTotal`) lê o uso dos outros spills sem
