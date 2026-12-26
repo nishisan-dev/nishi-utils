@@ -925,8 +925,8 @@ class WriterFencingClientTest {
     /** Disco com espaço de sobra, medido de verdade. */
     private static final class LargeDisk implements SpillSizing.Disk {
         @Override
-        public SpillSizing.Usage directoryUsage(Path dir) throws IOException {
-            return SpillSizing.REAL_DISK.directoryUsage(dir);
+        public long directoryBytes(Path dir) throws IOException {
+            return SpillSizing.REAL_DISK.directoryBytes(dir);
         }
 
         @Override

@@ -189,6 +189,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
 
     /** A cada {@value #METRICS_TICK_INTERVAL} ticks (~{@code batchMaxDelay × 50}, ≈10 s por padrão). */
     private static final int METRICS_TICK_INTERVAL = 50;
+    /** Janela do critério de nó parado do spill ({@link NodeBuffer#refreshStalled}). */
+    private static final long STALL_WINDOW_MS = 1_000L;
 
     private final ConcurrentMap<String, NodeBuffer> buffers = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, SeriesRoute> routes = new ConcurrentHashMap<>();
@@ -277,11 +279,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     private final long initialNodeSpillMax;
     /** {@code true} a partir do fim do dreno do {@code close()}: nenhum spill novo é criado. */
     private volatile boolean spillsStopped;
-    /** {@code false} só nos testes do invariante da reserva: os segmentos do spill não compactam. */
-    private volatile boolean spillCompaction = true;
     /** Espera pelo fim de cada thread de spill no {@code close()}; ajustável só nos testes. */
     private volatile long spillStopTimeoutMs = SPILL_STOP_TIMEOUT_MS;
-    /** Só para testes: segura o reabastecimento e a rotação de todos os spills (as gravações continuam). */
+    /** Só para testes: segura o reabastecimento e as varreduras de todos os spills (as gravações continuam). */
     private volatile boolean spillDrainHeld;
     /** Só para testes: nós cujo spill está seguro, como {@link #spillDrainHeld}. */
     private final Set<String> heldSpillNodes = ConcurrentHashMap.newKeySet();
@@ -1406,7 +1406,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (buf.spill == null && !spillsStopped) {
             Path dir = spillSettings.root().resolve(spillDirName(buf.nodeId));
             NodeSpill spill = new NodeSpill(buf.nodeId, dir, buf.lock, buf.notFull, batchMaxSamples,
-                    batchMaxDelayMillis, clock, spillSettings.disk(), new SpillSink(buf), spillCompaction);
+                    batchMaxDelayMillis, clock, spillSettings.disk(), new SpillSink(buf));
             buf.spill = spill;
             spill.start();
         }
@@ -1883,6 +1883,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         while (clock.millis() < deadline && hasOutstandingWrites()) {
             // O tick já parou: a liberação K1 periódica segue aqui, senão um destino cheio só de prefixos pausados
             // não drena durante o close() (R2).
+            refreshStalledNodes();
             releaseStuckSpillPauses();
             for (Map.Entry<String, NodeBuffer> entry : buffers.entrySet()) {
                 scheduleFlush(entry.getKey(), entry.getValue());
@@ -1937,7 +1938,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         discardSpills(budgetMillis);
     }
 
-    /** Para as threads de spill; cada uma fecha os segmentos (sem compactação final) e apaga o próprio diretório. */
+    /** Para as threads de spill; cada uma fecha os pedaços em disco e apaga o próprio diretório. */
     private void stopSpills() {
         if (spillSettings == null) {
             return;
@@ -2225,14 +2226,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     spill == null ? 0L : spill.fullEpisodes(), buf.pausedRoutes.size(),
                     spillEnabled ? buf.bytesPerSample : 0.0, spillEnabled ? nodeSpillMax(buf) : 0L,
                     spillEnabled ? buf.spillCoverageSeconds : 0.0, buf.blockedNanos.sum(),
-                    buf.rateFrozenWindows.sum(), spill == null ? 0L : spill.rotations(),
-                    spill != null && spill.isFailed(), spill == null ? 0L : spill.rotationDeferred(),
-                    pausedPrefixes));
+                    buf.rateFrozenWindows.sum(), spill == null ? 0L : spill.sweeps(),
+                    spill != null && spill.isFailed(), pausedPrefixes));
         }
         return result;
     }
 
-    /** Segura ({@code true}) ou solta o reabastecimento e a rotação dos spills — visível para testes. */
+    /** Segura ({@code true}) ou solta o reabastecimento e as varreduras dos spills — visível para testes. */
     void holdSpillDrain(boolean held) {
         spillDrainHeld = held;
     }
@@ -2281,18 +2281,13 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
-    /** Desliga a compactação dos segmentos de spill criados daqui em diante — visível para testes. */
-    void spillCompactionForTest(boolean enabled) {
-        spillCompaction = enabled;
-    }
-
-    /** Violações do invariante da reserva da rotação em todos os spills (sempre 0) — visível para testes. */
-    long spillReserveViolations() {
+    /** Vezes em que o uso físico de um spill passou do teto, em todos os spills (sempre 0) — visível para testes. */
+    long spillCeilingViolations() {
         long total = 0L;
         for (NodeBuffer buf : buffers.values()) {
             NodeSpill spill = buf.spill;
             if (spill != null) {
-                total += spill.reserveViolations();
+                total += spill.ceilingViolations();
             }
         }
         return total;
@@ -2309,7 +2304,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * Bytes por amostra (dado mais registro do NQueue) que a cobertura do nó usa agora, os do último cálculo do teto
+     * Bytes por amostra (dado mais cabeçalho do registro) que a cobertura do nó usa agora, os do último cálculo do teto
      * fora do congelamento; {@code NaN} sem buffer do nó — visível para testes.
      */
     double spillCoverageBytesPerSample(String ownerNodeId) {
@@ -2374,8 +2369,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     }
 
     /**
-     * A soma dos spills (físico mais vivo, mais a reserva das rotações em curso) comporta mais um bloco de
-     * {@code incomingBytes} (D29): a reserva de uma rotação não pode ser consumida pelo spill de outro nó.
+     * A soma dos spills (físico mais vivo, com os cabeçalhos dos registros) comporta mais um registro de
+     * {@code incomingBytes} (D29).
      */
     private boolean totalSpillAllows(long incomingBytes) {
         long physical = 0L;
@@ -2384,16 +2379,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             NodeSpill spill = buf.spill;
             if (spill != null) {
                 physical += spill.physicalBytes();
-                // O vivo com o registro do NQueue de cada bloco: é o tamanho da cópia da compactação.
-                live += spill.recordedLiveBytes() + spill.rotationReserve();
+                live += spill.recordedLiveBytes();
             }
         }
         return SpillSizing.admits(physical, live, incomingBytes, spillTotalMax);
     }
 
-    /** O que a regra de admissão já conta de um spill: físico, vivo com os registros e a reserva da rotação. */
+    /** O que a regra de admissão já conta de um spill: físico e vivo com os cabeçalhos dos registros. */
     private static long spillUsedBytes(NodeSpill spill) {
-        return spill == null ? 0L : spill.physicalBytes() + spill.recordedLiveBytes() + spill.rotationReserve();
+        return spill == null ? 0L : spill.physicalBytes() + spill.recordedLiveBytes();
     }
 
     /**
@@ -2540,6 +2534,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             } catch (RuntimeException e) {
                 LOGGER.log(Level.WARNING, "Falha na varredura da manutenção no cliente", e);
             }
+            refreshStalledNodes();
             releaseStuckSpillPauses();
             try {
                 refreshSpillSizing();
@@ -2797,6 +2792,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         if (currentRoute.detached || routes.get(seriesKey) != currentRoute
                 || !Objects.equals(currentRoute.generation, writes.get(0).write().generationId())) return;
         SeriesStatus status = response.statusBySeries().getOrDefault(seriesKey, SeriesStatus.ERROR);
+        if (status != SeriesStatus.WRONG_OWNER && status != SeriesStatus.NOT_OPEN && status != SeriesStatus.MIGRATING) {
+            buf.settled.add(writes.size());
+        }
         switch (status) {
             case OK -> {
                 succeeded.add(seriesKey);
@@ -3039,7 +3037,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /**
      * Redirecionamento com amostras da série no spill de outro nó (D20): a série fica pausada no dono novo por
      * identidade ({@code route.spillPause}) até o spill dela zerar, e entra nas séries redirecionadas do spill, que a
-     * rotação atende com o nó do spill parado. De volta ao nó do spill, a pausa não é necessária (a memória dele
+     * varredura atende com o nó do spill parado. De volta ao nó do spill, a pausa não é necessária (a memória dele
      * vem antes do spill). Chamado sob {@code route.lock}.
      */
     private void applySpillPauseLocked(SeriesRoute route, NodeBuffer target, String newOwner) {
@@ -3096,7 +3094,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
     /**
      * Liberação K1 sem depender de entrega (A1): a cada tick, um buffer com pausas de spill e com a memória na metade
      * ou acima, ou em backoff de transporte, solta os prefixos pausados. Sem isso, um destino saudável com a memória
-     * tomada só por prefixos pausados (de spills que não reabastecem nem rotacionam) não drenaria, e o próprio
+     * tomada só por prefixos pausados (de spills que não reabastecem nem varrem) não drenaria, e o próprio
      * reabastecimento dele (que pede memória abaixo da metade) e a saída do backoff (que pede um envio) também não
      * aconteceriam. Abaixo da metade e drenando, a pausa fica: ali ela não custa nada. Chamado pelo {@code tickLoop};
      * visível ao pacote para os testes.
@@ -3122,21 +3120,36 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
-    private boolean hasRoom(NodeBuffer buf) {
-        buf.lock.lock();
-        try {
-            return buf.queue.size() < capacityOf(buf);
-        } finally {
-            buf.lock.unlock();
+    /**
+     * Reavalia quais nós estão parados ({@link NodeBuffer#refreshStalled}); chamado a cada tick. Visível ao pacote para
+     * os testes.
+     */
+    void refreshStalledNodes() {
+        if (spillSettings == null) {
+            return;
+        }
+        long now = clock.millis();
+        for (NodeBuffer buf : buffers.values()) {
+            buf.refreshStalled(now, Math.max(1L, Math.min(batchMaxSamples, capacityOf(buf) / 2)));
         }
     }
 
-    /** A rota saiu do mapa (troca de geração): deixa de contar como redirecionada no spill. Sob {@code route.lock}. */
+    /** O nó está parado para o spill ({@link NodeBuffer#refreshStalled}) — visível para testes. */
+    boolean nodeStalled(String node) {
+        NodeBuffer buf = buffers.get(node);
+        return buf != null && buf.stalled;
+    }
+
+    /**
+     * A rota saiu do mapa (troca de geração): deixa de contar como redirecionada no spill, e o que ela tem lá só espera
+     * o descarte. Sob {@code route.lock}.
+     */
     private void forgetSpillRedirect(SeriesRoute route) {
         if (route.spillNode != null) {
             NodeBuffer spillBuf = buffers.get(route.spillNode);
             if (spillBuf != null) {
                 spillBuf.pausedRoutes.remove(route);
+                spillBuf.detachedRoutes.add(route);
             }
         }
         forgetSpillPauseLocked(route);
@@ -4435,6 +4448,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             wakeups.add(paused.get(key));
             ready.remove(key);
         }
+        /** Nenhuma série pronta e no máximo {@code pauses} pausadas: tudo o que há aqui está pausado. */
+        boolean onlyPaused(int pauses) { return ready.isEmpty() && paused.size() <= pauses; }
         int nextAttempt(String key) { return attempts.merge(key, 1, Integer::sum); }
         /** Zera as tentativas de {@code keys}, as séries com {@code OK} num lote. */
         void succeeded(List<String> keys) {
@@ -4563,6 +4578,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             buf.spilledRoutes.remove(route.id, route);
             buf.pausedRoutes.remove(route);
+            buf.detachedRoutes.remove(route);
             route.spillNode = null;
             if (route.spillPauseBuf != null) {
                 forgetSpillPauseLocked(route);
@@ -4583,7 +4599,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 return false;
             }
             // Só a ocupação decide (§5.3.2): com o nó em backoff ou em manutenção, o reabastecimento enche a memória
-            // até a metade, e daí em diante a rotação atende as séries redirecionadas. Condicionar ao backoff
+            // até a metade, e daí em diante a varredura atende as séries redirecionadas. Condicionar ao backoff
             // prenderia o spill de um nó que voltou sem nada em memória para provar o transporte.
             buf.lock.lock();
             try {
@@ -4594,24 +4610,29 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
 
         @Override
+        public String destination(long routeId) {
+            SeriesRoute route = buf.spilledRoutes.get(routeId);
+            return route == null || !isCurrent(route) ? null : route.owner;
+        }
+
+        @Override
+        public boolean stalled(String node) {
+            return nodeStalled(node);
+        }
+
+        @Override
         public Collection<Long> redirectedRoutes() {
             if (held()) {
                 return List.of();
             }
-            // Só as séries cujo destino tem espaço e está drenando: com o destino cheio ou parado (em backoff de
-            // transporte), a rotação as regravaria de novo a cada vez (WAIT vira KEPT), e elas esperam o destino
-            // liberar. A leitura de owner sem o lock da rota é só uma dica; a entrega confere tudo sob os locks.
-            // Um lock por destino, não por rota (A5).
-            List<Long> ids = new ArrayList<>(buf.pausedRoutes.size());
-            Map<String, Boolean> draining = new HashMap<>();
+            // Sem olhar o espaço do destino: a varredura da principal tira dela até a amostra que ele não absorve, que
+            // passa para a faixa dele. Quem está parado, o NodeSpill confere.
+            List<Long> ids = new ArrayList<>(buf.pausedRoutes.size() + buf.detachedRoutes.size());
             for (SeriesRoute route : buf.pausedRoutes) {
-                boolean eligible = draining.computeIfAbsent(route.owner, owner -> {
-                    NodeBuffer dest = buffers.get(owner);
-                    return dest == null || (hasRoom(dest) && !dest.isRateFrozen());
-                });
-                if (eligible) {
-                    ids.add(route.id);
-                }
+                ids.add(route.id);
+            }
+            for (SeriesRoute route : buf.detachedRoutes) {
+                ids.add(route.id);
             }
             return ids;
         }
@@ -4735,6 +4756,12 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         /** Tentativas de admissão acumuladas (amostras que entraram, bloquearam ou falharam por buffer cheio). */
         private final LongAdder offered = new LongAdder();
         private final LongAdder blockedNanos = new LongAdder();
+        /** Amostras com desfecho definitivo respondido por este nó (sem {@code MIGRATING} nem redirecionamentos). */
+        private final LongAdder settled = new LongAdder();
+        /** Resultado de {@link #refreshStalled}, a única que escreve nele. */
+        private volatile boolean stalled;
+        private long stallWindowStartMs = Long.MIN_VALUE;
+        private long stallWindowSettled;
         /** EWMA da taxa ofertada, em amostras/s; escrita só por {@link #refreshRate}, lida por qualquer thread. */
         private volatile double offeredRate;
         /** Capacidade do limite por tempo; começa no piso e só muda fora do backoff. */
@@ -4760,13 +4787,15 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private volatile long lastSpillLostLogMs = Long.MIN_VALUE;
         /** Rotas com amostras no spill deste nó e outro dono (pausadas no dono novo). Muda sob o {@code route.lock}. */
         private final Set<SeriesRoute> pausedRoutes = ConcurrentHashMap.newKeySet();
+        /** Rotas que saíram do mapa com amostras no spill deste nó, à espera do descarte. Sob o {@code route.lock}. */
+        private final Set<SeriesRoute> detachedRoutes = ConcurrentHashMap.newKeySet();
         /** Teto efetivo do spill; {@code 0} até o primeiro recálculo. */
         private volatile long spillEffectiveMax;
         private volatile double spillCoverageSeconds = Double.POSITIVE_INFINITY;
         /** Média móvel de bytes por amostra do codec do spill. */
         private volatile double bytesPerSample = SpillSizing.DEFAULT_BYTES_PER_SAMPLE;
         /**
-         * Média móvel dos bytes de registro do NQueue por amostra (o registro de cada bloco dividido pelas amostras
+         * Média móvel dos bytes de cabeçalho de registro por amostra (o de cada bloco dividido pelas amostras
          * dele); só entra no teto {@code auto} e na cobertura, fora da métrica de bytes por amostra.
          */
         private volatile double queueRecordBytesPerSample = SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE;
@@ -4774,7 +4803,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private volatile boolean spillCeilingDiskLimited;
         /** Bytes por amostra do último cálculo do teto fora do congelamento; a cobertura usa estes. */
         private volatile double sizingBytesPerSample = SpillSizing.DEFAULT_BYTES_PER_SAMPLE;
-        /** Registro do NQueue por amostra do último cálculo do teto fora do congelamento. */
+        /** Cabeçalho de registro por amostra do último cálculo do teto fora do congelamento. */
         private volatile double sizingQueueRecordBytesPerSample = SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE;
         private boolean bytesPerSampleSeeded;
         private volatile long lastSizingMs = Long.MIN_VALUE;
@@ -4794,6 +4823,34 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 bytesPerSampleSeeded = samples > 0 || bytesPerSampleSeeded;
             } finally {
                 rateLock.unlock();
+            }
+        }
+
+        /**
+         * Reavalia {@link #stalled}, o critério do spill para "nó parado": com ao menos {@code lot} amostras esperando
+         * por mais de {@value #STALL_WINDOW_MS} ms, menos de {@code lot} tiveram desfecho definitivo. Sai no primeiro
+         * lote com desfecho ou quando a fila cai abaixo de um lote. Com só séries pausadas pelo spill na memória, o nó
+         * não está parado: não há o que ele possa receber. Chamado só pelo tick.
+         */
+        void refreshStalled(long nowMs, long lot) {
+            boolean waiting;
+            boolean fullLot;
+            lock.lock();
+            try {
+                fullLot = queue.size() >= lot && !queue.onlyPaused(spillPauses.size());
+                waiting = fullLot || inFlight.get();
+            } finally {
+                lock.unlock();
+            }
+            long total = settled.sum();
+            if (stallWindowStartMs == Long.MIN_VALUE || !waiting || total - stallWindowSettled >= lot) {
+                stalled = false;
+                stallWindowStartMs = nowMs;
+                stallWindowSettled = total;
+            } else if (nowMs - stallWindowStartMs >= STALL_WINDOW_MS) {
+                stalled |= fullLot;
+                stallWindowStartMs = nowMs;
+                stallWindowSettled = total;
             }
         }
 

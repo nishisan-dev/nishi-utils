@@ -110,17 +110,25 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Reabertura estendida com uma vaga por dono em manutenção e teto global; o modo degradado reabre por sonda por dono.
 - Buffer por nó dimensionado em amostras, bytes ou tempo e política `SPILL` (transbordo para disco, `dataDir`
   explícito).
-  - O teto do spill (`client.spill.maxBytesPerNode` e `client.spill.maxBytesTotal`) vale também durante a
-    compactação do segmento em disco. A cópia da compactação leva, além dos bytes de cada bloco vivo, os 70 B do
-    registro do NQueue dele, e a conta do teto os inclui, também durante a rotação do segmento; sem eles, com blocos
-    pequenos, o pico da compactação passaria do teto em até ~28%. Limite conhecido: um consumo do spill no intervalo
-    entre o disparo da compactação e o início da cópia pode passar do teto por alguns blocos (intercalação teórica,
-    não reproduzida).
-  - Por causa desses 70 B por bloco, a capacidade útil do spill cai com blocos pequenos: −33% com blocos de 36 B,
-    −12% com 225 B, −3% com 1,1 KB e −0,5% com 7 KB. Blocos cheios (`batchMaxSamples`) quase não sentem.
-  - O teto `auto` por nó é `taxa ofertada × maintenanceTimeout × 2 × (bytes por amostra + 70 B / amostras por
+  - O spill grava em arquivos sequenciais próprios (pedaços de `teto / 1024`, até 16 MiB), apagados inteiros depois de
+    lidos, sem compactação. No máximo 8 ficam abertos por spill.
+  - **O spill não sobrevive ao reinício do cliente.** Na subida com `SPILL`, o cliente apaga `<dataDir>/spill`, e as
+    amostras da execução anterior não são entregues. Se a exclusão falhar, o cliente não sobe. No `close()`, ele tenta
+    entregar tudo até `client.closeTimeout` (padrão `30s`), soma o que sobrar em `samplesFailed` e apaga o diretório. A
+    garantia para a aplicação são as marcas (`client.writeFailureReporting: marks`): o que não foi confirmado, ela
+    reenvia. Antes de reiniciar um cliente com um nó parado, espere `spillSamples` (por nó, em `bufferByNode`: as
+    amostras no spill, em disco e nos blocos dele em memória) chegar a `0`, ou esteja pronto para reenviar.
+  - Amostras de séries que mudaram de dono saem para uma faixa do dono novo (até 32 por spill). Com até 32 destinos ao
+    mesmo tempo, um destino fora do ar não segura as amostras dos outros; acima disso, alguns dividem uma faixa e podem
+    esperar um pelo outro. Uma faixa presa num nó parado ou lento é relida por uma varredura, que solta as séries dos
+    outros destinos e regrava o resto. Ela não depende de espaço livre no teto e tem pausa mínima entre duas da mesma
+    faixa. Métrica `spillSweeps`.
+  - O teto do spill (`client.spill.maxBytesPerNode` e `client.spill.maxBytesTotal`) vale sobre o uso físico. Um bloco
+    só é admitido se `físico + vivo + 2 × bloco ≤ teto`, e a conta inclui os 8 B de cabeçalho de cada registro. Eles
+    pesam só em blocos pequenos: 18% do uso com blocos de 36 B, 3,4% com 225 B e 0,1% com 7 KB.
+  - O teto `auto` por nó é `taxa ofertada × maintenanceTimeout × 2 × (bytes por amostra + 8 B / amostras por
     bloco) × 1,25`, com piso de 1 GiB e corte em 25% do disco. A regra de admissão deixa o vivo chegar só à metade do
-    teto (a outra metade fica para a cópia da compactação), daí o fator 2: com o nó parado, o spill guarda 125% do
+    teto (a outra metade é folga para os pedaços lidos em parte), daí o fator 2: com o nó parado, o spill guarda 125% do
     `maintenanceTimeout` (ex.: 20 mil amostras/s, 15 min, 120 B por amostra e blocos cheios pedem 5,4 GB). Quando o
     disco corta o teto, sai o `NGRRD_CLIENT_SPILL_UNDERSIZED` com `motivo=disco`; para fixar o teto à mão, use
     `client.spill.maxBytesPerNode` com um tamanho (ex.: `4GiB`).
@@ -133,7 +141,7 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     nós em spill ao mesmo tempo sob o total `auto` de 50% do disco. Dimensione um `maxBytesTotal` fixo para a soma
     dos nós que podem estar em spill ao mesmo tempo.
   - Com o nó em backoff ou em manutenção, ficam congelados, com os valores de antes da parada, só a taxa ofertada, o
-    teto do nó e o custo por amostra que a cobertura usa (bytes de dado e registro do NQueue por amostra). A métrica
+    teto do nó e o custo por amostra que a cobertura usa (bytes de dado e cabeçalho do registro por amostra). A métrica
     `spillBytesPerSample` continua acompanhando a média dos blocos que o spill grava durante a parada. O teto total,
     o uso dos spills, a cobertura e o WARN seguem recalculados a cada minuto com os valores congelados: nós que caem
     juntos e enchem o total recebem o `motivo=total` durante a parada.
@@ -142,8 +150,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     para nós com spill ativo (`spillActive`). Um nó saudável, sem spill, não recebe `motivo=total` pelo spill de outro
     nó, e o `coberturaSeg=` do WARN dele é a cobertura pelo corte estático. A métrica `spillProjectedCoverageSeconds`
     continua com o corte dinâmico para todos os nós.
-  - `NGRRD_CLIENT_SPILL_FULL` mostra em `vivo=` o vivo da regra do teto (com os registros do NQueue), com os bytes de
-    dado em `vivoDados=` e a reserva da rotação em `reserva=`.
+  - `NGRRD_CLIENT_SPILL_FULL` mostra em `vivo=` o vivo da regra do teto (com os cabeçalhos dos registros), com os bytes
+    de dado em `vivoDados=`.
 
 #### Persistência de definição de série
 - Vínculo de definição e época do escritor persistidos no journal; repositório local de definições com coleta de
@@ -229,11 +237,15 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   ressalvas do `FENCED` e da regressão do catálogo forte. Séries sem marca de custódia seguem expostas a ela.
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
+- O `client.spill.maxBytesTotal` vale só na admissão: a soma dos spills pode passar dele em até dois pedaços por nó em
+  spill, no máximo 32 MiB por nó. O teto de cada nó (`client.spill.maxBytesPerNode`) vale o tempo todo.
+- Com mais de 32 destinos ao mesmo tempo no spill de um nó, alguns dividem uma faixa e podem esperar um pelo outro. A
+  ordem de cada série não muda.
 - A admissão no spill pela soma dos spills (`client.spill.maxBytesTotal`) lê o uso dos outros spills sem
   coordenação. Com vários nós enchendo o spill ao mesmo tempo, o uso contabilizado pode passar do `maxBytesTotal` por
-  até cerca de um bloco por spill concorrente. Medido com blocos de ~880 B: +186 a +640 B na 8.16.0 e +32 a +520 B
-  com a regra de admissão anterior (sem os registros do NQueue), ou seja, o comportamento já existia. No teste, o
-  disco real não passou do total. A serialização da admissão contra o total fica para a próxima versão.
+  até cerca de um bloco por spill concorrente. Medido com blocos de ~880 B antes da troca do armazenamento do spill:
+  +186 a +640 B, sem o disco real passar do total. A medição não foi repetida depois da troca. A
+  serialização da admissão contra o total fica para a próxima versão.
 - Releitura antes do corte da migração sem métrica própria (prazo `placementInspectTimeout`, 2 s).
 - Sem comando para "vale a cópia do seguidor" no hold de tópico: a saída é trocar o líder.
 - Séries sem marca de custódia continuam expostas à regressão do catálogo depois de uma troca de líder (a marca só
@@ -256,6 +268,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   mesma limitação. As escritas admitidas nesse intervalo já foram aplicadas com a definição nova.
 
 ### Validação
+- **Pendente para o spill.** Os números abaixo são anteriores à troca do armazenamento do spill por pedaços, faixas e
+  varredura. A versão final do spill e os testes novos dela ainda não foram executados.
 - `nishi-utils-ngrrd-cluster` (`verify`, testes unitários, sem reexecução de falhas): a rodada final, com as
   correções da cobertura do spill, teve 1.898 testes, 0 falhas, 0 erros e 6 ignorados (benchmarks e
   compatibilidade). A rodada da integração, antes delas, também passou limpa: 1.893 testes, 0 falhas, 6 ignorados.

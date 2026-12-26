@@ -42,19 +42,19 @@ class SpillSizingTest {
     }
 
     @Test
-    void autoPedeODobroDoVivoComORegistroDoNQueuePorAmostraEFolgaUmaVezSo() {
-        // Blocos de 280 amostras: o registro de 70 B do NQueue rende 0,25 B por amostra. 20 mil amostras/s × 900 s ×
+    void autoPedeODobroDoVivoComOCabecalhoDoRegistroPorAmostraEFolgaUmaVezSo() {
+        // Blocos de 32 amostras: o cabeçalho de 8 B do registro rende 0,25 B por amostra. 20 mil amostras/s × 900 s ×
         // 2 (regra de admissão) × (120 + 0,25) B × 1,25 = 5,41 GB, o dobro dos 2,7 GB da conta sem o fator 2.
         SpillSizing.NodeCeiling ceiling = SpillSizing.nodeCeiling(SpillSizing.AUTO, 20_000.0, FIFTEEN_MINUTES,
-                120.0, 70.0 / 280, 1_000L * GIB);
+                120.0, 8.0 / 32, 1_000L * GIB);
 
         assertEquals(5_411_250_000L, ceiling.bytes());
         assertFalse(ceiling.diskLimited());
 
-        // Blocos de uma amostra: o registro inteiro por amostra. 20 mil × 900 × 2 × (120 + 70) × 1,25 = 8,55 GB.
-        assertEquals(8_550_000_000L, SpillSizing.nodeCeiling(SpillSizing.AUTO, 20_000.0, FIFTEEN_MINUTES, 120.0,
-                70.0, 1_000L * GIB).bytes());
-        assertEquals(8_550_000_000.0, SpillSizing.autoNodeBytes(20_000.0, FIFTEEN_MINUTES, 120.0, 70.0), 1e-3);
+        // Blocos de uma amostra: o cabeçalho inteiro por amostra. 20 mil × 900 × 2 × (120 + 8) × 1,25 = 5,76 GB.
+        assertEquals(5_760_000_000L, SpillSizing.nodeCeiling(SpillSizing.AUTO, 20_000.0, FIFTEEN_MINUTES, 120.0,
+                8.0, 1_000L * GIB).bytes());
+        assertEquals(5_760_000_000.0, SpillSizing.autoNodeBytes(20_000.0, FIFTEEN_MINUTES, 120.0, 8.0), 1e-3);
     }
 
     @Test
@@ -99,12 +99,12 @@ class SpillSizingTest {
     }
 
     /**
-     * Teto pelo uso físico (D29) com uma compactação em curso simulada a cada gravação: o pico físico é o arquivo
-     * atual mais a cópia da parte viva. Gravando sempre que {@link SpillSizing#admits} deixa, o pico nunca passa do
-     * teto, e o contador lógico sozinho deixaria passar.
+     * Folga da regra do teto (D29) no pior caso da regravação: a parte viva inteira é regravada antes de o espaço da
+     * original voltar ao disco. Gravando sempre que {@link SpillSizing#admits} deixa, o pico nunca passa do teto, e o
+     * contador lógico sozinho deixaria passar.
      */
     @Test
-    void comCompactacaoEmCursoOUsoFisicoNuncaPassaDoTeto() {
+    void regravandoOVivoInteiroOUsoFisicoNuncaPassaDoTeto() {
         long ceiling = 100_000L;
         long block = 1_000L;
         long physical = 0L;
@@ -116,10 +116,10 @@ class SpillSizingTest {
                 live += block;
                 writes++;
             } else {
-                // Consome metade do vivo: o arquivo não encolhe até a compactação, que copia a parte viva.
+                // Consome metade do vivo: o físico só encolhe depois de a parte viva ser regravada.
                 live /= 2;
-                long peakDuringCompaction = physical + live;
-                assertTrue(peakDuringCompaction <= ceiling, "pico " + peakDuringCompaction + " > teto " + ceiling);
+                long peakWhileRewriting = physical + live;
+                assertTrue(peakWhileRewriting <= ceiling, "pico " + peakWhileRewriting + " > teto " + ceiling);
                 physical = live;
             }
             assertTrue(physical + live <= ceiling, "físico + vivo passou do teto");
@@ -169,13 +169,13 @@ class SpillSizingTest {
     }
 
     @Test
-    void mediaDoRegistroDoNQueuePorAmostraDivideORegistroPelasAmostrasDoBloco() {
-        assertEquals(70.0, SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE, 1e-9);
+    void mediaDoCabecalhoPorAmostraDivideOCabecalhoPelasAmostrasDoBloco() {
+        assertEquals(8.0, SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE, 1e-9);
         double first = SpillSizing.updateQueueRecordBytesPerSample(
                 SpillSizing.DEFAULT_QUEUE_RECORD_BYTES_PER_SAMPLE, 10L, false);
-        assertEquals(7.0, first, 1e-9);
+        assertEquals(0.8, first, 1e-9);
         double second = SpillSizing.updateQueueRecordBytesPerSample(first, 1L, true);
-        assertEquals(7.0 + SpillSizing.BYTES_PER_SAMPLE_ALPHA * (70.0 - 7.0), second, 1e-9);
+        assertEquals(0.8 + SpillSizing.BYTES_PER_SAMPLE_ALPHA * (8.0 - 0.8), second, 1e-9);
         assertEquals(second, SpillSizing.updateQueueRecordBytesPerSample(second, 0L, true), 1e-9);
     }
 }
