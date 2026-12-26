@@ -326,8 +326,12 @@ public class ReplicationManager
     private record SnapshotRequest(UUID requestId, NodeId source, int chunkIndex) { }
     private final Map<String, SnapshotRequest> snapshotRequests = new ConcurrentHashMap<>();
 
-    /** A snapshot chunk accepted from the leader and not fully handled yet (8.16.0), and since when. */
-    private record ChunkInHand(int chunkIndex, long sinceMs) {
+    /**
+     * A snapshot chunk accepted from the leader and not fully handled yet (8.16.0), and since when. {@code advances}:
+     * this arrival went beyond the highest chunk received since the topic's bootstrap was armed. Decided once, on
+     * arrival: a chunk that arrives again because the transfer restarted is never progress, installed before or not.
+     */
+    private record ChunkInHand(int chunkIndex, long sinceMs, boolean advances) {
     }
 
     private static final class SnapshotInstall {
@@ -1731,7 +1735,7 @@ public class ReplicationManager
         if (handler == null) return;
         NodeId source = message.source();
         SnapshotInstall install;
-        ChunkInHand chunk = new ChunkInHand(payload.chunkIndex(), System.currentTimeMillis());
+        ChunkInHand chunk;
         snapshotLifecycleLock.lock();
         try {
             SnapshotRequest expectedRequest = snapshotRequests.get(topic);
@@ -1768,6 +1772,10 @@ public class ReplicationManager
                 }
                 syncChainNextChunk.put(topic, payload.chunkIndex() + 1);
             }
+            // An unarmed topic is armed by the install of this chunk, which restarts the count: it is the first one.
+            boolean advances = !relayPendingBootstrap.contains(topic)
+                    || noteInstallProgress(topic, payload.chunkIndex());
+            chunk = new ChunkInHand(payload.chunkIndex(), System.currentTimeMillis(), advances);
             install.chunkInHand = chunk;
         } finally {
             snapshotLifecycleLock.unlock();
@@ -1784,7 +1792,6 @@ public class ReplicationManager
                     } finally {
                         snapshotLifecycleLock.unlock();
                     }
-                    noteInstallProgress(topic, payload.chunkIndex());
                     long currentApplied = Math.max(0L, currentNextExpected(topic) - 1L);
                     if (!relayPendingBootstrap.contains(topic) && payload.sequence() < currentApplied) {
                         snapshotLifecycleLock.lock();
@@ -1860,7 +1867,7 @@ public class ReplicationManager
                         snapshotLifecycleLock.lock();
                         try {
                             if (isCurrentSnapshotInstall(topic, install)) {
-                                noteChunkInstalled(topic, payload.chunkIndex());
+                                if (chunk.advances()) noteChunkInstalled(topic);
                                 if (!requestSync(topic, payload.chunkIndex() + 1)) abandonSyncChain(topic);
                             }
                         } finally {
@@ -2071,7 +2078,8 @@ public class ReplicationManager
          * The topic is armed to bootstrap (any {@code bootstrapReason}) and the bootstrap is stalled: armed for longer
          * than the sync stall timeout G and with no install progress (a snapshot chunk beyond the highest received since
          * the arming, or the end of its installation) in the last G. The node is not eligible meanwhile. A routine
-         * install that keeps progressing never shows; a chunk still installing counts as progress for up to 60 s.
+         * install that keeps progressing never shows; such a chunk still installing counts as progress for up to 60 s,
+         * but not one received again because the install restarted.
          * For an untrusted reason a label-0 answer is refused and {@code acceptLeaderLineage} can accept that
          * leader's (empty) lineage.
          */
@@ -2155,8 +2163,8 @@ public class ReplicationManager
         // install that restarts from scratch in a loop does. A final checkpoint in course is progress, as it is for the
         // stuck-sync janitor (r6): both use isSnapshotCheckpointing, so there is one notion of "stalled". The same goes
         // for a chunk in hand, except that it shows once it takes longer than SLOW_CHUNK_ALERT_MS (the janitor never
-        // gives up on it, so nothing else would tell a write that never ends) or if the chunk was already installed
-        // since the arming (an install that restarts from scratch).
+        // gives up on it, so nothing else would tell a write that never ends) or if this chunk had already arrived
+        // since the arming (an install that restarts from scratch, for instance because this chunk always fails).
         String leaderId = coordinator.leaderInfo().map(info -> info.nodeId().value()).orElse(null);
         long now = System.currentTimeMillis();
         long grace = SYNC_STUCK_TIMEOUT_MS;
@@ -2170,8 +2178,7 @@ public class ReplicationManager
             }
             InstallProgress progress = installProgressByTopic.get(topic);
             ChunkInHand chunk = chunkInHand(topic);
-            if (chunk != null && now - chunk.sinceMs() <= SLOW_CHUNK_ALERT_MS
-                    && (progress == null || chunk.chunkIndex() > progress.maxInstalledChunk())) {
+            if (chunk != null && chunk.advances() && now - chunk.sinceMs() <= SLOW_CHUNK_ALERT_MS) {
                 continue;
             }
             long lastProgressMs = progress == null ? 0L : progress.atMs();
@@ -2202,34 +2209,31 @@ public class ReplicationManager
     }
 
     /**
-     * Highest snapshot chunk received and highest one installed ({@code -1}: none) for the current arming of a topic's
-     * bootstrap, and when one of them last advanced.
+     * Highest snapshot chunk received for the current arming of a topic's bootstrap, and when it was first reached or,
+     * later, installed.
      */
-    private record InstallProgress(int maxChunk, int maxInstalledChunk, long atMs) {
+    private record InstallProgress(int maxChunk, long atMs) {
     }
 
     /**
      * Records install progress for the topic's current bootstrap arming (8.16.0): only a chunk beyond the highest one
      * already received since the arming counts, so an install that restarts from chunk 0 in a loop makes no progress.
+     *
+     * @return whether the chunk is beyond the highest one received since the arming
      */
-    private void noteInstallProgress(String topic, int chunkIndex) {
-        long now = System.currentTimeMillis();
-        installProgressByTopic.compute(topic, (key, current) -> current == null
-                ? new InstallProgress(chunkIndex, -1, now)
-                : chunkIndex > current.maxChunk()
-                        ? new InstallProgress(chunkIndex, current.maxInstalledChunk(), now) : current);
+    private boolean noteInstallProgress(String topic, int chunkIndex) {
+        InstallProgress reached = new InstallProgress(chunkIndex, System.currentTimeMillis());
+        return installProgressByTopic.compute(topic, (key, current) ->
+                current == null || chunkIndex > current.maxChunk() ? reached : current) == reached;
     }
 
     /**
-     * Records that a chunk finished installing (8.16.0): a slow chunk is progress at its end too, or the topic would
-     * show as stalled until the next one arrives. Same rule: only beyond the highest installed since the arming.
+     * Records that a chunk which advanced the install ({@link ChunkInHand#advances}) finished installing (8.16.0): a
+     * slow one is progress at its end too, or the topic would show as stalled until the next chunk arrives.
      */
-    private void noteChunkInstalled(String topic, int chunkIndex) {
+    private void noteChunkInstalled(String topic) {
         long now = System.currentTimeMillis();
-        installProgressByTopic.compute(topic, (key, current) -> current == null
-                ? new InstallProgress(chunkIndex, chunkIndex, now)
-                : chunkIndex > current.maxInstalledChunk()
-                        ? new InstallProgress(Math.max(chunkIndex, current.maxChunk()), chunkIndex, now) : current);
+        installProgressByTopic.computeIfPresent(topic, (key, current) -> new InstallProgress(current.maxChunk(), now));
     }
 
     /** Name of the reason the topic's bootstrap is armed for, or {@code null} when it is not armed (8.16.0). */

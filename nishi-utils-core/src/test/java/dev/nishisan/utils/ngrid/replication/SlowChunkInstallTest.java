@@ -346,6 +346,27 @@ class SlowChunkInstallTest {
         assertEquals(1, handler.resets.get());
     }
 
+    /** O progresso conta por arme: numa segunda cópia, o primeiro bloco lento volta a ser progresso. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void primeiroBlocoLentoDeOutraCopiaNaoApareceComoParado() throws Exception {
+        needSnapshot(TOPIC);
+        awaitCondition(() -> frontier() == 50L, 10_000, "a primeira cópia conclui");
+        Thread.sleep(2 * ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS);
+        sleepOnce("yyy-leader-0");
+
+        needSnapshot(TOPIC);
+
+        long deadline = System.currentTimeMillis() + SLOW_MS + 10_000L;
+        while (!(handler.resets.get() == 2 && handler.entries.equals(chunksOf(LEADER)))
+                && System.currentTimeMillis() < deadline) {
+            assertNull(manager.getTopicHoldStatuses().get(TOPIC), "cópia que avança exposta como parada");
+            Thread.sleep(20);
+        }
+        assertEquals(2, handler.resets.get());
+        assertEquals(chunksOf(LEADER), handler.entries);
+    }
+
     /** Gravação que não termina: o vigia avisa, espaçado, e o tópico aparece como parado, mas a cadeia fica. */
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -393,8 +414,8 @@ class SlowChunkInstallTest {
     }
 
     /**
-     * Receber um bloco novo não apaga o maior já instalado: o bloco 1 chega e falha ao gravar, a cópia recomeça, e o
-     * bloco 0 gravado de novo continua não sendo progresso.
+     * Um bloco novo que chega e falha não devolve a vez aos anteriores: a cópia recomeça, e o bloco 0 gravado de novo
+     * continua não sendo progresso.
      */
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -416,6 +437,20 @@ class SlowChunkInstallTest {
                 "o bloco regravado aparece");
         gate.open();
         awaitCondition(() -> frontier() == 50L, 20_000, "a cópia conclui");
+    }
+
+    /** Bloco que sempre falha, mais rápido que G: a cópia recomeça para sempre e o tópico não some do alerta. */
+    @Test
+    @Timeout(value = 90, unit = TimeUnit.SECONDS)
+    void copiaEmLacoPorBlocoQueSempreFalhaFicaVisivelOTempoTodo() throws Exception {
+        assertLoopStaysVisible(1_200L);
+    }
+
+    /** O mesmo laço, com o bloco mais lento que G: só a primeira chegada dele conta como progresso. */
+    @Test
+    @Timeout(value = 90, unit = TimeUnit.SECONDS)
+    void copiaEmLacoPorBlocoLentoQueSempreFalhaFicaVisivelOTempoTodo() throws Exception {
+        assertLoopStaysVisible(2 * G_MS);
     }
 
     /**
@@ -517,6 +552,49 @@ class SlowChunkInstallTest {
         script = (leader, request) -> request.payload(SyncRequestPayload.class).chunkIndex() == 1
                 && lostAt.compareAndSet(0L, System.currentTimeMillis()) ? null : chunkOf(leader, request);
         return lostAt;
+    }
+
+    /**
+     * O bloco 1 leva {@code blockMs} e falha toda vez. Na primeira chegada ele é progresso; passados G dela e o fim da
+     * gravação, toda leitura do status, por vários recomeços, mostra o tópico parado.
+     */
+    private void assertLoopStaysVisible(long blockMs) throws Exception {
+        AtomicLong firstArrival = new AtomicLong();
+        AtomicInteger failures = new AtomicInteger();
+        handler.beforeWrite = chunk -> {
+            if (chunk.equals("yyy-leader-1")) {
+                firstArrival.compareAndSet(0L, System.currentTimeMillis());
+                sleep(blockMs);
+                failures.incrementAndGet();
+                throw new IllegalStateException("bloco que sempre falha");
+            }
+        };
+
+        needSnapshot(TOPIC);
+        awaitCondition(() -> firstArrival.get() > 0L, 10_000, "o bloco 1 chega");
+        while (failures.get() == 0) {
+            boolean shown = manager.getTopicHoldStatuses().containsKey(TOPIC);
+            assertTrue(!shown || System.currentTimeMillis() - firstArrival.get() >= blockMs - 50L,
+                    "bloco lento que chegou pela primeira vez exposto como parado");
+            Thread.sleep(5);
+        }
+        long visibleFrom = firstArrival.get() + Math.max(G_MS, blockMs) + 300L;
+        while (System.currentTimeMillis() < visibleFrom) {
+            Thread.sleep(5);
+        }
+
+        int readings = 0;
+        int hidden = 0;
+        while (failures.get() < 5) {
+            ReplicationManager.TopicHoldStatus status = manager.getTopicHoldStatuses().get(TOPIC);
+            readings++;
+            if (status == null || status.state() != ReplicationManager.TopicHoldState.BOOTSTRAP_PENDING) {
+                hidden++;
+            }
+            Thread.sleep(5);
+        }
+        assertEquals(0, hidden, "leituras sem o tópico parado, de " + readings);
+        assertTrue(handler.resets.get() >= 4, "a cópia deve ter recomeçado várias vezes");
     }
 
     /** Pede a cópia e devolve o primeiro pedido do bloco dado, ainda sem resposta. */
