@@ -19,6 +19,9 @@ package dev.nishisan.utils.ngrid.structures;
 import dev.nishisan.utils.map.NMapPersistenceMode;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.ngrid.common.NodeInfo;
+import dev.nishisan.utils.ngrid.map.MapClusterService;
+import dev.nishisan.utils.ngrid.replication.ReplicationHandler;
+import dev.nishisan.utils.ngrid.replication.ReplicationManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -26,6 +29,9 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.BindException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -34,12 +40,15 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Logger;
@@ -62,6 +71,8 @@ class HandbackContinuousWritesClusterTest {
 
     private static final Logger LOGGER = Logger.getLogger(HandbackContinuousWritesClusterTest.class.getName());
     private static final String CATALOG = "catalog";
+    /** Registrado depois do catálogo: na barreira dele, o handler do catálogo já existe. */
+    private static final String TRAILING = "trailing";
     private static final int HANDBACKS = 3;
     private static final int LANES = 6;
     private static final int WRITES_BEFORE_RETURN = 100;
@@ -75,6 +86,9 @@ class HandbackContinuousWritesClusterTest {
     private final Map<String, String> confirmed = new ConcurrentHashMap<>();
     private final List<Thread> writers = new ArrayList<>();
     private volatile boolean writing;
+    private Duration handoverDeadline = Duration.ofSeconds(120);
+    /** Se presente, a instalação da cópia do catálogo no nó que subir depois espera por ela. */
+    private volatile CountDownLatch installHold;
     private NodeInfo preferred;
     private NodeInfo interim;
     private NodeInfo third;
@@ -106,6 +120,9 @@ class HandbackContinuousWritesClusterTest {
     @AfterEach
     void tearDown() throws Exception {
         writing = false;
+        if (installHold != null) {
+            installHold.countDown();
+        }
         for (Thread writer : writers) {
             writer.join(TimeUnit.SECONDS.toMillis(30));
         }
@@ -142,6 +159,37 @@ class HandbackContinuousWritesClusterTest {
             }
         }
         assertEquals(List.of(), lost, "escritas confirmadas ausentes, por nó");
+    }
+
+    @Test
+    @Timeout(value = 480, unit = TimeUnit.SECONDS)
+    void prazoEstouradoNaoPerdeEscritaConfirmadaEADevolucaoSeguinteConclui() throws Exception {
+        handoverDeadline = Duration.ofSeconds(3);
+        for (NodeInfo info : List.of(preferred, interim, third)) {
+            start(info);
+        }
+        awaitCondition(() -> leadsAlone(preferred), 60_000, "o preferido deve liderar");
+        nodes.remove(preferred.nodeId()).close();
+        awaitCondition(() -> isServing(interim), 60_000, "o interino deve assumir");
+        startWriters("overrun");
+        awaitCondition(() -> confirmed.size() >= WRITES_BEFORE_RETURN, 60_000, "o interino deve confirmar");
+
+        installHold = new CountDownLatch(1);
+        start(preferred);
+        NGridNode serving = nodes.get(interim.nodeId());
+        awaitCondition(() -> serving.replicationManager().isHandoverFreezing(), 60_000, "a devolução deve começar");
+        // A cópia não cabe no prazo: o interino volta a servir com o preferido ainda instalando.
+        awaitCondition(() -> isServing(interim), 60_000, "o prazo deve estourar");
+        int served = confirmed.size();
+        awaitCondition(() -> confirmed.size() >= served + WRITES_BEFORE_RETURN, 60_000, "o interino deve voltar a confirmar");
+        assertTrue(serving.coordinator().isLeader(), "o interino segue líder");
+
+        // O preferido termina a cópia pelo caminho comum, e a devolução seguinte conclui.
+        installHold.countDown();
+        awaitCondition(() -> leadsAlone(preferred), 120_000, "a devolução seguinte deve concluir");
+        Thread.sleep(500);
+        stopWriters();
+        assertEquals(Map.of(), awaitConfirmedEverywhere(), "escritas confirmadas ausentes, por nó");
     }
 
     /** Escritores em todos os nós, a maior parte no interino; os do preferido esperam ele voltar. */
@@ -229,16 +277,53 @@ class HandbackContinuousWritesClusterTest {
                 .minClusterSize(1)
                 .bootDiscoveryWindow(Duration.ofSeconds(2))
                 .affinityHandbackMode(true)
-                .handoverCooldown(Duration.ofSeconds(3))
-                .addMap(MapConfig.builder(CATALOG).persistenceMode(NMapPersistenceMode.ASYNC_WITH_FSYNC).build());
+                .handoverMaxDuration(handoverDeadline)
+                .handoverSnapshotTimeout(handoverDeadline)
+                .handoverCooldown(Duration.ofSeconds(3));
+        for (String map : List.of(CATALOG, TRAILING)) {
+            builder.addMap(MapConfig.builder(map).persistenceMode(NMapPersistenceMode.ASYNC_WITH_FSYNC).build());
+        }
         for (NodeInfo peer : List.of(preferred, interim, third)) {
             if (!peer.equals(local)) {
                 builder.addPeer(peer);
             }
         }
-        NGridNode node = new NGridNode(builder.build());
+        CountDownLatch hold = installHold;
+        AtomicReference<NGridNode> starting = new AtomicReference<>();
+        NGridNode node = new NGridNode(builder.build(), map -> {
+            if (hold != null && TRAILING.equals(map)) {
+                holdCatalogInstall(starting.get(), hold);
+            }
+        });
+        starting.set(node);
         node.start();
         nodes.put(local.nodeId(), node);
+    }
+
+    /** Troca o handler do catálogo por um que espera antes de gravar a cópia recebida. */
+    @SuppressWarnings("unchecked")
+    private static void holdCatalogInstall(NGridNode node, CountDownLatch hold) {
+        try {
+            Field field = ReplicationManager.class.getDeclaredField("handlers");
+            field.setAccessible(true);
+            Map<String, ReplicationHandler> handlers =
+                    (Map<String, ReplicationHandler>) field.get(node.replicationManager());
+            String topic = MapClusterService.TOPIC_PREFIX + CATALOG;
+            ReplicationHandler delegate = Objects.requireNonNull(handlers.get(topic), topic);
+            handlers.put(topic, (ReplicationHandler) Proxy.newProxyInstance(ReplicationHandler.class.getClassLoader(),
+                    new Class<?>[] {ReplicationHandler.class}, (proxy, method, args) -> {
+                        if ("onSnapshotInstalled".equals(method.getName())) {
+                            assertTrue(hold.await(240, TimeUnit.SECONDS), "a instalação não foi solta");
+                        }
+                        try {
+                            return method.invoke(delegate, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    }));
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("cannot wrap the catalog handler", e);
+        }
     }
 
     private boolean isServing(NodeInfo info) {
