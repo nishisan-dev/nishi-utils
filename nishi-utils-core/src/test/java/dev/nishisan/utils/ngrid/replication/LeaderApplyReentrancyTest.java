@@ -269,28 +269,93 @@ class LeaderApplyReentrancyTest {
         }
     }
 
-    /** Toca o disco antes de escrever: o tópico para enquanto o disco falha, e a operação falha quando ele volta. */
+    /** Toca o disco antes de escrever: a operação é repetida e, quando o disco volta, a escrita de dentro é aceita. */
     @Test
     void falhaPorDiscoAntesDeEscreverNoProprioTopico() throws Exception {
         try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, LONG, TOPIC)) {
             LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
             AtomicBoolean diskBroken = new AtomicBoolean(true);
             handler.during("outer", () -> {
-                if (diskBroken.get()) {
-                    throw new IOException("disco fora");
-                }
-                return node.write(TOPIC, "inner");
+                failIf(diskBroken);
+                node.write(TOPIC, "inner-1");
+                return node.write(TOPIC, "inner-2");
             });
+            LeaderApplyTestNode.Gate gate = handler.gate("outer");
             CompletableFuture<ReplicationResult> outer = node.write(TOPIC, "outer");
+            CompletableFuture<ReplicationResult> queued = node.write(TOPIC, "queued");
+            gate.release();
             TopicHoldTestSupport.awaitCondition(() -> handler.attempts("outer") >= 4, 10_000, "a operação é repetida");
             assertFalse(outer.isDone(), "enquanto o disco falha, o tópico espera");
+            assertThrows(LeaderSyncingException.class, () -> node.write(TOPIC, "outside"), "a de fora é recusada");
 
             diskBroken.set(false);
 
-            ExecutionException failure = assertThrows(ExecutionException.class, () -> outer.get(10, TimeUnit.SECONDS));
+            outer.get(10, TimeUnit.SECONDS);
+            queued.get(5, TimeUnit.SECONDS);
+            node.write(TOPIC, "after").get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("outer", "queued", "inner-1", "inner-2", "after"), handler.applied,
+                    "na ordem do op-log: a que já esperava vem antes das de dentro");
+            assertEquals(5, node.streamFrames(TOPIC).size());
+        }
+    }
+
+    /** A tentativa que enfim escreve no próprio tópico também falha por disco: a seguinte não escreve de novo. */
+    @Test
+    void escritaAceitaNaRepeticaoNaoSeRepete() throws Exception {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, LONG, TOPIC)) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            handler.failNext("outer", new IOException("disco fora"), new IOException("disco fora"));
+            handler.during("outer", () -> {
+                node.write(TOPIC, "inner");
+                throw new IOException("disco fora de novo");
+            });
+
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> node.write(TOPIC, "outer").get(5, TimeUnit.SECONDS));
+
             assertInstanceOf(LeaderSyncingException.class, failure.getCause());
             node.write(TOPIC, "after").get(5, TimeUnit.SECONDS);
-            assertEquals(List.of("after"), handler.applied, "a escrita de dentro nunca foi aceita");
+            assertEquals(4, handler.attempts("outer"));
+            assertEquals(List.of("inner", "after"), handler.applied, "uma cópia só da escrita de dentro");
+        }
+    }
+
+    /** Aceita durante a repetição, a escrita continua sem poder ser esperada dentro do {@code apply}. */
+    @Test
+    void esperarAEscritaAceitaNaRepeticaoLancaNaHora() throws Exception {
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, LONG, TOPIC)) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            handler.failNext("outer", new IOException("disco fora"));
+            handler.during("outer", () -> node.write(TOPIC, "inner").get());
+
+            assertReentrantWait(node.write(TOPIC, "outer"));
+            node.write(TOPIC, "after").get(5, TimeUnit.SECONDS);
+            assertEquals(2, handler.attempts("outer"));
+            assertEquals(List.of("inner", "after"), handler.applied);
+        }
+    }
+
+    @Test
+    void filaCheiaRecusaAEscritaNoProprioTopicoParado() throws Exception {
+        int defaultMaxQueued = TopicApplyLane.maxQueued;
+        try (LeaderApplyTestNode node = LeaderApplyTestNode.start(data, LONG, TOPIC)) {
+            LeaderApplyTestNode.GatedHandler handler = node.handler(TOPIC);
+            TopicApplyLane.maxQueued = 1;
+            handler.failNext("outer", new IOException("disco fora"));
+            handler.during("outer", () -> {
+                node.write(TOPIC, "inner");
+                return node.write(TOPIC, "one too many");
+            });
+
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> node.write(TOPIC, "outer").get(5, TimeUnit.SECONDS));
+
+            assertEquals("Leader has too many writes of topic " + TOPIC + " waiting to be applied, write rejected",
+                    assertInstanceOf(LeaderSyncingException.class, failure.getCause()).getMessage());
+            TopicHoldTestSupport.awaitCondition(() -> handler.applied.equals(List.of("inner")), 5_000,
+                    "a que coube na fila é aplicada");
+        } finally {
+            TopicApplyLane.maxQueued = defaultMaxQueued;
         }
     }
 
@@ -566,5 +631,11 @@ class LeaderApplyReentrancyTest {
             }
         }
         return false;
+    }
+
+    private static void failIf(AtomicBoolean diskBroken) throws IOException {
+        if (diskBroken.get()) {
+            throw new IOException("disco fora");
+        }
     }
 }

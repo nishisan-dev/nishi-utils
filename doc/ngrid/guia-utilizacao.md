@@ -1077,13 +1077,14 @@ destino:
   cópia lá. A operação falha só no líder, como na 8.15.0, e o tópico anda. Quem escreveu recebe `IllegalStateException`,
   com o tópico e a sequência do que já foi escrito e o erro de disco como causa, e o log traz o mesmo texto em
   `NGRID_LEADER_APPLY_FAILED`. Os seguidores aplicam a operação;
-- **no próprio tópico:** o líder repete a operação, mas a escrita que ela tenta fazer na repetição é recusada com
-  `LeaderSyncingException`, porque o tópico está parado. Se essa recusa sai do `apply`, a operação falha só no líder;
+- **no próprio tópico:** o líder repete a operação, mas a escrita que ela já fez não é aceita de novo: a repetição
+  recebe `LeaderSyncingException`. Se essa recusa sai do `apply`, a operação falha só no líder, mesmo com o disco já
+  bom, e o tópico anda;
 - **sem escrita aceita:** a operação é repetida até o disco voltar. Uma escrita recusada não conta.
 
-Prefira tocar o disco antes de escrever em outro tópico: aí a falha acontece sem nada escrito, e a operação é repetida
-em vez de perdida no líder. Com o disco ruim por muito tempo, um handler que escreve primeiro perde no líder uma
-operação atrás da outra, porque o tópico não para.
+Prefira tocar o disco antes de escrever, em qualquer tópico: aí a falha acontece sem nada escrito, a operação é repetida
+em vez de perdida no líder, e a escrita é aceita quando o disco volta. Com o disco ruim por muito tempo, um handler que
+escreve primeiro em outro tópico perde no líder uma operação atrás da outra, porque o tópico não para.
 
 **Escrever em outro tópico que está parado.** A escrita é aceita, espera na fila daquele tópico e é aplicada, na ordem,
 quando o disco dele voltar. Quem escreveu não para. Isso vale para o que é feito dentro do `apply`, inclusive na

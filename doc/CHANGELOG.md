@@ -247,12 +247,13 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   aplicavam a operação e o líder ficava sem ela. A mesma recusa vale quando 10.000 operações do tópico esperam
   aplicação. O log marca a parada com `NGRID_APPLY_LANE_STALLED` (no máximo uma linha por minuto e por tópico) e a volta
   com `NGRID_APPLY_LANE_RESUMED`. Um erro que não é de disco continua falhando só a operação, agora com
-  `NGRID_LEADER_APPLY_FAILED`. Isso inclui a recusa de uma escrita que o `apply` faz no próprio tópico parado, que traz
-  o erro de disco como causa. A que ele faz em outro tópico parado é aceita e espera na fila daquele tópico. Se o
-  `apply` já escreveu em outro tópico quando o disco falha, a operação não é repetida, para não gravar outra cópia lá a
-  cada tentativa: falha só no líder, com `IllegalStateException` que diz o que já foi escrito e traz o erro de disco
-  como causa. Se o `apply` espera a escrita num tópico que fica parado além do prazo da operação, falha pelo prazo, e
-  não mais na hora com o erro de disco. Ver "Escrever dentro do `apply`" no guia do NGrid.
+  `NGRID_LEADER_APPLY_FAILED`. Isso inclui a recusa de uma escrita que o `apply` já tinha feito no próprio tópico e
+  tenta fazer de novo na repetição, que traz o erro de disco como causa. As outras escritas do `apply`, no próprio
+  tópico parado ou em outro, são aceitas e esperam na fila. Se o `apply` já escreveu em outro tópico quando o disco
+  falha, a operação não é repetida, para não gravar outra cópia lá a cada tentativa: falha só no líder, com
+  `IllegalStateException` que diz o que já foi escrito e traz o erro de disco como causa. Se o `apply` espera a escrita
+  num tópico que fica parado além do prazo da operação, falha pelo prazo, e não mais na hora com o erro de disco. Ver
+  "Escrever dentro do `apply`" no guia do NGrid.
 - **Escrita recusada pelo op-log não fica mais aplicada no líder:** a repetição periódica e a saída de um par podiam
   aplicar e confirmar uma operação antes de ela estar no op-log.
 - **Nó que deixa de liderar termina as próprias escritas antes de seguir o líder novo:** enquanto houver operação do

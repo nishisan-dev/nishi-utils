@@ -211,6 +211,10 @@ final class TopicApplyLane {
     private WritesElsewhere writtenElsewhere;
     /** What the latest attempt of {@link #running} threw, or {@code null}. */
     private Throwable attemptError;
+    /** Whether some attempt of {@link #running} wrote to this very topic. Published like {@link #attemptError}. */
+    private boolean wroteHere;
+    /** Whether an attempt before the current one did. */
+    private boolean wroteHereBefore;
     /** When the lane took {@link #running}. */
     private long runningSinceNanos;
     private long refused;
@@ -265,9 +269,11 @@ final class TopicApplyLane {
             }
         }
 
-        /** Tells the apply that made this write, if one of another topic did, that it must not be repeated. */
+        /** Tells the apply that made this write, if one did, that repeating it would write again. */
         private void recordForWriter(long sequence) {
-            if (isWrittenByAnotherLane()) {
+            if (isCurrentThread() && applying) {
+                wroteHere = true;
+            } else if (isWrittenByAnotherLane()) {
                 TopicApplyLane writer = CURRENT.get();
                 WritesElsewhere before = writer.writtenElsewhere;
                 writer.writtenElsewhere = before == null ? new WritesElsewhere(topic, sequence, 0)
@@ -322,7 +328,7 @@ final class TopicApplyLane {
         if (closed) {
             return Admission.CLOSED;
         }
-        if (stall != null && !isWrittenByAnotherLane()) {
+        if (stall != null && !isWrittenByAnotherLane() && !isWrittenByFailingApply()) {
             refused++;
             return Admission.STALLED;
         }
@@ -339,12 +345,21 @@ final class TopicApplyLane {
     /**
      * Whether the caller is the apply of another topic. Its write waits in the queue of a stalled lane instead of being
      * refused: the refusal would fail an operation whose own storage is fine, and two stalled topics that write to each
-     * other would refuse each other for good. The queue limit still holds. An apply that writes to its own stalled
-     * topic is being repeated, and is refused: accepting it would add one more copy of the write in every attempt.
+     * other would refuse each other for good. The queue limit still holds.
      */
     private boolean isWrittenByAnotherLane() {
         TopicApplyLane writer = CURRENT.get();
         return writer != null && writer != this && writer.applying;
+    }
+
+    /**
+     * Whether the caller is the very apply whose storage failure stalled the lane, now being repeated, and it wrote
+     * nothing to this topic in an earlier attempt. Refusing that write would fail, with the storage already back, the
+     * operation the lane waited for. After an attempt that did write, the refusal stands: accepting would add one more
+     * copy of the write in every attempt.
+     */
+    private boolean isWrittenByFailingApply() {
+        return isCurrentThread() && applying && !wroteHereBefore;
     }
 
     /** Called under the lane lock. If the system refuses the thread, the lane stays without one and may try again. */
@@ -658,6 +673,7 @@ final class TopicApplyLane {
 
     private Throwable tryApply(Operation operation) {
         attemptError = null;
+        wroteHereBefore = wroteHere;
         applying = true;
         try {
             operation.apply();
@@ -757,8 +773,8 @@ final class TopicApplyLane {
      * handler wraps that error in.
      *
      * <p>A write refused inside the apply is not a storage failure of the apply either, although the refusal carries
-     * the error that stopped its topic as cause. When that topic is this one, the operation being repeated is the one
-     * that keeps the topic stopped: the write would be refused in every attempt, even with the disk already good.
+     * the error that stopped its topic as cause. When that topic is this one, an earlier attempt already made the
+     * write: it would be refused in every attempt, even with the disk already good.
      */
     static boolean isStorageFailure(Throwable error) {
         boolean storage = false;
@@ -831,6 +847,7 @@ final class TopicApplyLane {
             Thread.interrupted();
             settled = false;
             writtenElsewhere = null;
+            wroteHere = false;
             attemptError = null;
             running = queued.pollFirst();
             runningSinceNanos = System.nanoTime();
