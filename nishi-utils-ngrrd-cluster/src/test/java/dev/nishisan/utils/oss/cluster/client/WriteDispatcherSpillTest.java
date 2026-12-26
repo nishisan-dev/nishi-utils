@@ -191,6 +191,23 @@ class WriteDispatcherSpillTest {
         return dispatcher.nodeSpill(node).liveSamples();
     }
 
+    /**
+     * Amostras em memória no spill, depois de 300 ms sem mudar. Enquanto a principal passa para uma faixa, a cauda
+     * enche e esvazia a cada lote, e uma leitura só pega um valor de passagem.
+     */
+    private static long settledInMemory(NodeSpill spill) throws InterruptedException {
+        long deadline = System.nanoTime() + AWAIT.toNanos();
+        long last = spill.samplesInMemory();
+        for (int same = 0; same < 30; ) {
+            assertTrue(System.nanoTime() < deadline, "amostras em memória não param de mudar: " + last);
+            Thread.sleep(10L);
+            long now = spill.samplesInMemory();
+            same = now == last ? same + 1 : 0;
+            last = now;
+        }
+        return last;
+    }
+
     private static void sleepQuietly(long millis) throws InterruptedException {
         Thread.sleep(millis);
     }
@@ -948,11 +965,10 @@ class WriteDispatcherSpillTest {
         NodeSpill spill = dispatcher.nodeSpill(A);
         Await.untilTrue("x na faixa de B", AWAIT, () -> spill.laneCount() == 1 && metrics(B).bufferSamples() >= 10L);
         // Admitidas uma a uma: com o lote de 5, uma cauda parcial aparece em até duas.
-        while (total < 65L && spill.samplesInMemory() == 0L) {
+        while (total < 65L && settledInMemory(spill) == 0L) {
             write("x", total++);
-            Thread.sleep(200L);
         }
-        assertTrue(spill.samplesInMemory() > 0L, "amostras na cauda");
+        assertTrue(settledInMemory(spill) > 0L, "amostras na cauda");
         assertTrue(spill.liveSamples() > spill.samplesInMemory(), "e mais à frente delas");
         long expected = total;
 
