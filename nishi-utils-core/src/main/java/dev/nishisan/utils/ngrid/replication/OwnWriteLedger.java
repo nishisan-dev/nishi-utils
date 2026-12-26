@@ -69,8 +69,8 @@ final class OwnWriteLedger {
         ledger.lock.lock();
         try {
             Delivery delivery = ledger.deliveryTo(follower);
-            delivery.servedFirst = first;
-            delivery.servedLast = last;
+            delivery.served.add(first, last);
+            delivery.served.dropOldestBeyond(MAX_RANGES);
         } finally {
             ledger.lock.unlock();
         }
@@ -132,15 +132,19 @@ final class OwnWriteLedger {
             if (delivery == null) {
                 return;
             }
-            delivery.held.remove(Math.max(1L, from), Long.MAX_VALUE - 1L);
+            // Not forgotten: the divergence check of a follower asks again for an entry it already holds, and the
+            // next request of its stream confirms the rest.
+            delivery.served.addAll(delivery.held.takeFrom(from));
             if (delivery.snapshotLabel > 0L && from == delivery.snapshotLabel + 1L) {
                 delivery.held.add(1L, delivery.snapshotLabel);
                 delivery.snapshotLabel = 0L;
             }
             // A cursor beyond what was served comes from another lineage and proves nothing.
-            if (from > delivery.servedFirst && from <= delivery.servedLast + 1L) {
-                delivery.held.add(delivery.servedFirst, from - 1L);
+            long first = delivery.served.firstOfRangeWith(from - 1L);
+            if (first > 0L) {
+                delivery.held.add(first, from - 1L);
                 delivery.held.dropOldestBeyond(MAX_RANGES);
+                delivery.served.remove(1L, from - 1L);
             }
         } finally {
             ledger.lock.unlock();
@@ -220,15 +224,13 @@ final class OwnWriteLedger {
     private static final class Delivery {
         /** Sequences of this node's lineage the follower confirmed to hold. */
         final SequenceRanges held = new SequenceRanges();
-        /** Last batch served, not yet acknowledged by a fetch. */
-        long servedFirst;
-        long servedLast = -1L;
+        /** Entries served in this term and not yet acknowledged by a request past them. */
+        SequenceRanges served = new SequenceRanges();
         /** Label of the last snapshot served, until the follower resumes the stream right after it. */
         long snapshotLabel;
 
         void forgetPending() {
-            servedFirst = 0L;
-            servedLast = -1L;
+            served = new SequenceRanges();
             snapshotLabel = 0L;
         }
     }

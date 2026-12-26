@@ -55,6 +55,20 @@ class SequenceRangesTest {
     }
 
     @Test
+    void retiraAPartirDeUmaSequenciaEDizOInicioDaFaixa() {
+        SequenceRanges ranges = new SequenceRanges();
+        ranges.add(1, 10);
+        ranges.add(20, 30);
+        assertEquals(20L, ranges.firstOfRangeWith(25));
+        assertEquals(-1L, ranges.firstOfRangeWith(15));
+        assertEquals(-1L, ranges.firstOfRangeWith(0));
+        assertEquals("8..10, 20..30", ranges.takeFrom(8).toString());
+        assertEquals("1..7", ranges.toString());
+        assertEquals("", ranges.takeFrom(8).toString());
+        assertEquals("1..7", ranges.toString());
+    }
+
+    @Test
     void limiteJuntaOuEsqueceAsMaisAntigas() {
         SequenceRanges joined = new SequenceRanges();
         SequenceRanges dropped = new SequenceRanges();

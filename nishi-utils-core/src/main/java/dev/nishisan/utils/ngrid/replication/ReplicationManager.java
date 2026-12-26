@@ -506,6 +506,8 @@ public class ReplicationManager
     // durable op-log — re-fetching it is orders of magnitude cheaper than a snapshot bootstrap.
     private final java.util.concurrent.atomic.AtomicLong relayRefetchCount = new java.util.concurrent.atomic.AtomicLong(
             0);
+    /** 8.16.0: warns when this follower and its leader hold different operations at the same sequence. */
+    private final LeaderDivergenceCheck leaderDivergence;
     // Dual-leader yields of this node, and the most local writes the installed copies may have erased (8.16.0).
     private final java.util.concurrent.atomic.AtomicLong dualLeaderYieldCount =
             new java.util.concurrent.atomic.AtomicLong();
@@ -587,6 +589,8 @@ public class ReplicationManager
         this.transport = Objects.requireNonNull(transport, "transport");
         this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
         this.config = Objects.requireNonNull(config, "config");
+        this.leaderDivergence = new LeaderDivergenceCheck(transport.local().nodeId(),
+                config.relayStreamFetchTimeout().toMillis(), new DivergenceCheckAccess());
         this.sequenceStatePath = config.dataDirectory().resolve("sequence-state.dat");
         loadSequenceState();
         appliedFrontiers().byTopic().forEach((topic, frontier) -> {
@@ -601,6 +605,7 @@ public class ReplicationManager
         this.transport = null;
         this.coordinator = null;
         this.config = null;
+        this.leaderDivergence = null;
         this.sequenceStatePath = null;
     }
 
@@ -729,6 +734,7 @@ public class ReplicationManager
             snapshotLifecycleLock.unlock();
         }
         running = false;
+        leaderDivergence.leaderChanged(null);
         // Stop the RELAY_STREAM fetch loops first: they only pull and persist to the relay (no apply
         // state), so quiescing them before the apply loops keeps shutdown ordering simple and avoids a
         // late append racing the clean-marker.
@@ -1569,7 +1575,10 @@ public class ReplicationManager
         } else if (message.type() == MessageType.RELAY_STREAM_FETCH) {
             handleRelayStreamFetch(message);
         } else if (message.type() == MessageType.RELAY_STREAM_BATCH) {
-            handleRelayStreamBatch(message);
+            if (!answersDivergenceCheck(message)) {
+                handleRelayStreamBatch(message);
+                observeForDivergenceCheck(message);
+            }
         } else if (message.type() == MessageType.FOLLOWER_PROGRESS) {
             handleFollowerProgress(message);
         } else if (message.type() == MessageType.USER_BROADCAST) {
@@ -1817,6 +1826,7 @@ public class ReplicationManager
                                 afterCutover.run();
                             }
                             handler.onSnapshotCommitted();
+                            leaderDivergence.replacedByCopyOf(topic, source, payload.sequence());
                             reportLocalWritesAtRisk(topic, source, localBeforeCutover, payload.sequence(),
                                     install.handbackAttempt != 0L);
                             physicalSnapshotInstalls.remove(topic, install);
@@ -2927,6 +2937,46 @@ public class ReplicationManager
         }
     }
 
+    /** The divergence check seen from this follower: its op-log, the transport and the gate of the normal stream. */
+    private final class DivergenceCheckAccess implements LeaderDivergenceCheck.Follower {
+        @Override
+        public RelayEntry localOperation(String topic, long sequence) {
+            ResendLogStore store = resendLogStore;
+            return store == null ? null : store.logFor(topic).get(sequence);
+        }
+
+        @Override
+        public void requestOne(NodeId leader, String topic, long sequence) {
+            transport.send(ClusterMessage.request(MessageType.RELAY_STREAM_FETCH, "stream",
+                    transport.local().nodeId(), leader, new RelayStreamFetchPayload(topic, sequence, 1)));
+        }
+
+        @Override
+        public boolean awaitsStreamFrom(String topic, long sequence) {
+            RelayFetchInFlight inFlight = relayFetchInFlightFromByTopic.get(topic);
+            return inFlight != null && !inFlight.answered() && inFlight.from() == sequence;
+        }
+
+        @Override
+        public void refetch(String topic) {
+            relayFetchPendingUntilByTopic.put(topic, 0L);
+            signalFetch(topic);
+        }
+    }
+
+    private boolean answersDivergenceCheck(ClusterMessage message) {
+        return leaderDivergence.consumes(message.source(), message.payload(RelayStreamBatchPayload.class));
+    }
+
+    /** After the batch was handled, and unable to fail it. */
+    private void observeForDivergenceCheck(ClusterMessage message) {
+        try {
+            leaderDivergence.observed(message.source(), message.payload(RelayStreamBatchPayload.class));
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.FINE, "Leader divergence check failed", e);
+        }
+    }
+
     /** Issues one RELAY_STREAM_FETCH when eligible (follower, leader known, not syncing, backlog ok). */
     private void maybeSendFetch(String topic) {
         if (coordinator.isLeader()) {
@@ -2948,6 +2998,7 @@ public class ReplicationManager
             return; // a fetch is in flight, or we are in the caught-up poll gap
         }
         long from = nextFetchSequence(topic);
+        leaderDivergence.beforeFetch(topic, leaderId, from - 1L);
         // One fetch in flight per topic: until its answer arrives (or relayStreamFetchTimeout gives it up as
         // lost) the gate above holds. Both are set BEFORE the send so a fast answer cannot be overwritten.
         RelayFetchInFlight previous = relayFetchInFlightFromByTopic.put(topic, new RelayFetchInFlight(from, false));
@@ -3974,7 +4025,9 @@ public class ReplicationManager
             noteFollowerAheadDetectedByLeader(message.source(), topic, from - 1L, hwm);
         }
 
-        if (!frames.isEmpty()) {
+        // A request for a single entry is a divergence check: the follower compares the answer and does not store it.
+        boolean streamRequest = request.maxBatch() > 1 || config.relayStreamFetchBatch() == 1;
+        if (!frames.isEmpty() && streamRequest) {
             ownWriteLedger.batchServed(message.source(), topic, from, from + frames.size() - 1L);
         }
         RelayStreamBatchPayload batch = new RelayStreamBatchPayload(topic, from, frames, hwm, oldest, needSnapshot);
@@ -4206,6 +4259,23 @@ public class ReplicationManager
      */
     public long getLocalWritesDiscardedUpperBound() {
         return localWritesDiscardedUpperBound.get();
+    }
+
+    /**
+     * Number of times this node, following a leader, found that the last operation it held was not the one the leader
+     * holds at the same sequence, each one logged as {@code NGRID_LEADER_DIVERGENCE} (8.16.0). Meant for an alarm: the
+     * contents differ although the lag reads zero, and nothing repairs them. Checked once per topic for each leader
+     * adopted, a restart of this node included.
+     *
+     * <p>Zero does not prove the replicas are equal. Not seen: a divergence older than the last sequence, followed by
+     * common operations (what had already diverged before this version, for instance); an operation only the leader
+     * has, applied there but absent from its own log; and what could not be compared, logged as
+     * {@code NGRID_LEADER_DIVERGENCE_UNVERIFIED}.
+     *
+     * @return the cumulative count of divergences detected since this instance was created
+     */
+    public long getLeaderDivergenceCount() {
+        return leaderDivergence.divergences();
     }
 
     /**
@@ -4547,6 +4617,7 @@ public class ReplicationManager
         }
         NodeId localId = transport.local().nodeId();
         NodeId previousLeader = lastLeader.getAndSet(newLeader);
+        leaderDivergence.leaderChanged(newLeader);
         if (localId.equals(newLeader)) {
             leaderTermEpoch = coordinator.getLeaderEpoch();
             ownWriteLedger.termStarted();

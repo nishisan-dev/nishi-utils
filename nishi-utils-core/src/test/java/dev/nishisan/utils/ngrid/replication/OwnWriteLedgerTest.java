@@ -73,6 +73,18 @@ class OwnWriteLedgerTest {
         assertAtRisk("7..10", 6L);
     }
 
+    /** A conferência de divergência pede de novo a última operação, com um lote normal ainda sem retorno. */
+    @Test
+    void pedidoDeConferenciaNaoDesfazOReporteNemOLotePendente() {
+        ledger.batchServed(FOLLOWER, TOPIC, 1, 6);
+        ledger.fetchReceived(FOLLOWER, TOPIC, 7);
+        ledger.batchServed(FOLLOWER, TOPIC, 7, 9);
+        ledger.fetchReceived(FOLLOWER, TOPIC, 4);
+        ledger.fetchReceived(FOLLOWER, TOPIC, 10);
+
+        assertAtRisk("10..10", 9L);
+    }
+
     @Test
     void reporteDeOutroNoNaoValePelaOrigemDaCopia() {
         ledger.batchServed(OTHER, TOPIC, 1, 10);

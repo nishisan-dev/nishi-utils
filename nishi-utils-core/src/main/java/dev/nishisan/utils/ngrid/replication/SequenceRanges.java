@@ -72,6 +72,22 @@ final class SequenceRanges {
         }
     }
 
+    /** Takes out, and returns, everything from {@code first} on. */
+    SequenceRanges takeFrom(long first) {
+        SequenceRanges taken = new SequenceRanges();
+        for (Map.Entry<Long, Long> range : ranges.entrySet()) {
+            taken.add(Math.max(first, range.getKey()), range.getValue());
+        }
+        taken.ranges.forEach(this::remove);
+        return taken;
+    }
+
+    /** First sequence of the range that contains {@code sequence}, or {@code -1} if none does. */
+    long firstOfRangeWith(long sequence) {
+        Map.Entry<Long, Long> range = ranges.floorEntry(sequence);
+        return range != null && range.getValue() >= sequence ? range.getKey() : -1L;
+    }
+
     void removeAll(SequenceRanges other) {
         other.ranges.forEach(this::remove);
     }

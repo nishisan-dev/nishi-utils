@@ -207,7 +207,12 @@ final class LeaderTermTestNode implements AutoCloseable {
 
     /** O nó passa a seguir {@code peer}, que já se afirma líder, sem ceder por dois líderes. */
     void follow(NodeId peer) {
-        leaderHeartbeat(peer, RIVAL_WATERMARK, 0L);
+        follow(peer, RIVAL_WATERMARK);
+    }
+
+    /** O mesmo, com um líder que anuncia a posição total {@code watermark}. */
+    void follow(NodeId peer, long watermark) {
+        leaderHeartbeat(peer, watermark, 0L);
         coordinator.acceptHandbackWinner(peer, coordinator.getLeaderEpoch() + 1);
         assertEquals(peer, leader());
     }

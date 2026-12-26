@@ -287,6 +287,23 @@ class SnapshotLocalWritesAtRiskTest {
         }
     }
 
+    /** O seguidor compara a resposta da conferência e não a grava: ela não prova que ele tem a operação. */
+    @Test
+    void respostaDaConferenciaDeDivergenciaNaoConfirmaAEscrita() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
+            node.awaitLeadership();
+            node.connectRival();
+            node.write(ORDERS, 3);
+            assertEquals(1, node.fetch(RIVAL, ORDERS, 10_003L, 1));
+            assertEquals(0, node.fetch(RIVAL, ORDERS, 10_004L, 512));
+            node.follow(RIVAL);
+
+            node.installCopyBecauseBehind(RIVAL, ORDERS, 10_050L);
+
+            assertOnlyMarker(" atMost=3 seq=[10001..10003] ", " sourceReportedUpTo=unknown ");
+        }
+    }
+
     @Test
     void doisEpisodiosContamCadaUmUmaVez() throws Exception {
         try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
