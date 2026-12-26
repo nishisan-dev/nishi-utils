@@ -135,7 +135,13 @@ de linhagem (`counter-scale desync symptom`) **desaparece** após o handback (cu
    retoma o consumo (seguro). Investigar por que o candidato não completou (transfer travado, snapshot
    muito grande vs `handoverMaxDuration`, candidato instável). O backstop de dual-leader (D10c)
    continua valendo para qualquer aborto sujo.
-3. Para desligar o handback e voltar ao caminho legado (D10b): `affinityHandbackMode=false` (a config
+3. Se aparecer `Affinity handback aborted by peer ...: incumbent lost leadership` ou, quando esse aviso não chega a
+   tempo, `NGRID_HANDBACK_GRANT_EXPIRED` no nó preferido (8.16.0): o líder interino perdeu a liderança durante a
+   cópia, ou um tópico passou da fronteira concedida, e a concessão deixou de valer. O preferido segue como seguidor e
+   pede de novo depois do cooldown, sem assumir com cópia velha. No interino, a linha correspondente é `leadership lost before
+   candidate ... completed`. Repetido a cada tentativa, investigue por que o interino perde a liderança durante a cópia
+   (heartbeats sem processar, pausa de GC, rede). Não reinicie outro nó enquanto uma devolução estiver em curso.
+4. Para desligar o handback e voltar ao caminho legado (D10b): `affinityHandbackMode=false` (a config
    reativa `leaderPauseOnReclaim`).
 
 ---
