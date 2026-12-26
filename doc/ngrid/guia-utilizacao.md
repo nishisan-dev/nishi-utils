@@ -1028,6 +1028,27 @@ a vazão, porque eles não disputam entre si.
 `LeaderSyncingException`, e não fica no op-log. A 8.15.0 não tinha limite. Uma operação que espera mais que o prazo
 falha com `TimeoutException` para quem escreveu e é aplicada mesmo assim, como antes.
 
+**Devolução da liderança com fila longa.** Antes de passar a liderança adiante (`affinityHandbackMode`), o líder para de
+aceitar escritas e espera a fila de todos os tópicos esvaziar. O prazo é o menor entre metade de `handoverRequestTimeout`
+e o prazo da operação de replicação: 15 s no padrão. Se a fila não esvazia, a devolução é abortada, o líder volta a
+aceitar escritas e o nó preferido tenta de novo depois de um intervalo. Nenhuma escrita confirmada se perde.
+
+Calculado: em 15 s cabem cerca de 300 operações de 50 ms por tópico, ou 1.500 de 10 ms.
+
+Medido com os prazos padrão, três nós, um tópico e `apply` de 50 ms:
+
+| Situação | 8.15.0 | 8.16.0 |
+|---|---|---|
+| 400 operações na fila e nenhuma escrita nova (3 vezes) | passa na 1ª tentativa, 13 s sem aceitar escrita | aborta na 1ª após 15 s; passa na 2ª, 60 s depois, com mais 0,15 s |
+| escrita contínua, que mantém 400 na fila | passa na 1ª tentativa, 13 s sem aceitar escrita | aborta nas 3 tentativas observadas, com 15 s sem aceitar escrita em cada |
+
+Nas duas versões, os dois nós que trocaram a liderança ficaram com todas as escritas confirmadas. A 8.15.0 esvaziava a
+fila mais depressa porque aplicava operações em paralelo, fora de ordem.
+
+Se o aborto se repete, reduza a escrita no tópico, corrija o disco ou o `apply` lento, ou baixe a prioridade do nó
+preferido. Aumentar `handoverRequestTimeout` também resolve: use o mesmo valor em todos os nós, sabendo que cada
+tentativa pode passar mais tempo sem aceitar escritas.
+
 **Fechamento.** `stop()` e `close()` esperam a fila do líder esvaziar, por até 5 s somando todos os tópicos. `close()`
 ainda espera até 3 s pelas threads que não terminaram: um `apply` preso soma cerca de 8 s ao fechamento. Outras tarefas
 presas podem somar mais, como já podiam: um `onHandoverPrepare` da aplicação e as threads que aplicam o que vem do líder

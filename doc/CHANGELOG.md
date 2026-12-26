@@ -64,6 +64,12 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Escrita feita dentro do `apply` durante a devolução da liderança:** já era recusada, e a operação de fora já falhava
   só no líder. A 8.16.0 perde mais nesse caso, porque tem mais operações na fila. Com 40 escritas de uma vez e `apply` de
   50 ms, foram 36 a 37 contra 24 a 28 na 8.15.0. Quem não escreve de dentro do `apply` não é afetado.
+- **Devolução da liderança com fila longa pode demorar mais.** Como cada tópico aplica uma operação por vez, a fila do
+  líder pode não esvaziar no prazo da concessão (15 s no padrão). A devolução é então abortada, sem perda, e tentada de
+  novo mais tarde; em cada tentativa o líder passa até 15 s sem aceitar escritas. Com 400 operações de 50 ms na fila, a
+  8.15.0 passava na primeira tentativa, em 13 s, e a 8.16.0 passa na segunda; com escrita contínua que mantém a fila
+  nesse tamanho, não passou em nenhuma das três observadas. Ver "Vazão, fila e fechamento com a aplicação em ordem" no
+  guia do NGrid.
 
 #### Alertas, estados e sinais novos para o operador
 - Alertas do NGrid: `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL); `TOPIC_HELD_AGAINST_LEADER` (WARNING), que
