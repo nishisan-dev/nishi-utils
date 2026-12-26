@@ -563,7 +563,8 @@ class StorageRequestHandlerFencingTest {
         WriteBatchResponse response = (WriteBatchResponse) node.handler.handle(Commands.WRITE_BATCH,
                 new WriteBatchRequest(List.of(new SeriesWrite(key, "in_octets", T0, 1d, "g-morta")),
                         Map.of(key, 9L)), SOURCE);
-        assertEquals(SeriesStatus.SERIES_DELETED, response.statusBySeries().get(key));
+        // O placement de outra geração não prova que a da escrita foi apagada (a leitura pode estar atrasada).
+        assertEquals(SeriesStatus.MIGRATING, response.statusBySeries().get(key));
         assertNull(node.journal.get(key), "a escrita recusada não cria nem semeia a entrada");
         assertEquals(0L, node.lifecycle.fencing().currentEpoch(key));
     }
@@ -601,9 +602,10 @@ class StorageRequestHandlerFencingTest {
     }
 
     @Test
-    void gateDeGeracaoDaOMesmoResultadoComESemEntradaNoJournal() {
-        // Com a entrada no journal o handler nem chama gateWithoutEntry (o conjunto de gerações não é montado); o
-        // resultado para gerações variadas é o mesmo de antes: o gate de lifecycle decide pela geração da entrada.
+    void gateDeGeracaoSoRespondeApagadaComASucessoraEmServicoNesteNo() {
+        // Com a entrada no journal o handler nem chama gateWithoutEntry (o conjunto de gerações não é montado): o gate
+        // de lifecycle decide pela geração da entrada. As duas recusam a geração morta, mas só a entrada em serviço
+        // (aberta neste processo) prova que ela foi apagada.
         String withEntry = "s-gate-com-entrada";
         String withoutEntry = "s-gate-sem-entrada";
         place(withEntry);
@@ -622,11 +624,12 @@ class StorageRequestHandlerFencingTest {
         }
         assertEquals(readsBefore, strongReadsOf(withEntry));
 
-        // Pelo handler: geração viva e sem geração passam; geração morta é SERIES_DELETED, com ou sem entrada.
+        // Pelo handler: geração viva e sem geração passam; geração morta é SERIES_DELETED com a sucessora em serviço e
+        // MIGRATING sem entrada (nada prova a exclusão).
         assertEquals(SeriesStatus.OK, writeGenerations(withEntry, live, null).statusBySeries().get(withEntry));
         assertEquals(SeriesStatus.SERIES_DELETED,
                 writeGenerations(withEntry, live, "g-morta").statusBySeries().get(withEntry));
-        assertEquals(SeriesStatus.SERIES_DELETED,
+        assertEquals(SeriesStatus.MIGRATING,
                 writeGenerations(withoutEntry, leader.get(withoutEntry).generationId(), "g-morta")
                         .statusBySeries().get(withoutEntry));
         assertNull(node.journal.get(withoutEntry), "a recusa não cria a entrada");

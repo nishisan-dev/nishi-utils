@@ -10,6 +10,7 @@ import dev.nishisan.utils.oss.format.SeriesMetadataReader;
 import java.time.Clock;
 import java.util.*;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 import static dev.nishisan.utils.oss.cluster.node.SeriesLifecycleJournal.Phase.*;
 
@@ -207,23 +208,68 @@ public final class SeriesLifecycleService {
                 + " motivo=NO_PLACEMENT ação='ngrrd-admin reconcile " + self + " --adopt'");
     }
 
+    /**
+     * Recusa do gate local, distinguindo a exclusão provada da não provada: quem responde ao cliente resolve as não
+     * provadas pela decisão de dono ({@code StorageRequestHandler}).
+     */
+    enum GateRefusal {
+        /** Marca "cedida" com outro dono conhecido na réplica local. */
+        CUSTODY_WRONG_OWNER(SeriesStatus.WRONG_OWNER),
+        /** Marca "cedida" ainda sem outro dono conhecido. */
+        CUSTODY_MIGRATING(SeriesStatus.MIGRATING),
+        QUARANTINED(SeriesStatus.QUARANTINED),
+        /** Exclusão em curso neste nó, ainda sem o objeto removido. */
+        DELETING(SeriesStatus.MIGRATING),
+        /** Lápide confirmada da geração pedida. */
+        DELETED(SeriesStatus.SERIES_DELETED),
+        /** O journal é de outra geração, ou a entrada foi removida sem exclusão confirmada: nada prova a exclusão. */
+        DELETED_UNCONFIRMED(SeriesStatus.MIGRATING);
+
+        /** Resposta sem nenhuma consulta de dono. */
+        private final SeriesStatus status;
+
+        GateRefusal(SeriesStatus status) { this.status = status; }
+        SeriesStatus status() { return status; }
+    }
+
     /** Local gate is cheap on the steady write path. Tokens fence delayed requests after recreation. */
     public SeriesStatus gate(String key, String generation) {
+        GateRefusal refusal = gateRefusal(key, generation);
+        return refusal == null ? null : refusal.status();
+    }
+
+    /** Como {@link #gate}, com o motivo da recusa; {@code null} = segue. Só lê o journal e nunca aloca. */
+    GateRefusal gateRefusal(String key, String generation) {
         var entry = journal.get(key);
         if (entry == null) return null;
-        if (custodyBlocks(entry)) return custodyRefusal(key);
-        if (entry.phase() == QUARANTINED) return SeriesStatus.QUARANTINED;
-        if (entry.phase() == PREPARED || entry.phase() == COMMITTED) return SeriesStatus.MIGRATING;
-        if (generation != null && (entry.phase() == DELETED || entry.phase() == FINISHED || !generation.equals(entry.generationId())))
-            return SeriesStatus.SERIES_DELETED;
-        if (generation == null && (entry.phase() == DELETED || entry.phase() == FINISHED)) return SeriesStatus.SERIES_DELETED;
-        return null;
+        if (custodyBlocks(entry)) {
+            SeriesStatus custody = custodyRefusal(key);
+            return custody == null ? null
+                    : custody == SeriesStatus.WRONG_OWNER ? GateRefusal.CUSTODY_WRONG_OWNER : GateRefusal.CUSTODY_MIGRATING;
+        }
+        if (entry.phase() == QUARANTINED) return GateRefusal.QUARANTINED;
+        if (entry.phase() == PREPARED || entry.phase() == COMMITTED) return GateRefusal.DELETING;
+        if (entry.phase() == DELETED || entry.phase() == FINISHED)
+            return provenDeleted(entry, generation) ? GateRefusal.DELETED : GateRefusal.DELETED_UNCONFIRMED;
+        return generation != null && !generation.equals(entry.generationId()) ? GateRefusal.DELETED_UNCONFIRMED : null;
+    }
+
+    /**
+     * Prova positiva de que {@code generation} foi apagada: a lápide local dela, gravada por uma exclusão confirmada. O
+     * {@code DELETED} do {@code PURGE} (sem placement) só diz que a cópia daqui saiu: a série pode estar viva noutro nó.
+     */
+    private static boolean provenDeleted(SeriesLifecycleJournal.Entry entry, String generation) {
+        return entry != null && generation != null && (entry.phase() == DELETED || entry.phase() == FINISHED)
+                && generation.equals(entry.generationId())
+                && entry.placement() != null && generation.equals(entry.placement().generationId())
+                && entry.placement().deletion() != null && entry.placement().deletion().committed();
     }
 
     /**
      * Resultado de {@link #gateWithoutEntry}: {@code status} recusa a escrita ({@code null} = segue), e
-     * {@code placement} é o placement lido no gate ({@code null} = não foi lido; vazio = sem placement), que
-     * {@link #receipts(Collection, Map, Map)} usa para criar a entrada inicial sem uma segunda leitura.
+     * {@code placement} é o placement lido no gate ({@code null} = não foi lido, ou a leitura falhou quando há
+     * {@code status}; vazio = sem placement), que {@link #receipts(Collection, Map, Map)} usa para criar a entrada
+     * inicial sem uma segunda leitura.
      */
     public record EntryGate(SeriesStatus status, Optional<SeriesPlacement> placement) {
         static final EntryGate NOT_READ = new EntryGate(null, null);
@@ -231,33 +277,61 @@ public final class SeriesLifecycleService {
 
     /**
      * Gate de geração de uma série ainda sem entrada no journal, contra o placement com que {@link #receipts} criará a
-     * entrada inicial: uma escrita de outra geração (morta) recebe {@code SERIES_DELETED} antes de {@code receipts()},
-     * sem criar a entrada nem semear nela o {@code writerEpoch} do lote (D7: a geração nova começa em 0). O placement
-     * lido aqui segue para {@code receipts()} ({@link EntryGate#placement()}): uma só leitura forte, de modo que um
-     * delete e uma recriação entre o gate e a criação da entrada não semeiam a geração seguinte. Com entrada, ou só com
-     * escritas sem geração, não lê nada.
+     * entrada inicial: uma escrita de outra geração é recusada antes de {@code receipts()}, sem criar a entrada nem
+     * semear nela o {@code writerEpoch} do lote (D7: a geração nova começa em 0). O placement lido aqui segue para
+     * {@code receipts()} ({@link EntryGate#placement()}): uma só leitura forte, de modo que um delete e uma recriação
+     * entre o gate e a criação da entrada não semeiam a geração seguinte. Com entrada, ou só com escritas sem geração,
+     * não lê nada.
+     *
+     * <p>Sem entrada não há prova de exclusão, e a recusa é sempre retentável: {@code WRONG_OWNER} se o placement de
+     * outra geração tem outro dono; {@code MIGRATING} se é deste nó, se não há placement (a ausência não prova nada) ou
+     * se a leitura falhou.</p>
      */
     public EntryGate gateWithoutEntry(String key, Collection<String> generations) {
         if (journal.get(key) != null || generations.stream().allMatch(Objects::isNull)) {
             return EntryGate.NOT_READ;
         }
-        var placement = catalog.placementStrong(key);
+        Optional<SeriesPlacement> placement;
+        try {
+            placement = catalog.placementStrong(key);
+        } catch (RuntimeException e) {
+            LOG.log(Level.FINE, e, () -> "leitura do placement falhou no gate: série=" + key);
+            return new EntryGate(SeriesStatus.MIGRATING, null);
+        }
         if (placement.isEmpty()) {
-            return new EntryGate(null, placement);
+            return new EntryGate(SeriesStatus.MIGRATING, placement);
         }
         String current = placement.get().generationId();
-        return new EntryGate(generations.stream().allMatch(g -> g == null || g.equals(current)) ? null
-                : SeriesStatus.SERIES_DELETED, placement);
+        if (generations.stream().allMatch(g -> g == null || g.equals(current))) {
+            return new EntryGate(null, placement);
+        }
+        return new EntryGate(ownedByOther(placement.get()) ? SeriesStatus.WRONG_OWNER : SeriesStatus.MIGRATING, placement);
     }
 
     public String ownerHint(String key) {
         return catalog.placementStrong(key).map(SeriesPlacement::ownerNodeId).orElse(null);
     }
 
+    /** Placement {@code ACTIVE} noutro nó. */
+    private boolean ownedByOther(SeriesPlacement placement) {
+        return placement.state() == PlacementState.ACTIVE && !placement.isOwnedBy(self);
+    }
+
     public String message(SeriesStatus status, String key) {
         return status == SeriesStatus.QUARANTINED
                 ? "QUARANTINED série=" + key + " nó=" + self + "; execute ngrrd-admin reconcile " + self + " --adopt"
                 : status + " série=" + key + " nó=" + self;
+    }
+
+    /** {@link #message(SeriesStatus, String)} com a causa da recusa, se houver. */
+    String message(SeriesStatus status, String key, String detail) {
+        return detail == null ? message(status, key) : message(status, key) + ": " + detail;
+    }
+
+    /** O que o líder mostra da série, para a causa de uma recusa; {@code null} = não foi possível consultar. */
+    static String leaderView(Optional<SeriesPlacement> placement) {
+        if (placement == null) return "líder indisponível para conferir a geração";
+        return placement.map(p -> "o líder mostra a geração " + p.generationId()).orElse("sem placement no líder");
     }
 
     /** Explicit OPEN can bind a fresh generation, but may never adopt quarantined bytes. */
@@ -273,35 +347,76 @@ public final class SeriesLifecycleService {
      * @param writerEpoch epoch do OPEN; {@code <= 0} cria a entrada sem epoch (cliente sem cerca ou cerca desligada)
      */
     public SeriesStatus beforeOpen(String key, String generation, long writerEpoch) {
+        OpenRefusal refusal = openRefusal(key, generation, writerEpoch);
+        return refusal == null ? null : refusal.status();
+    }
+
+    /**
+     * Recusa de um {@code OPEN}.
+     *
+     * @param owner  dono lido no líder; só com {@code WRONG_OWNER}, e {@code null} se a série não tem placement
+     * @param detail causa acrescentada à mensagem, ou {@code null}
+     */
+    record OpenRefusal(SeriesStatus status, String owner, String detail) {
+        static OpenRefusal of(SeriesStatus status) { return new OpenRefusal(status, null, null); }
+        static OpenRefusal wrongOwner(String owner) { return new OpenRefusal(SeriesStatus.WRONG_OWNER, owner, null); }
+        static OpenRefusal unconfirmed(String detail) { return new OpenRefusal(SeriesStatus.MIGRATING, null, detail); }
+    }
+
+    /**
+     * Como {@link #beforeOpen(String, String, long)}, com o dono e a causa da recusa ({@code null} = segue).
+     * {@code SERIES_DELETED} só sai com prova: a lápide confirmada da geração pedida, ou a entrada {@code ACTIVE} daqui
+     * na geração que o líder mostra. A ausência de placement e a geração diferente, sozinhas, são retentáveis.
+     */
+    OpenRefusal openRefusal(String key, String generation, long writerEpoch) {
         var current = catalog.placementStrong(key);
         var entry = journal.get(key);
         // §5.1 (fecha a 4b): a marca é conferida antes de qualquer initialize ou criação. Outro dono forte leva a
         // WRONG_OWNER (a dica vem do forte); ACTIVE(self) ou ausência, a MIGRATING com o resolvedor na fila.
         if (custodyBlocks(entry)) {
             custodyRefusals.increment();
-            if (current.isPresent() && current.get().state() == PlacementState.ACTIVE && !current.get().isOwnedBy(self))
-                return SeriesStatus.WRONG_OWNER;
+            if (current.isPresent() && ownedByOther(current.get()))
+                return OpenRefusal.wrongOwner(current.get().ownerNodeId());
             requestCustodyResolution(key);
-            return SeriesStatus.MIGRATING;
+            return OpenRefusal.of(SeriesStatus.MIGRATING);
         }
-        if (entry != null && entry.phase() == QUARANTINED) return SeriesStatus.QUARANTINED;
+        if (entry != null && entry.phase() == QUARANTINED) {
+            // A cópia em quarentena não importa se a série é servida por outro nó.
+            if (current.isPresent() && ownedByOther(current.get()))
+                return OpenRefusal.wrongOwner(current.get().ownerNodeId());
+            if (current.isPresent() && (current.get().state() == PlacementState.MIGRATING || current.get().deletion() != null))
+                return OpenRefusal.of(SeriesStatus.MIGRATING);
+            return OpenRefusal.of(SeriesStatus.QUARANTINED);
+        }
         if (current.isEmpty()) {
-            if (volume.storage().exists(objectKey(key))) { quarantine(key, entry); return SeriesStatus.QUARANTINED; }
-            return generation != null ? SeriesStatus.SERIES_DELETED : SeriesStatus.WRONG_OWNER;
+            if (volume.storage().exists(objectKey(key))) { quarantine(key, entry); return OpenRefusal.of(SeriesStatus.QUARANTINED); }
+            if (generation == null) return OpenRefusal.wrongOwner(null);
+            return provenDeleted(entry, generation) ? OpenRefusal.of(SeriesStatus.SERIES_DELETED)
+                    : OpenRefusal.unconfirmed(leaderView(current));
         }
         var placement = current.get();
         if (placement.deletion() != null || (entry != null && (entry.phase() == COMMITTED || entry.phase() == PREPARED)))
-            return SeriesStatus.MIGRATING;
-        if (generation != null && !generation.equals(placement.generationId())) return SeriesStatus.SERIES_DELETED;
+            return OpenRefusal.of(SeriesStatus.MIGRATING);
+        if (generation != null && !generation.equals(placement.generationId())) {
+            if (provenDeleted(entry, generation)) return OpenRefusal.of(SeriesStatus.SERIES_DELETED);
+            if (ownedByOther(placement)) return OpenRefusal.wrongOwner(placement.ownerNodeId());
+            if (placement.state() == PlacementState.ACTIVE && entry != null && entry.phase() == ACTIVE
+                    && placement.generationId().equals(entry.generationId()))
+                return OpenRefusal.of(SeriesStatus.SERIES_DELETED);
+            return OpenRefusal.unconfirmed(leaderView(current));
+        }
         if (entry != null && !placement.generationId().equals(entry.generationId())
                 && volume.storage().exists(objectKey(key))) {
             quarantine(key, entry);
-            return SeriesStatus.QUARANTINED;
+            return OpenRefusal.of(SeriesStatus.QUARANTINED);
         }
-        if (!placement.isOwnedBy(self)) return SeriesStatus.WRONG_OWNER;
+        if (!placement.isOwnedBy(self)) return OpenRefusal.wrongOwner(placement.ownerNodeId());
         if (entry != null && (entry.phase() == DELETED || entry.phase() == FINISHED) && placement.generationId().equals(entry.generationId()))
-            return SeriesStatus.SERIES_DELETED;
-        if (entry == null || !placement.generationId().equals(entry.generationId()) || (entry.phase() == DELETED || entry.phase() == FINISHED))
+            return provenDeleted(entry, placement.generationId()) ? OpenRefusal.of(SeriesStatus.SERIES_DELETED)
+                    // Cópia removida pelo PURGE: criar uma série vazia aqui esconderia a que pode existir noutro nó.
+                    : OpenRefusal.unconfirmed("a cópia da geração " + placement.generationId()
+                            + " foi removida deste nó sem exclusão confirmada");
+        if (entry == null || !placement.generationId().equals(entry.generationId()))
             initialize(key, placement, Math.max(0L, writerEpoch));
         return null;
     }
