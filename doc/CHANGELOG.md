@@ -50,7 +50,7 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Alertas do NGrid: `TOPIC_HOLD_DIVERGED` e `HANDBACK_BLOCKED` (CRITICAL); `TOPIC_HELD_AGAINST_LEADER` (WARNING), que
   inclui o `BOOTSTRAP_PENDING` — tópico armado para bootstrap e parado, exposto depois de G = 15 s sem progresso de
   instalação (o sinal pode levar até ~25 s para aparecer no `NGRRD_NODE_STATUS`; até ~70 s se houver um bloco da
-  cópia ainda em gravação, que conta como progresso por até 60 s).
+  cópia ainda em gravação, que na primeira vez que chega conta como progresso por até 60 s).
 - `NGRRD_CUSTODY_COPY_RETAINED_STALE`: cópia marcada retida há mais de 1 h (no máximo um aviso a cada 10 min por nó).
 - `NGRRD_NODE_STATUS` ganha `ngridHeld=`, `ngridHoldDiverged=`, `ngridHandbackBlocked=`, `ngridAcceptPending=` e
   `ngridBootstrapPending=`.
@@ -228,8 +228,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     `elapsedMs` conta desde a chegada do bloco e inclui a espera por uma das 4 threads da replicação. O aviso indica
     disco lento no nó que copia ou muitos tópicos sendo copiados ao mesmo tempo.
   - `BOOTSTRAP_PENDING`: um bloco em gravação conta como progresso por até 60 s. Depois disso o tópico aparece, para
-    que uma gravação que não termina não fique escondida. Um bloco gravado de novo, porque a cópia recomeçou, não
-    conta como progresso.
+    que uma gravação que não termina não fique escondida. Só conta o bloco que chega pela primeira vez: o que chega
+    de novo, porque a cópia recomeçou, não conta, tenha sido gravado antes ou não.
+  - Se o nó não consegue criar a thread que gravaria o bloco, a cópia é abandonada na hora, com
+    `Cannot schedule snapshot chunk` no log (SEVERE). O primeiro novo pedido não espera; os seguintes esperam
+    5 s cada um, até uma cópia terminar: cada pedido abre uma captura nova no líder.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
