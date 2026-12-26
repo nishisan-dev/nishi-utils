@@ -199,6 +199,20 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `computeIfAbsent` no relay e no `ResendLogStore`, para não prender carriers de virtual threads. Fetch pendente do
   seguidor com prazo, sem reenvio.
 - `NQueue` pode ser fechada sem a compactação final.
+- **Aviso de escrita confirmada que pode ter sido descartada na troca de líder.** Antes, as réplicas podiam terminar
+  iguais e com atraso 0 sem nada que acusasse a perda. Duas linhas WARNING novas, que não mudam eleição, replicação nem
+  as linhas que já existiam:
+  - `NGRID_DUAL_LEADER_TAIL_DISCARDED`: uma por cessão numa disputa de dois líderes, com o que o nó produziu no mandato
+    que está cedendo, por tópico (até 10; o total soma todos). `discarded=0` diz que ele nada produziu nesse mandato.
+  - `NGRID_SNAPSHOT_MAY_DISCARD_LOCAL_WRITES`: uma por tópico quando o nó instala uma cópia por cima de escritas que
+    confirmou como líder e que a origem da cópia não disse ter (devolução por afinidade, disputa de dois líderes,
+    ressincronização). Um nó que só estava atrasado não avisa.
+
+  Os números são o **máximo possível, não uma contagem**: o descarte real pode ser menor, ou zero, porque o nó só
+  conhece o que a origem tinha no último pedido dela. Dois acumulados novos em `ReplicationManager`:
+  `getDualLeaderYieldCount()` e `getLocalWritesDiscardedUpperBound()`; este soma só o que as cópias instaladas podem ter
+  apagado, uma vez por instalação. Tudo vive em memória e se perde quando o nó reinicia. Como ler, o que conferir e o que
+  fica de fora estão no [runbook](runbooks/unstable_leader.md#o-que-pode-ter-sido-descartado).
 
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the

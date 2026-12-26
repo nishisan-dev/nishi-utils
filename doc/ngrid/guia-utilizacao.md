@@ -769,6 +769,23 @@ System.out.println("Pending Ops: " + snapshot.pendingOps());
 System.out.println("Reachable: " + snapshot.reachable() + "/" + snapshot.totalNodes());
 ```
 
+### Escritas confirmadas que uma troca de líder pode descartar (8.16.0)
+
+A replicação é assíncrona: o líder confirma a escrita quando a grava, e os seguidores a buscam em seguida. Se ele deixa
+de liderar antes disso e depois instala a cópia de outro líder, essas escritas somem. O nó avisa em WARNING com
+`NGRID_DUAL_LEADER_TAIL_DISCARDED` (ao ceder numa disputa de dois líderes) e `NGRID_SNAPSHOT_MAY_DISCARD_LOCAL_WRITES`
+(ao instalar a cópia), e acumula em `ReplicationManager`:
+
+- `getDualLeaderYieldCount()`: vezes em que o nó cedeu numa disputa de dois líderes;
+- `getLocalWritesDiscardedUpperBound()`: o **máximo** de escritas que as cópias instaladas podem ter apagado.
+
+O segundo número não é uma contagem de perdas: o real pode ser menor, ou zero. O nó só sabe o que o outro tinha pelo
+último pedido de stream que recebeu dele, que pode estar atrasado. Por isso há aviso à toa: numa troca de líder limpa com
+escrita até o fim, seguida de uma cópia, a linha pode sair com até um lote (`relayStreamFetchBatch`, 512 por padrão) por
+tópico e por mandato sem que nada tenha se perdido. Os dois voltam a zero quando o nó reinicia, e o que ele
+produziu antes de reiniciar não gera aviso. Leitura das linhas, conferência e casos fora da cobertura:
+[runbook](../runbooks/unstable_leader.md#o-que-pode-ter-sido-descartado).
+
 ### Alert Engine
 
 O `NGridAlertEngine` monitora condições operacionais e dispara alertas automaticamente:
