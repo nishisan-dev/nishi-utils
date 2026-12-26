@@ -25,6 +25,7 @@ import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig.BufferFullPolicy;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterConfig.WriteFailureReporting;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
+import dev.nishisan.utils.oss.cluster.catalog.MaintenanceInfo;
 import dev.nishisan.utils.oss.cluster.catalog.PlacementState;
 import dev.nishisan.utils.oss.cluster.catalog.SeriesPlacement;
 import dev.nishisan.utils.oss.cluster.catalog.StorageCapabilities;
@@ -41,6 +42,7 @@ import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -80,8 +82,10 @@ class RemoteSeriesUnreachableOwnerTest {
     private Duration retryTimeout = Duration.ofSeconds(10);
     private final TestClock clock = new TestClock();
     private final List<String> calls = new ArrayList<>();
-    /** Prazo de cada tentativa de leitura. */
-    private final List<Duration> attemptBudgets = new ArrayList<>();
+    /** Prazo de cada tentativa, por comando. */
+    private final Map<String, List<Duration>> attemptBudgets = new HashMap<>();
+    /** Nós em manutenção: estendem o prazo de {@code open}, {@code flush} e {@code checkpoint} a 10 min. */
+    private final Set<String> inMaintenance = new TreeSet<>();
     private final List<Duration> leaderBudgets = new ArrayList<>();
     private final Set<String> down = new TreeSet<>();
     private final RecordingReachability reachability = new RecordingReachability();
@@ -321,7 +325,7 @@ class RemoteSeriesUnreachableOwnerTest {
         handle.read("day");
 
         assertEquals(List.of(A, B), callsTo(Commands.READ_PRESET));
-        assertEquals(Duration.ofMillis(600), attemptBudgets.getFirst());
+        assertEquals(Duration.ofMillis(600), attemptBudgets.get(Commands.READ_PRESET).getFirst());
         assertEquals(List.of(Duration.ofMillis(200)), leaderBudgets);
     }
 
@@ -334,8 +338,93 @@ class RemoteSeriesUnreachableOwnerTest {
 
         handle.read("day");
 
-        assertEquals(List.of(Duration.ofSeconds(20)), attemptBudgets);
+        assertEquals(List.of(Duration.ofSeconds(20)), attemptBudgets.get(Commands.READ_PRESET));
         assertTrue(leaderBudgets.isEmpty());
+    }
+
+    /** Com 399 ms a reserva seria de 99 ms, abaixo do piso; com 400 ms ela sai. */
+    @ParameterizedTest
+    @CsvSource({"399, 399", "400, 300"})
+    void reservaDaPerguntaComecaEmQuatrocentosMilissegundos(long retryTimeoutMs, long firstAttemptMs) {
+        retryTimeout = Duration.ofMillis(retryTimeoutMs);
+        RemoteSeriesHandle handle = openHandle(true);
+
+        handle.read("day");
+
+        assertEquals(List.of(Duration.ofMillis(firstAttemptMs)), attemptBudgets.get(Commands.READ_PRESET));
+    }
+
+    @Test
+    void comPrazoCurtoAAberturaTambemReservaTempoParaPerguntar() {
+        retryTimeout = Duration.ofMillis(800);
+        down.add(A);
+
+        newHandle(true).open();
+
+        assertEquals(List.of(A, B), callsTo(Commands.OPEN));
+        assertEquals(Duration.ofMillis(600), attemptBudgets.get(Commands.OPEN).getFirst());
+        assertEquals(List.of(Duration.ofMillis(200)), leaderBudgets);
+    }
+
+    @Test
+    void comPrazoCurtoOCheckpointTambemReservaTempoParaPerguntar() {
+        retryTimeout = Duration.ofMillis(800);
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+
+        handle.checkpoint();
+
+        assertEquals(List.of(A, B), callsTo(Commands.CHECKPOINT));
+        assertEquals(Duration.ofMillis(600), attemptBudgets.get(Commands.CHECKPOINT).getFirst());
+        assertEquals(List.of(Duration.ofMillis(200)), leaderBudgets);
+    }
+
+    /**
+     * O release dá ao checkpoint um orçamento de 30 s, mas as retentativas param nos 15 s do {@code retryTimeout}: a
+     * reserva sai deles, senão a tentativa de 20 s os gastaria inteiros e a operação falharia sem perguntar.
+     */
+    @Test
+    void checkpointDoReleaseComOrcamentoMaiorQueORetryTimeoutAchaODonoNovo() {
+        requestTimeout = Duration.ofSeconds(20);
+        retryTimeout = Duration.ofSeconds(15);
+        RemoteSeriesHandle handle = openHandle(true);
+        down.add(A);
+        assertTrue(handle.closeForRelease());
+
+        handle.checkpointForRelease(Duration.ofSeconds(30));
+
+        assertEquals(List.of(A, B), callsTo(Commands.CHECKPOINT));
+        assertEquals(Duration.ofMillis(11_250), attemptBudgets.get(Commands.CHECKPOINT).getFirst());
+        assertEquals(1, leaderBudgets.size());
+    }
+
+    /** A consulta prévia do mesmo checkpoint também é parte do {@code retryTimeout}: 1 s de 4 s, e não de 30 s. */
+    @Test
+    void consultaPreviaDoReleaseTambemSaiDoRetryTimeout() {
+        retryTimeout = Duration.ofSeconds(4);
+        requestTimeout = Duration.ofSeconds(20);
+        RemoteSeriesHandle handle = openHandle(true);
+        reachability.unreachable.add(A);
+        atLeader = placement(A, PlacementState.ACTIVE);
+        assertTrue(handle.closeForRelease());
+
+        handle.checkpointForRelease(Duration.ofSeconds(30));
+
+        assertEquals(List.of(Duration.ofSeconds(1)), leaderBudgets);
+        assertEquals(List.of(A), callsTo(Commands.CHECKPOINT));
+    }
+
+    /** Com o prazo estendido pela manutenção do dono, o {@code retryTimeout} não corta nada: a reserva não o usa. */
+    @Test
+    void comPrazoEstendidoPorManutencaoOCheckpointTemORequestTimeoutInteiro() {
+        retryTimeout = Duration.ofMillis(800);
+        inMaintenance.add(A);
+        RemoteSeriesHandle handle = openHandle(true);
+        attemptBudgets.clear();
+
+        handle.checkpoint();
+
+        assertEquals(List.of(Duration.ofMillis(RPC_TIMEOUT_MS)), attemptBudgets.get(Commands.CHECKPOINT));
     }
 
     /** Outra operação do handle pergunta entre a vaga obtida por esta e a vez do handle: esta devolve a vaga. */
@@ -551,11 +640,14 @@ class RemoteSeriesUnreachableOwnerTest {
     }
 
     private RemoteSeriesHandle newHandle(boolean writable) {
+        MaintenanceInfo info = new MaintenanceInfo(0L, "leader", "parada programada");
+        ClientMaintenance maintenance = new ClientMaintenance(
+                nodeId -> inMaintenance.contains(nodeId) ? Optional.of(info) : Optional.empty(), Duration.ofMinutes(10));
         RemoteSeriesHandle handle = new RemoteSeriesHandle("series", "yaml", "hash", Map.of(),
                 Ngrrd.OpenOptions.defaults().withCreateIfMissing(writable), new Lookup(), new Rpc(), new Buffer(),
                 new RetryPolicy(retryTimeout, Duration.ofMillis(5), Duration.ofMillis(10)),
                 requestTimeout, Duration.ofSeconds(5), clock, (key, closed) -> { },
-                capabilities, () -> false);
+                capabilities, () -> false, null, null, maintenance);
         handle.reachability(reachability);
         return handle;
     }
@@ -574,9 +666,7 @@ class RemoteSeriesUnreachableOwnerTest {
         @Override
         public <R> R call(NodeId target, String command, Object body, Class<R> type, Duration timeout) {
             calls.add(command + " " + target.value());
-            if (type == ReadPresetResponse.class) {
-                attemptBudgets.add(timeout);
-            }
+            attemptBudgets.computeIfAbsent(command, ignored -> new ArrayList<>()).add(timeout);
             if (down.contains(target.value())) {
                 // Estouro de prazo gasta o prazo da tentativa; falha imediata, 300 ms.
                 clock.advance(downCode == ErrorCode.TIMEOUT ? timeout.toMillis() : 300L);

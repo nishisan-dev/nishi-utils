@@ -1110,9 +1110,10 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
      * {@value #OWNER_FAILING_FOR_MS} ms de falha contínua, e de novo a cada {@value #OWNER_ASK_GAP_MS} ms. Enquanto não
      * pergunta, cada tentativa gasta no máximo três quartos do prazo restante, e o resto fica para a pergunta que a
      * segue, se der pelo menos {@value #MIN_ASK_RESERVE_MS} ms: a operação acha o dono novo mesmo com
-     * {@code retryTimeout} menor que {@code requestTimeout}. Outro dono encerra a chamada com {@link Reply#moved()}; sem
-     * resposta do líder, ou com o mesmo dono, a retentativa segue até o prazo. A tentativa única de reabertura nunca
-     * pergunta.</p>
+     * {@code retryTimeout} menor que {@code requestTimeout}. O prazo restante, nessas frações, é o menor entre o da
+     * operação e o que sobra do {@code retryTimeout} desta chamada; estendido por manutenção, só o primeiro. Outro dono
+     * encerra a chamada com {@link Reply#moved()}; sem resposta do líder, ou com o mesmo dono, a retentativa segue até o
+     * prazo. A tentativa única de reabertura nunca pergunta.</p>
      */
     private <R> Reply<R> callWithTransportRetry(NodeId target, String command, Object body, Class<R> responseType,
             OperationDeadline deadline, boolean followOwner) {
@@ -1130,6 +1131,10 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 throw new NgrrdClusterException(ErrorCode.TIMEOUT, "prazo esgotado em " + command + " de " + seriesKey);
             }
             boolean mayAsk = followOwner && !ownerAsked && !deadline.singleAttempt();
+            // O prazo que a chamada tem de fato: sem extensão, o corte por retryPolicy.exhausted vem antes do prazo da
+            // operação quando este é maior (checkpoint de um release).
+            long askBudgetMs = deadline.extended() ? remainingMs
+                    : Math.min(remainingMs, retryPolicy.timeout().toMillis() - (clock.millis() - startedAt));
             if (mayAsk && attempt == 0 && reachability.unreachable(target.value())
                     && claimPriorAsk(target.value())) {
                 ownerAsked = true;
@@ -1137,7 +1142,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                 SeriesPlacement moved;
                 try {
                     // Só uma parte do prazo: com o líder lento, ainda sobra tempo de tentar o próprio nó.
-                    moved = askMovedOwner(target.value(), remainingMs / PRIOR_ASK_SHARE);
+                    moved = askMovedOwner(target.value(), askBudgetMs / PRIOR_ASK_SHARE);
                 } finally {
                     reachability.releaseAsk(target.value());
                 }
@@ -1149,8 +1154,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             }
             // Sem ter perguntado, a tentativa deixa ao líder a mesma parte do prazo. Vale para qualquer nó: um que ninguém
             // deu como inalcançável também pode não responder, e gastar o prazo todo nele impediria a pergunta.
-            long askReserveMs = mayAsk ? remainingMs / PRIOR_ASK_SHARE : 0L;
-            long attemptCeilingMs = askReserveMs >= MIN_ASK_RESERVE_MS ? remainingMs - askReserveMs : remainingMs;
+            long askReserveMs = mayAsk ? askBudgetMs / PRIOR_ASK_SHARE : 0L;
+            long attemptCeilingMs = askReserveMs >= MIN_ASK_RESERVE_MS ? askBudgetMs - askReserveMs : remainingMs;
             Duration attemptTimeout = Duration.ofMillis(
                     Math.max(1L, Math.min(requestTimeout.toMillis(), attemptCeilingMs)));
             try {

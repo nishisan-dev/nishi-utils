@@ -1722,8 +1722,12 @@ o cliente 8.16 pergunta ao líder (`ngrrd.catalog.lookup`) quando o nó deixa de
   cada 2 s por operação) e seguem no dono novo. Com o nó já dado como inalcançável, a pergunta sai antes da tentativa,
   com até um quarto do prazo, uma vez a cada 2 s por handle e até 8 ao mesmo tempo por nó.
   Enquanto a operação não pergunta, cada tentativa usa no máximo três quartos do prazo restante e deixa o resto para a
-  pergunta. Com os padrões nada muda (`requestTimeout` de 20 s contra `retryTimeout` de 5 min); com um `retryTimeout`
-  curto, até a primeira tentativa num nó são recebe só três quartos dele. Abaixo de 400 ms restantes não há reserva.
+  pergunta. Com os padrões nada muda (`requestTimeout` de 20 s contra `retryTimeout` de 5 min). A primeira tentativa
+  encurta quando `retryTimeout` é menor que 4/3 do `requestTimeout` (~27 s com `requestTimeout` de 20 s): um nó lento,
+  mas vivo, que antes respondia no fim do prazo pode passar a falhar. Abaixo de 400 ms restantes não há reserva.
+  Em `flush` e `checkpoint` com escrita pendente, a espera das escritas vem antes e não entra na reserva. Com
+  `retryTimeout` de ~1,5 s ou menos, falhas rápidas (conexão recusada) podem esgotar o prazo antes da pergunta, que
+  exige duas falhas e 1 s de falha contínua.
   O **`close()`** pergunta sem atraso, dentro do `closeTimeout`, e pula o `CLOSE` remoto do nó parado. Abrir um handle
   somente leitura não muda o destino das escritas.
 
