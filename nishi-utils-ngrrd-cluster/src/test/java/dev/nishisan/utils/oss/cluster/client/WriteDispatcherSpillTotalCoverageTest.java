@@ -132,7 +132,7 @@ class WriteDispatcherSpillTotalCoverageTest {
         WriteDispatcher.SpillSettings settings = new WriteDispatcher.SpillSettings(tempDir.resolve("spill"),
                 SpillSizing.AUTO, TOTAL, Duration.ofMinutes(15), disk);
         dispatcher = new WriteDispatcher(rpc, new UnusedPlacementLookup(), RETRY, BATCH, Duration.ofHours(1),
-                new BufferLimit.Samples(capacity), NgrrdClusterConfig.BufferFullPolicy.SPILL, Duration.ofSeconds(5),
+                new BufferLimit.Samples(capacity), NgrrdClusterConfig.BufferFullPolicy.SPILL, Duration.ofSeconds(30),
                 key -> true, (key, owner) -> { }, clock, null, null, NgrrdClusterConfig.WriteFailureReporting.BARRIER,
                 2, settings);
         dispatcher.maintenanceView(nodeId -> inMaintenance.contains(nodeId)
@@ -359,6 +359,8 @@ class WriteDispatcherSpillTotalCoverageTest {
             seedRates(BATCH);
             write(A, 100, 4_000);
             write(B, 100, 4_000);
+            // Com o tique de 1 h, uma sobra menor que o lote só sai com um pedido de envio.
+            dispatcher.flushAllSync();
             Await.untilTrue("entregue com os nós no ar", Duration.ofSeconds(30),
                     () -> metrics(A).bufferSamples() == 0 && metrics(B).bufferSamples() == 0);
             clock.advance(1_000L);
