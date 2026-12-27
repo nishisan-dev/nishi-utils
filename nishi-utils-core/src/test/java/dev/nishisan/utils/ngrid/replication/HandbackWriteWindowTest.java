@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
@@ -45,11 +46,15 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -59,6 +64,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -76,7 +82,7 @@ class HandbackWriteWindowTest {
     private static final NodeInfo CANDIDATE = new NodeInfo(NodeId.of("window-candidate"), "127.0.0.1", 2, Set.of(), 100);
     /** Dentro da primeira conferência de liderança e lease de uma escrita, com a liderança já lida. */
     private static final String[] LEASE_CHECK = {"isLeader", "hasValidLease"};
-    /** Entre a publicação em {@code pending} e a numeração. */
+    /** Entre a publicação em {@code pending} e a entrada na trava de emissão, onde a escrita é conferida e numerada. */
     private static final String[] BEFORE_SEQUENCING = {"replicate"};
     private static final String[] STEPPING_DOWN = {"updateLeader", "acceptHandbackWinner"};
 
@@ -94,9 +100,14 @@ class HandbackWriteWindowTest {
     private final Logger managerLogger = Logger.getLogger(ReplicationManager.class.getName());
     private volatile LogStop logStop;
     private Handler logCapture;
+    /** Segura a próxima escrita a caminho do op-log: já numerada, com a trava de emissão do tópico na mão. */
+    private volatile EmissionStop emissionStop;
 
     @AfterEach
     void tearDown() throws Exception {
+        if (emissionStop != null) {
+            emissionStop.release.countDown();
+        }
         stopPoints.forEach(stop -> stop.release.countDown());
         if (logStop != null) {
             logStop.release.countDown();
@@ -223,9 +234,10 @@ class HandbackWriteWindowTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void escritaJaPublicadaEntraNaFronteiraConcedida(boolean leaderLocalApply) throws Exception {
+    void escritaPublicadaMasSemNumeroERecusada(boolean leaderLocalApply) throws Exception {
         start(leaderLocalApply);
         long before = confirmWrite("before");
+        int logged = manager.getOperationLogSize();
         StopPoint stalled = stopAt(1, BEFORE_SEQUENCING);
         CompletableFuture<WriteOutcome> write = writeStoppedAt(stalled);
         requestHandback();
@@ -233,8 +245,115 @@ class HandbackWriteWindowTest {
         assertTrue(transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), "o GRANT espera a escrita publicada");
 
         stalled.release.countDown();
+        assertInstanceOf(LeaderSyncingException.class, write.get(10, TimeUnit.SECONDS).refusal());
+        assertEquals(before, awaitGrant());
+        assertNothingLeft(logged);
+        assertEquals(before, frontier(), "nada pode ser numerado acima da fronteira concedida");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void escritaQueJaPassouPelaReleituraEntraNaFronteiraConcedida(boolean leaderLocalApply) throws Exception {
+        start(leaderLocalApply);
+        long before = confirmWrite("before");
+        // Dentro da releitura, com o congelamento já lido como falso.
+        StopPoint stalled = stopAt(2, LEASE_CHECK);
+        CompletableFuture<WriteOutcome> write = writeStoppedAt(stalled);
+        requestHandback();
+        Thread.sleep(400);
+        assertTrue(transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), "o GRANT espera a escrita");
+
+        stalled.release.countDown();
         write.get(10, TimeUnit.SECONDS).future().get(10, TimeUnit.SECONDS);
         assertEquals(before + 1L, awaitGrant(), "a fronteira concedida inclui a escrita");
+    }
+
+    /** Duas escritas do mesmo tópico: uma grava no op-log, a outra espera a trava de emissão, já reconhecida. */
+    @ParameterizedTest
+    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+    void escritaQueEsperaATravaDeEmissaoNaoEConfirmadaSemNumero(boolean leaderLocalApply, boolean peerLeaves)
+            throws Exception {
+        start(leaderLocalApply);
+        confirmWrite("before");
+        EmissionStop slow = emissionStop = new EmissionStop(false);
+        CompletableFuture<WriteOutcome> numbered = writeAsync("numbered", null);
+        assertTrue(slow.reached.await(10, TimeUnit.SECONDS), "a primeira escrita não chegou ao op-log");
+        AtomicReference<Thread> waiting = new AtomicReference<>();
+        CompletableFuture<WriteOutcome> unnumbered = writeAsync("unnumbered", waiting::set);
+        await(() -> waiting.get() != null && isParkedIn(waiting.get(), "replicateToFollowers"),
+                "a segunda escrita deve esperar a trava de emissão");
+        if (peerLeaves) {
+            manager.onPeerDisconnected(NodeId.of("window-other"));
+        } else {
+            Thread.sleep(2_500); // duas rodadas da retentativa periódica
+        }
+
+        requestHandback();
+        Thread.sleep(400);
+        boolean grantedEarly = !transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty();
+        slow.release.countDown();
+        numbered.get(10, TimeUnit.SECONDS).future().get(10, TimeUnit.SECONDS);
+        WriteOutcome second = unnumbered.get(10, TimeUnit.SECONDS);
+        long granted = awaitGrant();
+        assertEquals(granted, frontier(), () -> "escrita numerada acima da fronteira concedida: " + second);
+        assertInstanceOf(LeaderSyncingException.class, second.refusal());
+        assertFalse(grantedEarly, "o GRANT espera a escrita que está a caminho do op-log");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void escritaNaoEConfirmadaAntesDeEstarNoOpLog(boolean leaderLocalApply) throws Exception {
+        start(leaderLocalApply);
+        long before = confirmWrite("before");
+        EmissionStop slow = emissionStop = new EmissionStop(true);
+        CompletableFuture<WriteOutcome> write = writeAsync("slow", null);
+        assertTrue(slow.reached.await(10, TimeUnit.SECONDS), "a escrita não chegou ao op-log");
+        Thread.sleep(2_500); // duas rodadas da retentativa periódica
+
+        slow.release.countDown();
+        assertFailedWith(IllegalStateException.class, write.get(10, TimeUnit.SECONDS));
+        assertEquals(before, frontier());
+    }
+
+    /** A escrita venceu o prazo com o op-log lento: saiu de {@code pending}, mas ainda está sendo gravada. */
+    @ParameterizedTest
+    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+    void devolucaoEsperaAEscritaVencidaQueAindaVaiParaOOpLog(boolean leaderLocalApply, boolean appendFails)
+            throws Exception {
+        start(leaderLocalApply, Duration.ofSeconds(1));
+        confirmWrite("before");
+        EmissionStop slow = emissionStop = new EmissionStop(appendFails);
+        CompletableFuture<WriteOutcome> write = writeAsync("slow", null);
+        assertTrue(slow.reached.await(10, TimeUnit.SECONDS), "a escrita não chegou ao op-log");
+        await(() -> manager.getPendingOperationsCount() == 0, "a escrita deve vencer o prazo");
+        requestHandback();
+        Thread.sleep(300);
+        boolean grantedEarly = !transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty();
+
+        slow.release.countDown();
+        assertFailedWith(TimeoutException.class, write.get(10, TimeUnit.SECONDS));
+        long granted = awaitGrant();
+        assertEquals(granted, frontier(), "a fronteira concedida é a que ficou depois da gravação");
+        assertFalse(grantedEarly, "o GRANT espera a escrita que está a caminho do op-log");
+    }
+
+    @Test
+    void escritaPresaNoOpLogAteOPrazoDaConcessaoAbortaADevolucao() throws Exception {
+        start(true, Duration.ofSeconds(1));
+        long before = confirmWrite("before");
+        EmissionStop slow = emissionStop = new EmissionStop(false);
+        writeAsync("slow", null);
+        assertTrue(slow.reached.await(10, TimeUnit.SECONDS), "a escrita não chegou ao op-log");
+        await(() -> manager.getPendingOperationsCount() == 0, "a escrita deve vencer o prazo");
+        requestHandback();
+
+        assertEquals("pending local applies", awaitSent(MessageType.HANDBACK_ABORT)
+                .payload(HandbackAbortPayload.class).reason());
+        await(() -> !manager.isHandoverFreezing(), "o aborto libera a escrita");
+        assertTrue(transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty());
+        assertTrue(coordinator.isLeader());
+        slow.release.countDown();
+        assertEquals(before + 2L, confirmWrite("after"), "o interino volta a aceitar escritas");
     }
 
     // -------------------------------------------------------------- mandato de quem escreve
@@ -258,6 +377,45 @@ class HandbackWriteWindowTest {
         assertInstanceOf(LeaseExpiredException.class, write.get(10, TimeUnit.SECONDS).refusal());
         assertNothingLeft(logged);
         assertEquals(before, frontier());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+    void escritaPublicadaNaoENumeradaDepoisQueONoDesce(boolean leaderLocalApply, boolean leadsAgain) throws Exception {
+        start(leaderLocalApply);
+        long before = confirmWrite("before");
+        int logged = manager.getOperationLogSize();
+        StopPoint stalled = stopAt(1, BEFORE_SEQUENCING);
+        CompletableFuture<WriteOutcome> write = writeStoppedAt(stalled);
+        transport.connect(CANDIDATE);
+        stepDown();
+        if (leadsAgain) {
+            assertTrue(coordinator.assumeLeadershipForHandback(coordinator.getLeaderEpoch(), CANDIDATE.nodeId(),
+                    coordinator.leaderMandateGeneration(CANDIDATE.nodeId())).isPresent());
+            await(() -> coordinator.isLeader() && !manager.isLeaderSyncing(), "o nó deve voltar a liderar e servir");
+        }
+
+        stalled.release.countDown();
+        assertInstanceOf(LeaseExpiredException.class, write.get(10, TimeUnit.SECONDS).refusal());
+        assertNothingLeft(logged);
+        assertEquals(before, frontier(), "a escrita que falhou não pode ser numerada");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void escritaQueVenceOPrazoAntesDeSerNumeradaNaoENumerada(boolean leaderLocalApply) throws Exception {
+        start(leaderLocalApply, Duration.ofSeconds(1));
+        long before = confirmWrite("before");
+        int logged = manager.getOperationLogSize();
+        StopPoint stalled = stopAt(1, BEFORE_SEQUENCING);
+        CompletableFuture<WriteOutcome> write = writeStoppedAt(stalled);
+        await(() -> manager.getPendingOperationsCount() == 0, "a escrita deve vencer o prazo");
+
+        stalled.release.countDown();
+        assertFailedWith(TimeoutException.class, write.get(10, TimeUnit.SECONDS));
+        assertNothingLeft(logged);
+        assertEquals(before, frontier(), "a escrita que falhou não pode ser numerada");
+        assertEquals(before + 1L, confirmWrite("after"), "a próxima escrita fica com a posição");
     }
 
     @Test
@@ -300,6 +458,10 @@ class HandbackWriteWindowTest {
     // ------------------------------------------------------------------ apoio
 
     private void start(boolean leaderLocalApply) throws Exception {
+        start(leaderLocalApply, Duration.ofSeconds(20));
+    }
+
+    private void start(boolean leaderLocalApply, Duration operationTimeout) throws Exception {
         scheduler = Executors.newScheduledThreadPool(2);
         logCapture = new Handler() {
             @Override
@@ -330,12 +492,12 @@ class HandbackWriteWindowTest {
         manager = new ReplicationManager(transport, coordinator,
                 ReplicationConfig.builder(1).strictConsistency(false).leaderLocalApply(leaderLocalApply)
                         .followerIngestMode(FollowerIngestMode.RELAY_STREAM)
-                        .operationTimeout(Duration.ofSeconds(20))
+                        .operationTimeout(operationTimeout)
                         .affinityHandbackMode(true)
                         .handoverRequestTimeout(Duration.ofSeconds(30))
                         .handoverMaxDuration(Duration.ofSeconds(40))
                         .dataDirectory(directory).build());
-        manager.registerHandler(TOPIC, new AcceptingHandler());
+        manager.registerHandler(TOPIC, new AcceptingHandler(this));
         manager.addHandoverListener(new HandoverListener() {
             @Override
             public void onDemotedAfterHandover(NodeId newLeader) {
@@ -414,6 +576,21 @@ class HandbackWriteWindowTest {
         } catch (RuntimeException e) {
             return new WriteOutcome(null, e);
         }
+    }
+
+    private CompletableFuture<WriteOutcome> writeAsync(String value, Consumer<Thread> writer) {
+        CompletableFuture<WriteOutcome> outcome = new CompletableFuture<>();
+        Thread thread = start("writer-" + value, () -> outcome.complete(write(value)));
+        if (writer != null) {
+            writer.accept(thread);
+        }
+        return outcome;
+    }
+
+    private static void assertFailedWith(Class<? extends Throwable> cause, WriteOutcome outcome) {
+        ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> outcome.future().get(10, TimeUnit.SECONDS));
+        assertInstanceOf(cause, failure.getCause());
     }
 
     /** Escreve em outra thread e espera ela chegar ao ponto de parada. */
@@ -564,6 +741,28 @@ class HandbackWriteWindowTest {
         }
     }
 
+    /** Segura uma escrita na gravação do op-log e, se pedido, faz a gravação falhar. */
+    private static final class EmissionStop {
+        private final boolean fails;
+        private final CountDownLatch reached = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        private EmissionStop(boolean fails) {
+            this.fails = fails;
+        }
+
+        private void stop() {
+            if (reached.getCount() == 0L) {
+                return;
+            }
+            reached.countDown();
+            awaitQuietly(release);
+            if (fails) {
+                throw new IllegalStateException("falha simulada na gravação do op-log");
+            }
+        }
+    }
+
     private static void awaitQuietly(CountDownLatch latch) {
         try {
             latch.await(30, TimeUnit.SECONDS);
@@ -572,7 +771,16 @@ class HandbackWriteWindowTest {
         }
     }
 
-    private static final class AcceptingHandler implements ReplicationHandler {
+    private record AcceptingHandler(HandbackWriteWindowTest test) implements ReplicationHandler {
+        @Override
+        public byte[] encodePayload(Object payload) {
+            EmissionStop stop = test.emissionStop;
+            if (stop != null) {
+                stop.stop();
+            }
+            return ReplicationHandler.super.encodePayload(payload);
+        }
+
         @Override
         public void apply(UUID operationId, Object payload) {
         }
