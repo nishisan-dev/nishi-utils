@@ -281,6 +281,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - `HandoverListener.onHandoverAborted` também é chamado, uma vez, quando a devolução acaba porque o interino perdeu a
   liderança para outro nó; o motivo diz isso. A aplicação que parou em `onHandoverPrepare` sai da pausa, mas o nó já é
   um seguidor.
+- **Nó que subia no meio de uma devolução podia assumir a liderança** (defeito anterior): enquanto instala a cópia, o
+  nó preferido anuncia que não tem estado e recusa servir. Um terceiro nó que subisse nesse intervalo e ouvisse isso
+  antes do primeiro heartbeat do líder concluía que o cluster estava sem líder e assumia, com perda do que confirmasse
+  até ceder. Agora essa saída de emergência só vale dois heartbeats depois de o nó subir. A eleição comum na subida
+  não espera.
 - `ClusterCoordinator.assumeLeadershipForHandback(long)` fica obsoleto (`@Deprecated`): não confere se a concessão
   ainda vale. A biblioteca passa a usar `assumeLeadershipForHandback(long, NodeId, long)` com
   `leaderMandateGeneration(NodeId)`, ambos de uso interno.
