@@ -236,7 +236,9 @@ class OpenOutsideMapBinTest {
     private static <T> T callWithin(ExecutorService pool, Callable<T> call, String what) throws Exception {
         Future<T> future = pool.submit(call);
         try {
-            return future.get(1, TimeUnit.SECONDS);
+            // Teto de 8 s: a abertura lenta fica presa até 20 s no gancho, então ainda distingue bloqueio de
+            // lentidão; com 1 s o teto media a abertura da fila do outro tópico sob carga.
+            return future.get(8, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
             fail(what + " esperou a abertura lenta de " + TOPIC_A + ": o I/O está dentro do bin do mapa");
             throw e;

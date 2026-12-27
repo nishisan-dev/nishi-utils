@@ -404,6 +404,12 @@ if (mark.isDone()) {                       // consulta sem bloqueio (ou mark.com
   `NgrrdClusterException` com `code()` `SERIES_DELETED` ou `QUARANTINED`. A causa pode vir
   encadeada. `QUARANTINED` exige recuperação operacional ([purga](ngrrd-cluster-purga.md)). Falhas
   do próprio comando (`CHECKPOINT`/`FLUSH` com erro, prazo de `retryTimeout`) continuam lançando.
+- **Confirmação não é visibilidade na leitura:** o ACK do dono, o retorno de `flushAll()` e a
+  conclusão de uma marca dizem que o nó aceitou as amostras na fila do writer da série, não que já
+  as aplicou. A leitura não drena essa fila, então logo depois ela pode vir sem as últimas
+  amostras. Para lê-las, chame antes `flush()` ou `checkpoint()` no handle de escrita de cada
+  série: os dois esperam o nó dono aplicar o que já aceitou da série e tornar o objeto durável.
+  Vale nos dois modos (`barrier` e `marks`).
 - **Modo `barrier` (default):** comportamento anterior. A primeira falha de escrita de uma série
   faz toda barreira que a cubra lançar exceção até o restart do cliente, e `mark()` lança
   `IllegalStateException`.

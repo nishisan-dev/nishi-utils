@@ -1515,6 +1515,100 @@ A proteção do hold de tópico (seção [Hold de tópico do NGrid](#hold-de-tó
 Por nó, um de cada vez: pare o processo (`SIGTERM`), troque o jar, suba de novo e espere
 `NGRRD_STORAGE_NODE_STARTED`.
 
+#### Espere a devolução da liderança
+
+Com `affinityHandbackMode` ligado (o padrão nos storage nodes), o nó de maior afinidade pede a liderança de volta
+assim que sobe. O líder interino congela a escrita do NGrid (catálogo e demais mapas) enquanto o preferido instala a
+cópia; com catálogo grande isso leva minutos. **Não pare nem reinicie outro nó nesse intervalo.** Até a 8.15, se o
+interino perdesse a liderança e fosse reeleito durante a cópia, o preferido assumia com o estado antigo e as escritas
+confirmadas nesse meio-tempo podiam se perder. A 8.16 desfaz a devolução nesse caso, mas a proteção completa exige os
+dois nós na 8.16.
+
+Depois de subir o nó de maior afinidade, siga para o próximo só quando aparecer, no líder interino:
+
+```
+Affinity handback: candidate <nó> completed cutover at <W> (epoch <N>); demoting
+```
+
+Essa linha não sai quando o interino desce pelo heartbeat do novo líder, antes de o aviso de conclusão chegar. No lugar
+dela aparece, no interino, `Affinity handback: demoted incumbent re-anchored per topic {...}`, sem `aborted` antes.
+
+E, no nó que voltou, `Affinity handback: cutover complete at <W>`; e quando os seguidores estiverem em dia (`CAT_LAG`
+pequeno e `ngridBootstrapPending=0`). A ordem dos nós continua a da lista acima.
+
+Se quem concede a devolução ainda é um nó 8.15 (a linha `granting handover to` no log dele), a proteção é parcial: não
+reinicie **nenhum** nó, nem ele, até a devolução terminar (linha acima) ou ser abortada (`Affinity handback aborted by
+peer`, ou `aborting and retaining leadership`).
+
+Se aparecer `Affinity handback aborted by peer ...: incumbent lost leadership` ou `NGRID_HANDBACK_GRANT_EXPIRED` no nó
+que voltou, a devolução foi desfeita: ele não assumiu com cópia velha, segue como seguidor e pede de novo em 60 s.
+Espere as linhas acima antes de seguir. O aviso repetido a cada tentativa indica que o interino perde a liderança
+durante a cópia: siga o runbook [Líder instável](../runbooks/unstable_leader.md).
+
+Essa conferência só olha para quem concedeu. Um terceiro nó, de prioridade maior, que estava parado e acorda no meio da
+devolução é contido por outra regra, descrita a seguir, e só quando ele está na 8.16. Um nó 8.15 nessa situação se
+elege, e a devolução conclui e apaga o que ele confirmou.
+
+##### Devolução que não cabe no prazo
+
+Cada tentativa de devolução congela a escrita e começa do zero. Se ela não termina a tempo, o interino volta a servir,
+nada confirmado se perde, e ele registra uma destas linhas:
+
+```
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=copy <prazo> served={...} notFullyServed=[...]: ...
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=copy-not-started <prazo>: ...
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=local-applies <prazo> pendingByTopic={...}: ...
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=preparation <prazo>: ...
+```
+
+- A espera até aceitar outro pedido **do mesmo nó** dobra a cada estouro seguido: 60 s, 2 min, 4 min, até 1 hora. O nó
+  preferido continua pedindo a cada 60 s; a recusa (`handback cooling down`) não congela a escrita nem refaz a cópia.
+- Só o estouro do prazo conta. As outras causas de aborto mantêm a espera de 60 s.
+- A contagem volta ao início quando uma devolução conclui, quando o interino perde a liderança ou é reiniciado, e
+  quando outro nó recebe a devolução. Ela fica só na memória do interino: reiniciar o nó preferido não a zera.
+- A partir do terceiro estouro seguido a linha sai como `SEVERE`.
+- `<prazo>` é o que venceu: `handoverMaxDurationMs=...` (o do interino), `grantDeadlineMs=...` (o de esvaziar a fila de
+  aplicação antes de conceder) ou `candidateDeadline=...`, quando quem desistiu foi o nó preferido. Ele não diz qual dos
+  prazos dele venceu: antes da concessão só pode ser o do pedido; depois dela, a linha cita os dois possíveis.
+- `reason=copy`: a cópia não coube no prazo. Aumente o prazo da devolução (`ngrrd.handback.timeout`) em **todos** os
+  nós, ou baixe a prioridade do nó que não consegue recebê-la. `served` mostra quantos blocos de cada tópico saíram, e
+  `notFullyServed`, os tópicos que não terminaram. `notFullyServed=[]` quer dizer que o último bloco já tinha saído e o
+  nó preferido ainda gravava a cópia: olhe o disco dele.
+- `reason=copy-not-started`: a devolução foi concedida e o nó preferido não pediu cópia nenhuma. A concessão pode ter se
+  perdido ou atrasado: olhe a rede entre os dois e o log do nó preferido. Aumentar o prazo não é o primeiro passo.
+- `reason=preparation`: o interino ainda preparava a devolução. Em geral é a aplicação demorando em
+  `HandoverListener.onHandoverPrepare`.
+- `reason=local-applies`: antes de conceder, o interino precisa terminar de aplicar as escritas que já aceitou, e não
+  terminou. Aumentar o prazo da devolução **não** resolve. `pendingByTopic` mostra em que tópicos e quantas operações
+  faltavam: reduza a escrita neles, ou corrija o disco ou o handler lento do interino.
+
+##### Líder que ficou parado
+
+Um nó parado por mais que o prazo de heartbeat (processo parado, pausa longa de GC, máquina sem CPU) registra ao acordar:
+
+```
+NGRID_NODE_WAS_PAUSED node=<nó> pausedMs=... heartbeatTimeoutMs=... leader=...
+NGRID_SELF_ELECTION_HELD node=<nó> heldMs=...: ...
+```
+
+- Se era o líder, desce antes de anunciar qualquer coisa e recusa escritas com `LeaseExpiredException`; o cliente as
+  repete no líder em vigor.
+- Uma resposta que chega ao cliente logo depois de o nó acordar não quer dizer que ele voltou a aceitar escritas. A
+  escrita foi concluída antes da parada e só a resposta ficou presa no processo. Como em qualquer queda do líder, o que
+  ele concluiu pouco antes de parar e não chegou a replicar se perde.
+- Ele não se elege pelos dois heartbeats seguintes. Se outro nó assumiu, passa a segui-lo e pede a devolução. Se
+  ninguém assumiu, volta a liderar no fim da espera.
+- **Cluster misto.** A proteção vale para o nó que acorda, então só existe nos nós que já estão na 8.16. Durante o
+  rolling, um líder 8.15 que pare e volte ainda se reelege por cima do substituto.
+- `NGRID_NODE_WAS_PAUSED` repetido no mesmo nó pede investigação da máquina (memória, CPU, migração de VM, GC). Se ele
+  é o preferido, cada parada longa termina numa devolução, com a escrita congelada durante a cópia: baixe a prioridade
+  dele até resolver.
+
+**Reverter estas correções.** A da retomada pode ser revertida sozinha: volta a reeleição em milissegundos do líder que
+parou e, com ela, a perda do que o substituto confirmou. A da devolução vencida (`NGRID_HANDBACK_GRANT_EXPIRED`) não deve
+ser revertida sozinha: com a retomada no lugar, toda parada longa do nó preferido termina em devolução, e uma concessão
+vencida voltaria a ser aceita. Reverta antes a retomada, ou desligue `affinityHandbackMode`.
+
 - **Manutenção no rolling.** `maintenance` é atendido pelo **líder** e exige dele a capacidade `node.maintenance`;
   o efeito no cliente (retenção sem `WARNING` e prazo estendido) só existe em cliente 8.16. Neste rolling, com o
   líder e os clientes ainda na 8.15, o comando falha com `UNSUPPORTED_BY_NODE` e a parada de cada nó se comporta
@@ -1666,6 +1760,12 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
   requireFencing= suprimidos=` (`WARNING`, no máximo um por nó a cada 60 s) e o gauge `writerEpoch.unfencedSeries`.
   Com **`client.requireFencing: true`** (padrão `false`) a rota passa a terminal com `UNSUPPORTED_BY_NODE` em vez de
   seguir sem cerca. Um redirecionamento para um dono que confirmadamente não honra a cerca é recusado nos dois modos.
+- **Limite do `client.requireFencing`: ligue só com todos os storage nodes na 8.16.** O cliente descobre pela resposta
+  que o nó não aplica a cerca. O lote que revelou isso, ou um lote cuja resposta se perdeu, já pode ter sido gravado sem
+  cerca por um nó 8.15, mesmo que outro escritor já tenha a série com epoch maior. As amostras do lote respondido com
+  `OK` contam como enviadas. A opção interrompe as escritas seguintes daquela série, e cada série passa pela própria
+  detecção. O mesmo vale se um nó voltar para a 8.15 com a opção ligada. Com todos os nós na 8.16, continua valendo
+  o contrato do `FENCED` acima.
 - **Escrita sem epoch numa série cercada** segue `ngrrd.fencing.unfencedWrites` do nó (padrão `REJECT`: `FENCED`
   para cliente 8.16, `ERROR` para cliente 8.15; `ACCEPT` aceita).
 - **Custo do `OPEN` que sobe a época (desenho, não defeito).** O `OPEN` com época maior que a durável só recebe o OK

@@ -213,8 +213,10 @@ class DualLeaderYieldResyncTest {
         Harness(Path dataDir, ScheduledExecutorService scheduler) {
             NodeInfo localNode = new NodeInfo(LOCAL, "127.0.0.1", 1, Set.of(), 50);
             this.transport = new RecordingTransport(localNode, List.of());
+            // Heartbeat de 30 s: o despejo do rival mudo não é o que o teste mede. Com prazo curto, uma parada na
+            // abertura do relay despejava o rival, o nó se repromovia e o bootstrap pendente era limpo.
             this.coordinator = new ClusterCoordinator(transport,
-                    ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofMillis(800),
+                    ClusterCoordinatorConfig.of(Duration.ofMillis(100), Duration.ofSeconds(30),
                             Duration.ofSeconds(60), 1, null).withPairMode(true),
                     scheduler);
             coordinator.start();

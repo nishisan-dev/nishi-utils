@@ -261,6 +261,9 @@ class FollowerAheadSelfHealTest {
             awaitCondition(() -> !status(env.manager).relayPendingBootstrap(), 10_000,
                     "a instalação do snapshot desarma o bootstrap");
             assertTrue(env.handler.resetCalled.get(), "o snapshot substitui o estado local");
+            // O desarme é o começo do cutover; o cursor só reancora no fim dele, depois da fronteira.
+            awaitCondition(() -> env.manager.getRelayStreamCursor(TOPIC) == label, 10_000,
+                    "o cursor reancora no rótulo do líder");
             assertEquals(label, env.manager.getRelayStreamCursor(TOPIC), "o cursor reancora no rótulo do líder");
             assertEquals(label, frontier(env.manager), "a fronteira reancora no rótulo do líder");
 

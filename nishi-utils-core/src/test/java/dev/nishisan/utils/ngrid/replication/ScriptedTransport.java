@@ -30,6 +30,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.function.Consumer;
 
 /**
  * Transporte em memória para testes do {@link ReplicationManager} sem TCP: grava tudo o que o nó
@@ -42,6 +43,10 @@ final class ScriptedTransport implements Transport {
     private final CopyOnWriteArraySet<TransportListener> listeners = new CopyOnWriteArraySet<>();
     private final ConcurrentHashMap<NodeId, Boolean> connected = new ConcurrentHashMap<>();
     private final List<ClusterMessage> sent = new CopyOnWriteArrayList<>();
+    /** Roda a cada {@link #local()}, na thread de quem chama: ponto de parada dentro do coordenador e da replicação. */
+    volatile Runnable onLocal;
+    /** Recebe cada difusão, na thread de quem envia: liga este transporte a outros do mesmo teste. */
+    volatile Consumer<ClusterMessage> onBroadcast;
 
     ScriptedTransport(NodeInfo local, List<NodeInfo> initialPeers) {
         this.local = local;
@@ -58,6 +63,21 @@ final class ScriptedTransport implements Transport {
         connected.put(peer.nodeId(), true);
         for (TransportListener listener : listeners) {
             listener.onPeerConnected(peer);
+        }
+    }
+
+    /** Derruba a conexão com um peer e avisa os listeners; {@link #connect(NodeInfo)} a refaz. */
+    void disconnect(NodeId peerId) {
+        connected.put(peerId, false);
+        for (TransportListener listener : listeners) {
+            listener.onPeerDisconnected(peerId);
+        }
+    }
+
+    /** Anúncio de saída (LEAVE) de um peer elegível a líder; a conexão fica como está. */
+    void leave(NodeId peerId) {
+        for (TransportListener listener : listeners) {
+            listener.onPeerLeaving(peerId);
         }
     }
 
@@ -117,6 +137,10 @@ final class ScriptedTransport implements Transport {
 
     @Override
     public NodeInfo local() {
+        Runnable hook = onLocal;
+        if (hook != null) {
+            hook.run();
+        }
         return local;
     }
 
@@ -147,6 +171,10 @@ final class ScriptedTransport implements Transport {
     @Override
     public void broadcast(ClusterMessage message) {
         sent.add(message);
+        Consumer<ClusterMessage> hook = onBroadcast;
+        if (hook != null) {
+            hook.accept(message);
+        }
     }
 
     @Override

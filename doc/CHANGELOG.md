@@ -27,6 +27,21 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Rollback só para a 8.15.** Todo registro do journal da 8.16 leva o carimbo `w`: a 8.15 o ignora, mas as versões
   anteriores rejeitam o campo. Quem está abaixo da 8.15 atualiza primeiro para a 8.15 e só depois para a 8.16.
   Época de escritor, vínculo de definição e custódia da migração não atravessam o rollback (ver o guia).
+- **Espere a devolução da liderança terminar antes de parar o próximo nó.** Com o handback por afinidade ligado
+  (padrão nos storage nodes), a volta do nó preferido congela a escrita no líder interino até a cópia ser instalada.
+  Parar outro nó nesse intervalo era o caminho do líder que assumia com cópia velha, corrigido nesta versão (ver
+  "Correções"). Detalhes em [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#espere-a-devolução-da-liderança).
+- **Devolução da liderança que não cabe no prazo espera cada vez mais.** Quando a cópia não termina dentro de
+  `handoverMaxDuration`, ou o interino não esvazia a fila de aplicação local a tempo de conceder, o líder interino volta
+  a servir e só aceita novo pedido do mesmo nó depois de 60 s, 2 min, 4 min e assim por diante, até 1 hora. Antes repetia
+  a cada 60 s, para sempre, com a escrita congelada em cada tentativa. Aviso novo: `NGRID_HANDBACK_DEADLINE_MISSED`
+  (`WARNING`, `SEVERE` a partir do terceiro seguido), com o motivo, o prazo que venceu e o que ajustar.
+- **Líder que ficou parado não retoma a liderança sozinho.** Depois de uma pausa maior que o prazo de heartbeat
+  (processo parado, pausa longa de GC, máquina sem CPU), o nó desce ao acordar, recusa escrita e espera dois heartbeats antes
+  de poder se eleger. Se outro nó assumiu, a liderança volta pela devolução ordenada. Sem outro nó no lugar, o cluster
+  fica sem líder por até dois heartbeats (6 s com o intervalo de 3 s) depois de uma parada dessas; antes a reeleição
+  levava milissegundos. A eleição comum, com a queda ou a saída do líder, não ficou mais lenta. Marcadores novos:
+  `NGRID_NODE_WAS_PAUSED` (`WARNING`) e `NGRID_SELF_ELECTION_HELD` (`INFO`).
 - **`CLOSE` não revoga mais a reabertura automática** da série no nó.
 - **Nó em manutenção** não recebe séries novas, não entra no rebalanceamento e recusa `drain` até o
   `maintenance <nó> --off`.
@@ -41,7 +56,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - `open` com `WriterOptions` e `createIfMissing=false` passa a lançar `IllegalArgumentException` (a cerca exige
   handle gravável).
 - `client.requireFencing`: com ele ligado, um dono que não confirma a cerca torna a rota terminal com o erro
-  `UNSUPPORTED_BY_NODE`.
+  `UNSUPPORTED_BY_NODE`. **Limite:** a detecção vem da resposta, então lotes já enviados a um nó 8.15 podem ter sido
+  gravados sem a cerca. Para ter a garantia, atualize todos os storage nodes para a 8.16 antes de ligar a opção.
 - `NGridNode.acceptLeaderLineage(...)` (resultado `ReplicationManager.LineageAcceptResult`): saída manual do hold de
   tópico, com pré-condições explícitas (líder esperado e posição local esperada) e registro de quem pediu.
 
@@ -259,6 +275,83 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
   leader" ao `CLIENT_REQUEST` de mapa em vez de descartá-lo em silêncio. O chamador repete o pedido, como já fazia,
   e não espera mais o timeout do transporte (~35 s), que atrasava a subida do cluster.
+- **Nó travado na promoção pós-bootstrap com troca de líder concorrente** (defeito anterior, presente desde a
+  8.11.1): quando o nó terminava por snapshot o bootstrap do último tópico pendente (por exemplo, no retorno depois
+  de uma queda) e uma troca de líder caía na janela final desse install, o lock do coordinator e o lock de ciclo de
+  vida do snapshot da replicação podiam se esperar para sempre. O nó parava de mandar e processar heartbeat, ficava
+  como líder sem servir escrita, e `NGridNode.close()` não retornava; só um `kill -9` saía, e o retorno sujo refazia
+  o bootstrap. Corrigido com duas barreiras independentes: na troca de líder, a cadeia de snapshot afetada é
+  invalidada na hora e abandonada sem esperar pelo lock do snapshot (ali mesmo se ele estiver livre; senão depois,
+  pelo executor da replicação, e só se ainda for a mesma, para não derrubar uma cadeia nova do mesmo tópico); e o
+  fim do bootstrap só chama o coordinator depois de soltar o lock do snapshot. Testes determinísticos travam a
+  intercalação dentro da janela: no fim do bootstrap, com promoção, troca de visão de líder e `close()`; no corte do
+  handback por afinidade, com promoção, troca de visão de líder e promoção seguida da parada do coordinator.
+
+- **Líder que assumia com cópia velha na devolução da liderança** (defeito anterior): o nó preferido que volta pede a
+  liderança ao líder interino, que congela a escrita, concede a devolução e serve a cópia do estado. Se o interino
+  perdia a liderança durante a instalação (reinício, ou falta de contato com os votantes) e era eleito de novo, ele
+  voltava a confirmar escritas, mas a concessão antiga continuava valendo para o preferido. Ao terminar a cópia, o
+  preferido assumia com o estado de antes. Em parte dos casos o cluster percebia a diferença e a liderança voltava a
+  quem tinha tudo; nos outros, o interino cedia e as escritas confirmadas no intervalo se perdiam. Quem é atingido:
+  clusters com o handback por afinidade ligado em que outro nó para ou se isola enquanto o preferido ainda instala a
+  cópia, tipicamente numa atualização nó a nó em sequência rápida. Agora a concessão vale só para o mandato
+  de quem a deu:
+  - o preferido confere, a cada tópico instalado e no instante de assumir, se quem concedeu seguiu líder sem
+    interrupção, e se nenhum tópico instalado passou da fronteira concedida. Se não, desfaz a devolução, segue como
+    seguidor e pede de novo depois da espera de sempre (60 s). O nó deixa um `NGRID_HANDBACK_GRANT_EXPIRED` (WARNING)
+    com o motivo, a época da concessão e a atual, ou a linha `Affinity handback aborted by peer ...: incumbent lost
+    leadership` quando o aviso do interino, descrito a seguir, chega antes;
+  - o interino que perde a liderança com uma devolução em curso avisa o preferido e não trata mais "passei a seguir o
+    preferido" como "o preferido assumiu".
+
+  O formato das mensagens não muda. Com nós 8.15 no cluster vale a proteção de cada lado que já está na 8.16; ver a
+  limitação correspondente abaixo.
+- **Escrita confirmada que sumia no fim de uma devolução normal** (defeito anterior): ao receber o aviso de que o
+  preferido assumiu, o interino voltava a aceitar escritas um instante antes de deixar de liderar. Uma escrita que
+  caísse nessa janela era confirmada numa posição que o novo líder também ia usar: ela sumia nos outros nós, e o
+  interino ficava sem a escrita do novo líder. O mesmo valia para uma escrita que tinha passado pela conferência e
+  ainda não tinha recebido a posição quando o congelamento começou: uma retentativa interna, ou a queda de um nó,
+  podia até confirmá-la antes de ela ter posição e estar no op-log. Quem é atingido: clusters com o handback por
+  afinidade ligado que recebem escrita durante a devolução. Agora o interino só volta a aceitar escritas depois de
+  descer. Cada escrita confere de novo o congelamento, o lease e o mandato no momento de receber a posição, só é
+  confirmada depois de estar no op-log, e a devolução espera as que já receberam posição antes de conceder. A escrita
+  recusada devolve os mesmos erros de sempre (`LeaderSyncingException` ou `LeaseExpiredException`) e o cliente a repete
+  no novo líder.
+- **Escrita que falhava e mesmo assim era gravada** (defeito anterior): uma escrita que vencia o prazo da operação, ou
+  perdia o líder, enquanto esperava a vez de receber a posição falhava para quem chamou, mas ainda era numerada,
+  gravada no op-log e aplicada. Agora ela para ali. Uma escrita que vence o prazo **depois** de receber a posição
+  continua podendo ter sido aplicada, como antes.
+- **Líder que parou e voltou por cima do substituto** (defeito anterior): ao acordar, o nó processava os heartbeats
+  acumulados com os mais antigos na frente, concluía que ninguém liderava e se reelegia em milissegundos. O substituto
+  cedia, e as escritas que ele tinha confirmado durante a parada se perdiam. O nó também confirmava escritas nos
+  instantes entre acordar e descer. Agora ele percebe a própria parada, desce antes de anunciar
+  qualquer coisa, recusa escritas com `LeaseExpiredException` e só pode se eleger dois heartbeats depois.
+  Uma escrita aceita antes da parada e concluída depois dela falha para quem chamou em vez de ser confirmada: como em
+  qualquer perda de liderança com escrita em andamento, ela pode ter sido aplicada.
+- **Escrita congelada sem devolução em andamento** (defeito anterior): o líder interino marcava a devolução como iniciada
+  antes de gravar o horário dela. Se a verificação periódica de prazo rodasse exatamente nesse intervalo, julgava pelo
+  horário da tentativa anterior e abortava, e o congelamento era ligado em seguida, sem ninguém para desligá-lo. Na 8.15
+  o estado se desfazia no pedido seguinte do nó preferido ou na perda da liderança. O intervalo é de microssegundos, e o
+  caso foi encontrado por leitura do código. Agora nada encerra a devolução enquanto ela está sendo aceita, e um erro
+  inesperado no fim da devolução não impede mais o interino de descer nem o deixa congelado.
+- `HandoverListener.onHandoverAborted` também é chamado, uma vez, quando a devolução acaba porque o interino perdeu a
+  liderança para outro nó; o motivo diz isso. A aplicação que parou em `onHandoverPrepare` sai da pausa, mas o nó já é
+  um seguidor.
+- **Como tratar `onHandoverAborted`**: o aviso não faz par com `onHandoverPrepare`. Pode chegar sem que ele tenha rodado
+  ou enquanto ele ainda roda, em outra thread. O tratamento precisa ser idempotente e não pode contar pausas, e um
+  `onHandoverPrepare` ainda em execução não pode deixar a aplicação parada ao terminar. Já era assim na 8.15.0, por
+  exemplo quando o nó preferido desistia; faltava estar escrito.
+- **Limite conhecido**: se a mensagem de conclusão da devolução se perde e o interino desce pelo heartbeat do nó
+  preferido, nem `onDemotedAfterHandover` nem `onHandoverAborted` são chamados. Também já era assim. A aplicação deve
+  reagir também à perda comum de liderança (`LeaderElectionListener`).
+- **Nó que subia no meio de uma devolução podia assumir a liderança** (defeito anterior): enquanto instala a cópia, o
+  nó preferido anuncia que não tem estado e recusa servir. Um terceiro nó que subisse nesse intervalo e ouvisse isso
+  antes do primeiro heartbeat do líder concluía que o cluster estava sem líder e assumia, com perda do que confirmasse
+  até ceder. Agora essa saída de emergência só vale dois heartbeats depois de o nó subir. A eleição comum na subida
+  não espera.
+- `ClusterCoordinator.assumeLeadershipForHandback(long)` fica obsoleto (`@Deprecated`): não confere se a concessão
+  ainda vale. A biblioteca passa a usar `assumeLeadershipForHandback(long, NodeId, long)` com
+  `leaderMandateGeneration(NodeId)`, ambos de uso interno.
 
 ### Documentação
 - Corrigida a semântica de replicação do NGrid: a escrita é confirmada no op-log durável do líder e a replicação é
@@ -271,8 +364,27 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 ### Limitações conhecidas
 - Replicação assíncrona do NGrid: escrita confirmada pode se perder numa queda abrupta do líder; é a raiz das
   ressalvas do `FENCED` e da regressão do catálogo forte. Séries sem marca de custódia seguem expostas a ela.
+- Devolução da liderança com concessão vencida: se o interino perde a liderança e é reeleito tão rápido que nenhum
+  heartbeat dele chega ao preferido negando a liderança, quem protege é o aviso do próprio interino, que exige os dois
+  nós na 8.16. Com o interino ainda na 8.15, sobra a conferência da fronteira dos tópicos, que só acusa se ele já tiver
+  escrito antes de servir a cópia. Esperar a devolução terminar entre um nó e outro evita o caso.
+- A conferência da concessão só olha para quem concedeu. Um terceiro nó, de prioridade maior, que volta de uma parada no
+  meio da devolução não é barrado por ela, e sim pela espera de quem parou: ele segue o interino até a devolução acabar.
+  Se esse terceiro nó ainda é 8.15, ele se elege, e a devolução apaga o que ele confirmou.
+- Devolução da liderança abortada porque o preferido ficou fora do cluster: se ele já tinha terminado a cópia e o aviso
+  de conclusão dele chega depois do aborto, os dois podem liderar por alguns heartbeats, até a resolução de dois
+  líderes agir. O tratamento do aviso atrasado fica para uma próxima versão.
+- A retomada de um líder que parou só está protegida quando **ele** está na 8.16. Um nó 8.15 que acorda continua se
+  reelegendo e fazendo o substituto ceder.
+- A parada é a maior lacuna entre o relógio monotônico e o de parede. Numa máquina virtual suspensa em que os dois param, o
+  nó só a percebe quando o relógio de parede for acertado. Um acerto para a frente maior que o prazo de heartbeat conta
+  como parada: o líder desce e volta em até dois heartbeats.
+- O pedido de leitura que chegou antes da parada ainda pode ser respondido pelo nó que acorda, com o valor de antes dela.
+- Rede cortada sem parada do processo: o líder isolado que volta a ter contato antes de descer, com o substituto já
+  eleito, ainda se resolve pela regra de dois líderes, que descarta o que um dos dois confirmou.
+- Uma pausa um pouco menor que o prazo de heartbeat, somada ao tempo desde o último heartbeat recebido, pode fazer o
+  líder descer por isolamento; ele volta em até dois heartbeats.
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
-- Falha intermitente de um teste de entrega com `closeOnNode` (issue #218), anterior à 8.16 e sem causa conhecida.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
 - O `client.spill.maxBytesTotal` vale só na admissão: a soma dos spills pode passar dele em até dois pedaços por nó em
   spill, no máximo 32 MiB por nó. O teto de cada nó (`client.spill.maxBytesPerNode`) vale o tempo todo.
@@ -292,6 +404,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   (`NGRRD_CUSTODY_COPY_RETAINED`, depois `_STALE`); a saída é conferir a cadeia e rodar `custody A --release <série>`
   antes de qualquer `reconcile --adopt`/`--purge-orphans`.
 - O perfil `PRODUCTION` exige `strictConsistency=true`, que hoje não altera a confirmação da escrita.
+- Os listeners de troca de líder do NGrid ainda são avisados sob o lock do coordinator. A correção do travamento na
+  promoção pós-bootstrap quebra o ciclo com a replicação, mas o corte do handback por afinidade ainda chama o
+  coordinator com o lock do snapshot preso: ali o ciclo só é evitado porque a troca de líder não espera por esse
+  lock (coberto por teste determinístico). E um listener lento ou que faça E/S segura o coordinator enquanto roda.
+  Avisar os listeners fora do lock fica para a 8.17.
 - Um `OPEN` que troca a definição abre a série e admite escritas com a definição nova antes do `fsync` do vínculo.
   Se esse `fsync` falhar (falha de I/O do journal de lifecycle, que entra em fail-closed e devolve `ERROR` ao
   cliente), a série segue servida com a definição nova e o journal fica com a anterior até o restart, que volta à
@@ -310,6 +427,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   isolada, passou 60 de 60 na 8.16.0 e 60 de 60 na base); `WriteDispatcherSpillTest` (liberação do spill da geração
   destacada, ~3–5% das execuções); `MigrationBandwidthTest#concurrentTransfersShareOneBudget`;
   `NgrrdStorageNodeDefinitionCloseTest`.
+- Falha intermitente do teste de entrega de séries (`ReleaseHandoverClusterTest`, issue #218), anterior à 8.16: era o
+  teste, que lia antes de o writer aplicar o que já estava confirmado. Corrigido no teste, com `flush()` por série
+  antes da leitura, sem perda de amostra; o evento original não foi instrumentado. O Javadoc de `flushAll()` e a
+  referência do ngrrd-cluster passam a dizer que a confirmação não garante leitura imediata.
 - Perfil `ngrrd-cluster` (testes de cluster em processo): 62 testes, 1 falha: `WeightedGeometryClusterTest`, instável
   conhecida da base; isolada, passou 3 de 3 na 8.16.0 e 3 de 3 na base.
 - `nishi-utils-core`: 912 testes, 2 falhas, 9 ignorados. As duas, `HalfOpenConnectionTest` e

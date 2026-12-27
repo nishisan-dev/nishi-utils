@@ -103,7 +103,11 @@ import java.util.function.Function;
  *                                  terminal com {@link ErrorCode#UNSUPPORTED_BY_NODE}; com {@code false} (padrão), a
  *                                  série segue não cercada, com {@code WARNING NGRRD_WRITER_UNFENCED} e a métrica
  *                                  {@code unfencedSeries}. O {@code open} com {@code WriterOptions} é estrito nos dois
- *                                  casos
+ *                                  casos. <b>Limite:</b> a falta da cerca é detectada pela resposta do dono, então
+ *                                  as amostras do lote que a revelou, ou de um lote cuja resposta se perdeu, já podem
+ *                                  ter sido gravadas sem a cerca por um nó de versão anterior à 8.16; a opção impede
+ *                                  as escritas seguintes da série. Para que nenhum lote seja gravado assim, todos os
+ *                                  storage nodes precisam estar na 8.16 antes de ligar a opção, e assim permanecer
  */
 public record NgrrdClusterConfig(
         String clientId,
@@ -702,7 +706,8 @@ public record NgrrdClusterConfig(
 
         /**
          * Exige a confirmação da cerca por escritor também na reabertura automática e no envio (D40); padrão
-         * {@code false}. Ver o componente {@code requireFencing}.
+         * {@code false}. A detecção vem da resposta do dono: ligue só com todos os storage nodes na 8.16. Ver o
+         * limite no componente {@code requireFencing}.
          */
         public Builder requireFencing(boolean requireFencing) {
             this.requireFencing = requireFencing;

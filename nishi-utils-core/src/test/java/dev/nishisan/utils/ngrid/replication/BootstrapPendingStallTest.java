@@ -45,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitSnapshotInstalled;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.frames;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.frontier;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.payloads;
@@ -251,7 +252,7 @@ class BootstrapPendingStallTest {
             } finally {
                 release.countDown();
             }
-            awaitCondition(() -> !status(n.manager, TOPIC).relayPendingBootstrap(), 10_000, "o checkpoint conclui");
+            awaitSnapshotInstalled(n.manager, TOPIC, 10_000, "o checkpoint conclui");
             assertEquals(50L, frontier(n.manager, TOPIC));
             assertTrue(n.manager.getTopicHoldStatuses().isEmpty());
         }
