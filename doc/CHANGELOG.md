@@ -209,7 +209,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
     ressincronização). Um nó que só estava atrasado não avisa.
 
   Os números são o **máximo possível, não uma contagem**: o descarte real pode ser menor, ou zero, porque o nó só
-  conhece o que a origem lhe confirmou, e ela pode ter mais. O excesso não tem limite fixo. Dois acumulados novos em
+  conhece o que a origem lhe confirmou, e ela pode ter mais. O excesso não tem limite fixo; com
+  `relayStreamFetchBatch=1` na origem, inclui tudo o que ela recebeu pelo stream. Dois acumulados novos em
   `ReplicationManager`: `getDualLeaderYieldCount()` e `getLocalWritesDiscardedUpperBound()`; este soma só o que as
   cópias instaladas podem ter apagado, uma vez por instalação. Tudo vive em memória e se perde quando o nó reinicia.
   Como ler, o que conferir e o que fica de fora estão no
@@ -219,8 +220,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   que tinha com a do líder na mesma sequência, uma vez por tópico. Se forem diferentes, emite a linha WARNING
   `NGRID_LEADER_DIVERGENCE` e soma em `ReplicationManager.getLeaderDivergenceCount()`, próprio para alarme. É **só
   aviso**: nada é copiado nem retido. O que não deu para comparar sai em INFO como
-  `NGRID_LEADER_DIVERGENCE_UNVERIFIED`, com o motivo. Funciona com líder anterior à 8.16. Divergência antiga, seguida de
-  operações comuns, não é vista. Detalhes no
+  `NGRID_LEADER_DIVERGENCE_UNVERIFIED`, com o motivo, o que é normal numa troca rápida de líder. Funciona com
+  líder anterior à 8.16. Divergência antiga, seguida de operações comuns, não é vista. Detalhes no
   [runbook](runbooks/unstable_leader.md#seguidor-diferente-do-líder-ngrid_leader_divergence).
 
 ### Correções (`nishi-utils-core`, NGrid)

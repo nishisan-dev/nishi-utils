@@ -183,6 +183,9 @@ fixo**. Os casos conhecidos:
   depois instalar uma cópia, mesmo dias mais tarde, avisa por esse lote. Se a origem já estava em dia com ele na troca,
   o excesso fica em até `relayStreamFetchBatch` operações por tópico (512 por padrão); com reeleições sem cópia no meio,
   soma um lote por mandato.
+- **`relayStreamFetchBatch=1`.** Um pedido de uma operação só nunca conta como entrega, porque é igual ao da conferência
+  de divergência, que compara a resposta e não a grava. Se a origem da cópia busca com lote 1, o aviso conta tudo o que
+  este nó produziu, mesmo que ela tenha recebido. O que pesa é o lote configurado em **quem busca**, não no líder.
 - **Conexão com o seguidor caiu com um lote a caminho.** Esse lote deixa de contar como recebido, mesmo que tenha
   chegado: o seguidor pode ter seguido outro líder no intervalo, e o pedido dele não diz de quem veio o que ele tem.
 - **Três nós ou mais.** A origem estava atrasada na troca e recebeu o resto de outro nó. O aviso conta tudo o que ela
@@ -207,9 +210,10 @@ O que as linhas **não** cobrem:
 - **O que a origem confirmou e perdeu depois.** Ela confirma ao gravar no relay, antes de aplicar e, por padrão, sem
   sincronizar com o disco. O fim pode sumir numa queda da máquina, ou por validade, com `relayExpireAfterWrite` ligado
   (desligado por padrão). Também some quando a origem instala, no intervalo, a cópia de um terceiro.
-- **A origem que seguiu outro líder pelo stream, ou liderou sozinha, e voltou a pedir exatamente a sequência
-  seguinte à do lote a caminho.** O pedido não traz linhagem, e o lote conta como recebido. O nó recusa quando percebe a
-  desconexão, a reconexão ou que ela se afirmou líder; se nada disso chegou a ele, não tem como saber.
+- **A origem que seguiu outro líder pelo stream, ou liderou sozinha, e voltou a pedir uma sequência de dentro do lote a
+  caminho, ou a seguinte à última dele.** O pedido não traz linhagem, e o que o lote tem antes da sequência pedida conta
+  como recebido. O nó recusa quando percebe a desconexão, a reconexão ou que ela se afirmou líder; se nada disso chegou
+  a ele, não tem como saber.
 - **A escrita que já tinha passado pela checagem de liderança e só foi gravada depois da troca de líder:** janela curta,
   fora da linha da cessão.
 
@@ -227,26 +231,31 @@ diferente. Ao voltar e a cada troca de líder, o seguidor compara a **última** 
 sequência, uma vez por tópico:
 
 ```
-NGRID_LEADER_DIVERGENCE node=node-b leader=node-a topic=map:orders seq=10003 localEpoch=12 leaderEpoch=13 localOperationId=<uuid> leaderOperationId=<uuid> (the last operation this node held is not the one the leader holds at that sequence, so their contents differ. Nothing was changed; this node keeps following)
+NGRID_LEADER_DIVERGENCE node=node-b leader=node-a topic=map:orders seq=10003 localEpoch=12 leaderEpoch=13 localOperationId=<uuid> leaderOperationId=<uuid> (the last operation this node held is not the one the leader holds at that sequence, so their contents differ. This check only warns: it changes nothing here)
 ```
 
-- **É só aviso.** O nó continua seguindo, elegível, e **continua diferente** até alguém agir. O acumulado é
+- **É só aviso.** A conferência não pede cópia nem muda a elegibilidade: o nó **continua diferente** até alguém agir, a
+  menos que já houvesse uma cópia do tópico pedida por outro motivo. O acumulado é
   `ReplicationManager.getLeaderDivergenceCount()`: qualquer valor acima de zero merece alarme.
 - **O que fazer:** o conteúdo que vale é o do líder atual. Antes de descartar o do seguidor, conferir se há nele escrita
   confirmada que o líder não tem. Depois, refazer o seguidor a partir de uma cópia completa do líder, **um nó por vez**,
   esperando cada um ficar em dia, e nunca no líder.
 - `NGRID_LEADER_DIVERGENCE_UNVERIFIED ... reason=<motivo>` (INFO, uma vez por tópico e mandato) diz que **não deu para
-  comparar**. Não quer dizer que são iguais:
+  comparar**. Não quer dizer que são iguais. Dois casos são esperados:
+  - **Depois de uma devolução**, no antigo líder, com `leaderPruned`: o novo líder instalou a cópia, e o log dele começa
+    depois da última sequência deste nó.
+  - **Em troca rápida de líder**, com `noAnswer` ou `notAsked`: a pergunta vale por um mandato. Se a resposta só chega
+    quando o mesmo líder já foi adotado de novo, e o nó avançou, ela não é aproveitada; o novo mandato faz a sua.
 
 | `reason` | Por quê |
 |:---|:---|
-| `leaderPruned` | o log do líder já não tem a sequência, ou começou depois dela (acabou de instalar uma cópia) |
+| `leaderPruned` | o log do líder já não tem a sequência, ou começou depois dela (acabou de instalar uma cópia, como numa devolução) |
 | `leaderHasNoRecord` | o líder respondeu sem a operação |
 | `noLocalRecord` | este nó não tem o registro no próprio log (acabou de instalar uma cópia, por exemplo) |
 | `leaderBehind` / `leaderDraining` | o líder ainda não chegou à sequência; a comparação continua pendente e pode avisar depois |
 | `localRewound` | este nó voltou atrás na sequência antes de comparar |
-| `noAnswer` | o líder não respondeu |
-| `notAsked` | o mandato acabou antes de a pergunta sair |
+| `noAnswer` | o líder não respondeu, ou o mandato acabou antes da resposta |
+| `notAsked` | o mandato acabou antes de o líder mandar o primeiro lote, que é quando a pergunta sai |
 
 Zero avisos **não prova** que as réplicas são iguais. A comparação não vê divergência antiga seguida de operações comuns
 (o que já divergiu antes da 8.16.0, por exemplo), nem a escrita que só o líder aplicou e não está no log dele.

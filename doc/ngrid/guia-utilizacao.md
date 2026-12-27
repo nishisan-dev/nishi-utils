@@ -783,18 +783,19 @@ O segundo número não é uma contagem de perdas: o real pode ser menor, ou zero
 nos pedidos de stream, e ele pode ter mais. Por isso há aviso à toa, por exemplo numa troca de líder limpa com escrita
 até o fim, seguida de uma cópia. O excesso não tem limite fixo: só fica dentro de um lote (`relayStreamFetchBatch`, 512
 por padrão) quando a origem da cópia já estava em dia com este nó na troca. Com três nós ou mais, ela pode ter recebido
-o resto de outro. Os dois números voltam a zero quando o nó reinicia, e o que ele produziu antes de reiniciar não gera
-aviso. Leitura das linhas, conferência e casos fora da cobertura:
+o resto de outro. Se ela busca com lote 1, nada conta como confirmado, e o número inclui escritas entregues. Os dois
+números voltam a zero quando o nó reinicia, e o que ele produziu antes de reiniciar não gera aviso. Leitura das linhas,
+conferência e casos fora da cobertura:
 [runbook](../runbooks/unstable_leader.md#o-que-pode-ter-sido-descartado).
 
 ### Seguidor diferente do líder (8.16.0)
 
 Atraso 0 não garante conteúdo igual: depois de uma troca de líder, um seguidor pode ter outra operação na mesma
 sequência. Ao voltar e a cada troca de líder, ele compara a última operação que tinha com a do líder. Se forem
-diferentes, emite
-`NGRID_LEADER_DIVERGENCE` em WARNING e soma em `ReplicationManager.getLeaderDivergenceCount()`. Vale um alarme para
-qualquer valor acima de zero: nada é corrigido automaticamente. Zero não prova que as réplicas são iguais, porque só a
-última sequência é comparada. O que fazer:
+diferentes, emite `NGRID_LEADER_DIVERGENCE` em WARNING e soma em `ReplicationManager.getLeaderDivergenceCount()`. Vale
+um alarme para qualquer valor acima de zero: o aviso não corrige nada. Zero não prova que as réplicas são iguais: só a
+última sequência é comparada, e uma troca rápida de líder pode terminar sem comparação, dita em INFO
+(`NGRID_LEADER_DIVERGENCE_UNVERIFIED`). O que fazer:
 [runbook](../runbooks/unstable_leader.md#seguidor-diferente-do-líder-ngrid_leader_divergence).
 
 ### Alert Engine
