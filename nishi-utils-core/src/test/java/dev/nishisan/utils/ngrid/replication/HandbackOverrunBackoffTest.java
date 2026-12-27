@@ -567,8 +567,9 @@ class HandbackOverrunBackoffTest {
         startAndAwaitGrant();
         candidateGivesUp(CANDIDATE);
         assertOverrun(1, List.of(" reason=copy-not-started ",
-                " candidateDeadline=handoverRequestTimeout|handoverSnapshotTimeout: ", "GRANT"),
-                List.of("does not fit", "Raise", "handoverMaxDuration"));
+                " candidateDeadline=handoverRequestTimeout|handoverSnapshotTimeout: ", "no chunk of the copy had been served",
+                "slow to capture the first chunk", "GRANT", "network", "log of the candidate"),
+                List.of("asked for no copy", "does not fit", "Raise", "handoverMaxDuration"));
     }
 
     @Test

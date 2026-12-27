@@ -1639,8 +1639,9 @@ NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextA
   nós, ou baixe a prioridade do nó que não consegue recebê-la. `served` mostra quantos blocos de cada tópico saíram, e
   `notFullyServed`, os tópicos que não terminaram. `notFullyServed=[]` quer dizer que o último bloco já tinha saído e o
   nó preferido ainda gravava a cópia: olhe o disco dele.
-- `reason=copy-not-started`: a devolução foi concedida e o nó preferido não pediu cópia nenhuma. A concessão pode ter se
-  perdido ou atrasado: olhe a rede entre os dois e o log do nó preferido. Aumentar o prazo não é o primeiro passo.
+- `reason=copy-not-started`: a devolução foi concedida, mas nenhum bloco da cópia tinha sido servido. Ou o interino demorou
+  a capturar o primeiro bloco, ou a concessão ou o pedido de cópia se perdeu ou atrasou. Olhe a carga e o disco do
+  interino, a rede entre os dois e o log do nó preferido. Aumentar o prazo não é o primeiro passo.
 - `reason=preparation`: o interino ainda preparava a devolução. Em geral é a aplicação demorando em
   `HandoverListener.onHandoverPrepare`.
 - `reason=local-applies`: antes de conceder, o interino precisa terminar de aplicar as escritas que já aceitou, e não
