@@ -36,6 +36,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -74,6 +75,8 @@ final class CoordinatorHarness implements AutoCloseable {
     private final Logger coordinatorLogger = Logger.getLogger(ClusterCoordinator.class.getName());
     private final Handler logCapture;
     private volatile long applied = 10L;
+    /** Recebe cada linha do coordenador, na thread que a registra; o que lançar sai de dentro do coordenador. */
+    volatile Consumer<String> onCoordinatorLog;
     /** Roda uma vez, enquanto o próximo batimento é montado, antes de ele dizer se o nó lidera. */
     final AtomicReference<Runnable> whileBuildingHeartbeat = new AtomicReference<>();
 
@@ -85,6 +88,10 @@ final class CoordinatorHarness implements AutoCloseable {
                 String message = String.valueOf(record.getMessage());
                 if (message.contains(" node=" + local.nodeId() + " ")) {
                     logged.add(message);
+                }
+                Consumer<String> hook = onCoordinatorLog;
+                if (hook != null) {
+                    hook.accept(message);
                 }
             }
 
