@@ -188,6 +188,17 @@ final class CoordinatorHarness implements AutoCloseable {
         field.setLong(coordinator, field.getLong(coordinator) - byMs);
     }
 
+    /**
+     * Espera o nó liderar com a replicação já avisada da troca e aceitando escrita. O coordenador troca o líder antes de
+     * avisar os ouvintes, e a escrita aceita entre uma coisa e outra é recusada na hora de receber a posição. Os avisos
+     * rodam com a trava da liderança, a mesma que o recálculo pega: ele só volta depois deles.
+     */
+    void awaitServing(ReplicationManager manager, String message) throws InterruptedException {
+        await(coordinator::isLeader, message);
+        coordinator.reevaluateLeadership();
+        await(() -> coordinator.isLeader() && !manager.isLeaderSyncing(), message);
+    }
+
     /** Cala os pares até a descida por isolamento e devolve o instante dela. */
     long loseEveryPeerUntilStepDown(NodeInfo... peers) throws InterruptedException {
         int before = views.size();

@@ -101,7 +101,7 @@ class ConfirmationAfterOwnPauseTest {
         node.start();
         node.say(SUBSTITUTE, false, 0L, 1L);
         node.say(THIRD, false, 0L, 1L);
-        await(() -> node.coordinator.isLeader() && !manager.isLeaderSyncing(), "deve liderar e servir");
+        node.awaitServing(manager, "deve liderar e servir");
     }
 
     @AfterEach
@@ -115,7 +115,7 @@ class ConfirmationAfterOwnPauseTest {
     void escritaPresaNaParadaNaoEConfirmadaEOMesmoNoSegueSemBuraco() throws Exception {
         writeAcrossAPause();
         await(() -> !node.coordinator.isLeader(), "deve descer ao acordar");
-        await(() -> node.coordinator.isLeader() && !manager.isLeaderSyncing(), "sem substituto, volta a liderar");
+        node.awaitServing(manager, "sem substituto, volta a liderar");
         assertEquals(OperationStatus.COMMITTED,
                 manager.replicate(TOPIC, "seguinte").get(5, TimeUnit.SECONDS).status());
         assertEquals(List.of("presa", "seguinte"), applied, "cada operação aplicada uma vez, em ordem");

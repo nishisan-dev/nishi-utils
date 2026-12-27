@@ -83,7 +83,7 @@ class QueuedRequestAfterOwnPauseTest {
         node.start();
         node.say(SENDER, false, 0L, 1L);
         node.say(THIRD, false, 0L, 1L);
-        await(() -> node.coordinator.isLeader() && !manager.isLeaderSyncing(), "deve liderar e servir");
+        node.awaitServing(manager, "deve liderar e servir");
         assertTrue(requestPut("antes").success(), "o líder saudável atende o pedido de outro nó");
         assertEquals(1L, manager.getGlobalSequence());
     }
