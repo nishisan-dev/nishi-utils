@@ -5204,7 +5204,8 @@ public class ReplicationManager
                 LOGGER.warning(() -> "Affinity handback: local applies still pending at the grant deadline;"
                         + " aborting and retaining leadership (issue tems#9, D11)");
                 finishHandoverAbort("pending local applies", true,
-                        drain == LocalAppliesDrain.DEADLINE_MISSED ? describePendingLocalApplies() : null);
+                        drain == LocalAppliesDrain.DEADLINE_MISSED
+                                ? describePendingLocalApplies(grantDeadline()) : null);
             }
             return;
         }
@@ -5298,8 +5299,32 @@ public class ReplicationManager
 
     private enum LocalAppliesDrain { DONE, DEADLINE_MISSED, INTERRUPTED }
 
+    private String grantDeadline() {
+        return "grantDeadlineMs=" + Math.min(config.handoverRequestTimeout().toMillis() / 2L,
+                config.operationTimeout().toMillis());
+    }
+
+    /**
+     * Why a handback that ran out of time did not finish, from how far this node got, and what to do about it.
+     *
+     * @param deadline the deadline that expired, as it goes to the log
+     */
+    private String describeOverrun(HandbackRole role, String deadline) {
+        if (role == HandbackRole.LEADER_PREPARING) {
+            // Local applies can take every thread of the executor, and then the preparation does not even start.
+            return hasPendingLocalApplies() ? describePendingLocalApplies(deadline)
+                    : "reason=preparation " + deadline + ": this node was still preparing the handback and nothing had"
+                    + " been granted. Make HandoverListener.onHandoverPrepare return sooner, or look for what keeps the"
+                    + " replication threads busy";
+        }
+        return handoverServed.isEmpty()
+                ? "reason=copy-not-started " + deadline + ": the handback was granted, but the candidate asked for no"
+                + " copy. The GRANT may have been lost or late: check the network between both nodes and the log of the candidate"
+                : describeUnfinishedCopy(deadline);
+    }
+
     /** The accepted operations this node has not applied yet, per topic, and what to do about them. */
-    private String describePendingLocalApplies() {
+    private String describePendingLocalApplies(String deadline) {
         Map<String, Integer> pendingByTopic = new TreeMap<>();
         for (PendingOperation operation : pending.values()) {
             if (!operation.isDone() && !operation.isLocallyApplied()) {
@@ -5318,20 +5343,20 @@ public class ReplicationManager
                 pendingByTopic.merge(topic, 1, Math::max);
             }
         });
-        return "reason=local-applies grantDeadlineMs="
-                + Math.min(config.handoverRequestTimeout().toMillis() / 2L, config.operationTimeout().toMillis())
+        return "reason=local-applies " + deadline
                 + " pendingByTopic=" + pendingByTopic + ": this node did not finish applying the writes it had already"
-                + " accepted before the grant deadline (the lower of half of handoverRequestTimeout and the replication"
-                + " operation timeout). Reduce the writes to these topics, or fix the slow disk or handler";
+                + " accepted, which the grant waits for (at most the lower of half of handoverRequestTimeout and the"
+                + " replication operation timeout). Reduce the writes to these topics, or fix the slow disk or handler";
     }
 
     /** What was copied to the candidate before the deadline, and what to do about it. */
-    private String describeUnfinishedCopy() {
+    private String describeUnfinishedCopy(String deadline) {
         Set<String> notServed = new TreeSet<>(handoverFrozenByTopic.keySet());
         notServed.removeIf(topic -> handoverServed.getOrDefault(topic, ServedChunks.NONE).last());
-        return "reason=copy handoverMaxDurationMs=" + config.handoverMaxDuration().toMillis() + " served="
-                + new TreeMap<>(handoverServed) + " notFullyServed=" + notServed + ": the copy does not fit the handback"
-                + " deadline. Raise handoverMaxDuration and handoverSnapshotTimeout on EVERY node, or lower the priority"
+        return "reason=copy " + deadline + " served=" + new TreeMap<>(handoverServed) + " notFullyServed=" + notServed
+                + (notServed.isEmpty() ? ": every chunk had been sent and the candidate was still writing its copy, which"
+                : ": the copy") + " does not fit the handback deadline."
+                + " Raise handoverMaxDuration and handoverSnapshotTimeout on EVERY node, or lower the priority"
                 + " of the candidate";
     }
 
@@ -5777,10 +5802,8 @@ public class ReplicationManager
             if (now - handbackStartedMs > config.handoverMaxDuration().toMillis()) {
                 LOGGER.warning(() -> "Affinity handback exceeded max duration; aborting and retaining"
                         + " leadership (candidate " + candidate + " did not complete in time)");
-                // Local applies can take every thread of the executor, and then the preparation does not even start.
-                finishHandoverAbort("handover timed out", true,
-                        role == HandbackRole.LEADER_PREPARING && hasPendingLocalApplies()
-                                ? describePendingLocalApplies() : describeUnfinishedCopy());
+                finishHandoverAbort("handover timed out", true, describeOverrun(role,
+                        "handoverMaxDurationMs=" + config.handoverMaxDuration().toMillis()));
                 return;
             }
             boolean candidateActive = candidate != null && coordinator.activeMembers().stream()
@@ -5973,6 +5996,12 @@ public class ReplicationManager
                 transport.local().nodeId(), target, new HandbackAbortPayload(reason)));
     }
 
+    /** The ABORT of a candidate does not say which of its deadlines expired: before the GRANT, only one can. */
+    private static String candidateDeadline(HandbackRole role) {
+        return "candidateDeadline=handoverRequestTimeout"
+                + (role == HandbackRole.LEADER_PREPARING ? "" : "|handoverSnapshotTimeout");
+    }
+
     private void handleHandbackAbort(ClusterMessage message) {
         HandbackAbortPayload payload = message.payload(HandbackAbortPayload.class);
         HandbackRole role = handbackRole.get();
@@ -5981,13 +6010,21 @@ public class ReplicationManager
         if (role == HandbackRole.NONE || role == HandbackRole.LEADER_ACCEPTING) {
             return;
         }
+        // 8.16.0: read after the role. clearHandover() clears them in the same order, so a handback that ended in
+        // between shows no peer, or the peer of the next one: the abort is not about the handback in progress.
+        NodeId peer = handbackPeer;
         String reason = payload.reason();
+        if (!message.source().equals(peer)) {
+            LOGGER.info(() -> "Affinity handback: ignoring an abort from " + message.source() + ", the handback in progress"
+                    + " is with " + peer + ": " + reason);
+            return;
+        }
         LOGGER.warning(() -> "Affinity handback aborted by peer " + message.source() + ": " + reason
                 + " (issue tems#9, D11)");
         if (role == HandbackRole.LEADER_PREPARING || role == HandbackRole.LEADER_SERVING) {
             // Do not echo an abort back.
             finishHandoverAbort("aborted by candidate: " + reason, false,
-                    CANDIDATE_TIMED_OUT.equals(reason) ? describeUnfinishedCopy() : null);
+                    CANDIDATE_TIMED_OUT.equals(reason) ? describeOverrun(role, candidateDeadline(role)) : null);
         } else {
             clearCandidateHandback("aborted by leader", true);
         }

@@ -521,7 +521,8 @@ public final class ReplicationConfig {
 
     /**
      * Cooldown after an aborted/timed-out handback before another attempt may engage (issue tems#9,
-     * D11) — prevents a pause loop against a candidate that cannot complete. Defaults to 60s.
+     * D11) — prevents a pause loop against a candidate that cannot complete. Defaults to 60s. Since 8.16.0 it
+     * doubles with each consecutive handback to the same candidate that misses its deadline, up to 1 hour.
      *
      * @return the handover re-engagement cooldown
      */
@@ -1228,6 +1229,8 @@ public final class ReplicationConfig {
 
         /**
          * Sets the cooldown after an aborted/timed-out handback before another attempt (issue tems#9, D11).
+         * Since 8.16.0 it doubles with each consecutive handback to the same candidate that misses its deadline, up to
+         * 1 hour (a longer cooldown is kept as configured).
          *
          * @param cooldown the cooldown (must not be negative)
          * @return this builder
