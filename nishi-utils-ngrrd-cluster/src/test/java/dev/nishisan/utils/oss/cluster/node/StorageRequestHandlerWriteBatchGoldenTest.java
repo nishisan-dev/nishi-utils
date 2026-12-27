@@ -135,16 +135,21 @@ class StorageRequestHandlerWriteBatchGoldenTest {
 
         WriteBatchResponse response = writeBatch(writes, epochs);
 
+        // f-dead-gen: o processo reiniciou e a posse da geração local ainda não foi confirmada; nada prova que a outra
+        // geração foi apagada, e a escrita é retentável.
+        String live = node.journal.get("f-dead-gen").generationId();
         assertEquals(List.of(
                 "a-ok=OK", "b-prepared=MIGRATING", "c-fenced=FENCED", "d-barrier=WRONG_OWNER",
-                "e-wrong-owner=WRONG_OWNER", "f-dead-gen=SERIES_DELETED", "g-plain=OK", "h-new=NOT_OPEN",
+                "e-wrong-owner=WRONG_OWNER", "f-dead-gen=MIGRATING", "g-plain=OK", "h-new=NOT_OPEN",
                 "i-quarantined=QUARANTINED", "j-ceded=WRONG_OWNER"), entries(response.statusBySeries()));
         assertEquals(List.of("d-barrier=" + OTHER, "e-wrong-owner=" + OTHER, "j-ceded=" + OTHER),
                 entries(response.ownerBySeries()));
         assertEquals(List.of(
                 "b-prepared=MIGRATING série=b-prepared nó=" + SELF,
                 "c-fenced=FENCED série=c-fenced epoch=4 atual=5",
-                "f-dead-gen=SERIES_DELETED série=f-dead-gen nó=" + SELF,
+                "f-dead-gen=MIGRATING série=f-dead-gen nó=" + SELF + ": exclusão da geração geracao-morta não "
+                        + "confirmada (geração local=" + live + ", fase=ACTIVE, decisão=OK(" + SELF + ", geração="
+                        + live + "))",
                 "i-quarantined=QUARANTINED série=i-quarantined nó=" + SELF + "; execute ngrrd-admin reconcile "
                         + SELF + " --adopt",
                 "j-ceded=WRONG_OWNER série=j-ceded nó=" + SELF), entries(response.errorBySeries()));
@@ -152,11 +157,12 @@ class StorageRequestHandlerWriteBatchGoldenTest {
 
         // Redirecionamento confirmado no líder (dono), depois a barreira de dono em lote só com as que precisam.
         assertEquals(List.of(List.of("e-wrong-owner"), List.of("a-ok", "d-barrier", "g-plain")), lookup.batches);
-        assertEquals(Map.of(SeriesStatus.MIGRATING, 1L, SeriesStatus.FENCED, 1L, SeriesStatus.WRONG_OWNER, 3L,
-                SeriesStatus.SERIES_DELETED, 1L, SeriesStatus.QUARANTINED, 1L, SeriesStatus.NOT_OPEN, 1L),
+        assertEquals(Map.of(SeriesStatus.MIGRATING, 2L, SeriesStatus.FENCED, 1L, SeriesStatus.WRONG_OWNER, 3L,
+                SeriesStatus.QUARANTINED, 1L, SeriesStatus.NOT_OPEN, 1L),
                 delta(errorsBefore, node.handler.metricsSnapshot().errorsByStatus()));
         assertEquals(3L, node.handler.metricsSnapshot().samplesWritten() - writtenBefore);
-        assertEquals(7L, node.handler.metricsSnapshot().samplesFailed() - failedBefore);
+        // As duas amostras de f-dead-gen não falharam: o cliente vai reenviá-las.
+        assertEquals(5L, node.handler.metricsSnapshot().samplesFailed() - failedBefore);
         Map<String, Long> handleDelta = delta(handleBefore, node.registry.handleMetrics());
         assertEquals(2L, handleDelta.getOrDefault("reopen.fromJournal", 0L));
         assertEquals(2L, handleDelta.getOrDefault("reopen.ownerConfirmations", 0L));
