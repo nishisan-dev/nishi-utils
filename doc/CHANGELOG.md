@@ -278,6 +278,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   o estado se desfazia no pedido seguinte do nó preferido ou na perda da liderança. O intervalo é de microssegundos, e o
   caso foi encontrado por leitura do código. Agora nada encerra a devolução enquanto ela está sendo aceita, e um erro
   inesperado no fim da devolução não impede mais o interino de descer nem o deixa congelado.
+- Durante uma devolução, o abort enviado por um nó que não é o par dela passa a ser ignorado, com uma linha `INFO`; antes
+  ele encerrava a devolução em curso.
 - `HandoverListener.onHandoverAborted` também é chamado, uma vez, quando a devolução acaba porque o interino perdeu a
   liderança para outro nó; o motivo diz isso. A aplicação que parou em `onHandoverPrepare` sai da pausa, mas o nó já é
   um seguidor.
