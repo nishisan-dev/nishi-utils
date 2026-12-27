@@ -26,9 +26,9 @@ import java.util.Objects;
  * o resultado da operação ({@link SeriesStatus#OK}) ou o status a responder no lugar dela, com a dica de dono.
  *
  * <p>Além de {@link SeriesStatus#NOT_OPEN} (série não aberta e sem definição para reabrir), a barreira de dono da
- * reabertura vinda do journal pode recusar com {@link SeriesStatus#WRONG_OWNER} (com o dono que o líder conhece),
- * {@link SeriesStatus#SERIES_DELETED} (outra geração) ou {@link SeriesStatus#MIGRATING}: o mesmo status que o OPEN
- * devolveria.</p>
+ * reabertura vinda do journal pode recusar com {@link SeriesStatus#WRONG_OWNER} (com o dono que o líder conhece) ou
+ * {@link SeriesStatus#MIGRATING} (migração ou exclusão em curso, sem placement ou outra geração no líder). Nunca com
+ * {@link SeriesStatus#SERIES_DELETED}: o líder pode estar atrasado, e nada disso prova a exclusão.</p>
  *
  * @param status      {@link SeriesStatus#OK} quando a operação rodou
  * @param ownerNodeId dono a informar ao cliente numa recusa (pode ser nulo)

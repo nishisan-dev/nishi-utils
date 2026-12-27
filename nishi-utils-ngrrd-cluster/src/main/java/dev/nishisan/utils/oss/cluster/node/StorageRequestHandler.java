@@ -270,6 +270,8 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
      * {@link #OWNER_CONFIRMATION_TIMEOUT}.
      */
     private static final Duration STALLED_CONFIRMATION_THRESHOLD = Duration.ofMillis(500);
+    /** Séries por consulta em {@link #confirmRemovedCopies}: cabem no prazo de uma. */
+    private static final int REMOVED_COPY_CONFIRMATION_BATCH = 500;
     /** Faixas do contador de geração de posse ({@link #ownershipGenerations}). */
     private static final int OWNERSHIP_GENERATION_STRIPES = 1024;
 
@@ -280,6 +282,10 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
     private static final Set<String> HANDLED_COMMANDS = Stream
             .concat(Commands.OWNER_COMMANDS.stream(), Stream.of(Commands.SERIES_EXISTS, Commands.SERIES_EXISTS_BATCH))
             .collect(Collectors.toUnmodifiableSet());
+
+    /** Gate de uma série sem entrada no journal num lote em que o líder já falhou: recusa retentável, sem ler nada. */
+    private static final SeriesLifecycleService.EntryGate LEADER_FAILED_GATE =
+            new SeriesLifecycleService.EntryGate(SeriesStatus.MIGRATING, null);
 
     /** Prazo padrão da espera do OPEN pelo commit síncrono (vínculo ou epoch): o {@code requestTimeout} padrão do nó. */
     static final Duration DEFAULT_DURABILITY_TIMEOUT = Duration.ofSeconds(20);
@@ -353,6 +359,12 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
      * cachear (nunca cacheia a mais).
      */
     private final AtomicLongArray ownershipGenerations = new AtomicLongArray(OWNERSHIP_GENERATION_STRIPES);
+    /** Respostas do líder sobre cópias removidas ({@link #removedCopyOwnership}); velhas, ainda valem até a renovação. */
+    private final ConcurrentMap<String, RemovedCopyAnswer> removedCopyAnswers = new ConcurrentHashMap<>();
+    /** Cópias removidas a confirmar, com o placement da réplica local na hora do pedido. */
+    private final ConcurrentMap<String, SeriesPlacement> removedCopiesToConfirm = new ConcurrentHashMap<>();
+    private final AtomicBoolean removedCopyConfirmationRunning = new AtomicBoolean();
+    private volatile long removedCopyCooldownUntilMs;
 
     public StorageRequestHandler(Transport transport, PlacementLookup placementLookup,
             SeriesHandleRegistry registry, BlobVolume volume, String seriesObjectPrefix, NodeId self,
@@ -381,15 +393,20 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         if (key == null) return awaitIfPending(dispatch(command, body));
         Object result;
         try (var guard = CoordinationLocks.acquire(registry.operationLock(key))) {
-            SeriesStatus blocked = registry.lifecycle() == null ? null : registry.lifecycle().gate(key, generation);
-            if (blocked != null) {
-                recordError(blocked);
-                String message = registry.lifecycle().message(blocked, key);
-                // Marca "cedida" com a réplica local noutro dono: WRONG_OWNER com a dica, como o redirecionamento comum.
-                String owner = blocked == SeriesStatus.WRONG_OWNER ? registry.lifecycle().custodyOwnerHint(key) : self.value();
-                if (body instanceof ReadRequest) return new ReadResponse(blocked, owner, null, message);
-                if (body instanceof ReadPresetRequest) return new ReadPresetResponse(blocked, owner, null, message);
-                return new SeriesStatusResponse(blocked, owner, message);
+            SeriesLifecycleService.GateRefusal gate = registry.lifecycle() == null ? null
+                    : registry.lifecycle().gateRefusal(key, generation);
+            if (gate != null) {
+                // CLOSE não consulta o dono: fechar uma série que não está mais aqui não precisa de prova.
+                Refusal refusal = command.equals(Commands.CLOSE) ? closeRefusal(key, gate)
+                        : gateRefusal(key, generation, gate, needsOwnership(gate)
+                                ? removedCopyOwnership(key, ownershipOrUnknown(key)) : null);
+                SeriesStatus blocked = refusal.status();
+                recordRefusal(key, blocked);
+                // WRONG_OWNER leva a dica do dono, como o redirecionamento comum.
+                String owner = blocked == SeriesStatus.WRONG_OWNER ? refusal.owner() : self.value();
+                if (body instanceof ReadRequest) return new ReadResponse(blocked, owner, null, refusal.message());
+                if (body instanceof ReadPresetRequest) return new ReadPresetResponse(blocked, owner, null, refusal.message());
+                return new SeriesStatusResponse(blocked, owner, refusal.message());
             }
             result = dispatch(command, body);
         }
@@ -489,11 +506,13 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 // MIGRATING logo abaixo, onde markMigrating e a cópia online também rodam.
                 long bornEpoch = fencing() != null && hasWriterEpoch(request) && !registry.isMigrating(request.seriesKey())
                         ? request.writerEpoch() : 0L;
-                SeriesStatus blocked = registry.lifecycle().beforeOpen(request.seriesKey(), generation, bornEpoch);
-                if (blocked != null) {
-                    recordError(blocked);
-                    String owner = blocked == SeriesStatus.WRONG_OWNER ? registry.lifecycle().ownerHint(request.seriesKey()) : self.value();
-                    return new SeriesStatusResponse(blocked, owner, registry.lifecycle().message(blocked, request.seriesKey()));
+                SeriesLifecycleService.OpenRefusal refusal = registry.lifecycle().openRefusal(request.seriesKey(),
+                        generation, bornEpoch);
+                if (refusal != null) {
+                    recordError(refusal.status());
+                    String owner = refusal.status() == SeriesStatus.WRONG_OWNER ? refusal.owner() : self.value();
+                    return new SeriesStatusResponse(refusal.status(), owner, registry.lifecycle().message(
+                            refusal.status(), request.seriesKey(), refusal.detail()));
                 }
             }
             if (registry.isMigrating(request.seriesKey())) {
@@ -696,7 +715,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
 
         // Dono de todas as séries do lote de uma vez: os redirecionamentos que precisam de confirmação no
         // líder saem numa única consulta (issue #177).
-        Map<String, Ownership> ownerships = ownershipBatch(writesBySeries.keySet(), null);
+        Map<String, Ownership> ownerships = ownershipBatch(writesBySeries.keySet(), null, true);
         // Gating do lote numa passada: o estado de cada série fica em vetores indexados pela posição dela no lote (a
         // ordem do LinkedHashMap), com uma consulta a ownerships por série. Os vetores de dono (owners), de admissão
         // (admittedAt) e a lista de admitidas são sempre alocados; só os vetores e mapas de recusa, adoção e
@@ -704,8 +723,14 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         int size = writesBySeries.size();
         Ownership[] owners = new Ownership[size];
         int index = 0;
-        for (String key : writesBySeries.keySet()) owners[index++] = ownerships.get(key);
-        SeriesStatus[] gates = null;
+        // Uma consulta ao líder já falhou neste lote: nenhuma outra leitura forte é tentada nele.
+        boolean leaderFailed = false;
+        for (String key : writesBySeries.keySet()) {
+            Ownership ownership = ownerships.get(key);
+            leaderFailed |= ownership == Ownership.UNKNOWN;
+            owners[index++] = ownership;
+        }
+        Refusal[] gates = null;
         WriterFencing.WriteDecision[] fenced = null;
         Map<String, Ownership> barrierRefusals = Map.of();
         WriterFencing fencing = fencing();
@@ -718,29 +743,36 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             index = 0;
             for (var series : writesBySeries.entrySet()) {
                 int i = index++;
-                SeriesStatus blocked = null;
-                for (SeriesWrite write : series.getValue()) {
-                    blocked = registry.lifecycle().gate(series.getKey(), write.generationId());
-                    if (blocked != null) break;
-                }
+                RefusedWrite refused = refusedWrite(series.getKey(), series.getValue());
+                Refusal blocked = refused == null ? null : gateRefusal(series.getKey(), refused,
+                        removedCopyOwnership(series.getKey(), owners[i]));
                 if (blocked == null) {
                     // Sem entrada no journal, receipts() cria a da geração do placement (e adota o epoch do lote nela):
                     // uma escrita de outra geração é recusada antes, sem criar nem semear a entrada, e o placement lido
                     // aqui é o mesmo com que receipts() cria a entrada (uma leitura só).
                     // Com a entrada já no journal (o caso comum) o gate não lê nada: o conjunto de gerações nem é montado.
+                    // Depois de uma falha do líder neste lote, a leitura nem é tentada: a espera não se soma por série.
                     SeriesLifecycleService.EntryGate entryGate = registry.lifecycle().journal().get(series.getKey()) != null
                             ? SeriesLifecycleService.EntryGate.NOT_READ
+                            : leaderFailed ? LEADER_FAILED_GATE
                             : registry.lifecycle().gateWithoutEntry(series.getKey(),
                                     series.getValue().stream().map(SeriesWrite::generationId)
                                             .collect(Collectors.toSet()));
-                    blocked = entryGate.status();
+                    boolean readFailed = entryGate.status() != null && entryGate.placement() == null;
+                    leaderFailed |= readFailed;
+                    // Sem a leitura, só continua valendo um redirecionamento já decidido que diz o dono: a ausência em
+                    // cache (WRONG_OWNER sem dono) não prova nada e responde MIGRATING.
+                    if (entryGate.status() != null && (!readFailed || owners[i].status() == SeriesStatus.OK
+                            || owners[i].owner() == null)) {
+                        blocked = entryRefusal(series.getKey(), entryGate);
+                    }
                     if (entryGate.placement() != null) {
                         if (gatePlacements == null) gatePlacements = new HashMap<>();
                         gatePlacements.put(series.getKey(), entryGate.placement());
                     }
                 }
                 if (blocked != null) {
-                    if (gates == null) gates = new SeriesStatus[size];
+                    if (gates == null) gates = new Refusal[size];
                     gates[i] = blocked;
                 }
             }
@@ -806,23 +838,18 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 for (var series : writesBySeries.entrySet()) {
                     int i = index++;
                     if (!admittedAt[i]) continue;
-                    for (var write : series.getValue()) {
-                        var blocked = registry.lifecycle().gate(series.getKey(), write.generationId());
-                        if (blocked != null) {
-                            if (gates == null) gates = new SeriesStatus[size];
-                            gates[i] = blocked;
-                        }
+                    RefusedWrite refused = refusedWrite(series.getKey(), series.getValue());
+                    if (refused != null) {
+                        if (gates == null) gates = new Refusal[size];
+                        gates[i] = gateRefusal(series.getKey(), refused, owners[i]);
                     }
                 }
             }
             catch (RuntimeException e) {
-                if (gates == null) gates = new SeriesStatus[size];
-                index = 0;
-                for (String key : writesBySeries.keySet()) {
-                    int i = index++;
-                    if (!admittedAt[i]) continue;
-                    gates[i] = SeriesStatus.ERROR;
-                    errorBySeries.put(key, describe(e));
+                if (gates == null) gates = new Refusal[size];
+                Refusal failure = new Refusal(SeriesStatus.ERROR, null, describe(e), true);
+                for (int i = 0; i < size; i++) {
+                    if (admittedAt[i]) gates[i] = failure;
                 }
             }
         }
@@ -830,16 +857,13 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         for (Map.Entry<String, List<SeriesWrite>> entry : writesBySeries.entrySet()) {
             int i = index++;
             String seriesKey = entry.getKey();
-            SeriesStatus blocked = gates == null ? null : gates[i];
+            Refusal blocked = gates == null ? null : gates[i];
             if (blocked != null) {
-                statusBySeries.put(seriesKey, blocked);
-                if (blocked == SeriesStatus.WRONG_OWNER) {
-                    String hint = registry.lifecycle().custodyOwnerHint(seriesKey);
-                    if (hint != null) ownerBySeries.put(seriesKey, hint);
-                }
-                errorBySeries.putIfAbsent(seriesKey, registry.lifecycle().message(blocked, seriesKey));
-                recordError(blocked);
-                samplesFailedCount.add(entry.getValue().size());
+                statusBySeries.put(seriesKey, blocked.status());
+                if (blocked.owner() != null) ownerBySeries.put(seriesKey, blocked.owner());
+                errorBySeries.put(seriesKey, blocked.message());
+                recordRefusal(seriesKey, blocked.status());
+                if (blocked.countsAsFailed()) samplesFailedCount.add(entry.getValue().size());
                 continue;
             }
             WriterFencing.WriteDecision fence = fenced == null ? null : fenced[i];
@@ -856,6 +880,10 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 statusBySeries.put(seriesKey, refusal.status());
                 if (refusal.owner() != null) {
                     ownerBySeries.put(seriesKey, refusal.owner());
+                }
+                String cause = barrierCause(refusal);
+                if (cause != null) {
+                    errorBySeries.put(seriesKey, registry.lifecycle().message(refusal.status(), seriesKey, cause));
                 }
                 recordRefusal(seriesKey, refusal.status());
                 continue;
@@ -1167,24 +1195,280 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
      * Recusa da barreira de dono para o placement do líder, ou {@code null} se ele confirma a reabertura.
      *
      * <p>Uma exclusão em curso ({@code deletion != null}) ainda pode ser abortada, então responde {@code MIGRATING}
-     * (retentável), como o gate local e o {@code beforeOpen} do lifecycle. {@code SERIES_DELETED} só sai depois de a
-     * exclusão ser efetivada: pelo gate local (fase {@code DELETED}/{@code FINISHED}) ou, aqui, quando o líder já
-     * mostra outra geração.</p>
+     * (retentável), como o gate local e o {@code beforeOpen} do lifecycle. {@code SERIES_DELETED} nunca sai daqui: nem a
+     * ausência de placement nem outra geração no líder provam que a geração do journal foi apagada (o líder pode estar
+     * atrasado), e as duas também respondem {@code MIGRATING}.</p>
      */
     private Ownership barrierRefusal(SeriesPlacement atLeader, String journalGeneration) {
-        if (atLeader == null) {
-            return Ownership.leader(SeriesStatus.WRONG_OWNER, null);
-        }
-        if (atLeader.deletion() != null || atLeader.state() == PlacementState.MIGRATING) {
-            return Ownership.leader(SeriesStatus.MIGRATING, atLeader.ownerNodeId());
+        if (atLeader == null || atLeader.deletion() != null || atLeader.state() == PlacementState.MIGRATING) {
+            return Ownership.leader(SeriesStatus.MIGRATING, atLeader);
         }
         if (!atLeader.isOwnedBy(self.value())) {
-            return Ownership.leader(SeriesStatus.WRONG_OWNER, atLeader.ownerNodeId());
+            return Ownership.leader(SeriesStatus.WRONG_OWNER, atLeader);
         }
         if (journalGeneration == null || !journalGeneration.equals(atLeader.generationId())) {
-            return Ownership.leader(SeriesStatus.SERIES_DELETED, atLeader.ownerNodeId());
+            return Ownership.leader(SeriesStatus.MIGRATING, atLeader);
         }
         return null;
+    }
+
+    /**
+     * Causa de uma recusa {@code MIGRATING} da barreira que não é migração nem exclusão em curso (sem placement, ou
+     * outra geração no líder), ou {@code null}.
+     */
+    private static String barrierCause(Ownership refusal) {
+        if (refusal.status() != SeriesStatus.MIGRATING) {
+            return null;
+        }
+        SeriesPlacement atLeader = refusal.placement();
+        return atLeader == null || (atLeader.deletion() == null && atLeader.state() == PlacementState.ACTIVE)
+                ? SeriesLifecycleService.leaderView(Optional.ofNullable(atLeader)) : null;
+    }
+
+    /**
+     * Resposta de uma recusa do lifecycle.
+     *
+     * @param owner          dono a informar ({@code null} = nenhum); só com {@code WRONG_OWNER}
+     * @param countsAsFailed se as amostras contam em {@code samplesFailed}; as recusas sem prova de exclusão não contam,
+     *                       porque o cliente reenvia as amostras
+     */
+    private record Refusal(SeriesStatus status, String owner, String message, boolean countsAsFailed) {
+    }
+
+    /** Se a resposta a {@code gate} depende da decisão de dono. */
+    private static boolean needsOwnership(SeriesLifecycleService.GateRefusal gate) {
+        return gate == SeriesLifecycleService.GateRefusal.DELETED_UNCONFIRMED
+                || gate == SeriesLifecycleService.GateRefusal.QUARANTINED;
+    }
+
+    /**
+     * {@link #ownership} sem propagar a falha da consulta: {@link Ownership#UNKNOWN} no lugar dela. Roda com o lock da
+     * série preso, como a consulta de toda operação aceita.
+     */
+    private Ownership ownershipOrUnknown(String seriesKey) {
+        return ownershipBatch(List.of(seriesKey), null, true).get(seriesKey);
+    }
+
+    /**
+     * Decisão de dono para a resposta de uma operação já recusada pelo gate, sem esperar o líder.
+     *
+     * <p>Quando a réplica local mostra neste nó a geração cuja cópia saiu daqui sem exclusão confirmada, vale a última
+     * resposta do líder, mesmo velha, e uma renovação em segundo plano serve ao próximo pedido: as travas do lote nunca
+     * esperam por ela. Sem resposta guardada fica a decisão da réplica, que dá {@code MIGRATING}. Não basta esperar a
+     * réplica alcançar o líder, porque um tópico retido contra ele pode mantê-la parada sem prazo.</p>
+     *
+     * <p>A resposta guardada nunca sai com {@code confirmedByLeader} e só escolhe entre as recusas retentáveis: não prova
+     * exclusão nem admite escrita.</p>
+     */
+    private Ownership removedCopyOwnership(String seriesKey, Ownership decision) {
+        SeriesPlacement replica = decision.placement();
+        if (decision.status() != SeriesStatus.OK || decision.confirmedByLeader() || replica == null
+                || !SeriesLifecycleService.removedWithoutProof(registry.lifecycle().journal().get(seriesKey), replica)
+                || placementLookup.localIsAuthoritative()) {
+            return decision;
+        }
+        RemovedCopyAnswer answer = removedCopyAnswers.get(seriesKey);
+        if (answer != null && !answer.replica().equals(replica)) {
+            // A réplica mudou desde a pergunta: a resposta pode ser anterior a ela.
+            removedCopyAnswers.remove(seriesKey, answer);
+            answer = null;
+        }
+        long now = clock.millis();
+        if (answer == null || now < answer.askedAtMs()
+                || now - answer.askedAtMs() >= CONFIRMED_PLACEMENT_TTL.toMillis()) {
+            if (removedCopiesToConfirm.size() < CONFIRMED_PLACEMENT_MAX_ENTRIES) {
+                removedCopiesToConfirm.put(seriesKey, replica);
+            }
+            startRemovedCopyConfirmation();
+        }
+        if (answer == null) {
+            return decision;
+        }
+        return answer.atLeader() == null ? Ownership.local(SeriesStatus.WRONG_OWNER, null)
+                : ownershipFromLeader(seriesKey, answer.atLeader(), false);
+    }
+
+    /** Inicia a confirmação das cópias removidas, se há o que perguntar, a quem, e nenhuma está em curso. */
+    private void startRemovedCopyConfirmation() {
+        if (removedCopiesToConfirm.isEmpty() || clock.millis() < removedCopyCooldownUntilMs
+                || !placementLookup.leaderKnown() || !removedCopyConfirmationRunning.compareAndSet(false, true)) {
+            return;
+        }
+        boolean started = false;
+        try {
+            Thread.ofVirtual().name("ngrrd-removed-copy-confirm").start(this::confirmRemovedCopies);
+            started = true;
+        } finally {
+            if (!started) removedCopyConfirmationRunning.set(false);
+        }
+    }
+
+    /**
+     * Pergunta ao líder pelas cópias removidas pendentes, em lotes, até não sobrar nenhuma ou uma consulta falhar. O
+     * cooldown é só daqui: uma falha não desliga as confirmações de redirecionamento das outras séries.
+     */
+    private void confirmRemovedCopies() {
+        try {
+            while (!removedCopiesToConfirm.isEmpty()) {
+                Map<String, SeriesPlacement> asked = new HashMap<>();
+                for (Map.Entry<String, SeriesPlacement> pending : removedCopiesToConfirm.entrySet()) {
+                    asked.put(pending.getKey(), pending.getValue());
+                    if (asked.size() == REMOVED_COPY_CONFIRMATION_BATCH) break;
+                }
+                long askedAt = clock.millis();
+                try {
+                    Map<String, SeriesPlacement> atLeader =
+                            placementLookup.placementsAtLeader(asked.keySet(), OWNER_CONFIRMATION_TIMEOUT);
+                    if (atLeader == null) {
+                        throw new IllegalStateException("consulta ao líder devolveu null");
+                    }
+                    if (removedCopyAnswers.size() + asked.size() > CONFIRMED_PLACEMENT_MAX_ENTRIES) {
+                        removedCopyAnswers.clear();
+                    }
+                    asked.forEach((key, replica) -> removedCopyAnswers.put(key,
+                            new RemovedCopyAnswer(atLeader.get(key), replica, askedAt)));
+                } finally {
+                    // Só agora, para os pedidos que chegam durante a consulta não a repetirem.
+                    asked.forEach(removedCopiesToConfirm::remove);
+                }
+            }
+        } catch (RuntimeException e) {
+            removedCopyCooldownUntilMs = clock.millis() + REDIRECT_CONFIRMATION_COOLDOWN.toMillis();
+            LOGGER.log(Level.FINE, "Falha ao confirmar no líder o dono de cópias removidas", e);
+        } finally {
+            removedCopyConfirmationRunning.set(false);
+        }
+        // Uma série que entrou entre a última volta e o fim acima não iniciou outra confirmação.
+        startRemovedCopyConfirmation();
+    }
+
+    /**
+     * Última resposta do líder sobre uma cópia removida.
+     *
+     * @param atLeader placement no líder, ou {@code null} se ele não conhece a série
+     * @param replica  placement da réplica local na hora da pergunta; outro na réplica descarta a resposta
+     */
+    private record RemovedCopyAnswer(SeriesPlacement atLeader, SeriesPlacement replica, long askedAtMs) {
+    }
+
+    /** A primeira escrita de {@code writes} barrada pelo gate do lifecycle, ou {@code null} (nada é alocado). */
+    private RefusedWrite refusedWrite(String seriesKey, List<SeriesWrite> writes) {
+        for (SeriesWrite write : writes) {
+            SeriesLifecycleService.GateRefusal gate = registry.lifecycle().gateRefusal(seriesKey, write.generationId());
+            if (gate != null) {
+                return new RefusedWrite(write.generationId(), gate);
+            }
+        }
+        return null;
+    }
+
+    /** Resposta à escrita {@code refused}, barrada pelo gate ({@link #refusedWrite}). */
+    private Refusal gateRefusal(String seriesKey, RefusedWrite refused, Ownership decision) {
+        return gateRefusal(seriesKey, refused.generationId(), refused.gate(), decision);
+    }
+
+    /** Geração da escrita barrada pelo gate do lifecycle e o motivo. */
+    private record RefusedWrite(String generationId, SeriesLifecycleService.GateRefusal gate) {
+    }
+
+    /**
+     * Resposta a uma recusa do gate. {@code SERIES_DELETED} é terminal no cliente (descarta as amostras), então só sai com
+     * prova positiva: a lápide confirmada ({@code DELETED}) ou a sucessora em serviço neste nó
+     * ({@link #unconfirmedStatus}). A quarentena só é terminal enquanto nada aponta outro dono.
+     *
+     * @param decision decisão de dono da série; só é lida se {@link #needsOwnership}
+     */
+    private Refusal gateRefusal(String seriesKey, String generation, SeriesLifecycleService.GateRefusal gate,
+            Ownership decision) {
+        SeriesLifecycleService lifecycle = registry.lifecycle();
+        return switch (gate) {
+            case CUSTODY_WRONG_OWNER -> new Refusal(gate.status(), lifecycle.custodyOwnerHint(seriesKey),
+                    lifecycle.message(gate.status(), seriesKey), true);
+            case CUSTODY_MIGRATING, DELETING, DELETED -> new Refusal(gate.status(), null,
+                    lifecycle.message(gate.status(), seriesKey), true);
+            case QUARANTINED -> {
+                SeriesStatus status = quarantinedStatus(decision);
+                yield new Refusal(status, status == SeriesStatus.WRONG_OWNER ? decision.owner() : null,
+                        lifecycle.message(status, seriesKey), status == SeriesStatus.QUARANTINED);
+            }
+            case DELETED_UNCONFIRMED -> {
+                SeriesLifecycleJournal.Entry entry = lifecycle.journal().get(seriesKey);
+                SeriesStatus status = unconfirmedStatus(seriesKey, generation, entry, decision);
+                boolean proven = status == SeriesStatus.SERIES_DELETED;
+                yield new Refusal(status, status == SeriesStatus.WRONG_OWNER ? decision.owner() : null,
+                        lifecycle.message(status, seriesKey, proven ? null : unconfirmedCause(generation, entry, decision)),
+                        proven);
+            }
+        };
+    }
+
+    /** Resposta de um {@code CLOSE} recusado pelo gate, sem consultar o dono. */
+    private Refusal closeRefusal(String seriesKey, SeriesLifecycleService.GateRefusal gate) {
+        SeriesStatus status = gate == SeriesLifecycleService.GateRefusal.DELETED_UNCONFIRMED
+                ? SeriesStatus.SERIES_DELETED : gate.status();
+        return new Refusal(status, status == SeriesStatus.WRONG_OWNER ? registry.lifecycle().custodyOwnerHint(seriesKey)
+                : null, registry.lifecycle().message(status, seriesKey), false);
+    }
+
+    /** Recusa de uma série sem entrada no journal ({@link SeriesLifecycleService#gateWithoutEntry}), com a causa. */
+    private Refusal entryRefusal(String seriesKey, SeriesLifecycleService.EntryGate gate) {
+        String owner = gate.status() == SeriesStatus.WRONG_OWNER
+                ? gate.placement().map(SeriesPlacement::ownerNodeId).orElse(null) : null;
+        return new Refusal(gate.status(), owner, registry.lifecycle().message(gate.status(), seriesKey,
+                SeriesLifecycleService.leaderView(gate.placement())), false);
+    }
+
+    /** Status de uma série em quarentena neste nó: retentável só se a decisão aponta outro dono ou uma mudança em curso. */
+    private static SeriesStatus quarantinedStatus(Ownership decision) {
+        if (decision == Ownership.UNKNOWN) {
+            return SeriesStatus.QUARANTINED;
+        }
+        if (decision.status() == SeriesStatus.WRONG_OWNER && decision.owner() != null) {
+            return SeriesStatus.WRONG_OWNER;
+        }
+        boolean deleting = decision.placement() != null && decision.placement().deletion() != null;
+        return decision.status() == SeriesStatus.MIGRATING || deleting ? SeriesStatus.MIGRATING : SeriesStatus.QUARANTINED;
+    }
+
+    /**
+     * Status de um pedido que o journal local não serve e cuja exclusão ele não prova. {@code SERIES_DELETED} só com a
+     * sucessora em serviço aqui: entrada {@code ACTIVE} de outra geração, com o placement da decisão na mesma geração
+     * dela, sem exclusão em curso, e com a posse confirmada: pelo líder nesta mesma decisão, ou neste processo, que
+     * serve a série com a definição em memória (só entra lá por um OPEN ou por uma reabertura confirmada no líder). Uma
+     * entrada que só veio do journal não basta, tenha ou não vínculo persistido. O resto segue a decisão de dono e é
+     * sempre retentável; a ausência de placement não prova nada. {@code NOT_OPEN} manda o cliente reabrir, então não sai
+     * para a cópia removida cujo {@code OPEN} seria recusado ({@link SeriesLifecycleService#removedWithoutProof}).
+     */
+    private SeriesStatus unconfirmedStatus(String seriesKey, String generation, SeriesLifecycleJournal.Entry entry,
+            Ownership decision) {
+        SeriesPlacement placement = decision.placement();
+        if (decision.status() == SeriesStatus.WRONG_OWNER && decision.owner() != null) {
+            return SeriesStatus.WRONG_OWNER;
+        }
+        if (decision.status() != SeriesStatus.OK || placement == null) {
+            return SeriesStatus.MIGRATING;
+        }
+        if (generation != null && entry.phase() == SeriesLifecycleJournal.Phase.ACTIVE && placement.deletion() == null
+                && placement.generationId().equals(entry.generationId())
+                && (decision.confirmedByLeader() || registry.cachedYaml(seriesKey).isPresent())) {
+            return SeriesStatus.SERIES_DELETED;
+        }
+        if (placement.deletion() != null || placement.state() == PlacementState.MIGRATING
+                || SeriesLifecycleService.removedWithoutProof(entry, placement)) {
+            return SeriesStatus.MIGRATING;
+        }
+        // Este nó é o dono: sem geração no pedido, ou com a que o catálogo mostra, basta reabrir.
+        return generation == null || generation.equals(placement.generationId())
+                ? SeriesStatus.NOT_OPEN : SeriesStatus.MIGRATING;
+    }
+
+    private static String unconfirmedCause(String generation, SeriesLifecycleJournal.Entry entry, Ownership decision) {
+        SeriesPlacement placement = decision.placement();
+        String decided = decision == Ownership.UNKNOWN ? "indisponível" : decision.status() + (placement == null
+                ? "(sem placement)" : "(" + placement.ownerNodeId() + ", geração=" + placement.generationId() + ")");
+        return "exclusão " + (generation == null ? "não confirmada para um pedido sem geração"
+                : "da geração " + generation + " não confirmada") + " (geração local=" + entry.generationId() + ", fase="
+                + entry.phase() + ", decisão=" + decided + ")";
     }
 
     /** Dono a informar numa recusa: o da barreira, ou este nó para {@code NOT_OPEN}. */
@@ -1242,7 +1526,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
     }
 
     private Ownership ownership(String seriesKey, SeriesPlacement placementHint) {
-        return ownershipBatch(List.of(seriesKey), placementHint).get(seriesKey);
+        return ownershipBatch(List.of(seriesKey), placementHint, false).get(seriesKey);
     }
 
     /**
@@ -1270,15 +1554,37 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
      * para reabrir e a operação responde {@code NOT_OPEN}; o cliente reabre e o {@code OPEN} abre o objeto
      * já commitado (presente no volume, nada é criado).</p>
      *
-     * @param hintForSingle {@code placementHint} de um {@code OPEN} (só faz sentido com uma chave)
+     * <p><strong>Custo com o líder fora.</strong> A consulta roda com os locks das séries do pedido presos, e uma falha
+     * da leitura forte não abre cooldown (só a da confirmação em lote abre). Num lote com uma série retida sem prova de
+     * exclusão e sem placement na réplica local, cada {@code WRITE_BATCH} paga uma consulta que falha (até o prazo
+     * da operação no NGrid), e as outras séries do lote esperam por ela.</p>
+     *
+     * @param hintForSingle   {@code placementHint} de um {@code OPEN} (só faz sentido com uma chave)
+     * @param tolerateFailure {@code true}: a falha da leitura forte de uma série vira {@link Ownership#UNKNOWN} nela, em
+     *                        vez de derrubar as demais, e depois da primeira o líder não é mais consultado nesta chamada
+     *                        (as séries que dependeriam dele também ficam {@code UNKNOWN}, e os redirecionamentos, com a
+     *                        réplica local); {@code false}: a exceção sai para quem chamou
      */
-    private Map<String, Ownership> ownershipBatch(Collection<String> seriesKeys, SeriesPlacement hintForSingle) {
+    private Map<String, Ownership> ownershipBatch(Collection<String> seriesKeys, SeriesPlacement hintForSingle,
+            boolean tolerateFailure) {
         Map<String, Ownership> decisions = new LinkedHashMap<>();
         Map<String, SeriesPlacement> toConfirm = new LinkedHashMap<>();
         long now = clock.millis();
         Boolean authoritative = null;
+        boolean leaderFailed = false;
         for (String seriesKey : seriesKeys) {
-            LocalDecision local = localOwnership(seriesKey, hintForSingle);
+            LocalDecision local;
+            try {
+                local = localOwnership(seriesKey, hintForSingle, !leaderFailed);
+            } catch (RuntimeException e) {
+                if (!tolerateFailure) {
+                    throw e;
+                }
+                leaderFailed = true;
+                LOGGER.log(Level.FINE, e, () -> "Falha ao decidir o dono de " + seriesKey
+                        + "; sem consultar o líder para o resto do lote");
+                local = LocalDecision.UNKNOWN;
+            }
             decisions.put(seriesKey, local.ownership());
             if (local.redirectPlacement() == null) {
                 continue;
@@ -1300,7 +1606,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         if (toConfirm.isEmpty()) {
             return decisions;
         }
-        ConfirmationPermit permit = tryBeginConfirmation();
+        ConfirmationPermit permit = leaderFailed ? null : tryBeginConfirmation();
         if (permit == null) {
             // Sem líder conhecido, em cooldown, com uma consulta presa ou com a sonda já em curso: a réplica
             // local responde (comportamento da 8.6.0) sem pagar o prazo da consulta.
@@ -1364,6 +1670,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         ownershipGenerations.incrementAndGet(generationStripe(seriesKey));
         confirmedPlacements.remove(seriesKey);
         negativeLookupCacheExpiryMs.remove(seriesKey);
+        removedCopyAnswers.remove(seriesKey);
     }
 
     private static int generationStripe(String seriesKey) {
@@ -1374,15 +1681,18 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
      * Decisão de dono só com informação local (réplica eventual do catálogo e registry), ou a consulta
      * forte dos caminhos que já a faziam (série esquecida, réplica vazia). Um redirecionamento derivado
      * da réplica local volta marcado para confirmação no líder ({@link #ownershipBatch}).
+     *
+     * @param askLeader {@code false} = o líder acabou de falhar neste lote: onde a consulta forte seria feita, a decisão
+     *                  é {@link LocalDecision#UNKNOWN}
      */
-    private LocalDecision localOwnership(String seriesKey, SeriesPlacement placementHint) {
+    private LocalDecision localOwnership(String seriesKey, SeriesPlacement placementHint, boolean askLeader) {
         if (registry.isMigrationFrozen(seriesKey)) {
             return LocalDecision.decided(Ownership.local(SeriesStatus.MIGRATING, null));
         }
         Optional<SeriesPlacement> placement = placementLookup.placementLocal(seriesKey);
         if (registry.isForgotten(seriesKey)) {
             if (placement.isEmpty() || placement.get().isOwnedBy(self.value())) {
-                return LocalDecision.decided(ownershipForgotten(seriesKey));
+                return askLeader ? LocalDecision.decided(ownershipForgotten(seriesKey)) : LocalDecision.UNKNOWN;
             }
             // Issue #174: a réplica local já mostra outro dono — convergiu para além do FINISH, então a
             // marca não protege mais nada. Descarta e segue pelo caminho normal (redirecionamento pela
@@ -1393,17 +1703,18 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             SeriesPlacement current = placement.get();
             if (current.state() == PlacementState.MIGRATING) {
                 if (self.value().equals(current.ownerNodeId()) && registry.isCopying(seriesKey)) {
-                    return LocalDecision.decided(Ownership.local(SeriesStatus.OK, current.ownerNodeId()));
+                    return LocalDecision.decided(Ownership.local(SeriesStatus.OK, current));
                 }
                 return LocalDecision.redirect(SeriesStatus.MIGRATING, current);
             }
             if (!current.isOwnedBy(self.value())) {
                 return LocalDecision.redirect(SeriesStatus.WRONG_OWNER, current);
             }
-            return LocalDecision.decided(Ownership.local(SeriesStatus.OK, current.ownerNodeId()));
+            return LocalDecision.decided(Ownership.local(SeriesStatus.OK, current));
         }
         if (registry.isOpen(seriesKey)) {
-            return LocalDecision.decided(Ownership.local(SeriesStatus.OK, self.value()));
+            // Réplica local vazia com a série aberta aqui: OK sem placement.
+            return LocalDecision.decided(Ownership.local(SeriesStatus.OK, null));
         }
         // Seção 0 do M3 (achado do Refuter do M2, reproduzido A/B): sob churn de liderança, o líder
         // pode não encontrar no catálogo uma série já colocada (réplica local do novo líder ainda
@@ -1435,6 +1746,9 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             // item 7 (achado do Refuter): entrada expirada por tempo — remove já aqui em vez de
             // deixá-la parada no mapa até uma eventual nova consulta desta MESMA série.
             negativeLookupCacheExpiryMs.remove(seriesKey, negativeCacheExpiry);
+        }
+        if (!askLeader) {
+            return LocalDecision.UNKNOWN;
         }
         Optional<SeriesPlacement> strong = placementLookup.placementStrong(seriesKey);
         if (strong.isEmpty()) {
@@ -1544,7 +1858,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         } else {
             status = current.isOwnedBy(self.value()) ? SeriesStatus.OK : SeriesStatus.WRONG_OWNER;
         }
-        return new Ownership(status, current.ownerNodeId(), fresh);
+        return new Ownership(status, current, fresh);
     }
 
     /**
@@ -1629,28 +1943,41 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
     }
 
     /**
-     * Resultado da checagem de dono: status a responder e o dono conhecido (pode ser {@code null}).
+     * Resultado da checagem de dono: status a responder e o placement que o decidiu.
      *
+     * @param placement         placement usado na decisão; {@code null} se ela não veio de um (série ausente, congelada ou
+     *                          aberta com a réplica local vazia)
      * @param confirmedByLeader {@code true} quando a decisão veio agora do líder ({@link PlacementLookup#placementStrong}
      *                          ou {@link PlacementLookup#placementsAtLeader}) — o {@code OPEN} com criação não
      *                          repete a consulta; sempre {@code false} para uma resposta do
      *                          {@link #confirmedPlacements} (issue #174)
      */
-    private record Ownership(SeriesStatus status, String owner, boolean confirmedByLeader) {
+    private record Ownership(SeriesStatus status, SeriesPlacement placement, boolean confirmedByLeader) {
+
+        /**
+         * A consulta ao líder falhou e nada local decide: responde {@code MIGRATING} (retentável). Comparada por
+         * identidade.
+         */
+        static final Ownership UNKNOWN = new Ownership(SeriesStatus.MIGRATING, null, false);
+
+        /** Dono conhecido, ou {@code null}. */
+        String owner() {
+            return placement == null ? null : placement.ownerNodeId();
+        }
 
         /** Mesma resposta ao cliente (status e dono), independentemente da origem da decisão. */
         boolean sameAnswerAs(Ownership other) {
-            return status == other.status && Objects.equals(owner, other.owner);
+            return status == other.status && Objects.equals(owner(), other.owner());
         }
 
         /** Decisão tomada só com informação local (réplica eventual ou registry). */
-        static Ownership local(SeriesStatus status, String owner) {
-            return new Ownership(status, owner, false);
+        static Ownership local(SeriesStatus status, SeriesPlacement placement) {
+            return new Ownership(status, placement, false);
         }
 
         /** Decisão confirmada pelo líder. */
-        static Ownership leader(SeriesStatus status, String owner) {
-            return new Ownership(status, owner, true);
+        static Ownership leader(SeriesStatus status, SeriesPlacement placement) {
+            return new Ownership(status, placement, true);
         }
     }
 
@@ -1661,12 +1988,15 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
      */
     private record LocalDecision(Ownership ownership, SeriesPlacement redirectPlacement) {
 
+        /** Sem decisão: {@link Ownership#UNKNOWN}. */
+        static final LocalDecision UNKNOWN = new LocalDecision(Ownership.UNKNOWN, null);
+
         static LocalDecision decided(Ownership ownership) {
             return new LocalDecision(ownership, null);
         }
 
         static LocalDecision redirect(SeriesStatus status, SeriesPlacement replica) {
-            return new LocalDecision(Ownership.local(status, replica.ownerNodeId()), replica);
+            return new LocalDecision(Ownership.local(status, replica), replica);
         }
     }
 

@@ -75,6 +75,25 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   limita a espera por líder que recusa e restringe o corte ao `reconcile`.
 - Marcadores `NGRRD_DELETE_PARTICIPANT_ABSENT` e `NGRRD_DELETE_STUCK`.
 
+#### `SERIES_DELETED` só com prova da exclusão
+- **Correção de perda de amostras.** Um storage que só tinha a lápide de uma geração anterior, ou cujo líder estava
+  atrasado, respondia `SERIES_DELETED` a uma escrita da geração viva, e o cliente descartava as amostras. Agora a
+  resposta só sai com a lápide confirmada daquela geração ou com a sucessora em serviço no próprio nó. Sem prova, o
+  nó responde pela decisão de dono (`WRONG_OWNER`, `NOT_OPEN` ou `MIGRATING`), sempre retentável. A ausência de
+  placement no líder nunca prova a exclusão: a resposta é `MIGRATING`, ou `WRONG_OWNER` sem dono (como antes) quando o
+  journal do nó tem a série `ACTIVE` na geração do pedido. `WRONG_OWNER` sem dono é retentável no storage, mas o cliente
+  encerra o handle se o líder também não conhece a série: com `SERIES_DELETED` e as amostras retidas, se a réplica do
+  cliente já perdeu a série; com `QUARANTINED` e as amostras pendentes descartadas, se ela ainda a mostra (o arquivo fica
+  no nó, e `reconcile <nó> --adopt --series <chave>` o recupera). Vale para escrita, leitura, `checkpoint`, `flush` e
+  `open`; `close` não muda.
+- Uma série cuja cópia saiu do nó por `reconcile --purge-orphans`, com o catálogo voltando a mostrá-la nele, responde
+  `MIGRATING` em todas as operações, como no `open`, e não ocupa o pool de reabertura do cliente. O nó confere o dono no
+  líder em segundo plano, sem segurar o lote nem as outras séries dele.
+- Série em quarentena num nó redireciona se outro nó é o dono, em vez de responder `QUARANTINED`.
+- Num lote de escrita, a falha da consulta ao líder afeta só as séries que dependem dela, e não o lote inteiro.
+- Uma série apagada de verdade sem prova no nó retém as amostras no cliente até a aplicação reabri-la: veja o
+  [guia de operação](oss/ngrrd-cluster-operacao.md#série-apagada-sem-prova-no-nó). Só nós 8.16 têm a correção.
+
 #### Registrador de época do escritor (T14/T15)
 - Registrador com votantes **no próprio quórum**: a configuração de votantes fica gravada no registrador (formato
   v2, `writer-epoch.state`), sem depender do catálogo. Sem bootstrap nem admissão automáticos.
