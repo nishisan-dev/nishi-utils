@@ -90,6 +90,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `MIGRATING` em todas as operações, como no `open`, e não ocupa o pool de reabertura do cliente. O nó confere o dono no
   líder em segundo plano, sem segurar o lote nem as outras séries dele.
 - Série em quarentena num nó redireciona se outro nó é o dono, em vez de responder `QUARANTINED`.
+- O log de nova tentativa do cliente e o erro final de `open`, leitura, `flush` e `checkpoint` trazem a causa que o
+  storage mandou, cortada em 300 caracteres.
 - Num lote de escrita, a falha da consulta ao líder afeta só as séries que dependem dela, e não o lote inteiro.
 - Uma série apagada de verdade sem prova no nó retém as amostras no cliente até a aplicação reabri-la: veja o
   [guia de operação](oss/ngrrd-cluster-operacao.md#série-apagada-sem-prova-no-nó). Só nós 8.16 têm a correção.

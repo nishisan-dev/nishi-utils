@@ -572,6 +572,25 @@ class StorageRequestHandlerDeletedProofTest {
     }
 
     @Test
+    void recusaDaBarreiraDeDonoLevaACausaEmCadaComando() throws Exception {
+        String absent = "s-barreira-sem-placement";
+        String newer = "s-barreira-mais-nova";
+        for (String key : List.of(absent, newer)) openAt(key, G1);
+        restart();
+        leader.remove(absent);
+        leader.put(newer, placement(SELF, G2));
+
+        for (String command : HANDLE_COMMANDS) {
+            Answer missing = call(command, absent, G1);
+            assertEquals(SeriesStatus.MIGRATING, missing.status(), command);
+            assertTrue(missing.message().contains("sem placement no líder"), command + ": " + missing.message());
+            Answer other = call(command, newer, G1);
+            assertEquals(SeriesStatus.MIGRATING, other.status(), command);
+            assertTrue(other.message().contains("o líder mostra a geração " + G2), command + ": " + other.message());
+        }
+    }
+
+    @Test
     void openDeOutraGeracaoSegueOPlacementDoLider() throws Exception {
         String elsewhere = "s-open-outro-no";
         placeEverywhere(elsewhere, placement(OTHER, G2));

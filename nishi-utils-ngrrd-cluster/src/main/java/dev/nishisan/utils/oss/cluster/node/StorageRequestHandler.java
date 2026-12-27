@@ -980,7 +980,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             if (!pending.isOk()) {
                 recordLatency(latency, startNanos);
                 recordRefusal(seriesKey, pending.status());
-                return new SeriesStatusResponse(pending.status(), ownerOf(pending), null);
+                return new SeriesStatusResponse(pending.status(), ownerOf(pending), pending.message());
             }
             return new PendingCheckpoint(this, pending.value(), startNanos, latency, successes);
         } catch (RuntimeException e) {
@@ -1051,7 +1051,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             readLatency.record(System.nanoTime() - startNanos);
             if (!result.isOk()) {
                 recordRefusal(request.seriesKey(), result.status());
-                return new ReadResponse(result.status(), ownerOf(result), null, null);
+                return new ReadResponse(result.status(), ownerOf(result), null, result.message());
             }
             return new ReadResponse(SeriesStatus.OK, self.value(), result.value(), null);
         } catch (RuntimeException e) {
@@ -1078,7 +1078,7 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
             readLatency.record(System.nanoTime() - startNanos);
             if (!results.isOk()) {
                 recordRefusal(request.seriesKey(), results.status());
-                return new ReadPresetResponse(results.status(), ownerOf(results), null, null);
+                return new ReadPresetResponse(results.status(), ownerOf(results), null, results.message());
             }
             return new ReadPresetResponse(SeriesStatus.OK, self.value(), results.value(), null);
         } catch (RuntimeException e) {
@@ -1118,7 +1118,9 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
         }
         Ownership refusal = ownerBarrier(List.of(seriesKey)).get(seriesKey);
         if (refusal != null) {
-            return ReopenOutcome.refused(refusal.status(), refusal.owner());
+            String cause = barrierCause(refusal);
+            return ReopenOutcome.refused(refusal.status(), refusal.owner(), cause == null ? null
+                    : registry.lifecycle().message(refusal.status(), seriesKey, cause));
         }
         if (registry.reopenIfKnown(seriesKey).isEmpty()) {
             return ReopenOutcome.notOpen();

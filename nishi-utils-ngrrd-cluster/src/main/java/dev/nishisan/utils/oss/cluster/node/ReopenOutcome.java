@@ -32,25 +32,26 @@ import java.util.Objects;
  *
  * @param status      {@link SeriesStatus#OK} quando a operação rodou
  * @param ownerNodeId dono a informar ao cliente numa recusa (pode ser nulo)
+ * @param message     causa da recusa a mandar ao cliente, ou {@code null}
  * @param value       resultado da operação; só com {@link SeriesStatus#OK}
  * @param <R>         tipo do resultado
  */
-record ReopenOutcome<R>(SeriesStatus status, String ownerNodeId, R value) {
+record ReopenOutcome<R>(SeriesStatus status, String ownerNodeId, String message, R value) {
 
     ReopenOutcome {
         Objects.requireNonNull(status, "status");
     }
 
     static <R> ReopenOutcome<R> ok(R value) {
-        return new ReopenOutcome<>(SeriesStatus.OK, null, value);
+        return new ReopenOutcome<>(SeriesStatus.OK, null, null, value);
     }
 
     static <R> ReopenOutcome<R> notOpen() {
-        return new ReopenOutcome<>(SeriesStatus.NOT_OPEN, null, null);
+        return new ReopenOutcome<>(SeriesStatus.NOT_OPEN, null, null, null);
     }
 
-    static <R> ReopenOutcome<R> refused(SeriesStatus status, String ownerNodeId) {
-        return new ReopenOutcome<>(status, ownerNodeId, null);
+    static <R> ReopenOutcome<R> refused(SeriesStatus status, String ownerNodeId, String message) {
+        return new ReopenOutcome<>(status, ownerNodeId, message, null);
     }
 
     boolean isOk() {

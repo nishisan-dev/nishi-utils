@@ -415,9 +415,11 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
                     if (retry.deadline.singleAttempt()) {
                         // Tentativa única: sem laço; o dispatcher tenta de novo depois do backoff.
                         throw new NgrrdClusterException(ErrorCode.REMOTE_ERROR, "tentativa única de reabertura de "
-                                + seriesKey + " em " + candidateOwner + " respondeu " + response.status());
+                                + seriesKey + " em " + candidateOwner + " respondeu " + response.status()
+                                + StorageCause.suffix(response.message()));
                     }
-                    retry.pause(Commands.OPEN, candidateOwner, response.status(), response.ownerNodeId());
+                    retry.pause(Commands.OPEN, candidateOwner, response.status(), response.ownerNodeId(),
+                            response.message());
                     if (response.status() == SeriesStatus.WRONG_OWNER) {
                         noteWrongOwner(candidateOwner, response.ownerNodeId(), retry);
                     }
@@ -1003,7 +1005,7 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         switch (status) {
             case SERIES_DELETED, QUARANTINED -> throw terminal(status, message);
             case WRONG_OWNER, NOT_OPEN, MIGRATING -> {
-                retry.pause(command, target, status, ownerNodeId);
+                retry.pause(command, target, status, ownerNodeId, message);
                 if (status == SeriesStatus.WRONG_OWNER) {
                     noteWrongOwner(target, ownerNodeId, retry);
                 } else if (status == SeriesStatus.MIGRATING && target.equals(retry.confirmedOwner)) {
@@ -1029,6 +1031,8 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
         private final OperationDeadline deadline;
         private int attempts;
         private SeriesStatus lastStatus;
+        /** Mensagem do storage junto de {@link #lastStatus}, ou {@code null}. */
+        private String lastCause;
         /** Nós que responderam {@code WRONG_OWNER} com dono informado nesta operação, na ordem. */
         private final Set<String> redirectedBy = new LinkedHashSet<>();
         /**
@@ -1075,19 +1079,27 @@ public final class RemoteSeriesHandle implements NgrrdHandle {
             long remainingMs = deadline.remainingMs(node);
             if (remainingMs <= 0) {
                 if (deadline.extended()) {
-                    throw deadline.maintenanceTimeout(null);
+                    throw maintenanceExpired();
                 }
                 ErrorCode code = lastStatus == SeriesStatus.MIGRATING ? ErrorCode.MIGRATING
                         : lastStatus == SeriesStatus.WRONG_OWNER ? ErrorCode.WRONG_OWNER
                         : lastStatus == SeriesStatus.NOT_LEADER ? ErrorCode.NO_LEADER : ErrorCode.TIMEOUT;
                 throw new NgrrdClusterException(code, "prazo de retentativa esgotado em " + operation
-                        + " de " + seriesKey + " (último status: " + lastStatus + ")");
+                        + " de " + seriesKey + " (último status: " + lastStatus + StorageCause.suffix(lastCause) + ")");
             }
             return Duration.ofMillis(remainingMs);
         }
 
-        private void pause(String command, String target, SeriesStatus status, String ownerHint) {
+        /** Estouro do prazo estendido por manutenção, com a causa da última recusa, se houver. */
+        private NgrrdClusterException maintenanceExpired() {
+            NgrrdClusterException timeout = deadline.maintenanceTimeout(null);
+            return lastCause == null ? timeout : new NgrrdClusterException(timeout.code(), timeout.getMessage()
+                    + " (último status: " + lastStatus + StorageCause.suffix(lastCause) + ")");
+        }
+
+        private void pause(String command, String target, SeriesStatus status, String ownerHint, String cause) {
             lastStatus = status;
+            lastCause = cause;
             attempts++;
             LOGGER.log(Level.FINE, () -> "Retry " + operation + " series=" + seriesKey + " command=" + command
                     + " target=" + target + " status=" + status + " ownerHint=" + ownerHint

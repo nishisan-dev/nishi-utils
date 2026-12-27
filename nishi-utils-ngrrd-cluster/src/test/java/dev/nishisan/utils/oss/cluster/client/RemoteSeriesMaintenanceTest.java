@@ -127,6 +127,24 @@ class RemoteSeriesMaintenanceTest {
     }
 
     @Test
+    void estouroDaManutencaoLevaACausaDaUltimaRecusa() {
+        RemoteSeriesHandle handle = handle();
+        inMaintenance.add("a");
+        responder = command -> {
+            clock.advance(50L);
+            return new SeriesStatusResponse(SeriesStatus.MIGRATING, "a", "cópia removida\n" + "x".repeat(20_000));
+        };
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, handle::checkpoint);
+
+        assertEquals(ErrorCode.TIMEOUT, failure.code());
+        assertTrue(failure.getMessage().startsWith(MAINTENANCE_MESSAGE
+                + " (último status: MIGRATING; causa: cópia removida xxx"), failure.getMessage());
+        assertTrue(failure.getMessage().length() < 600, "tamanho da mensagem: " + failure.getMessage().length());
+        assertEquals(MAINTENANCE_TIMEOUT.toMillis(), clock.millis());
+    }
+
+    @Test
     void checkpointQueConcluiDepoisDoOffComTempoMaiorQueRetryTimeoutNaoEstoura() {
         RemoteSeriesHandle handle = handle();
         inMaintenance.add("a");

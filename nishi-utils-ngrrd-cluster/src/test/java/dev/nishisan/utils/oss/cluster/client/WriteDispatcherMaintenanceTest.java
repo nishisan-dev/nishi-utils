@@ -383,7 +383,7 @@ class WriteDispatcherMaintenanceTest {
         }
     }
 
-    private static final class UnusedPlacementLookup implements PlacementLookup {
+    static final class UnusedPlacementLookup implements PlacementLookup {
         @Override
         public SeriesPlacement resolve(String seriesKey, String definitionHashHex) {
             throw new UnsupportedOperationException("não usado");
