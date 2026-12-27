@@ -17,6 +17,8 @@
 package dev.nishisan.utils.ngrid.structures;
 
 import dev.nishisan.utils.map.NMapPersistenceMode;
+import dev.nishisan.utils.ngrid.cluster.transport.TransportListener;
+import dev.nishisan.utils.ngrid.common.ClusterMessage;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.ngrid.common.NodeInfo;
 import dev.nishisan.utils.ngrid.map.MapClusterService;
@@ -37,20 +39,28 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -73,8 +83,9 @@ class HandbackContinuousWritesClusterTest {
     private static final String CATALOG = "catalog";
     /** Registrado depois do catálogo: na barreira dele, o handler do catálogo já existe. */
     private static final String TRAILING = "trailing";
+    private static final Duration HEARTBEAT = Duration.ofMillis(300);
     private static final int HANDBACKS = 3;
-    private static final int LANES = 6;
+    private static final int PAUSES = 3;
     private static final int WRITES_BEFORE_RETURN = 100;
     /** Curto, para que haja sempre uma escrita chegando no instante em que o interino descongela e desce. */
     private static final long RETRY_NANOS = 50_000L;
@@ -83,6 +94,8 @@ class HandbackContinuousWritesClusterTest {
     Path directory;
 
     private final Map<NodeId, NGridNode> nodes = new ConcurrentHashMap<>();
+    private final Map<NodeId, Inbox> inboxes = new ConcurrentHashMap<>();
+    private final List<Pause> pauses = new ArrayList<>();
     private final Map<String, String> confirmed = new ConcurrentHashMap<>();
     private final List<Thread> writers = new ArrayList<>();
     private volatile boolean writing;
@@ -120,6 +133,8 @@ class HandbackContinuousWritesClusterTest {
     @AfterEach
     void tearDown() throws Exception {
         writing = false;
+        // Uma parada ainda aberta segura a trava que o fechamento do nó precisa.
+        pauses.forEach(Pause::release);
         if (installHold != null) {
             installHold.countDown();
         }
@@ -192,11 +207,286 @@ class HandbackContinuousWritesClusterTest {
         assertEquals(Map.of(), awaitConfirmedEverywhere(), "escritas confirmadas ausentes, por nó");
     }
 
+    @Test
+    @Timeout(value = 480, unit = TimeUnit.SECONDS)
+    void liderQueParouVoltaPelaDevolucaoSemPerderOQueOSubstitutoConfirmou() throws Exception {
+        for (NodeInfo info : List.of(preferred, interim, third)) {
+            start(info);
+        }
+        awaitCondition(() -> leadsAlone(preferred), 60_000, "o preferido deve liderar");
+        List<String> stalePromotions = recordStalePromotions(preferred);
+        for (int pause = 1; pause <= PAUSES; pause++) {
+            awaitConverged();
+            Pause frozen = freeze(preferred);
+            awaitCondition(() -> isServing(interim), 60_000, "o interino deve assumir");
+            int before = confirmed.size();
+            startWriters("p" + pause, interim, interim, third);
+            awaitCondition(() -> confirmed.size() >= before + WRITES_BEFORE_RETURN, 60_000, "o interino deve confirmar");
+            // Escritores do próprio nó parado: a primeira tentativa depois de acordar vem antes de ele perceber a parada.
+            startWriters("w" + pause, preferred, preferred);
+            frozen.wake(pause % 2 == 0 ? WakeOrder.QUEUE_FIRST : WakeOrder.TICK_FIRST);
+            Thread.sleep(500);
+            awaitCondition(() -> leadsAlone(preferred), 120_000, "o preferido deve voltar a liderar");
+            Thread.sleep(500);
+            stopWriters();
+            LOGGER.info("LEADER_RESUME pause=" + pause + " confirmed=" + (confirmed.size() - before) + " missing="
+                    + awaitConfirmedEverywhere() + " stalePromotions=" + stalePromotions);
+        }
+        assertEquals(Map.of(), missing(), "escritas confirmadas ausentes, por nó");
+        assertEquals(List.of(), stalePromotions, "quem parou assumiu sem escritas já confirmadas");
+    }
+
+    @Test
+    @Timeout(value = 480, unit = TimeUnit.SECONDS)
+    void quemAcordaNoMeioDaDevolucaoDosOutrosEsperaAVezDele() throws Exception {
+        wakeDuringTheHandbackOfTheOthers(WakeOrder.TICK_FIRST);
+    }
+
+    @Test
+    @Timeout(value = 480, unit = TimeUnit.SECONDS)
+    void quemAcordaNoMeioDaDevolucaoDosOutrosEsperaAVezDeleMesmoOuvindoAFilaAntesDePerceber() throws Exception {
+        wakeDuringTheHandbackOfTheOthers(WakeOrder.QUEUE_FIRST);
+    }
+
+    private void wakeDuringTheHandbackOfTheOthers(WakeOrder order) throws Exception {
+        for (NodeInfo info : List.of(preferred, interim, third)) {
+            start(info);
+        }
+        awaitCondition(() -> leadsAlone(preferred), 60_000, "o preferido deve liderar");
+        List<String> stalePromotions = recordStalePromotions(preferred);
+        nodes.remove(interim.nodeId()).close();
+        startWriters("alone", preferred, third);
+        awaitCondition(() -> confirmed.size() >= WRITES_BEFORE_RETURN, 60_000, "o preferido deve confirmar");
+        stopWriters();
+        awaitConverged();
+
+        // O preferido para e o interino volta atrasado: o terceiro assume e devolve ao interino.
+        Pause frozen = freeze(preferred);
+        installHold = new CountDownLatch(1);
+        start(interim);
+        NGridNode serving = nodes.get(third.nodeId());
+        awaitCondition(() -> serving.replicationManager().isHandoverFreezing(), 60_000, "a devolução deve começar");
+        // O número da época pode subir sem troca de líder (quem acorda anuncia uma maior): o que conta é a liderança.
+        AtomicBoolean servingInterrupted = new AtomicBoolean();
+        serving.coordinator().addLeadershipListener(leader -> {
+            if (!third.nodeId().equals(leader)) {
+                servingInterrupted.set(true);
+            }
+        });
+        AtomicBoolean wokenLed = new AtomicBoolean();
+        NGridNode woken = nodes.get(preferred.nodeId());
+        woken.coordinator().addLeadershipListener(leader -> {
+            if (preferred.nodeId().equals(leader)) {
+                wokenLed.set(true);
+            }
+        });
+        int before = confirmed.size();
+        frozen.wake(order);
+        startWriters("woken", preferred);
+        // Bem mais do que a segura de dois intervalos: a devolução dos outros dois dura quanto a cópia durar.
+        Thread.sleep(15L * HEARTBEAT.toMillis());
+        stopWriters();
+        assertFalse(wokenLed.get(), "quem acordou não se elege no meio da devolução");
+        assertFalse(woken.coordinator().isLeader(), "nem continua liderando");
+        assertEquals(before, confirmed.size(), "nem confirma escrita enquanto o interino está congelado");
+        assertTrue(serving.coordinator().isLeader() && !servingInterrupted.get(), "quem concede lidera o tempo todo");
+
+        AtomicBoolean interimLed = new AtomicBoolean();
+        nodes.get(interim.nodeId()).coordinator().addLeadershipListener(leader -> {
+            if (interim.nodeId().equals(leader)) {
+                interimLed.set(true);
+            }
+        });
+        startWriters("relay", preferred, interim, third);
+        installHold.countDown();
+        awaitCondition(() -> leadsAlone(preferred), 120_000, "a segunda devolução deve concluir");
+        stopWriters();
+        assertTrue(interimLed.get(), "a primeira devolução conclui antes");
+        assertEquals(Map.of(), awaitConfirmedEverywhere(), "escritas confirmadas ausentes, por nó");
+        assertEquals(List.of(), stalePromotions, "quem parou assumiu sem escritas já confirmadas");
+    }
+
+    /**
+     * Para a coordenação do nó como uma parada do processo: nada é varrido nem anunciado, e o que chega fica na fila,
+     * na ordem de chegada, até o nó acordar.
+     */
+    @SuppressWarnings("unchecked")
+    private Pause freeze(NodeInfo info) throws Exception {
+        NGridNode node = nodes.get(info.nodeId());
+        ReentrantLock lock = (ReentrantLock) fieldOf(node.coordinator(), "leaderComputationLock");
+        ScheduledExecutorService scheduler = (ScheduledExecutorService) fieldOf(node, "coordinatorScheduler");
+        Inbox inbox = inboxes.get(info.nodeId());
+        if (inbox == null) {
+            inbox = new Inbox(node.coordinator(),
+                    List.copyOf((Collection<TransportListener>) fieldOf(node.transport(), "listeners")));
+            inboxes.put(info.nodeId(), inbox);
+        }
+        inbox.hold();
+        node.transport().addListener(inbox);
+        inbox.listeners.forEach(node.transport()::removeListener);
+        CountDownLatch frozen = new CountDownLatch(1);
+        Pause pause = new Pause(node, inbox, new CountDownLatch(1), new CountDownLatch(1));
+        pauses.add(pause);
+        scheduler.execute(() -> {
+            try {
+                lock.lock();
+                try {
+                    frozen.countDown();
+                    pause.unlock.await();
+                } finally {
+                    lock.unlock();
+                }
+                pause.resumeTicks.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(frozen.await(10, TimeUnit.SECONDS));
+        return pause;
+    }
+
+    /** O que roda primeiro quando o processo volta: não há garantia nenhuma, e as duas ordens acontecem. */
+    private enum WakeOrder {
+        /** O batimento periódico atrasado, com os pares ainda mudos: o nó desce, e só então ouve a fila antiga. */
+        TICK_FIRST,
+        /** A fila antiga, com o nó ainda se achando líder. */
+        QUEUE_FIRST
+    }
+
+    private record Pause(NGridNode node, Inbox inbox, CountDownLatch unlock, CountDownLatch resumeTicks) {
+
+        private void release() {
+            unlock.countDown();
+            resumeTicks.countDown();
+        }
+
+        private void wake(WakeOrder order) throws InterruptedException {
+            unlock.countDown();
+            if (order == WakeOrder.TICK_FIRST) {
+                resumeTicks.countDown();
+                awaitCondition(() -> !node.coordinator().isLeader(), 10_000, "quem ficou parado deve descer");
+            }
+            inbox.deliver();
+            resumeTicks.countDown();
+        }
+    }
+
+    /**
+     * O que o transporte entrega ao nó: retido durante a parada e entregue depois, na ordem de chegada. Vale para todos os
+     * que ouvem o transporte: com a replicação solta, o nó parado seguiria servindo o stream. Como no transporte, um não
+     * espera o outro; só o coordenador recebe em ordem.
+     */
+    private static final class Inbox implements TransportListener {
+        private final TransportListener coordinator;
+        private final List<TransportListener> listeners;
+        private final Queue<Runnable> held = new ArrayDeque<>();
+        private boolean holding;
+
+        private Inbox(TransportListener coordinator, List<TransportListener> listeners) {
+            this.coordinator = coordinator;
+            this.listeners = listeners;
+        }
+
+        private synchronized void hold() {
+            holding = true;
+        }
+
+        private void deliver() {
+            while (true) {
+                Runnable next;
+                synchronized (this) {
+                    next = held.poll();
+                    if (next == null) {
+                        holding = false;
+                        return;
+                    }
+                }
+                next.run();
+            }
+        }
+
+        private void accept(Consumer<TransportListener> event) {
+            synchronized (this) {
+                if (holding) {
+                    held.add(() -> dispatch(event));
+                    return;
+                }
+            }
+            dispatch(event);
+        }
+
+        private void dispatch(Consumer<TransportListener> event) {
+            for (TransportListener listener : listeners) {
+                if (listener != coordinator) {
+                    Thread.startVirtualThread(() -> event.accept(listener));
+                }
+            }
+            event.accept(coordinator);
+        }
+
+        @Override
+        public void onPeerConnected(NodeInfo peer) {
+            accept(listener -> listener.onPeerConnected(peer));
+        }
+
+        @Override
+        public void onPeerDisconnected(NodeId peerId) {
+            accept(listener -> listener.onPeerDisconnected(peerId));
+        }
+
+        @Override
+        public void onPeerLeft(NodeId peerId) {
+            accept(listener -> listener.onPeerLeft(peerId));
+        }
+
+        @Override
+        public void onPeerLeaving(NodeId peerId) {
+            accept(listener -> listener.onPeerLeaving(peerId));
+        }
+
+        @Override
+        public void onMessage(ClusterMessage message) {
+            accept(listener -> listener.onMessage(message));
+        }
+    }
+
+    private static Object fieldOf(Object owner, String name) throws ReflectiveOperationException {
+        Field field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(owner);
+    }
+
+    /** A cada vez que o nó assumir, o que já estava confirmado e ele não tem. */
+    private List<String> recordStalePromotions(NodeInfo info) {
+        List<String> stale = new CopyOnWriteArrayList<>();
+        NGridNode node = nodes.get(info.nodeId());
+        node.coordinator().addLeadershipListener(leader -> {
+            if (info.nodeId().equals(leader)) {
+                long missing = List.copyOf(confirmed.keySet()).stream()
+                        .filter(key -> catalog(node).getOptional(key, Consistency.EVENTUAL).isEmpty()).count();
+                if (missing > 0) {
+                    stale.add("epoch=" + node.coordinator().getLeaderEpoch() + " missing=" + missing);
+                }
+            }
+        });
+        return stale;
+    }
+
+    /** Nada pendente de cópia: a parada seguinte não pode perder a cauda que ninguém buscou. */
+    private void awaitConverged() throws InterruptedException {
+        assertEquals(Map.of(), awaitConfirmedEverywhere(), "os nós devem estar iguais antes da parada");
+    }
+
     /** Escritores em todos os nós, a maior parte no interino; os do preferido esperam ele voltar. */
     private void startWriters(String prefix) {
+        startWriters(prefix, preferred, third, interim, interim, interim, interim);
+    }
+
+    /** Um escritor por alvo. */
+    private void startWriters(String prefix, NodeInfo... targets) {
         writing = true;
-        for (int lane = 0; lane < LANES; lane++) {
-            NodeInfo target = lane == 0 ? preferred : lane == 1 ? third : interim;
+        for (int lane = 0; lane < targets.length; lane++) {
+            NodeInfo target = targets[lane];
             String lanePrefix = prefix + "-" + target.nodeId() + "-" + lane + "-";
             Thread writer = new Thread(() -> writeLoop(target.nodeId(), lanePrefix), "writer-" + lanePrefix);
             writer.setDaemon(true);
@@ -273,7 +563,7 @@ class HandbackContinuousWritesClusterTest {
                 .replicationFactor(1)
                 .replicationOperationTimeout(Duration.ofSeconds(5))
                 .requestTimeout(Duration.ofSeconds(6))
-                .heartbeatInterval(Duration.ofMillis(300))
+                .heartbeatInterval(HEARTBEAT)
                 .minClusterSize(1)
                 .bootDiscoveryWindow(Duration.ofSeconds(2))
                 .affinityHandbackMode(true)
