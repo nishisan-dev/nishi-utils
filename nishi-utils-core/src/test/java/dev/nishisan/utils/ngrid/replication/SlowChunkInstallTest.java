@@ -539,6 +539,65 @@ class SlowChunkInstallTest {
         }
     }
 
+    /**
+     * Enquanto espera o intervalo, o tópico não fica marcado como em sincronização: não há pedido em voo. A cópia é
+     * pedida no fim do intervalo, muito antes do prazo do vigia.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void esperaEntrePedidosDeixaOTopicoSoltoENaoDependeDoVigia() throws Exception {
+        ReplicationManager.SYNC_STUCK_TIMEOUT_MS = 30_000L;
+        ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = 1_500L;
+        Set<?> syncing = (Set<?>) field("syncingTopics").get(manager);
+        answerLikeTheTransport();
+        failThreadCreation(2);
+        manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.UNCLEAN);
+        awaitCondition(() -> logs.count(Level.SEVERE, NO_THREAD_LOG + " 0 for " + TOPIC) == 2, 5_000L,
+                "a segunda falha abre a espera");
+        long waitingSince = System.currentTimeMillis();
+
+        // O laço de aplicação marca e solta o tópico a cada volta (~100 ms): conta a maioria das leituras.
+        Thread.sleep(300);
+        int readings = 0;
+        int held = 0;
+        while (System.currentTimeMillis() - waitingSince < 900L) {
+            readings++;
+            if (syncing.contains(TOPIC)) {
+                held++;
+            }
+            Thread.sleep(5);
+        }
+        assertTrue(held < readings / 2, "tópico preso na espera em " + held + " de " + readings + " leituras");
+        assertEquals(2, chunkRequests(LEADER, 0));
+
+        awaitCondition(() -> frontier() == 50L, 6_000L, "a cópia é pedida no fim do intervalo e conclui");
+        assertEquals(0, logs.countAny(STUCK_LOG), "a cópia só recomeçou pelo vigia");
+        assertEquals(3, chunkRequests(LEADER, 0));
+        assertEquals(chunksOf(LEADER), handler.entries);
+    }
+
+    /** A espera é de cada tópico: com um esperando, o outro pede a cópia na hora e conclui. */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void esperaDeUmTopicoNaoSeguraOutro() throws Exception {
+        ReplicationManager.SNAPSHOT_REQUEST_COOLDOWN_MS = 20_000L;
+        String otherTopic = "queue:other";
+        SlowHandler other = new SlowHandler();
+        manager.registerHandler(otherTopic, other);
+        answerLikeTheTransport();
+        failThreadCreation(2);
+        manager.armBootstrap(TOPIC, ReplicationManager.BootstrapReason.UNCLEAN);
+        awaitCondition(() -> logs.count(Level.SEVERE, NO_THREAD_LOG + " 0 for " + TOPIC) == 2, 5_000L,
+                "a segunda falha abre a espera");
+
+        manager.armBootstrap(otherTopic, ReplicationManager.BootstrapReason.UNCLEAN);
+
+        awaitCondition(() -> other.entries.equals(chunksOf(LEADER)), 5_000L, "o outro tópico conclui a cópia");
+        assertEquals(1, other.resets.get());
+        assertEquals(2, chunkRequests(LEADER, 0), "o primeiro tópico deve continuar esperando");
+        assertEquals(0, handler.resets.get());
+    }
+
     // ------------------------------------------------------------------ apoio
 
     private interface LeaderScript {
