@@ -254,10 +254,17 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   preferido assumiu, o interino voltava a aceitar escritas um instante antes de deixar de liderar. Uma escrita que
   caísse nessa janela era confirmada numa posição que o novo líder também ia usar: ela sumia nos outros nós, e o
   interino ficava sem a escrita do novo líder. O mesmo valia para uma escrita que tinha passado pela conferência e
-  ainda não estava registrada quando o congelamento começou. Quem é atingido: clusters com o handback por afinidade
-  ligado que recebem escrita durante a devolução. Agora o interino só volta a aceitar escritas depois de descer, e cada
-  escrita confere de novo o congelamento, o lease e o mandato depois de registrada e antes de ser confirmada. A escrita
-  recusada devolve os mesmos erros de sempre (`LeaderSyncingException` ou `LeaseExpiredException`) e o cliente a repete no novo líder.
+  ainda não tinha recebido a posição quando o congelamento começou: uma retentativa interna, ou a queda de um nó,
+  podia até confirmá-la antes de ela ter posição e estar no op-log. Quem é atingido: clusters com o handback por
+  afinidade ligado que recebem escrita durante a devolução. Agora o interino só volta a aceitar escritas depois de
+  descer. Cada escrita confere de novo o congelamento, o lease e o mandato no momento de receber a posição, só é
+  confirmada depois de estar no op-log, e a devolução espera as que já receberam posição antes de conceder. A escrita
+  recusada devolve os mesmos erros de sempre (`LeaderSyncingException` ou `LeaseExpiredException`) e o cliente a repete
+  no novo líder.
+- **Escrita que falhava e mesmo assim era gravada** (defeito anterior): uma escrita que vencia o prazo da operação, ou
+  perdia o líder, enquanto esperava a vez de receber a posição falhava para quem chamou, mas ainda era numerada,
+  gravada no op-log e aplicada. Agora ela para ali. Uma escrita que vence o prazo **depois** de receber a posição
+  continua podendo ter sido aplicada, como antes.
 - **Líder que parou e voltou por cima do substituto** (defeito anterior): ao acordar, o nó processava os heartbeats
   acumulados com os mais antigos na frente, concluía que ninguém liderava e se reelegia em milissegundos. O substituto
   cedia, e as escritas que ele tinha confirmado durante a parada se perdiam. O nó também confirmava escritas nos
