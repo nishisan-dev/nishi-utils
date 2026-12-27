@@ -288,6 +288,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   confirmada depois de estar no op-log, e a devolução espera as que já receberam posição antes de conceder. A escrita
   recusada devolve os mesmos erros de sempre (`LeaderSyncingException` ou `LeaseExpiredException`) e o cliente a repete
   no novo líder.
+  A mesma conferência recusa uma escrita que esperava a posição quando o nó acabou de ser promovido, no instante de cerca
+  de 1 ms entre ele se dizer líder e a replicação ser avisada. A 8.15.0 a confirmava. Nada foi gravado, e ela pode ser
+  repetida (ver o guia de operação).
 - **Escrita que falhava e mesmo assim era gravada** (defeito anterior): uma escrita que vencia o prazo da operação, ou
   perdia o líder, enquanto esperava a vez de receber a posição falhava para quem chamou, mas ainda era numerada,
   gravada no op-log e aplicada. Agora ela para ali. Uma escrita que vence o prazo **depois** de receber a posição

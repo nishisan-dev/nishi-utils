@@ -1681,6 +1681,24 @@ NGRID_SELF_ELECTION_HELD node=<nó> heldMs=...: ...
   é o preferido, cada parada longa termina numa devolução, com a escrita congelada durante a cópia: baixe a prioridade
   dele até resolver.
 
+##### Escrita recusada no instante da promoção
+
+Um nó que assume a liderança já se diz líder cerca de 1 ms antes de a replicação dele ser avisada. O que acontece com uma
+escrita feita no próprio nó, ou que chega a ele, nesse instante:
+
+- **Na 8.15.0** ela era aceita e confirmada.
+- **Na 8.16** ela é aceita se receber a posição antes do aviso. Se o aviso chega enquanto ela espera a vez, é recusada com
+  `LeaseExpiredException("Leadership or its lease was lost while the write was being accepted, ...")`. Nada foi gravado:
+  pode repetir sem risco de duplicar.
+
+Medido em 150 promoções por caso, num coordenador com pares simulados e o tópico ainda sem op-log, o que tende a
+alongar a espera: com um só escritor, a recusa aparece em cerca de 3% das promoções; com 4 ou 8 escritores ao mesmo tempo,
+em quase todas, em média 3 a 4 escritas por promoção. Na 8.15.0 não apareceu nenhuma.
+
+Logo depois do aviso, o nó recusa com `LeaderSyncingException` até aplicar o que já tinha recebido do líder anterior. Isso
+acontece em quase toda promoção e já era assim na 8.15.0. Quem escreve no próprio líder deve tratar as duas exceções do
+mesmo jeito: esperar um pouco e repetir. Quem escreve a partir de outro nó já conta com as retentativas da biblioteca.
+
 **Reverter estas correções.** A da retomada pode ser revertida sozinha: volta a reeleição em milissegundos do líder que
 parou e, com ela, a perda do que o substituto confirmou. A da devolução vencida (`NGRID_HANDBACK_GRANT_EXPIRED`) não deve
 ser revertida sozinha: com a retomada no lugar, toda parada longa do nó preferido termina em devolução, e uma concessão
