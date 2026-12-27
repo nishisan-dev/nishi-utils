@@ -41,9 +41,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   e as seguintes do mesmo tópico são recusadas na chamada com `LeaderSyncingException`. Quando o disco volta, o líder
   aplica a pendente em até 1 s e volta a aceitar escritas sozinho. A 8.15.0 aceitava todas, falhava uma a uma na hora
   com o erro de disco, e o líder ficava sem elas para sempre, enquanto os seguidores as tinham. A exceção é o handler
-  que escreve em outro tópico antes de tocar o disco: ali o tópico continua aceitando, e o líder perde uma operação
-  atrás da outra enquanto o disco falha, como na 8.15.0. Ver "Tópico parado por falha ao aplicar no líder" no guia do
-  NGrid.
+  que escreve antes de tocar o disco, no próprio tópico ou em outro: ali o tópico continua aceitando, e o líder perde
+  uma operação atrás da outra enquanto o disco falha, como na 8.15.0. Ver "Tópico parado por falha ao aplicar no
+  líder" no guia do NGrid.
 
 #### Mudanças de API visíveis ao usuário
 - `open` com `WriterOptions` e `createIfMissing=false` passa a lançar `IllegalArgumentException` (a cerca exige
