@@ -99,6 +99,17 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
     /** Epoch-millis until which a non-preferred node defers self-election; {@code 0} = no deferral. */
     private volatile long bootDiscoveryDeadlineMs = 0L;
 
+    /** Log marker of a node that will not elect itself for a while (8.16.0). See {@link #holdSelfElection(String)}. */
+    static final String SELF_ELECTION_HELD_MARKER = "NGRID_SELF_ELECTION_HELD";
+    /** Log marker of a node that noticed it had stopped for longer than the heartbeat timeout (8.16.0). */
+    static final String OWN_PAUSE_MARKER = "NGRID_NODE_WAS_PAUSED";
+    /** {@link System#nanoTime()} until which this node does not elect itself; {@code null} = not held. */
+    private volatile Long selfElectionHeldUntilNanos;
+    /** {@link System#nanoTime()} of the last periodic heartbeat task (8.16.0). See {@link #pausedBeyondTimeout()}. */
+    private volatile long lastTickNanos;
+    /** Wall clock of the same task, for the suspensions during which {@link System#nanoTime()} stands still. */
+    private volatile long tickedAtEpochMs;
+
     // ── Sync-before-reclaim by WATERMARK GAP (leader-sync-before-reclaim) ─────────────────────────────
     // The reclaim/step-down gate is driven by the replication HIGH-WATERMARK, not by observing who
     // asserts leadership. Each heartbeat already carries the sender's watermark (leaderHighWatermark =
@@ -731,6 +742,8 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
         if (running) {
             return;
         }
+        tickedAtEpochMs = System.currentTimeMillis();
+        lastTickNanos = System.nanoTime();
         running = true;
         // Initialize lease so a freshly started leader has a valid window
         this.leaseExpiresAt = Instant.now().plus(config.leaseTimeout());
@@ -741,7 +754,7 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
         NodeInfo local = transport.local();
         members.put(local.nodeId(), new ClusterMember(local));
         transport.addListener(this);
-        scheduler.scheduleAtFixedRate(this::sendHeartbeat,
+        scheduler.scheduleAtFixedRate(this::onHeartbeatTick,
                 0,
                 config.heartbeatInterval().toMillis(),
                 TimeUnit.MILLISECONDS);
@@ -1019,7 +1032,7 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                 return;
             }
             HeartbeatPayload payload = HeartbeatPayload.now(leaderHighWatermarkSupplier.getAsLong(),
-                    leaderEpoch.get(), isLeader(), safeTopicFrontiers());
+                    leaderEpoch.get(), hasValidLease(), safeTopicFrontiers());
             ClusterMessage heartbeat = ClusterMessage.lightweight(MessageType.HEARTBEAT,
                     "hb",
                     transport.local().nodeId(),
@@ -1029,6 +1042,58 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
         } catch (Throwable t) {
             LOGGER.log(java.util.logging.Level.SEVERE, "Unexpected error in heartbeat task", t);
         }
+    }
+
+    /**
+     * Periodic heartbeat. When this node itself stopped for longer than the heartbeat timeout, the peers gave up on it
+     * meanwhile: it stops leading BEFORE anything else leaves (8.16.0). The scheduler runs the overdue heartbeats in a
+     * burst, and a substitute that counted three of them asserting the old leadership yielded to it. The time of the
+     * task is recorded last, so there is no instant in which {@link #hasValidLease()} already answers for a node that
+     * is still about to step down.
+     */
+    private void onHeartbeatTick() {
+        if (pausedBeyondTimeout()) {
+            leaderComputationLock.lock();
+            try {
+                long pausedMs = sinceLastTickMs();
+                LOGGER.warning(() -> OWN_PAUSE_MARKER + " node=" + transport.local().nodeId() + " pausedMs=" + pausedMs
+                        + " heartbeatTimeoutMs=" + config.heartbeatTimeout().toMillis() + " leader=" + isLeader()
+                        + ": this node ran nothing for longer than the heartbeat timeout");
+                if (isLeader()) {
+                    stepDown();
+                } else {
+                    holdSelfElection("it was paused");
+                }
+            } catch (RuntimeException e) {
+                // Not recorded: the next task notices the same pause. An escaping exception would cancel the heartbeat.
+                LOGGER.log(Level.SEVERE, "Unexpected error while handling a pause of this node", e);
+                return;
+            } finally {
+                leaderComputationLock.unlock();
+            }
+        }
+        tickedAtEpochMs = System.currentTimeMillis();
+        lastTickNanos = System.nanoTime();
+        sendHeartbeat();
+    }
+
+    /**
+     * Whether the periodic heartbeat has not run for longer than the heartbeat timeout: this node is paused, or has
+     * just woken up. Clocks of this node only: no clock of a peer, and no arrival of a heartbeat, which the queue
+     * delivered on waking renews.
+     */
+    private boolean pausedBeyondTimeout() {
+        return running && sinceLastTickMs() > config.heartbeatTimeout().toMillis();
+    }
+
+    /**
+     * The longer of the gaps seen by the two clocks. The monotonic one does not advance while the machine is suspended.
+     * The wall clock may be set forward and be taken for a pause: the lease and the isolation check already step down
+     * then. Set backward, it is outvoted by the monotonic one.
+     */
+    private long sinceLastTickMs() {
+        return Math.max(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastTickNanos),
+                System.currentTimeMillis() - tickedAtEpochMs);
     }
 
     /**
@@ -1163,7 +1228,8 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                 // A preferred-leader suggestion (e.g. LeaderReelectionService, by write-rate) must not
                 // override role-based ineligibility: fall through to the normal affinity election below
                 // when the suggested node carries NodeInfo.ROLE_LEADER_INELIGIBLE.
-                if (preferredMember != null && isLeaderCandidate(preferredMember)) {
+                if (preferredMember != null && isLeaderCandidate(preferredMember)
+                        && !(preferred.equals(transport.local().nodeId()) && selfElectionHeld())) {
                     updateLeader(preferred);
                     return;
                 }
@@ -1393,7 +1459,8 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                 if (recentRefusal && electedStillNotLeading && refusalConfirmedByLaterHeartbeat
                         && localAheadOfPeer(electedId)
                         && assertingLeaderPeer(localId) == null
-                        && localIsBestEscapeCandidate(localId, electedId)) {
+                        && localIsBestEscapeCandidate(localId, electedId)
+                        && !selfElectionHeld()) {
                     LOGGER.warning(() -> "[" + localId + "] Affinity-elected " + electedId + " refuses leadership and is not"
                             + " ahead (peer=" + electedWatermark + ", local=" + localApplied
                             + describePeerDivergence(electedId)
@@ -1424,6 +1491,10 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                 }
             }
 
+            if (weWouldLead && selfElectionHeld()) {
+                updateLeader(assertingLeaderPeer(localId)); // null = leaderless until the hold ends
+                return;
+            }
             updateLeader(electedId);
         } finally {
             leaderComputationLock.unlock();
@@ -1693,6 +1764,7 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
     private long promoteForHandback(long grantedEpoch) {
         leaderEpoch.updateAndGet(cur -> Math.max(cur, grantedEpoch));
         updateLeader(transport.local().nodeId()); // increments to >= grantedEpoch+1, fires listeners
+        selfElectionHeldUntilNanos = null; // the incumbent handed its state over: there is nothing left to hear
         return leaderEpoch.get();
     }
 
@@ -2237,6 +2309,7 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                 persistEpoch(newEpoch);
                 reclaimCaughtUpLatch = false; // A5: re-sync before any reclaim
                 LOGGER.warning(() -> "Leader stepped down. New epoch: " + newEpoch);
+                holdSelfElection("it stepped down"); // before the listeners: one that asks for a new election gets none
 
                 leadershipListeners.forEach(listener -> safeNotify(() -> listener.onLeaderChanged(null),
                         "onLeaderChanged", listener));
@@ -2244,18 +2317,6 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                         () -> listener.onLeadershipChanged(false, null), "onLeadershipChanged", listener));
                 notifyMembershipListeners();
                 announceLeadershipChange();
-                // Revisão #178 (C9): a step-down is not the end of the story — re-evaluate after one
-                // heartbeat interval so a node that regained (or never really lost) its quorum is
-                // re-elected without depending on an external event (a bare LeaderElectionService
-                // assembly stayed leaderless forever; the NGridNode nudge re-elected it "by accident").
-                if (running) {
-                    try {
-                        scheduler.schedule(this::reevaluateLeadership,
-                                config.heartbeatInterval().toMillis(), TimeUnit.MILLISECONDS);
-                    } catch (java.util.concurrent.RejectedExecutionException ignored) {
-                        // closing: nothing to re-elect
-                    }
-                }
             }
         } finally {
             leaderComputationLock.unlock();
@@ -2263,14 +2324,65 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
     }
 
     /**
+     * Keeps this node from electing itself for two heartbeat intervals (8.16.0), then re-evaluates the leadership.
+     *
+     * <p>A leader that stopped (suspended process, long garbage collection) wakes up with a queue of heartbeats, the
+     * oldest first: those from before another node took over still say that nobody else leads. Deciding on them
+     * re-elected it within milliseconds, against a substitute that had already confirmed writes. Two intervals are
+     * enough to hear every live peer again. Only the self-election waits: a peer that asserts leadership is followed
+     * at once, and so is the orderly handback. Without another voter there is nobody to hear, and nothing is held.
+     *
+     * <p>The re-evaluation at the end does not depend on an external event (revisão #178, C9): a node that regained,
+     * or never really lost, its quorum is re-elected by it.
+     */
+    private void holdSelfElection(String cause) {
+        if (!running) {
+            return;
+        }
+        long waitMs = config.heartbeatInterval().toMillis();
+        if (transport.local().isLeaderEligible() && hasAnotherConfiguredVoter()) {
+            waitMs *= 2;
+            selfElectionHeldUntilNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
+            long heldMs = waitMs;
+            LOGGER.info(() -> SELF_ELECTION_HELD_MARKER + " node=" + transport.local().nodeId() + " heldMs=" + heldMs
+                    + ": " + cause + "; it hears every peer again before it may elect itself");
+        }
+        try {
+            scheduler.schedule(this::reevaluateLeadership, waitMs, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // closing: nothing to re-elect
+        }
+    }
+
+    /** Whether this node, which is not leading, must not elect itself yet. */
+    private boolean selfElectionHeld() {
+        if (isLeader()) {
+            return false;
+        }
+        if (pausedBeyondTimeout() && hasAnotherConfiguredVoter()) {
+            return true; // the queue is being applied and the heartbeat task has not noticed the pause yet
+        }
+        Long until = selfElectionHeldUntilNanos;
+        return until != null && System.nanoTime() - until < 0;
+    }
+
+    private boolean hasAnotherConfiguredVoter() {
+        NodeId localId = transport.local().nodeId();
+        return transport.peers().stream()
+                .anyMatch(p -> !p.nodeId().equals(localId) && p.port() > 0 && p.isLeaderEligible());
+    }
+
+    /**
      * Returns {@code true} if this node is the current leader and holds a valid
      * (non-expired) lease. This method should be checked before accepting write
-     * operations to prevent data divergence during network partitions.
+     * operations to prevent data divergence during network partitions. Since 8.16.0 it also answers
+     * {@code false} when this node has just woken up from a pause longer than the heartbeat timeout
+     * and has not stepped down yet.
      *
      * @return {@code true} if this node is leader with a valid lease
      */
     public boolean hasValidLease() {
-        return isLeader() && Instant.now().isBefore(leaseExpiresAt);
+        return isLeader() && !pausedBeyondTimeout() && Instant.now().isBefore(leaseExpiresAt);
     }
 
     @Override

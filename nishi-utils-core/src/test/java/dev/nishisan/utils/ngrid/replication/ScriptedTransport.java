@@ -30,6 +30,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.function.Consumer;
 
 /**
  * Transporte em memória para testes do {@link ReplicationManager} sem TCP: grava tudo o que o nó
@@ -44,6 +45,8 @@ final class ScriptedTransport implements Transport {
     private final List<ClusterMessage> sent = new CopyOnWriteArrayList<>();
     /** Roda a cada {@link #local()}, na thread de quem chama: ponto de parada dentro do coordenador e da replicação. */
     volatile Runnable onLocal;
+    /** Recebe cada difusão, na thread de quem envia: liga este transporte a outros do mesmo teste. */
+    volatile Consumer<ClusterMessage> onBroadcast;
 
     ScriptedTransport(NodeInfo local, List<NodeInfo> initialPeers) {
         this.local = local;
@@ -168,6 +171,10 @@ final class ScriptedTransport implements Transport {
     @Override
     public void broadcast(ClusterMessage message) {
         sent.add(message);
+        Consumer<ClusterMessage> hook = onBroadcast;
+        if (hook != null) {
+            hook.accept(message);
+        }
     }
 
     @Override
