@@ -2603,10 +2603,18 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
     }
 
+    /**
+     * Retira o próximo lote. Com o último envio ao nó falhado, o lote não passa da capacidade do buffer: ele volta à
+     * frente se falhar de novo, e as vagas que abriu já foram ocupadas por escritas novas. Sem esse limite, com uma
+     * capacidade menor que o lote, cada falha soma mais uma capacidade à memória, até um lote inteiro acima dela.
+     */
     private List<Pending> takeBatch(NodeBuffer buf) {
         buf.lock.lock();
         try {
             int n = Math.min(batchMaxSamples, buf.queue.size());
+            if (n > 0 && buf.backoffAttempts.get() > 0) {
+                n = (int) Math.min(n, Math.max(1L, capacityOf(buf)));
+            }
             if (n == 0) {
                 return List.of();
             }
