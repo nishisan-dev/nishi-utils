@@ -96,6 +96,7 @@ class HandbackWriteWindowTest {
     private final List<StopPoint> stopPoints = new CopyOnWriteArrayList<>();
     private final List<String> events = new CopyOnWriteArrayList<>();
     private final List<String> errors = new CopyOnWriteArrayList<>();
+    private final List<String> overruns = new CopyOnWriteArrayList<>();
     // Referência forte: o LogManager guarda os loggers por referência fraca.
     private final Logger managerLogger = Logger.getLogger(ReplicationManager.class.getName());
     private volatile LogStop logStop;
@@ -376,6 +377,24 @@ class HandbackWriteWindowTest {
         assertEquals(before + 2L, confirmWrite("after"), "o interino volta a aceitar escritas");
     }
 
+    /** A escrita vencida não está mais em {@code pending} nem em aplicação: só a trava de emissão diz que ela falta. */
+    @Test
+    void avisoDoPrazoApontaOTopicoDaEscritaVencidaQueAindaVaiParaOOpLog() throws Exception {
+        start(true, Duration.ofSeconds(1));
+        confirmWrite("before");
+        EmissionStop slow = emissionStop = new EmissionStop(false);
+        writeAsync("slow", null);
+        assertTrue(slow.reached.await(10, TimeUnit.SECONDS), "a escrita não chegou ao op-log");
+        await(() -> manager.getPendingOperationsCount() == 0, "a escrita deve vencer o prazo");
+        requestHandback();
+
+        awaitSent(MessageType.HANDBACK_ABORT); // sai depois do aviso
+        assertEquals(1, overruns.size(), overruns::toString);
+        String overrun = overruns.get(0);
+        assertTrue(overrun.contains(" reason=local-applies "), overrun);
+        assertTrue(overrun.contains(" pendingByTopic={" + TOPIC + "=1}"), overrun);
+    }
+
     // -------------------------------------------------------------- mandato de quem escreve
 
     @ParameterizedTest
@@ -489,6 +508,9 @@ class HandbackWriteWindowTest {
                 String message = String.valueOf(record.getMessage());
                 if (record.getLevel().intValue() >= Level.SEVERE.intValue()) {
                     errors.add(message);
+                }
+                if (message.contains(ReplicationManager.HANDBACK_OVERRUN_MARKER)) {
+                    overruns.add(message);
                 }
                 LogStop stop = logStop;
                 if (stop != null && message.contains(stop.message)) {
