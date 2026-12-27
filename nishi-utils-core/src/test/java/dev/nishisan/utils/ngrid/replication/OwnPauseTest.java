@@ -228,6 +228,19 @@ class OwnPauseTest {
     }
 
     @Test
+    void paradaComORelogioDeParedeAtrasadoAindaEParada() throws Exception {
+        CoordinatorHarness node = leader();
+        try (AutoCloseable ignored = node.stall()) {
+            Thread.sleep(LONG_PAUSE_MS);
+            node.moveWallClock(-LONG_PAUSE_MS);
+            assertTrue(node.coordinator.isLeader(), "ainda não desceu: quem recusa é o portão");
+            assertFalse(node.coordinator.hasValidLease(), "o relógio de parede escondeu a parada");
+        }
+        await(() -> node.count(WAS_PAUSED) == 1, "deve perceber a parada pelo relógio monotônico");
+        await(() -> !node.coordinator.isLeader(), "deve descer ao acordar");
+    }
+
+    @Test
     void relogioDeParedeAtrasadoNaoEParada() throws Exception {
         CoordinatorHarness node = leader();
         long epoch = node.coordinator.getLeaderEpoch();
@@ -258,6 +271,53 @@ class OwnPauseTest {
         await(() -> node.coordinator.isLeader(), "sem substituto, volta a liderar");
         node.transport.clearSent();
         await(() -> node.transport.sentOfType(MessageType.HEARTBEAT).size() >= 5, "o batimento parou");
+    }
+
+    /** O coordenador consulta o nó local entre um passo e outro: em nenhum deles o portão pode reabrir antes da descida. */
+    @Test
+    void oTempoDoBatimentoSoEGravadoDepoisDaDescida() throws Exception {
+        CoordinatorHarness node = leader();
+        int views = node.views.size();
+        ThreadLocal<Boolean> probing = ThreadLocal.withInitial(() -> false);
+        AtomicInteger probes = new AtomicInteger();
+        AtomicInteger served = new AtomicInteger();
+        try (AutoCloseable ignored = node.stall()) {
+            Thread.sleep(LONG_PAUSE_MS);
+            node.transport.onLocal = () -> {
+                if (probing.get() || node.views.size() != views) {
+                    return; // a própria consulta, ou já desceu
+                }
+                probing.set(true);
+                try {
+                    probes.incrementAndGet();
+                    if (node.coordinator.hasValidLease()) {
+                        served.incrementAndGet();
+                    }
+                } finally {
+                    probing.set(false);
+                }
+            };
+        }
+        await(() -> !node.coordinator.isLeader(), "deve descer ao acordar");
+        node.transport.onLocal = null;
+        assertTrue(probes.get() > 0, "a descida deveria ter consultado o nó local");
+        assertEquals(0, served.get(), "o nó voltou a dizer que serve antes de descer");
+    }
+
+    @Test
+    void quemNaoPodeLiderarNaoAnunciaASegura() throws Exception {
+        NodeInfo ineligible = new NodeInfo(NodeId.of("pause-ineligible"), "127.0.0.1", 4,
+                Set.of(NodeInfo.ROLE_LEADER_INELIGIBLE), 100);
+        CoordinatorHarness node = harness(ineligible, false, SUBSTITUTE, THIRD).start();
+        node.say(SUBSTITUTE, true, 10L, 5L);
+        node.say(THIRD, false, 10L, 5L);
+        await(() -> follows(node, SUBSTITUTE), "deve seguir quem lidera");
+        try (AutoCloseable ignored = node.stall()) {
+            Thread.sleep(LONG_PAUSE_MS);
+        }
+        await(() -> node.count(WAS_PAUSED) == 1, "deve perceber a parada");
+        Thread.sleep(INTERVAL_MS);
+        assertEquals(0, node.count(HELD), "ele nunca se elege: não há o que segurar");
     }
 
     @Test
