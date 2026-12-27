@@ -27,12 +27,17 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -161,6 +166,92 @@ class QueuePositionPastEndWarningTest {
             assertEquals(Optional.empty(), cluster.service.poll(cursor, 3L));
             assertWarning("position=3 end=1 skips=1:");
             NQueueFaults.clear(queue);
+        }
+    }
+
+    /**
+     * O operador usa o {@code end} no {@code seek(end + 1)}: acima do real, ele pula itens. A poda entra antes de cada
+     * uma das vezes que o {@code poll()} pega o lock da fila.
+     */
+    @Test
+    void podaDuranteOAvisoNaoAumentaOFim() throws Exception {
+        try (QueueLeaderHarness cluster = cluster()) {
+            NQueue<String> queue = cluster.service.queue();
+            AtomicLong millis = new AtomicLong(System.currentTimeMillis());
+            NQueueFaults.setClock(queue, millis::get);
+            assertEndWhileQueueChanges(cluster, () -> {
+            }, () -> {
+                millis.addAndGet(TimeUnit.HOURS.toMillis(2));
+                NQueueFaults.pruneAll(queue);
+            });
+        }
+    }
+
+    /** O mesmo com os itens indo da memória para o disco no meio: cada um conta uma vez só. */
+    @Test
+    void gravacaoDoBufferDuranteOAvisoNaoAumentaOFim() throws Exception {
+        try (QueueLeaderHarness cluster = new QueueLeaderHarness(tempDir,
+                QueueLeaderHarness.timeBased().withMemoryBuffer(true))) {
+            NQueue<String> queue = cluster.service.queue();
+            assertEndWhileQueueChanges(cluster, () -> {
+                NQueueFaults.failDataWrites(queue);
+                NQueueFaults.stageInMemory(queue);
+            }, () -> {
+                NQueueFaults.clear(queue);
+                try {
+                    queue.flush();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        }
+    }
+
+    /** Roda {@code change} em cada ponto do {@code poll()} em que outra thread poderia mudar a fila. */
+    private void assertEndWhileQueueChanges(QueueLeaderHarness cluster, Runnable beforeOffers, Runnable change)
+            throws Exception {
+        AtomicLong warningClock = new AtomicLong();
+        cluster.service.warningClock = () -> warningClock.addAndGet(TimeUnit.MINUTES.toNanos(2));
+        QueueConsumerCursor cursor = QueueConsumerCursor.of("group", "c");
+        AtomicBoolean changed = new AtomicBoolean(true);
+        int offered = 0;
+        int point = 0;
+        while (changed.get()) {
+            changed.set(false);
+            point++;
+            beforeOffers.run();
+            for (int i = 0; i < 5; i++) {
+                cluster.service.queue().offer("item-" + offered++);
+            }
+            NQueueFaults.beforeLock(cluster.service.queue(), point, () -> {
+                changed.set(true);
+                change.run();
+            });
+            assertEquals(Optional.empty(), cluster.service.poll(cursor, 1_000L));
+            assertWarning("position=1000 end=" + (offered - 1) + " skips=" + (1_000 - offered) + ":");
+            warnings.clear();
+        }
+        assertTrue(point > 5, "o poll pegou o lock da fila só " + (point - 1) + " vezes");
+    }
+
+    /** O limite do aviso é um mapa comum: sem o lock, dois consumidores o corromperiam. */
+    @Test
+    void avisoSaiSempreComOLockDaOperacao() throws Exception {
+        try (QueueLeaderHarness cluster = cluster("0")) {
+            Field field = QueueClusterService.class.getDeclaredField("operationLock");
+            field.setAccessible(true);
+            ReentrantLock operationLock = (ReentrantLock) field.get(cluster.service);
+            List<Boolean> held = new CopyOnWriteArrayList<>();
+            cluster.service.warningClock = () -> {
+                held.add(operationLock.isHeldByCurrentThread());
+                return 0L;
+            };
+            QueueConsumerCursor cursor = QueueConsumerCursor.of("group", "c");
+            cluster.service.seek(cursor, 7L);
+            assertEquals(Optional.empty(), cluster.service.poll(cursor));
+            assertEquals(Optional.empty(), cluster.service.peek(cursor));
+            assertEquals(Optional.empty(), cluster.service.pollRecord(cursor.offsetStoreKey(), null));
+            assertEquals(List.of(true, true, true), held);
         }
     }
 

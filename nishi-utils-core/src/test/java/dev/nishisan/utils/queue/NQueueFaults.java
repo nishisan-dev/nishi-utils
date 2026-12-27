@@ -120,10 +120,74 @@ public final class NQueueFaults {
 
     /** Se a thread corrente está com o lock da fila. */
     static boolean holdsLock(NQueue<?> queue) {
+        return ((ReentrantLock) privateField(queue, "lock")).isHeldByCurrentThread();
+    }
+
+    /**
+     * Roda {@code action} uma vez, com o lock da fila livre, logo antes da {@code acquisition}-ésima vez (a partir de
+     * 1) que a thread corrente o pegar: é o que outra thread faria entre duas leituras separadas da fila.
+     */
+    public static void beforeLock(NQueue<?> queue, int acquisition, Runnable action) {
+        ReentrantLock original = (ReentrantLock) privateField(queue, "lock");
+        Thread caller = Thread.currentThread();
+        AtomicInteger remaining = new AtomicInteger(acquisition);
+        setPrivateField(queue, "lock", new ReentrantLock() {
+            @Override
+            public void lock() {
+                if (Thread.currentThread() == caller && !original.isHeldByCurrentThread()
+                        && remaining.decrementAndGet() == 0) {
+                    setPrivateField(queue, "lock", original);
+                    action.run();
+                }
+                original.lock();
+            }
+
+            @Override
+            public void unlock() {
+                original.unlock();
+            }
+
+            @Override
+            public boolean isHeldByCurrentThread() {
+                return original.isHeldByCurrentThread();
+            }
+        });
+    }
+
+    /** Roda a compactação da retenção até ela descartar todos os registros, que já devem estar vencidos. */
+    public static void pruneAll(NQueue<?> queue) {
+        CompactionEngine engine = (CompactionEngine) privateField(queue, "compactionEngine");
+        ReentrantLock lock = (ReentrantLock) privateField(queue, "lock");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (queue.getRecordCount() > 0) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("a retenção não descartou os registros");
+            }
+            lock.lock();
+            try {
+                engine.maybeCompact(0L, 1L, queue.getRecordCount(), false);
+            } finally {
+                lock.unlock();
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+        }
+    }
+
+    private static Object privateField(NQueue<?> queue, String name) {
         try {
-            Field lock = NQueue.class.getDeclaredField("lock");
-            lock.setAccessible(true);
-            return ((ReentrantLock) lock.get(queue)).isHeldByCurrentThread();
+            Field field = NQueue.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(queue);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void setPrivateField(NQueue<?> queue, String name, Object value) {
+        try {
+            Field field = NQueue.class.getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(queue, value);
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }

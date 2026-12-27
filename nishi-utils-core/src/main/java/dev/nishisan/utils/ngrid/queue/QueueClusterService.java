@@ -68,14 +68,15 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     private static final long WARNING_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
     /**
      * When each consumer past the end of the queue was last reported, for as long as that holds back the next
-     * report. Guarded by {@code operationLock}.
+     * report; the oldest comes first. Guarded by {@code operationLock}.
      */
-    private final java.util.Map<String, Long> pastEndWarnings = new java.util.HashMap<>();
+    private final java.util.Map<String, Long> pastEndWarnings = new java.util.LinkedHashMap<>();
     /** Clock of the limit of {@link #pastEndWarnings}; replaced by tests. */
     java.util.function.LongSupplier warningClock = System::nanoTime;
     private long pollsOnEmptyQueue;
     private long lastEmptyQueueWarning;
     private static final int MAX_UNDELIVERED = 1024;
+    private static final int LAST_INDEX_ATTEMPTS = 10;
     /**
      * Records whose poll failed while the offset was being written, by consumer. Lives only on the leader. Only
      * whoever has the turn of the consumer writes its entry, except for {@link #forgetUndelivered()}.
@@ -1200,19 +1201,24 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         if (position <= queue.openIndexCursor().toIndex() + 1) {
             return; // the usual case: the consumer has read everything
         }
-        // The records still in memory come next in the numbering. Counted before the end is read: a drain in
-        // between can only hide this warning, never raise it by mistake.
-        long staged = queue.size() - queue.getRecordCount();
-        long end = queue.openIndexCursor().toIndex() + Math.max(0, staged);
+        long now = warningClock.getAsLong();
+        java.util.Iterator<Long> reported = pastEndWarnings.values().iterator();
+        while (reported.hasNext() && now - reported.next() >= WARNING_INTERVAL_NANOS) {
+            reported.remove();
+        }
+        if (pastEndWarnings.containsKey(consumerKey)) {
+            return;
+        }
+        java.util.OptionalLong lastOffered = lastOfferedIndex();
+        if (lastOffered.isEmpty()) {
+            return; // the next poll tries again
+        }
+        long end = lastOffered.getAsLong();
         long skipped = position - end - 1;
         if (skipped <= 0) {
             return;
         }
-        long now = warningClock.getAsLong();
-        pastEndWarnings.values().removeIf(last -> now - last >= WARNING_INTERVAL_NANOS);
-        if (pastEndWarnings.putIfAbsent(consumerKey, now) != null) {
-            return;
-        }
+        pastEndWarnings.put(consumerKey, now);
         String advice = skipped == 1
                 ? ": the next record written is skipped, and the consumer goes on from the one after it. This is"
                         + " expected after a change of leader between nodes whose numbering differs by one, and"
@@ -1224,6 +1230,29 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
         LOGGER.warning(() -> "NGRID_QUEUE_POSITION_PAST_END queue=" + queueName + " "
                 + QueueConsumerCursor.fromOffsetStoreKey(consumerKey).describe() + " position=" + position + " end="
                 + end + " skips=" + skipped + advice);
+    }
+
+    /**
+     * The index of the last record offered to the queue, counting the ones still in memory, which come next in
+     * the numbering. How many those are takes two calls, and the queue may change between them: retention, a
+     * drain or a compaction in that window would make the result too high, and a consumer that followed the
+     * advice of the warning would skip records. No change to the records on disk leaves the cursor as it was, so
+     * the counts are used only if it is the same before and after them.
+     *
+     * @return empty if the queue changed during every attempt
+     */
+    private java.util.OptionalLong lastOfferedIndex() {
+        NQueue.IndexCursor before = queue.openIndexCursor();
+        for (int attempt = 0; attempt < LAST_INDEX_ATTEMPTS; attempt++) {
+            long onDisk = queue.getRecordCount();
+            long total = queue.size();
+            NQueue.IndexCursor after = queue.openIndexCursor();
+            if (after.equals(before)) {
+                return java.util.OptionalLong.of(after.toIndex() + total - onDisk);
+            }
+            before = after;
+        }
+        return java.util.OptionalLong.empty();
     }
 
     /**
