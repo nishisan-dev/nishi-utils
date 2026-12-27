@@ -204,7 +204,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - Época: `NGRRD_WRITER_EPOCH_*`. Cerca: `NGRRD_WRITER_UNFENCED`. Definições: `NGRRD_DEFINITION_*`,
   `NGRRD_DEFINITIONS_FULL`, `NGRRD_BINDING_COMMIT_FAILED`. Manutenção: `NGRRD_CLIENT_NODE_MAINTENANCE*`,
   `NGRRD_MAINTENANCE_LOST`, `NGRRD_NODES_CATCHUP_PENDING`. Spill: `NGRRD_CLIENT_SPILL_*`. Exclusão:
-  `NGRRD_DELETE_PARTICIPANT_ABSENT`, `NGRRD_DELETE_STUCK`. NGrid: `NGRRD_NGRID_LINEAGE`.
+  `NGRRD_DELETE_PARTICIPANT_ABSENT`, `NGRRD_DELETE_STUCK`, `NGRRD_DELETED_UNCONFIRMED` (contador
+  `seriesDelete.unconfirmed`). NGrid: `NGRRD_NGRID_LINEAGE`.
 
 ### nishi-utils-core (NGrid)
 - **Hold de tópico contra líder vazio ou divergente**: o seguidor que tem um tópico não o substitui pelo snapshot

@@ -1231,7 +1231,10 @@ chaves `localCheckpoint.*` (seção 6.7).
     (tentativas que falharam, por causa; `GENERATION_CONFLICT` desde a 8.16.0), `seriesDelete.recoveryAttempts`
     (chamadas vindas da recuperação), `seriesDelete.pending` (gauge: exclusões pendentes no último ciclo de
     recuperação) e, desde a 8.16.0, `seriesDelete.participantSkipped` (participantes pulados por não terem a
-    geração em exclusão) e `seriesDelete.conflicted` (gauge: exclusões pendentes em conflito de geração)
+    geração em exclusão), `seriesDelete.conflicted` (gauge: exclusões pendentes em conflito de geração) e
+    `seriesDelete.unconfirmed` (pedidos de escrita, leitura, `checkpoint` ou `flush` recusados sem prova de que a
+    geração deles foi apagada e sem outro dono a indicar; não conta `open`, e sem registro da série no
+    journal do nó conta só a escrita)
     (seção 6.5).
 - **Obsoletas:** as chaves `seriesDelete.<STATUS>` sem prefixo (contam **tentativas**, inclusive as da
   recuperação a cada ciclo, então uma exclusão presa as infla) continuam preenchidas na 8.15.x e saem na
@@ -1279,6 +1282,10 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
   participante pulado numa exclusão confirmada por não ter a geração em exclusão (seção 6.5);
 - (8.16.0) `NGRRD_DELETE_STUCK motivo=GENERATION_CONFLICT série=... nó=...` (`SEVERE`): exclusão parada
   por bytes de outra geração num participante (seção 6.5, "Exclusão em conflito");
+- (8.16.0) `NGRRD_DELETED_UNCONFIRMED série=... geraçãoPedido=... geraçãoLocal=... fase=... resposta=... dono=...
+  fonteDono=líder|réplica suprimidos=... ação=...` (`WARNING`, no máximo uma vez por minuto por nó): pedido recusado
+  sem prova de que a geração dele foi apagada e sem outro dono a indicar; as amostras ficam no cliente. O que fazer
+  está em `ngrrd-cluster-operacao.md`, "Série apagada sem prova no nó";
 - (8.16.0) `NGRRD_MIGRATE_COMMIT_KEPT série=... migrationId=... causa=...` (`WARNING`): o commit-in de uma migração
   falhou no destino depois da troca do objeto, e não é certo que o registro não ficou durável (journal em falha, ou
   a entrada já prova a migração). A imagem recebida fica e o journal decide no restart. Quando é certo que o registro

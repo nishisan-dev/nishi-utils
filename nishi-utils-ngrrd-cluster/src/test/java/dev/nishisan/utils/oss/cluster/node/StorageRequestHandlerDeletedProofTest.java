@@ -70,6 +70,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -779,6 +782,83 @@ class StorageRequestHandlerDeletedProofTest {
         placeEverywhere("s-n4", placement(SELF, G1));
         assertEquals(SeriesStatus.NOT_OPEN, write("s-n4", G1).statusBySeries().get("s-n4"));
         assertEquals(readsAfterOpen + 1, lifecycleReads.get());
+    }
+
+    // ------------------------------------------------------------------ sinais
+
+    @Test
+    void recusaSemProvaContaSempreEAvisaNoMaximoUmaVezPorMinuto() throws Exception {
+        String key = "s-sinal";
+        purged(key, G1);
+        String proven = "s-sinal-provada";
+        tombstone(proven, G1, Phase.FINISHED);
+        String redirected = "s-sinal-outro-dono";
+        purged(redirected, G1);
+        placeEverywhere(redirected, placement(OTHER, G2));
+        String unknown = "s-sinal-sem-entrada";
+        String newer = "s-sinal-dono-aqui";
+        purged(newer, G1);
+        placeEverywhere(newer, placement(SELF, G3));
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        Handler capture = new Handler() {
+            @Override public void publish(LogRecord record) {
+                if (record.getMessage() != null && record.getMessage().startsWith("NGRRD_DELETED_UNCONFIRMED")) {
+                    warnings.add(record.getMessage());
+                }
+            }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        Logger logger = Logger.getLogger(SeriesLifecycleService.class.getName());
+        logger.addHandler(capture);
+        try {
+            write(proven, G1);
+            assertEquals(SeriesStatus.WRONG_OWNER, write(redirected, G1).statusBySeries().get(redirected));
+            assertEquals(0L, unconfirmed(), "exclusão provada e redirecionamento não retêm amostras");
+
+            for (int i = 0; i < 3; i++) write(key, G2);
+            write(unknown, G1);
+            assertEquals(4L, unconfirmed());
+            assertEquals(1, warnings.size(), "o limite é do nó, não por série: " + warnings);
+            assertTrue(warnings.get(0).contains("série=" + key + " geraçãoPedido=" + G2 + " geraçãoLocal=" + G1
+                    + " fase=DELETED resposta=MIGRATING dono=nenhum fonteDono=líder suprimidos=0 ação='"),
+                    warnings.toString());
+            assertTrue(warnings.get(0).contains("reabra-a na aplicação"), warnings.toString());
+
+            now += SeriesLifecycleService.UNCONFIRMED_LOG_WINDOW_MS - 1;
+            write(unknown, G1);
+            assertEquals(1, warnings.size(), "ainda na janela: " + warnings);
+            now += 1;
+            write(newer, G2);
+            assertEquals(2, warnings.size(), warnings.toString());
+            assertTrue(warnings.get(1).contains("série=" + newer), warnings.toString());
+            assertTrue(warnings.get(1).contains("dono=" + SELF + " fonteDono=réplica suprimidos=4"), warnings.toString());
+
+            now += SeriesLifecycleService.UNCONFIRMED_LOG_WINDOW_MS;
+            write(unknown, G1);
+            assertTrue(warnings.get(2).contains("série=" + unknown + " geraçãoPedido=" + G1
+                    + " geraçãoLocal=nenhuma fase=nenhuma resposta=MIGRATING"), warnings.toString());
+            assertTrue(warnings.get(2).contains("suprimidos=0"), warnings.toString());
+
+            // Relógio que recua não silencia o aviso.
+            now -= 10 * SeriesLifecycleService.UNCONFIRMED_LOG_WINDOW_MS;
+            write(newer, G2);
+            assertEquals(4, warnings.size(), warnings.toString());
+            assertEquals(8L, unconfirmed());
+
+            now += SeriesLifecycleService.UNCONFIRMED_LOG_WINDOW_MS;
+            lookup.failure = new IllegalStateException("líder lento");
+            String unreachable = "s-sinal-lider-fora";
+            purged(unreachable, G1);
+            write(unreachable, G2);
+            assertTrue(warnings.get(4).contains("dono=desconhecido fonteDono=réplica"), warnings.toString());
+        } finally {
+            logger.removeHandler(capture);
+        }
+    }
+
+    private long unconfirmed() {
+        return node.lifecycle.metrics().get("seriesDelete.unconfirmed");
     }
 
     // ------------------------------------------------------------------ helpers

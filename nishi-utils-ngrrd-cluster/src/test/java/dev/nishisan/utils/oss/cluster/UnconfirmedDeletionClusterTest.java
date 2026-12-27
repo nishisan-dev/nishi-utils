@@ -243,6 +243,8 @@ class UnconfirmedDeletionClusterTest {
             assertTrue(retries.messages.stream().anyMatch(message -> message.contains(goneKey)
                     && message.contains("em retry (MIGRATING)")), retries.messages.toString());
             assertTrue(node.metricsSnapshot().errorsByStatus().getOrDefault(SeriesStatus.MIGRATING, 0L) > 0);
+            assertTrue(operator.nodeMetrics(node.nodeId()).lifecycleMetrics()
+                    .getOrDefault("seriesDelete.unconfirmed", 0L) > 0, "o contador chega ao cliente");
             assertEquals(before.samplesFailed(), stuck.samplesFailed(), "nenhuma amostra foi descartada");
 
             // (c) soltar a série ou fechar o handle não libera o buffer; reabrir pela aplicação libera.
