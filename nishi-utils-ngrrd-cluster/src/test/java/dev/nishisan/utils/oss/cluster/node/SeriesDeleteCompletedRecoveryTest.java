@@ -395,6 +395,66 @@ class SeriesDeleteCompletedRecoveryTest {
     }
 
     @Test
+    void marcaPerdidaComParticipanteEmDeletedERefeitaNoPrimeiroCiclo() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        rpc.beforeCall = (node, command) -> {
+            if (Commands.DELETE_FINISH.equals(command) && OWNER.equals(node))
+                throw new NgrrdClusterException(ErrorCode.TIMEOUT, "finish perdido");
+        };
+        assertEquals(DeleteStatus.DELETED, handler.delete(request()).status());
+        assertEquals(DELETED, ownerJournal.get(KEY).phase());
+        rpc.beforeCall = (node, command) -> { };
+        // Troca de líder: a remoção e a marca se perdem, e a mesma geração volta como ACTIVE.
+        catalog.placements.put(KEY, original);
+
+        participant(handler).recover();
+
+        assertNull(catalog.placements.get(KEY), "o ciclo seguinte, de 1 s, refaz a exclusão");
+        assertEquals(FINISHED, ownerJournal.get(KEY).phase());
+    }
+
+    @Test
+    void marcaPerdidaComParticipanteEmFinishedERefeitaNaReconferencia() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        assertEquals(DeleteStatus.DELETED, handler.delete(request()).status());
+        assertEquals(FINISHED, ownerJournal.get(KEY).phase());
+        var owned = participant(handler);
+        owned.recover(); // resolve a entrada FINISHED com o placement ausente
+        catalog.placements.put(KEY, original);
+        rpc.calls.clear();
+
+        clock.advance(SeriesDeleteHandler.RESOLVED_RECHECK.minusSeconds(1));
+        owned.recover();
+        assertEquals(original, catalog.placements.get(KEY), "antes de 10 min a entrada resolvida não é relida");
+        assertEquals(0, rpc.count(Commands.DELETE_RECOVER, "leader"));
+
+        clock.advance(SeriesDeleteHandler.RESOLVED_RECHECK_SPREAD.plusSeconds(1));
+        owned.recover();
+        assertNull(catalog.placements.get(KEY), "até 12 min depois da resolução a exclusão é refeita");
+        assertEquals(1, rpc.count(Commands.DELETE_RECOVER, "leader"));
+        assertEquals(FINISHED, ownerJournal.get(KEY).phase());
+    }
+
+    @Test
+    void exclusaoPedidaSobreCopiaRemovidaPeloPurgeConcluiSemDeixarProvaNoDono() throws Exception {
+        var handler = leader("leader", new AtomicBoolean(true));
+        volume.storage().delete("series/" + KEY + ".ngrr");
+        ownerJournal.put(KEY, new SeriesLifecycleJournal.Entry(original.generationId(), NOW, DELETED, null));
+
+        assertEquals(DeleteStatus.DELETED, handler.delete(request()).status());
+
+        assertNull(catalog.placements.get(KEY));
+        assertEquals(FINISHED, copy.phase);
+        // O dono já estava em DELETED: PREPARE, APPLY e FINISH não regravam a entrada, que segue sem a reserva.
+        assertEquals(DELETED, ownerJournal.get(KEY).phase());
+        assertNull(ownerJournal.get(KEY).placement());
+        assertEquals(SeriesLifecycleService.GateRefusal.DELETED_UNCONFIRMED,
+                owner.gateRefusal(KEY, original.generationId()));
+        assertEquals(PlacementRequestHandler.CreationGateResult.OPEN, handler.creationGate(KEY),
+                "a chave fica livre para uma geração nova");
+    }
+
+    @Test
     void recuperacaoDeGeracaoSubstituidaPedidaPorQuemNaoEParticipanteNaoMandaFinish() throws Exception {
         var handler = leader("leader", new AtomicBoolean(true));
         rpc.beforeCall = (node, command) -> {

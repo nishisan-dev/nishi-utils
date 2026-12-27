@@ -876,7 +876,9 @@ hora: um fsync por `WRITE_BATCH` que avance qualquer marca, nenhum no intervalo 
 Configure igualmente nos storages com `-Dngrrd.series.receiptIntervalMillis=3600000`.
 A migração transporta essa marca. O arredondamento pode atrasar a elegibilidade em até um intervalo.
 
-Handles e buffers carregam a geração. A geração removida retorna `SERIES_DELETED`,
+Handles e buffers carregam a geração. A geração removida retorna `SERIES_DELETED` (na 8.16, só quando o nó
+tem prova da exclusão; sem prova, a resposta é retentável, veja o
+[guia de operação](ngrrd-cluster-operacao.md#série-apagada-sem-prova-no-nó)),
 invalida o handle no cache do cliente e falha as barreiras das escritas antigas. A aplicação
 remove também seu próprio cache e executa um novo `open(..., createIfMissing=true)`.
 Quarentena retorna `QUARANTINED`: registre a causa, alerte na tela Sistema com o comando
