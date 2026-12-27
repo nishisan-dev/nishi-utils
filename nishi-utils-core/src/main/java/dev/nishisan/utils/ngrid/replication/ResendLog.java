@@ -88,8 +88,9 @@ import java.util.logging.Logger;
  * to where the record started, so a restart can neither bring the refused record back nor find its
  * remains behind a shorter one. If the cut fails too, it is retried before the next append (and before
  * the segment rolls), which is refused for as long as the cut does not succeed, and once more on
- * {@link #close}. While it lasts the log reports {@value #WRITES_REFUSED_MARKER} (rate-limited), and
- * {@value #WRITES_RESUMED_MARKER} on the first append accepted again.
+ * {@link #close}. Every refusal, whether the cut worked or not, goes to the log through the same
+ * rate-limited {@value #WRITES_REFUSED_MARKER}, and the first append accepted again through
+ * {@value #WRITES_RESUMED_MARKER}.
  */
 final class ResendLog implements Closeable {
 
@@ -101,7 +102,7 @@ final class ResendLog implements Closeable {
     private static final int LEN_PREFIX = 4;
     private static final int TIMESTAMP_BYTES = 8;
 
-    /** SEVERE marker: the topic refuses appends because a refused record could not be cut from the file. */
+    /** SEVERE marker: an append to the topic was refused; {@code tail=} says whether its record was cut. */
     static final String WRITES_REFUSED_MARKER = "NGRID_OPLOG_WRITES_REFUSED";
     /** INFO marker: the topic accepts appends again after {@link #WRITES_REFUSED_MARKER}. */
     static final String WRITES_RESUMED_MARKER = "NGRID_OPLOG_WRITES_RESUMED";
@@ -124,11 +125,12 @@ final class ResendLog implements Closeable {
     private long totalEntries;
     private long nextSegmentId;
     private boolean closed;
-    /** Set when a failed append could not be cut from the file; cleared by the next accepted append. */
-    private boolean refusingWrites;
-    /** Appends refused since {@link #refusingWrites} was set, the one that set it included. */
+    /** Whether a {@link #WRITES_REFUSED_MARKER} line went out and still lacks its {@link #WRITES_RESUMED_MARKER}. */
+    private boolean refusalLogged;
+    /** Appends refused since the last {@link #WRITES_RESUMED_MARKER} line, those with no line of their own included. */
     private long refusedAppends;
-    private long lastRefusedLogNanos;
+    /** Never moved back, so the interval also holds between one refusal and the next. */
+    private long lastRefusedLogNanos = System.nanoTime() - WRITES_REFUSED_LOG_INTERVAL_NANOS;
     /** Guards every field above; replaces the former instance monitor (see the class Javadoc). */
     private final ReentrantLock lock = new ReentrantLock();
 
@@ -155,6 +157,7 @@ final class ResendLog implements Closeable {
     /** Scans existing segments on disk, rebuilding the in-memory index and truncating any torn tail. */
     private void open() {
         lock.lock();
+        boolean opened = false;
         try {
             Files.createDirectories(dir);
             try (var stream = Files.newDirectoryStream(dir, SEGMENT_PREFIX + "*" + SEGMENT_SUFFIX)) {
@@ -175,9 +178,14 @@ final class ResendLog implements Closeable {
                 }
             }
             active = segments.isEmpty() ? null : segments.get(segments.size() - 1);
+            opened = true;
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to open resend log at " + dir, e);
         } finally {
+            if (!opened) {
+                // The caller retries on every append and fetch: each attempt would leave these files open.
+                segments.forEach(Segment::close);
+            }
             lock.unlock();
         }
     }
@@ -226,48 +234,59 @@ final class ResendLog implements Closeable {
             active.append(sequence, timestamp, frame);
             totalEntries++;
             enforceRetention();
-            if (refusingWrites) {
+            if (refusalLogged) {
                 reportWritesResumed();
             }
             return true;
         } catch (IOException e) {
-            if (refusingWrites || (active != null && active.refusedTail)) {
-                reportWritesRefused(e);
-                return false;
-            }
             // The caller decides what an append failure means: best-effort for the push resend op-log
             // (only degrades a future resend into snapshot fallback), but load-bearing for RELAY_STREAM
             // (the binlog is the only delivery path — see ReplicationManager.appendStreamOpLog).
-            LOGGER.log(Level.WARNING, "ResendLog append failed for sequence " + sequence + " at " + dir, e);
+            reportWritesRefused(e);
             return false;
         }
     }
 
-    /** Logs at once when the refusal starts and then at most once per interval, with the count so far. */
+    /** Logs at most once per interval, even when accepted and refused appends alternate, with the count so far. */
     private void reportWritesRefused(IOException cause) {
         long now = System.nanoTime();
-        if (!refusingWrites) {
-            refusingWrites = true;
-            refusedAppends = 0L;
-            lastRefusedLogNanos = now - WRITES_REFUSED_LOG_INTERVAL_NANOS;
-        }
         refusedAppends++;
         if (now - lastRefusedLogNanos < WRITES_REFUSED_LOG_INTERVAL_NANOS) {
             return;
         }
         lastRefusedLogNanos = now;
-        LOGGER.log(Level.SEVERE, WRITES_REFUSED_MARKER + " topic=" + topic
+        refusalLogged = true;
+        boolean tailPending = active != null && active.refusedTail;
+        log(Level.SEVERE, WRITES_REFUSED_MARKER + " topic=" + topic
                 + " file=" + (active == null ? dir : active.file)
                 + " position=" + (active == null ? 0L : active.writePosition)
-                + " refused=" + refusedAppends + " cause=" + cause
-                + " action=refuse: a refused record could not be cut from the op-log; appends to the topic are"
-                + " refused until the cut succeeds, retried on each append. Check disk space and health", cause);
+                + " refused=" + refusedAppends + " tail=" + (tailPending ? "pending" : "cut") + " cause=" + cause
+                + (tailPending
+                        ? " action=refuse: a refused record could not be cut from the op-log; appends to the topic"
+                                + " are refused until the cut succeeds, retried on each append."
+                        : " action=refuse: nothing of the refused record is left in the op-log; the next append"
+                                + " is tried as usual.")
+                + " Check disk space and health", cause);
     }
 
     private void reportWritesResumed() {
-        refusingWrites = false;
-        LOGGER.info(() -> WRITES_RESUMED_MARKER + " topic=" + topic + " file=" + active.file
-                + " position=" + active.writePosition + " refused=" + refusedAppends);
+        long refused = refusedAppends;
+        refusalLogged = false;
+        refusedAppends = 0L;
+        log(Level.INFO, WRITES_RESUMED_MARKER + " topic=" + topic + " file=" + active.file
+                + " position=" + active.writePosition + " refused=" + refused, null);
+    }
+
+    /**
+     * Every log line of this class goes through here: a handler that throws must not turn an append already
+     * written and indexed into a failure, because the caller would hand its sequence to another record.
+     */
+    private static void log(Level level, String message, Throwable cause) {
+        try {
+            LOGGER.log(level, message, cause);
+        } catch (RuntimeException ignored) {
+            // The handler is what failed, so there is nowhere to report it.
+        }
     }
 
     private void rollSegment() throws IOException {
@@ -413,7 +432,7 @@ final class ResendLog implements Closeable {
                 try {
                     Files.deleteIfExists(segment.file);
                 } catch (IOException e) {
-                    LOGGER.log(Level.WARNING, "Failed to drop resend-log segment " + segment.file, e);
+                    log(Level.WARNING, "Failed to drop resend-log segment " + segment.file, e);
                 }
             }
             segments.clear();
@@ -437,7 +456,7 @@ final class ResendLog implements Closeable {
                 try {
                     active.dropRefusedTail();
                 } catch (IOException e) {
-                    LOGGER.log(Level.WARNING, "Failed to cut a refused record from " + active.file
+                    log(Level.WARNING, "Failed to cut a refused record from " + active.file
                             + " on close; if it is whole, it comes back when the log reopens", e);
                 }
             }
@@ -506,24 +525,38 @@ final class ResendLog implements Closeable {
         }
 
         static Segment create(Path file, boolean fsync) throws IOException {
-            RandomAccessFile raf = new RandomAccessFile(file.toFile(), "rw");
-            Segment segment = new Segment(file, raf, fsync);
-            if (raf.length() > 0L) {
-                // Only for leftovers: ext4 answers a truncate to zero, even of an empty file, by flushing
-                // the whole segment when it is closed, which stalls the append that drops it.
-                segment.truncateFile(0L);
+            Segment segment = new Segment(file, new RandomAccessFile(file.toFile(), "rw"), fsync);
+            try {
+                if (segment.raf.length() > 0L) {
+                    // Only for leftovers: ext4 answers a truncate to zero, even of an empty file, by flushing
+                    // the whole segment when it is closed, which stalls the append that drops it.
+                    segment.truncateFile(0L);
+                }
+                return segment;
+            } catch (IOException e) {
+                segment.close();
+                throw e;
             }
-            return segment;
         }
 
         static Segment recover(Path file, boolean fsync) throws IOException {
-            RandomAccessFile raf = new RandomAccessFile(file.toFile(), "rw");
-            Segment segment = new Segment(file, raf, fsync);
+            Segment segment = new Segment(file, new RandomAccessFile(file.toFile(), "rw"), fsync);
+            try {
+                segment.scan();
+                return segment;
+            } catch (IOException | RuntimeException e) {
+                segment.close();
+                throw e;
+            }
+        }
+
+        /** Rebuilds the index from the file and cuts a torn trailing record. */
+        private void scan() throws IOException {
             long size = raf.length();
             long pos = 0;
             ByteBuffer lenBuf = ByteBuffer.allocate(LEN_PREFIX);
             while (pos + LEN_PREFIX <= size) {
-                if (!segment.readFully(lenBuf.array(), pos)) {
+                if (!readFully(lenBuf.array(), pos)) {
                     break;
                 }
                 int recordLen = lenBuf.getInt(0);
@@ -531,21 +564,20 @@ final class ResendLog implements Closeable {
                     break; // torn tail
                 }
                 ByteBuffer record = ByteBuffer.allocate(recordLen);
-                if (!segment.readFully(record.array(), pos + LEN_PREFIX)) {
+                if (!readFully(record.array(), pos + LEN_PREFIX)) {
                     break;
                 }
                 long timestamp = record.getLong();
                 byte[] frame = new byte[recordLen - TIMESTAMP_BYTES];
                 record.get(frame);
                 RelayEntry entry = RelayEntryCodec.decode(frame);
-                segment.indexRecord(entry.sequence(), timestamp, pos, recordLen);
+                indexRecord(entry.sequence(), timestamp, pos, recordLen);
                 pos += LEN_PREFIX + recordLen;
             }
             if (pos < size) {
-                segment.truncateFile(pos); // drop the torn trailing record
+                truncateFile(pos); // drop the torn trailing record
             }
-            segment.writePosition = pos;
-            return segment;
+            writePosition = pos;
         }
 
         boolean shouldRollByAge(long maxAgeMillis) {
@@ -657,7 +689,7 @@ final class ResendLog implements Closeable {
                 byte[] frame = new byte[recordLengths[index] - TIMESTAMP_BYTES];
                 return readFully(frame, offsets[index] + LEN_PREFIX + TIMESTAMP_BYTES) ? frame : null;
             } catch (IOException e) {
-                LOGGER.log(Level.WARNING, "ResendLog read failed for index " + index + " in " + file, e);
+                log(Level.WARNING, "ResendLog read failed for index " + index + " in " + file, e);
                 return null;
             }
         }
@@ -697,7 +729,7 @@ final class ResendLog implements Closeable {
             try {
                 raf.close();
             } catch (IOException e) {
-                LOGGER.log(Level.WARNING, "Failed to close resend-log segment " + file, e);
+                log(Level.WARNING, "Failed to close resend-log segment " + file, e);
             }
         }
 
@@ -706,7 +738,7 @@ final class ResendLog implements Closeable {
             try {
                 Files.deleteIfExists(file);
             } catch (IOException e) {
-                LOGGER.log(Level.WARNING, "Failed to delete resend-log segment " + file, e);
+                log(Level.WARNING, "Failed to delete resend-log segment " + file, e);
             }
         }
     }
