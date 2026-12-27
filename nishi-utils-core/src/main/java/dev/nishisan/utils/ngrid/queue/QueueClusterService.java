@@ -65,7 +65,14 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
             false);
     private final java.util.concurrent.ConcurrentMap<String, CachedReadPosition> readPositionCache =
             new java.util.concurrent.ConcurrentHashMap<>();
-    private static final long EMPTY_QUEUE_WARNING_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+    private static final long WARNING_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+    /**
+     * When each consumer past the end of the queue was last reported, for as long as that holds back the next
+     * report. Guarded by {@code operationLock}.
+     */
+    private final java.util.Map<String, Long> pastEndWarnings = new java.util.HashMap<>();
+    /** Clock of the limit of {@link #pastEndWarnings}; replaced by tests. */
+    java.util.function.LongSupplier warningClock = System::nanoTime;
     private long pollsOnEmptyQueue;
     private long lastEmptyQueueWarning;
     private static final int MAX_UNDELIVERED = 1024;
@@ -852,7 +859,7 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
     private void warnPollOnEmptyQueue() {
         pollsOnEmptyQueue++;
         long now = System.nanoTime();
-        if (pollsOnEmptyQueue == 1 || now - lastEmptyQueueWarning >= EMPTY_QUEUE_WARNING_INTERVAL_NANOS) {
+        if (pollsOnEmptyQueue == 1 || now - lastEmptyQueueWarning >= WARNING_INTERVAL_NANOS) {
             lastEmptyQueueWarning = now;
             LOGGER.log(Level.WARNING, "Queue {0}: replicated POLL found the queue empty and was skipped ({1} so far)."
                     + " A leader of an earlier version removes twice when consumers poll at the same time", new Object[] { queueName,
@@ -1179,7 +1186,44 @@ public final class QueueClusterService<T> implements Closeable, ReplicationHandl
                 return fastForwarded;
             }
         }
+        warnIfPastEnd(consumerKey, nextIndex);
         return Optional.empty();
+    }
+
+    /**
+     * Reports a consumer whose position this queue has not reached: it comes from the numbering of another
+     * node, or from records that this node never received before becoming the leader. The position is left
+     * alone, because where the consumer really stopped cannot be told from it. Called with
+     * {@code operationLock} held.
+     */
+    private void warnIfPastEnd(String consumerKey, long position) {
+        if (position <= queue.openIndexCursor().toIndex() + 1) {
+            return; // the usual case: the consumer has read everything
+        }
+        // The records still in memory come next in the numbering. Counted before the end is read: a drain in
+        // between can only hide this warning, never raise it by mistake.
+        long staged = queue.size() - queue.getRecordCount();
+        long end = queue.openIndexCursor().toIndex() + Math.max(0, staged);
+        long skipped = position - end - 1;
+        if (skipped <= 0) {
+            return;
+        }
+        long now = warningClock.getAsLong();
+        pastEndWarnings.values().removeIf(last -> now - last >= WARNING_INTERVAL_NANOS);
+        if (pastEndWarnings.putIfAbsent(consumerKey, now) != null) {
+            return;
+        }
+        String advice = skipped == 1
+                ? ": the next record written is skipped, and the consumer goes on from the one after it. This is"
+                        + " expected after a change of leader between nodes whose numbering differs by one, and"
+                        + " recovering costs more than the record: it takes a consumerId never used"
+                : ": the consumer receives nothing until the queue passes that position, and the next " + skipped
+                        + " records written are skipped. To recover, open it with a consumerId never used, which"
+                        + " starts at the oldest record kept; seek(" + (end + 1) + ") before the first poll"
+                        + " delivers only what is written from now on";
+        LOGGER.warning(() -> "NGRID_QUEUE_POSITION_PAST_END queue=" + queueName + " "
+                + QueueConsumerCursor.fromOffsetStoreKey(consumerKey).describe() + " position=" + position + " end="
+                + end + " skips=" + skipped + advice);
     }
 
     /**
