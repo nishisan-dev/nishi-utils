@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -482,7 +483,173 @@ class HandbackOverrunBackoffTest {
         return field;
     }
 
+    @Test
+    void filaPresaEApontadaMesmoQuandoQuemDesisteEOCandidato() throws Exception {
+        catalog.hold = new CountDownLatch(1);
+        for (int write = 0; write < 8; write++) {
+            manager.replicate(CATALOG, "w" + write);
+        }
+        assertTrue(tryStart(CANDIDATE));
+        candidateGivesUp(CANDIDATE);
+        assertOverrun(1, List.of(" reason=local-applies ", " candidateDeadline=handoverRequestTimeout ",
+                " pendingByTopic={" + CATALOG + "=8}"), List.of("handoverMaxDuration", "handoverSnapshotTimeout", "grantDeadlineMs"));
+        assertEquals(0, preparations.get(), "as aplicações presas ocupam todas as threads");
+    }
+
+    @Test
+    void preparacaoDemoradaNaoEApontadaComoCopia() throws Exception {
+        CountDownLatch prepared = new CountDownLatch(1);
+        onPrepare = () -> awaitQuietly(prepared);
+        try {
+            assertTrue(tryStart(CANDIDATE));
+            candidateGivesUp(CANDIDATE);
+            assertOverrun(1, List.of(" reason=preparation ", " candidateDeadline=handoverRequestTimeout: ", "onHandoverPrepare"),
+                    List.of("handoverMaxDuration", "handoverSnapshotTimeout", "copy"));
+            millisUntilAccepted(CANDIDATE);
+            awaitOverrun(2);
+            assertOverrun(2, List.of(" reason=preparation ", " handoverMaxDurationMs=1000: ", "onHandoverPrepare"),
+                    List.of("Raise", "copy", "candidateDeadline"));
+            assertTrue(transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), "nada foi concedido");
+        } finally {
+            prepared.countDown();
+        }
+    }
+
+    @Test
+    void copiaQueNaoComecouNaoEApontadaComoCopiaQueNaoCabe() throws Exception {
+        startAndAwaitGrant();
+        candidateGivesUp(CANDIDATE);
+        assertOverrun(1, List.of(" reason=copy-not-started ",
+                " candidateDeadline=handoverRequestTimeout|handoverSnapshotTimeout: ", "GRANT"),
+                List.of("does not fit", "Raise", "handoverMaxDuration"));
+    }
+
+    @Test
+    void copiaEmCursoDizOsPrazosPossiveisESeOUltimoBlocoJaSaiu() throws Exception {
+        startAndAwaitGrant();
+        askForCopy(CANDIDATE, NODES);
+        candidateGivesUp(CANDIDATE);
+        assertOverrun(1, List.of(" reason=copy ", " candidateDeadline=handoverRequestTimeout|handoverSnapshotTimeout ",
+                NODES + "=1 chunks (all)", " notFullyServed=[" + CATALOG + "]: the copy does not fit"),
+                List.of("handoverMaxDurationMs", "still writing"));
+
+        millisUntilAccepted(CANDIDATE, transport::clearSent);
+        await(() -> !transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), "o interino deve conceder");
+        askForCopy(CANDIDATE, NODES);
+        askForCopy(CANDIDATE, CATALOG);
+        candidateGivesUp(CANDIDATE);
+        assertOverrun(2, List.of(" reason=copy ", " notFullyServed=[]: every chunk had been sent",
+                "the candidate was still writing its copy", "Raise handoverMaxDuration and handoverSnapshotTimeout"), List.of());
+    }
+
+    @Test
+    void desistenciaAtrasadaDeOutroNoNaoTocaADevolucaoEmCurso() throws Exception {
+        startAndAwaitGrant();
+        candidateGivesUp(OTHER);
+        assertTrue(manager.isHandoverFreezing(), "a devolução do candidato continua");
+        assertEquals(List.of(), overruns);
+        completeAsCandidate();
+    }
+
+    @Test
+    void candidatoQueSaiuNaoConta() throws Exception {
+        startAndAwaitGrant();
+        transport.leave(CANDIDATE.nodeId());
+        transport.disconnect(CANDIDATE.nodeId());
+        assertEquals("candidate left", awaitLastAbort());
+        assertFalse(manager.isHandoverFreezing());
+        assertEquals(List.of(), overruns);
+    }
+
+    @Test
+    void falhaNaPreparacaoNaoConta() throws Exception {
+        onPrepare = () -> {
+            throw new IllegalStateException("flush falhou");
+        };
+        assertTrue(tryStart(CANDIDATE) || preparations.get() == 1);
+        assertEquals("prep flush failed", awaitLastAbort());
+        assertFalse(manager.isHandoverFreezing());
+        assertEquals(List.of(), overruns);
+        onPrepare = () -> { };
+        assertTrue(millisUntilAccepted(CANDIDATE) < 2L * COOLDOWN_MS, "só a espera comum");
+    }
+
+    @Test
+    void copiaServidaNaTentativaAnteriorNaoEntraNoAviso() throws Exception {
+        startAndAwaitGrant();
+        askForCopy(CANDIDATE, NODES);
+        awaitOverrun(1);
+        millisUntilAccepted(CANDIDATE);
+        awaitOverrun(2);
+        assertOverrun(2, List.of(" reason=copy-not-started "), List.of(NODES));
+    }
+
+    @Test
+    void copiaServidaAOutroNoNaoEntraNoAviso() throws Exception {
+        startAndAwaitGrant();
+        askForCopy(OTHER, NODES);
+        awaitOverrun(1);
+        assertOverrun(1, List.of(" reason=copy-not-started "), List.of(NODES));
+    }
+
+    @Test
+    void aplicacaoQueSobrouDeUmaEscritaJaEncerradaApareceNoAviso() throws Exception {
+        catalog.hold = new CountDownLatch(1);
+        CompletableFuture<ReplicationResult> write = manager.replicate(CATALOG, "w");
+        // O que o prazo da operação faz: a escrita falha para quem chamou e a aplicação dela continua presa.
+        invoke("failAllPending", new Class<?>[] {String.class}, "operation timed out");
+        assertTrue(write.isCompletedExceptionally());
+        assertTrue(tryStart(CANDIDATE));
+        awaitOverrun(1);
+        assertOverrun(1, List.of(" reason=local-applies ", " pendingByTopic={" + CATALOG + "=1}"), List.of());
+    }
+
+    @Test
+    void estouroApuradoDepoisDePerderALiderancaNaoFicaParaOProximoMandato() throws Exception {
+        // Entre encerrar a devolução e contar o estouro, a liderança pode sair, e o aviso dela já ter passado.
+        coordinator.acceptHandbackWinner(CANDIDATE.nodeId(), coordinator.getLeaderEpoch() + 1L);
+        assertFalse(coordinator.isLeader());
+        invoke("backOffAfterOverrun", new Class<?>[] {NodeId.class, long.class, String.class}, CANDIDATE.nodeId(), 1L, "");
+        overruns.clear();
+        leadAgainAndMissDeadline();
+    }
+
     // ------------------------------------------------------------------ apoio
+
+    private void invoke(String method, Class<?>[] types, Object... arguments) throws ReflectiveOperationException {
+        Method target = ReplicationManager.class.getDeclaredMethod(method, types);
+        target.setAccessible(true);
+        target.invoke(manager, arguments);
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void startAndAwaitGrant() throws Exception {
+        assertTrue(tryStart(CANDIDATE));
+        await(() -> !transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), "o interino deve conceder");
+    }
+
+    private void askForCopy(NodeInfo node, String topic) {
+        manager.onMessage(fromPeer(node, MessageType.SYNC_REQUEST, new SyncRequestPayload(topic, 0)));
+    }
+
+    private void candidateGivesUp(NodeInfo node) {
+        manager.onMessage(fromPeer(node, MessageType.HANDBACK_ABORT, new HandbackAbortPayload("candidate timed out")));
+    }
+
+    private void assertOverrun(int consecutive, List<String> present, List<String> absent) {
+        assertEquals(consecutive, overruns.size());
+        String message = overruns.get(consecutive - 1).getMessage();
+        assertTrue(message.contains("consecutive=" + consecutive + " "), message);
+        present.forEach(text -> assertTrue(message.contains(text), text + " em: " + message));
+        absent.forEach(text -> assertFalse(message.contains(text), text + " não devia estar em: " + message));
+    }
 
     private void missDeadline(int total) throws Exception {
         assertTrue(tryStart(CANDIDATE));

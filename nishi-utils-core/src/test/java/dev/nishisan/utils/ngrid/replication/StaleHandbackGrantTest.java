@@ -282,6 +282,20 @@ class StaleHandbackGrantTest {
     }
 
     @Test
+    void abortDeOutroNoNaoDesfazADevolucaoNoCandidato() throws Exception {
+        startCandidate();
+        awaitRequest();
+        ClusterMessage stray = ClusterMessage.request(MessageType.HANDBACK_ABORT, "handback", THIRD.nodeId(),
+                PREFERRED.nodeId(), new HandbackAbortPayload("incumbent lost leadership"));
+        transport.deliver(stray);
+        grant();
+        serve(CATALOG, CATALOG_W);
+        transport.deliver(stray);
+        serve(NODES, NODES_W);
+        assertConcludedInFirstAttempt();
+    }
+
+    @Test
     void pedidoRecusadoNaoArmaCopiaNemTiraOCandidatoDoStream() throws Exception {
         startCandidate();
         awaitRequest();
