@@ -257,6 +257,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                     cfg.writeFailureReporting(), cfg.reopenParallelism(),
                     cfg.bufferFullPolicy() == NgrrdClusterConfig.BufferFullPolicy.SPILL
                             ? WriteDispatcher.SpillSettings.of(cfg) : null);
+            dispatcher.ownerRoundPageSize(cfg.catalogLookupBatchSize());
             // 8.16 (T9): manutenção lida da réplica local do catálogo, com cache de 1 s por nó.
             ClientMaintenance maintenance = new ClientMaintenance(
                     new CatalogNodeMaintenanceView(catalog::nodeStatusLocal, Clock.systemUTC()),
@@ -384,14 +385,28 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
     /**
      * Conferência de {@code write.fencing} usada no redirecionamento (D9): só a recusa confirmada pelo status no líder
      * recusa; status indisponível (nenhum publicado, ou leitura forte falhando até {@code maxWait}) é desconhecido e
-     * não torna a rota terminal (§3.3.4 item 7: o eco do próximo lote decide).
+     * não torna a rota terminal (§3.3.4 item 7: o eco do próximo lote decide). {@code maxWait} é o teto; quem confere
+     * com menos prazo restante espera só o que lhe resta.
      */
     static WriteDispatcher.FencingSupport fencingSupport(NodeCapabilities capabilities, Duration maxWait) {
-        return nodeId -> capabilities.probe(nodeId, StorageCapabilities.WRITE_FENCING, maxWait)
-                == NodeCapabilities.Support.REFUSED
-                ? new NgrrdClusterException(ErrorCode.UNSUPPORTED_BY_NODE,
-                        nodeId + " não anuncia " + StorageCapabilities.WRITE_FENCING)
-                : null;
+        return new WriteDispatcher.FencingSupport() {
+            @Override
+            public NgrrdClusterException refusal(String nodeId) {
+                return check(nodeId, maxWait).refusal();
+            }
+
+            @Override
+            public WriteDispatcher.FencingAnswer check(String nodeId, Duration remaining) {
+                Duration limit = remaining.compareTo(maxWait) < 0 ? remaining : maxWait;
+                return switch (capabilities.probe(nodeId, StorageCapabilities.WRITE_FENCING, limit)) {
+                    case ADVERTISED -> WriteDispatcher.FencingAnswer.ADVERTISED;
+                    case UNKNOWN -> WriteDispatcher.FencingAnswer.UNKNOWN;
+                    case REFUSED -> WriteDispatcher.FencingAnswer.refused(new NgrrdClusterException(
+                            ErrorCode.UNSUPPORTED_BY_NODE, nodeId + " não anuncia "
+                                    + StorageCapabilities.WRITE_FENCING));
+                };
+            }
+        };
     }
 
     /**
@@ -547,6 +562,7 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
                 Clock.systemUTC(), handles::remove, capabilities, () -> closed, definition.geometry(),
                 definition.definitionName(), maintenance);
         handle.initialWriterEpoch(writerEpoch);
+        handle.reachability(dispatcher.reachability());
         handle.open();
         return handle;
     }
@@ -1021,6 +1037,9 @@ public final class DefaultNgrrdClusterClient implements NgrrdClusterClient {
         // um closeTimeout inteiro "renovado" para cada fase — do contrário N handles lentos, mais o
         // dispatcher, podiam multiplicar o tempo total de close() por várias vezes closeTimeout.
         long deadline = System.currentTimeMillis() + config.closeTimeout().toMillis();
+        // Antes dos handles: o flush de cada um espera pelas escritas de um nó desligado, e só as rodadas de consulta
+        // ao líder as levam para o dono novo.
+        dispatcher.beginClosing(config.closeTimeout());
         for (RemoteSeriesHandle handle : handles.snapshot()) {
             long remainingMs = deadline - System.currentTimeMillis();
             Duration flushBudget = remainingMs > 0 ? Duration.ofMillis(remainingMs) : Duration.ZERO;

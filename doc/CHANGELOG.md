@@ -152,6 +152,32 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   - `NGRRD_CLIENT_SPILL_FULL` mostra em `vivo=` o vivo da regra do teto (com os cabeçalhos dos registros), com os bytes
     de dado em `vivoDados=`.
 
+#### Dono inalcançável no cliente
+- **Correção: escritas presas num nó desligado depois da drenagem.** Um cliente com escritas pendentes para um nó que
+  já não respondia repetia o envio a ele para sempre, mesmo com a série já em outro dono: um nó desligado não responde
+  `WRONG_OWNER`. Agora, com o nó sem responder (segunda falha seguida com 1 s de falha contínua; no estouro de prazo ou
+  no `close()`, já na primeira), o cliente pergunta ao líder o dono das séries com escrita pendente ali, por páginas, e
+  as leva para o dono novo na ordem, com as amostras do spill. Só `ACTIVE` em outro nó, vindo do líder, move a série.
+- Leituras, `checkpoint`, `flush` e `open` também perguntam ao líder quando o dono não responde, em vez de esgotar o
+  `retryTimeout` nele. O `close()` leva as escritas pendentes ao dono novo dentro do `closeTimeout`, e pula o `CLOSE`
+  remoto de um nó que não responde.
+- **O que não muda:** um nó que cai com séries ainda dele não tem saída automática. O cliente retém as escritas e
+  repete a pergunta até o nó voltar. Se o líder não conhece a série, ela também fica retida
+  (`NGRRD_CLIENT_OWNER_ABSENT`, WARN).
+- **Correção: dica de réplica atrasada com o líder fora.** Quando um nó aponta outro dono e a consulta ao líder para
+  desempatar falha, a série fica no dono que o líder já confirmou, e a consulta se repete. Antes, seguia a dica. Sem
+  dono confirmado, segue a última dica, como antes.
+- **Correção: amostras fora da conta no `close()`.** Um lote em voo que só voltava depois do descarte final do
+  fechamento sumia sem contar em `samplesFailed`. Agora o fechamento espera até 1 s pelos envios interrompidos, e o que
+  voltar depois disso conta como falha.
+- **Correção: falha inesperada ao aplicar a resposta de um lote.** Uma exceção no desfecho de uma série (num listener,
+  por exemplo) descartava em silêncio as amostras das séries seguintes do lote e prendia o `flush` delas. Agora atinge
+  só a série em que ocorreu, sem perder nem repetir as amostras dela.
+- Marcadores novos: `NGRRD_CLIENT_OWNER_UNREACHABLE`, `NGRRD_CLIENT_OWNER_REACHABLE`,
+  `NGRRD_CLIENT_OWNER_UNREACHABLE_END`, `NGRRD_CLIENT_OWNER_MOVED` e `NGRRD_CLIENT_OWNER_MOVE_REFUSED` (INFO) e
+  `NGRRD_CLIENT_OWNER_ABSENT` (WARN).
+  Detalhes em [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#dono-inalcançável-no-cliente).
+
 #### Memória do buffer com o nó fora do ar
 - Com o nó sem responder e a capacidade do buffer (`client.maxBufferedPerNode`) menor que o lote (`batchMaxSamples`), a
   memória passava da capacidade em até um lote inteiro: 510 amostras com capacidade 10 e lote 500. O lote enviado a um

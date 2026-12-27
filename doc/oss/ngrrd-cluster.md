@@ -203,7 +203,8 @@ retentativa transparente:
   para quem produz via Kafka, por exemplo) ou `FAIL` (lança `BUFFER_FULL` imediatamente). Não existe
   política `DROP`. Uma escrita admitida **não tem prazo**: `MIGRATING`, troca de dono, reabertura e
   falha de transporte retentam até uma resposta final do cluster ou o `close()` do cliente. O
-  `retryTimeout` vale só para as operações síncronas (`open`, `flush`, `checkpoint`, `read`).
+  `retryTimeout` vale só para as operações síncronas (`open`, `flush`, `checkpoint`, `read`). Com o dono
+  sem responder, o cliente pergunta ao líder e segue a série se ela já tiver outro dono (abaixo).
 - **`flush`/`checkpoint`:** aguardam as escritas pendentes da série, inclusive as redirecionadas,
   antes de enviar o comando. A espera e a recuperação usam o mesmo `retryTimeout`.
 - **`read`/`readPreset`:** RPC direto ao dono; `Consistency` não se aplica (dono único da série).
@@ -219,8 +220,13 @@ retentativa transparente:
   liberada — e a amostra descartada é logada em `ERROR` (contabilizada em `samplesFailed` nas
   métricas do cliente). Esse é o trade-off deliberado: preferir fechar em tempo previsível a travar
   o `close()` indefinidamente esperando um nó morto.
-- **Dono inalcançável, série sem réplica:** leituras e checkpoints falham com `SERIES_UNAVAILABLE`;
-  escritas ficam no `WriteBuffer` até o cap configurado. Não há re-placement automático (ver seção 2).
+- **Dono inalcançável (8.16.0):** um nó que não responde também não redireciona, então o cliente
+  pergunta ao líder quem é o dono. Se for outro nó (drenagem concluída antes do desligamento, por
+  exemplo), a operação e as escritas pendentes da série seguem para ele, na ordem. Se o dono ainda for o
+  nó parado, leituras e checkpoints falham no fim do `retryTimeout`, as escritas ficam no `WriteBuffer`
+  até o cap configurado (e no spill, com `SPILL`) e a pergunta se repete até o nó voltar. Não há
+  re-placement automático (ver seção 2). Ritmo, limites e logs em
+  [Dono inalcançável no cliente](ngrrd-cluster-operacao.md#dono-inalcançável-no-cliente).
 - **Retentativa de falha de transporte** (não de aplicação) usa backoff exponencial clampado ao
   deadline efetivo da chamada — uma tentativa contra um nó morto nunca consome mais que o menor
   entre `requestTimeout` e o tempo restante do orçamento chamador (`retryTimeout` normal, ou o
@@ -403,9 +409,9 @@ if (mark.isDone()) {                       // consulta sem bloqueio (ou mark.com
   `IllegalStateException`.
 - **`close()`:** marcas não concluídas falham com `NgrrdClusterException(CLOSED)`.
 - **Storage node fora:** como não há re-placement nem prazo por escrita, a marca só conclui quando
-  o nó volta. Com `BLOCK`, o buffer daquele nó enche e `write()` bloqueia o produtor. O consumidor
-  deve tratar isso como pausa (por exemplo, `pause()` das partições Kafka mantendo o `poll()`), não
-  como erro.
+  o nó volta ou, desde a 8.16.0, quando o líder informa outro dono para as séries dela. Com `BLOCK`,
+  o buffer daquele nó enche e `write()` bloqueia o produtor. O consumidor deve tratar isso como pausa
+  (por exemplo, `pause()` das partições Kafka mantendo o `poll()`), não como erro.
 
 ### 5.3. Liberação de séries e entrega entre clientes (8.15.0)
 
@@ -1317,8 +1323,10 @@ local ao confirmar um redirecionamento), e `NGRRD_STORAGE_NODE_STARTED` (process
   (`WARNING`, no máximo um por minuto; `seriesKey.slashEdge`): só detecção, a 9.0 vai recusar a chave.
 - **Cliente:** `NGRRD_WRITER_UNFENCED nó= série= epoch= via=OPEN|WRITE_BATCH|REDIRECT requireFencing= suprimidos=`
   (`WARNING`, no máximo um por nó a cada 60 s: o dono não confirmou a cerca por escritor),
-  `NGRRD_CLIENT_NODE_MAINTENANCE`/`_END` (`INFO`), e do spill `NGRRD_CLIENT_SPILL_FULL` e
-  `NGRRD_CLIENT_SPILL_UNDERSIZED` (`WARNING`), `NGRRD_CLIENT_SPILL_FAILURE`, `NGRRD_CLIENT_SPILL_LOST`,
+  `NGRRD_CLIENT_NODE_MAINTENANCE`/`_END` (`INFO`), do dono inalcançável `NGRRD_CLIENT_OWNER_UNREACHABLE`/`_END`,
+  `NGRRD_CLIENT_OWNER_REACHABLE`, `NGRRD_CLIENT_OWNER_MOVED`, `NGRRD_CLIENT_OWNER_MOVE_REFUSED` (`INFO`) e
+  `NGRRD_CLIENT_OWNER_ABSENT` (`WARNING`),
+  e do spill `NGRRD_CLIENT_SPILL_FULL` e `NGRRD_CLIENT_SPILL_UNDERSIZED` (`WARNING`), `NGRRD_CLIENT_SPILL_FAILURE`, `NGRRD_CLIENT_SPILL_LOST`,
   `NGRRD_CLIENT_SPILL_CEILING_VIOLATION` e `NGRRD_CLIENT_SPILL_ORDER_VIOLATION` (`SEVERE`; os dois últimos indicam
   defeito).
 
