@@ -306,6 +306,13 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - `HandoverListener.onHandoverAborted` também é chamado, uma vez, quando a devolução acaba porque o interino perdeu a
   liderança para outro nó; o motivo diz isso. A aplicação que parou em `onHandoverPrepare` sai da pausa, mas o nó já é
   um seguidor.
+- **Como tratar `onHandoverAborted`**: o aviso não faz par com `onHandoverPrepare`. Pode chegar sem que ele tenha rodado
+  ou enquanto ele ainda roda, em outra thread. O tratamento precisa ser idempotente e não pode contar pausas, e um
+  `onHandoverPrepare` ainda em execução não pode deixar a aplicação parada ao terminar. Já era assim na 8.15.0, por
+  exemplo quando o nó preferido desistia; faltava estar escrito.
+- **Limite conhecido**: se a mensagem de conclusão da devolução se perde e o interino desce pelo heartbeat do nó
+  preferido, nem `onDemotedAfterHandover` nem `onHandoverAborted` são chamados. Também já era assim. A aplicação deve
+  reagir também à perda comum de liderança (`LeaderElectionListener`).
 - **Nó que subia no meio de uma devolução podia assumir a liderança** (defeito anterior): enquanto instala a cópia, o
   nó preferido anuncia que não tem estado e recusa servir. Um terceiro nó que subisse nesse intervalo e ouvisse isso
   antes do primeiro heartbeat do líder concluía que o cluster estava sem líder e assumia, com perda do que confirmasse

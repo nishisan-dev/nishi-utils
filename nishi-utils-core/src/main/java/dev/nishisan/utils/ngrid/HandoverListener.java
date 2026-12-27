@@ -30,6 +30,12 @@ import dev.nishisan.utils.ngrid.common.NodeId;
  * unaffected. Callbacks are invoked on library worker/scheduler threads — keep them prompt;
  * {@link #onHandoverPrepare()} may block (bounded) while it drains, as that blocking IS the
  * "production frozen, snapshot ready" signal back to the library.</p>
+ *
+ * <p><b>Known limit.</b> A handback may end with no callback at all on the interim leader: when the candidate's
+ * completion message is lost and this node steps down on the candidate's heartbeat, neither
+ * {@link #onDemotedAfterHandover} nor {@link #onHandoverAborted} is called. The application must therefore also react to
+ * the ordinary loss of leadership ({@link LeaderElectionListener}), and not wait for one of these callbacks to leave the
+ * state {@link #onHandoverPrepare()} put it in.</p>
  */
 public interface HandoverListener {
 
@@ -48,6 +54,9 @@ public interface HandoverListener {
      * This node is now a follower; the application should ensure its external consumer stays
      * stopped (it is no longer the leader).
      *
+     * <p>Not called when the candidate's completion message is lost and this node steps down on the candidate's
+     * heartbeat: see the known limit in the description of this interface.
+     *
      * @param newLeader the node that took over leadership via the handback
      */
     default void onDemotedAfterHandover(NodeId newLeader) {
@@ -63,8 +72,14 @@ public interface HandoverListener {
 
     /**
      * Invoked once on the INTERIM LEADER when an in-flight handback ends without the candidate taking over (timeout,
-     * candidate left, flush failure), so that the application undoes what {@link #onHandoverPrepare()} did. Leadership was
+     * candidate left, flush failure), so that the application leaves the paused state, if it is in it. Leadership was
      * usually retained, and the application resumes consuming.
+     *
+     * <p>It does not pair up with {@link #onHandoverPrepare()}. It may come without that method having run, when the
+     * handback ends before its turn, and it may come while that method is still running, on another thread. So the
+     * handling must be idempotent and must not count pauses: it sets the application to "not paused", whatever the state
+     * was. An {@link #onHandoverPrepare()} still running at that point must not leave the application paused when it
+     * returns, as no other notice follows. This was already so up to 8.15.0, for instance when the candidate gave up.
      *
      * <p>Leadership may also have been lost to another node meanwhile; {@code reason} then says so. The application
      * still leaves the paused state, but behaves as on any other follower, as when leadership is lost outside a handback.
