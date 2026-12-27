@@ -1607,9 +1607,9 @@ que voltou, a devolução foi desfeita: ele não assumiu com cópia velha, segue
 Espere as linhas acima antes de seguir. O aviso repetido a cada tentativa indica que o interino perde a liderança
 durante a cópia: siga o runbook [Líder instável](../runbooks/unstable_leader.md).
 
-Essa conferência só olha para quem concedeu. Ela **não** cobre um terceiro nó, de prioridade maior, que estava parado e
-acorda no meio da devolução: se ele se elege enquanto o interino segue líder com a escrita congelada, a devolução
-conclui assim mesmo e apaga o que ele confirmou.
+Essa conferência só olha para quem concedeu. Um terceiro nó, de prioridade maior, que estava parado e acorda no meio da
+devolução é contido por outra regra, descrita a seguir, e só quando ele está na 8.16. Um nó 8.15 nessa situação se
+elege, e a devolução conclui e apaga o que ele confirmou.
 
 ##### Devolução que não cabe no prazo
 
@@ -1633,6 +1633,33 @@ NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextA
 - `reason=local-applies`: antes de conceder, o interino precisa terminar de aplicar as escritas que já aceitou, e não
   terminou. Aumentar o prazo da devolução **não** resolve. `pendingByTopic` mostra em que tópicos e quantas operações
   faltavam: reduza a escrita neles, ou corrija o disco ou o handler lento do interino.
+
+##### Líder que ficou parado
+
+Um nó parado por mais que o prazo de heartbeat (processo parado, pausa longa de GC, máquina sem CPU) registra ao acordar:
+
+```
+NGRID_NODE_WAS_PAUSED node=<nó> pausedMs=... heartbeatTimeoutMs=... leader=...
+NGRID_SELF_ELECTION_HELD node=<nó> heldMs=...: ...
+```
+
+- Se era o líder, desce antes de anunciar qualquer coisa e recusa escritas com `LeaseExpiredException`; o cliente as
+  repete no líder em vigor.
+- Uma resposta que chega ao cliente logo depois de o nó acordar não quer dizer que ele voltou a aceitar escritas. A
+  escrita foi concluída antes da parada e só a resposta ficou presa no processo. Como em qualquer queda do líder, o que
+  ele concluiu pouco antes de parar e não chegou a replicar se perde.
+- Ele não se elege pelos dois heartbeats seguintes. Se outro nó assumiu, passa a segui-lo e pede a devolução. Se
+  ninguém assumiu, volta a liderar no fim da espera.
+- **Cluster misto.** A proteção vale para o nó que acorda, então só existe nos nós que já estão na 8.16. Durante o
+  rolling, um líder 8.15 que pare e volte ainda se reelege por cima do substituto.
+- `NGRID_NODE_WAS_PAUSED` repetido no mesmo nó pede investigação da máquina (memória, CPU, migração de VM, GC). Se ele
+  é o preferido, cada parada longa termina numa devolução, com a escrita congelada durante a cópia: baixe a prioridade
+  dele até resolver.
+
+**Reverter estas correções.** A da retomada pode ser revertida sozinha: volta a reeleição em milissegundos do líder que
+parou e, com ela, a perda do que o substituto confirmou. A da devolução vencida (`NGRID_HANDBACK_GRANT_EXPIRED`) não deve
+ser revertida sozinha: com a retomada no lugar, toda parada longa do nó preferido termina em devolução, e uma concessão
+vencida voltaria a ser aceita. Reverta antes a retomada, ou desligue `affinityHandbackMode`.
 
 - **Manutenção no rolling.** `maintenance` é atendido pelo **líder** e exige dele a capacidade `node.maintenance`;
   o efeito no cliente (retenção sem `WARNING` e prazo estendido) só existe em cliente 8.16. Neste rolling, com o
