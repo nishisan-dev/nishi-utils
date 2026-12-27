@@ -1978,6 +1978,22 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         awaitBarriers(barriers, perSeries, budget(maxWait));
     }
 
+    /** {@code timeout} com a causa da última recusa retentável da série na mensagem, se o storage mandou uma. */
+    private static NgrrdClusterException withRetryCause(SeriesRoute route, NgrrdClusterException timeout) {
+        String cause;
+        route.lock.lock();
+        try {
+            cause = route.retryCause;
+        } finally {
+            route.lock.unlock();
+        }
+        if (cause == null) {
+            return timeout;
+        }
+        return new NgrrdClusterException(timeout.code(), timeout.getMessage() + " (última recusa de " + route.key + ": "
+                + cause + ")", timeout.getCause());
+    }
+
     /** Orçamento fixo {@code maxWait} contado a partir de agora, no relógio monotônico. */
     private static BarrierDeadline budget(Duration maxWait) {
         long startedAt = System.nanoTime();
@@ -2021,7 +2037,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                 }
                 long remaining = deadline.remainingNanos(owner);
                 if (remaining <= 0) {
-                    throw deadline.expired();
+                    throw withRetryCause(route, deadline.expired());
                 }
                 scheduleFlush(owner, buffers.get(owner));
                 route.lock.lock();
@@ -3222,6 +3238,9 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         SeriesStatus status = response.statusBySeries().getOrDefault(seriesKey, SeriesStatus.ERROR);
         if (status != SeriesStatus.WRONG_OWNER && status != SeriesStatus.NOT_OPEN && status != SeriesStatus.MIGRATING) {
             buf.settled.add(writes.size());
+            currentRoute.retryCause = null;
+        } else {
+            currentRoute.retryCause = StorageCause.clip(response.errorBySeries().get(seriesKey));
         }
         switch (status) {
             case OK -> {
@@ -3277,7 +3296,8 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
                     // reabertura pelo MESMO caminho do NOT_OPEN — só recorre a backoff se a reabertura
                     // falhar; se funcionar, reenvia imediato (o dono provável já está pronto).
                     logRetryRateLimited(seriesKey, SeriesStatus.WRONG_OWNER,
-                            "dono desconhecido — invalidando placement e reabrindo");
+                            "dono desconhecido — invalidando placement e reabrindo", false,
+                            response.errorBySeries().get(seriesKey));
                     placementLookup.invalidate(seriesKey);
                     outcome.settled = true;
                     reopenAsync(owner, buf, currentRoute, writes);
@@ -3285,14 +3305,17 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
             }
             case NOT_OPEN -> {
                 recordRetry(SeriesStatus.NOT_OPEN);
-                logRetryRateLimited(seriesKey, SeriesStatus.NOT_OPEN, "reabrindo via reopener", buf.maintenance);
+                logRetryRateLimited(seriesKey, SeriesStatus.NOT_OPEN, "reabrindo via reopener", buf.maintenance,
+                        response.errorBySeries().get(seriesKey));
                 outcome.settled = true;
                 reopenAsync(owner, buf, currentRoute, writes);
             }
             case MIGRATING -> {
                 recordRetry(SeriesStatus.MIGRATING);
-                logRetryRateLimited(seriesKey, SeriesStatus.MIGRATING, "aguardando fim da migração",
-                        buf.maintenance);
+                // Com causa, a recusa pode não ser de uma migração: quem lê o log decide pelo que o storage disse.
+                String cause = response.errorBySeries().get(seriesKey);
+                logRetryRateLimited(seriesKey, SeriesStatus.MIGRATING,
+                        cause == null ? "aguardando fim da migração" : "recusada por " + owner, buf.maintenance, cause);
                 if (owner.equals(currentRoute.confirmedOwner)) {
                     // Deixa de ser o dono na virada: a dica que ele der depois não contradiz o líder.
                     currentRoute.confirmedOwner = null;
@@ -4916,16 +4939,18 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
      * Debugger: o loop de WRONG_OWNER sem dono não deixava rastro algum).
      */
     private void logRetryRateLimited(String seriesKey, SeriesStatus status, String detail) {
-        logRetryRateLimited(seriesKey, status, detail, false);
+        logRetryRateLimited(seriesKey, status, detail, false, null);
     }
 
     /**
      * WARN de retry por série, no máximo um a cada {@value #RETRY_LOG_INTERVAL_MS} ms. Com o dono em manutenção
      * ({@code ownerInMaintenance}, a última leitura da view para o nó) vai para {@code FINE}: a parada é esperada, e N
      * séries somariam N linhas a cada intervalo.
+     *
+     * @param cause mensagem do storage na recusa, ou {@code null}; só é tratada quando o log sai
      */
     private void logRetryRateLimited(String seriesKey, SeriesStatus status, String detail,
-            boolean ownerInMaintenance) {
+            boolean ownerInMaintenance, String cause) {
         long now = clock.millis();
         Long last = lastRetryLogMs.get(seriesKey);
         if (last != null && now - last < RETRY_LOG_INTERVAL_MS) {
@@ -4933,7 +4958,7 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         }
         lastRetryLogMs.put(seriesKey, now);
         LOGGER.log(ownerInMaintenance ? Level.FINE : Level.WARNING,
-                "Série " + seriesKey + " em retry (" + status + "): " + detail);
+                "Série " + seriesKey + " em retry (" + status + "): " + detail + StorageCause.suffix(cause));
     }
 
     private static boolean hasQueued(NodeBuffer buf) {
@@ -4964,6 +4989,11 @@ public final class WriteDispatcher implements WriteBuffer, Closeable {
         private long completed;
         private long firstFailedSequence = Long.MAX_VALUE;
         private String failureMessage;
+        /**
+         * Mensagem do storage na última resposta a um lote da série, se ela foi uma recusa retentável e trouxe uma;
+         * senão {@code null}. Já cortada por {@link StorageCause#clip}. Só vai para a mensagem de um prazo estourado. Sob {@link #lock}.
+         */
+        private String retryCause;
         private ErrorCode failureCode = ErrorCode.REMOTE_ERROR;
         private final String generation;
         // Redirect episode (#177), from the first WRONG_OWNER to the next OK of the series.

@@ -19,7 +19,9 @@ package dev.nishisan.utils.oss.cluster.client;
 
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.oss.Ngrrd;
+import dev.nishisan.utils.oss.api.ConsolidationFunction;
 import dev.nishisan.utils.oss.api.SeriesNotFoundException;
+import dev.nishisan.utils.oss.api.ViewQuery;
 import dev.nishisan.utils.oss.cluster.api.ErrorCode;
 import dev.nishisan.utils.oss.cluster.api.NgrrdClusterException;
 import dev.nishisan.utils.oss.cluster.catalog.GeometryDescriptor;
@@ -29,6 +31,7 @@ import dev.nishisan.utils.oss.cluster.rpc.ClusterRpc;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.*;
 import java.util.*;
@@ -119,6 +122,49 @@ class RemoteSeriesRetryBudgetTest {
         assertEquals(100, clock.millis());
         assertTrue(commands.size() <= 5, "reopens must not reset the budget");
         assertTrue(rpcBudgets.stream().allMatch(d -> d.toMillis() > 0 && d.toMillis() <= 100));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"checkpoint", "flush", "leitura", "preset", "open", "reabertura"})
+    void oErroFinalLevaACausaQueOStorageMandou(String operation) {
+        RemoteSeriesHandle handle = handle(0);
+        responder = (command, timeout) -> {
+            clock.advance(Math.min(40, timeout.toMillis()));
+            if (operation.equals("reabertura") && !command.equals(Commands.OPEN)) {
+                return new SeriesStatusResponse(SeriesStatus.NOT_OPEN, owner, "série fechada");
+            }
+            return new SeriesStatusResponse(SeriesStatus.MIGRATING, owner, "cópia removida\n" + "x".repeat(20_000));
+        };
+
+        NgrrdClusterException failure = assertThrows(NgrrdClusterException.class, () -> {
+            switch (operation) {
+                case "leitura" -> handle.read("in_bps",
+                        new ViewQuery(Duration.ofHours(1), 300, ConsolidationFunction.AVERAGE, 100), 0L);
+                case "preset" -> handle.read("daily", 0L);
+                case "open" -> handle.open();
+                case "flush" -> handle.flush();
+                default -> handle.checkpoint();
+            }
+        });
+
+        assertEquals(ErrorCode.MIGRATING, failure.code());
+        assertTrue(failure.getMessage().startsWith("prazo de retentativa esgotado em "), failure.getMessage());
+        assertTrue(failure.getMessage().contains("(último status: MIGRATING; causa: cópia removida xxx"),
+                failure.getMessage());
+        assertTrue(failure.getMessage().length() < 600, "tamanho da mensagem: " + failure.getMessage().length());
+        assertFalse(failure.getMessage().contains("\n"), "uma linha só");
+    }
+
+    @Test
+    void semCausaDoStorageOErroFinalFicaComoAntes() {
+        RemoteSeriesHandle handle = handle(0);
+        responder = (command, timeout) -> {
+            clock.advance(Math.min(40, timeout.toMillis()));
+            return status(SeriesStatus.MIGRATING, owner);
+        };
+
+        assertEquals("prazo de retentativa esgotado em " + Commands.CHECKPOINT + " de series (último status: MIGRATING)",
+                assertThrows(NgrrdClusterException.class, handle::checkpoint).getMessage());
     }
 
     @Test
@@ -280,6 +326,10 @@ class RemoteSeriesRetryBudgetTest {
                         : responder.respond(command, timeout);
                 if (type == ReadPresetResponse.class) {
                     return type.cast(new ReadPresetResponse(response.status(), response.ownerNodeId(), Map.of(),
+                            response.message()));
+                }
+                if (type == ReadResponse.class) {
+                    return type.cast(new ReadResponse(response.status(), response.ownerNodeId(), null,
                             response.message()));
                 }
                 return type.cast(response);

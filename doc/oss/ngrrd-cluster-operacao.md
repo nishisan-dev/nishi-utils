@@ -2020,6 +2020,8 @@ Como reconhecer:
 - no cliente, o WARN `Série <chave> em retry (MIGRATING)` repetido e `retriesByStatus[MIGRATING]` subindo, **sem
   migração em curso para a série** (o catálogo não a mostra em `MIGRATING`); com o buffer cheio, `bufferedSamples` do
   nó parado na capacidade ou acima e `bufferByNode` com `bufferBlockedNanos` subindo;
+- ainda no cliente, esse WARN e o erro final de `open`, leitura, `flush` e `checkpoint` trazem a causa que o storage
+  mandou, cortada em 300 caracteres; `aguardando fim da migração` só sai quando ele não mandou nenhuma;
 - no storage, `errorsByStatus[MIGRATING]` subindo; a mensagem da resposta diz a causa (`exclusão da geração ... não
   confirmada`, `sem placement no líder` ou `o líder mostra a geração ...`).
 
