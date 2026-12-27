@@ -1067,9 +1067,10 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                 } else {
                     holdSelfElection("it was paused");
                 }
-            } catch (RuntimeException e) {
-                // Not recorded: the next task notices the same pause. An escaping exception would cancel the heartbeat.
-                LOGGER.log(Level.SEVERE, "Unexpected error while handling a pause of this node", e);
+            } catch (Throwable t) {
+                // Not recorded: the next task notices the same pause. Anything that escapes, an Error included, would
+                // cancel the periodic heartbeat for good.
+                LOGGER.log(Level.SEVERE, "Unexpected error while handling a pause of this node", t);
                 return;
             } finally {
                 leaderComputationLock.unlock();

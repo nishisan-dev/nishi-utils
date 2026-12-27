@@ -242,6 +242,25 @@ class OwnPauseTest {
     }
 
     @Test
+    void erroNaDescidaNaoCancelaOBatimento() throws Exception {
+        CoordinatorHarness node = leader();
+        AtomicInteger thrown = new AtomicInteger();
+        try (AutoCloseable ignored = node.stall()) {
+            Thread.sleep(LONG_PAUSE_MS);
+            node.onCoordinatorLog = message -> {
+                if (message.startsWith("Leader stepped down") && thrown.getAndIncrement() == 0) {
+                    throw new OutOfMemoryError("simulado na descida");
+                }
+            };
+        }
+        await(() -> node.count(WAS_PAUSED) == 2, "o batimento seguinte deve rodar e tratar a mesma parada");
+        assertEquals(1, thrown.get(), "o erro deveria ter saído da descida");
+        await(() -> node.coordinator.isLeader(), "sem substituto, volta a liderar");
+        node.transport.clearSent();
+        await(() -> node.transport.sentOfType(MessageType.HEARTBEAT).size() >= 5, "o batimento parou");
+    }
+
+    @Test
     void parQueAcordaSegueQuemAssumiuOuVoltaALiderar() throws Exception {
         CoordinatorHarness replaced = harness(LOCAL, true, SUBSTITUTE);
         replaced.coordinator.setAffinityHandbackMode(true);
