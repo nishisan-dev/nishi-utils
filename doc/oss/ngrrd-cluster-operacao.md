@@ -1650,20 +1650,31 @@ NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextA
 
 ##### Líder que ficou parado
 
-Um nó parado por mais que o prazo de heartbeat (processo parado, pausa longa de GC, máquina sem CPU) registra ao acordar:
+Um nó parado por mais que o prazo de heartbeat (processo parado, pausa longa de GC, máquina sem CPU) registra ao acordar
+as linhas abaixo. A segunda só sai se ele pode liderar e há outro votante elegível configurado.
 
 ```
 NGRID_NODE_WAS_PAUSED node=<nó> pausedMs=... heartbeatTimeoutMs=... leader=...
 NGRID_SELF_ELECTION_HELD node=<nó> heldMs=...: ...
 ```
 
-- Se era o líder, desce antes de anunciar qualquer coisa e recusa escritas com `LeaseExpiredException`; o cliente as
-  repete no líder em vigor.
+- Se era o líder, desce antes de anunciar qualquer coisa e recusa escritas; o cliente as repete no líder em vigor. A
+  exceção depende do caminho. A escrita local de um `DistributedMap` no próprio líder lança
+  `IllegalStateException("Leader lease expired, cannot accept writes")`; uma fila no próprio líder lança
+  `LeaseExpiredException`, que **não** é uma `IllegalStateException`. Quem escreve a partir de outro nó recebe
+  `IllegalStateException` com a mensagem da recusa, depois das retentativas da biblioteca.
+- Uma escrita que estava em andamento durante a parada falha quando o nó volta, mas pode ter sido aplicada. Repetir um
+  `offer` nesse caso pode duplicar o item, como já acontecia em qualquer perda de liderança com escrita em andamento.
 - Uma resposta que chega ao cliente logo depois de o nó acordar não quer dizer que ele voltou a aceitar escritas. A
   escrita foi concluída antes da parada e só a resposta ficou presa no processo. Como em qualquer queda do líder, o que
   ele concluiu pouco antes de parar e não chegou a replicar se perde.
 - Ele não se elege pelos dois heartbeats seguintes. Se outro nó assumiu, passa a segui-lo e pede a devolução. Se
   ninguém assumiu, volta a liderar no fim da espera.
+- O nó único e o par que está sozinho também descem numa parada longa. O nó único volta em até um heartbeat; o par, que
+  tem outro votante configurado, espera os dois.
+- O que conta é o batimento periódico, e ele roda na thread do coordenador. Um líder saudável com essa thread presa por
+  mais que o prazo de heartbeat, por exemplo num ouvinte de liderança que demora, também desce quando ela se solta. Antes
+  o que decidia era o lease.
 - **Cluster misto.** A proteção vale para o nó que acorda, então só existe nos nós que já estão na 8.16. Durante o
   rolling, um líder 8.15 que pare e volte ainda se reelege por cima do substituto.
 - `NGRID_NODE_WAS_PAUSED` repetido no mesmo nó pede investigação da máquina (memória, CPU, migração de VM, GC). Se ele
