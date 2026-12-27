@@ -258,11 +258,13 @@ class NgrrdClusterAdminCliTest {
     @Test
     void metricsImprimeSnapshotDoNoPedido() {
         ClientFake client = new ClientFake();
-        client.metricsResponse = fixedSnapshot("storage-7");
+        // As métricas de lifecycle são um mapa aberto: a CLI imprime qualquer chave, conhecida ou não (como na 8.15).
+        client.metricsResponse = fixedSnapshot("storage-7").withLifecycleMetrics(Map.of("seriesDelete.unconfirmed", 3L));
 
         Capture capture = run(new String[] {"--seed", "127.0.0.1:9000", "metrics", "storage-7"}, cfg -> client);
 
         assertEquals(0, capture.exitCode);
+        assertTrue(capture.out.contains("seriesDelete.unconfirmed: 3"), capture.out);
         assertEquals("storage-7", client.metricsRequestedNodeId);
         assertTrue(capture.out.contains("storage-7"), capture.out);
         assertTrue(capture.out.contains("SERIES: 5"), capture.out);

@@ -589,6 +589,28 @@ class ProtocolCodecTest {
         assertEquals(17L, roundTripped.redirectCacheHits());
     }
 
+    /** O que a 8.15 lê de {@code NodeMetricsSnapshot}: as métricas de lifecycle já eram um mapa aberto. */
+    record LegacyNodeMetrics(String nodeId, Map<String, Long> lifecycleMetrics) {
+    }
+
+    @Test
+    void chaveNovaDeLifecycleENaoMudaAFormaQueA815Le() throws IOException {
+        NodeMetricsSnapshot before = new NodeMetricsSnapshot("storage-0", 1L, false, 0L, 0L, 0L, 0, 0L, 0L, 0L,
+                0L, 0L, 0L, LatencySnapshot.EMPTY, LatencySnapshot.EMPTY, LatencySnapshot.EMPTY, Map.of(),
+                new BlobVolumeSummary(1, 0L, 0L, 0.0, 0, 0L), 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, LatencySnapshot.EMPTY,
+                21L, 3L, 1L, 17L).withLifecycleMetrics(Map.of("seriesDelete.completed", 2L));
+        NodeMetricsSnapshot after = before.withLifecycleMetrics(
+                Map.of("seriesDelete.completed", 2L, "seriesDelete.unconfirmed", 3L));
+        ObjectMapper mapper = JacksonMessageCodec.createDefaultMapper();
+
+        Map<?, ?> beforeFields = mapper.readValue(mapper.writeValueAsBytes(before), Map.class);
+        Map<?, ?> afterFields = mapper.readValue(mapper.writeValueAsBytes(after), Map.class);
+        assertEquals(beforeFields.keySet(), afterFields.keySet(), "nenhum campo novo no topo");
+        LegacyNodeMetrics legacy = mapper.readValue(mapper.writeValueAsBytes(after), LegacyNodeMetrics.class);
+        assertEquals(Map.of("seriesDelete.completed", 2L, "seriesDelete.unconfirmed", 3L), legacy.lifecycleMetrics());
+        assertEquals(after, roundTripResponseBody(Commands.ADMIN_METRICS, after));
+    }
+
     @Test
     void adminRebalanceResponseComExclusoesSobreviveAoRoundTrip() throws IOException {
         AdminRebalanceResponse original = new AdminRebalanceResponse(SeriesStatus.OK, "node-a", 3, 3,
