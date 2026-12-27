@@ -269,7 +269,7 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   acumulados com os mais antigos na frente, concluía que ninguém liderava e se reelegia em milissegundos. O substituto
   cedia, e as escritas que ele tinha confirmado durante a parada se perdiam. O nó também confirmava escritas nos
   instantes entre acordar e descer. Agora ele percebe a própria parada, desce antes de anunciar
-  qualquer coisa, recusa escritas com `LeaseExpiredException` e só pode se eleger depois de ouvir os outros nós de novo.
+  qualquer coisa, recusa escritas com `LeaseExpiredException` e só pode se eleger dois heartbeats depois.
   Uma escrita aceita antes da parada e concluída depois dela falha para quem chamou em vez de ser confirmada: como em
   qualquer perda de liderança com escrita em andamento, ela pode ter sido aplicada.
 - **Escrita congelada sem devolução em andamento** (defeito anterior): o líder interino marcava a devolução como iniciada
