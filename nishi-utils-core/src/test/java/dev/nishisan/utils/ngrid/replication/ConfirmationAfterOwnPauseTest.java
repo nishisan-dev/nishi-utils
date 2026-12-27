@@ -27,11 +27,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -158,6 +160,20 @@ class ConfirmationAfterOwnPauseTest {
             release.countDown();
             ExecutionException refused = assertThrows(ExecutionException.class, () -> write.get(5, TimeUnit.SECONDS));
             assertInstanceOf(IllegalStateException.class, refused.getCause());
+            // Ainda parado: ninguém mais mexe na operação. Pendente no registro, ela nunca mais seria descartada dele.
+            await(() -> manager.getReplicationLogSize(TOPIC) == 1, "a operação não confirmada continua no índice");
+            await(() -> loggedStatuses().equals(List.of(OperationStatus.COMMITTED)), "e é encerrada no registro");
+        }
+    }
+
+    private List<OperationStatus> loggedStatuses() {
+        try {
+            Field field = ReplicationManager.class.getDeclaredField("log");
+            field.setAccessible(true);
+            return ((Map<?, ?>) field.get(manager)).values().stream()
+                    .map(record -> ((ReplicatedRecord) record).status()).toList();
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
         }
     }
 

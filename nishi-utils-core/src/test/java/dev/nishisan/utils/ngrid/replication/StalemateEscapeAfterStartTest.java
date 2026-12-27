@@ -30,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import static dev.nishisan.utils.ngrid.replication.CoordinatorHarness.HOLD_MS;
+import static dev.nishisan.utils.ngrid.replication.CoordinatorHarness.INTERVAL_MS;
 import static dev.nishisan.utils.ngrid.replication.CoordinatorHarness.await;
 import static dev.nishisan.utils.ngrid.replication.CoordinatorHarness.millisSince;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -71,6 +72,18 @@ class StalemateEscapeAfterStartTest {
         refuse(node);
         assertFalse(node.ledSince(started), "há quem lidere: não existe impasse");
         assertTrue(follows(node, SERVING));
+    }
+
+    @Test
+    void umIntervaloDepoisDeSubirAindaEEspera() throws Exception {
+        CoordinatorHarness node = harness(LOCAL, PREFERRED, SERVING);
+        long started = System.nanoTime();
+        node.start();
+        node.say(SERVING, false, 0L, 0L);
+        Thread.sleep(INTERVAL_MS + 20L);
+        refuse(node);
+        assertTrue(millisSince(started) < HOLD_MS, "o teste precisa caber na espera");
+        assertFalse(node.coordinator.isLeader(), "um intervalo não basta para ouvir todos os pares");
     }
 
     @Test
