@@ -62,8 +62,12 @@ public interface HandoverListener {
     }
 
     /**
-     * Invoked when an in-flight handback is aborted (timeout, candidate left, flush failure). On the
-     * interim leader the application should resume consuming — leadership was retained.
+     * Invoked once on the INTERIM LEADER when an in-flight handback ends without the candidate taking over (timeout,
+     * candidate left, flush failure), so that the application undoes what {@link #onHandoverPrepare()} did. Leadership was
+     * usually retained, and the application resumes consuming.
+     *
+     * <p>Leadership may also have been lost to another node meanwhile; {@code reason} then says so. The application
+     * still leaves the paused state, but behaves as on any other follower, as when leadership is lost outside a handback.
      *
      * @param reason a short human-readable abort reason
      */

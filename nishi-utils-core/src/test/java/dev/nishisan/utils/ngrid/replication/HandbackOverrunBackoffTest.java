@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -42,12 +43,14 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -57,6 +60,7 @@ import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -76,6 +80,8 @@ class HandbackOverrunBackoffTest {
     private static final long COOLDOWN_MS = 800L;
     /** O prazo para esvaziar a fila de aplicação e conceder é metade do prazo do pedido. */
     private static final long GRANT_DEADLINE_MS = 200L;
+    /** A verificação periódica da devolução roda a cada 200 ms. */
+    private static final long SEVERAL_CHECKS_MS = 700L;
     /** Folga da medição: a espera começa a contar antes de o teste ver o descongelamento. */
     private static final long SLACK_MS = 150L;
 
@@ -87,6 +93,7 @@ class HandbackOverrunBackoffTest {
     private ClusterCoordinator coordinator;
     private ReplicationManager manager;
     private final AtomicInteger preparations = new AtomicInteger();
+    private final List<Abortion> abortions = new CopyOnWriteArrayList<>();
     private final AcceptingHandler catalog = new AcceptingHandler();
     /** Roda na thread que prepara a concessão. */
     private volatile Runnable onPrepare = () -> { };
@@ -136,6 +143,11 @@ class HandbackOverrunBackoffTest {
             public void onHandoverPrepare() {
                 preparations.incrementAndGet();
                 onPrepare.run();
+            }
+
+            @Override
+            public void onHandoverAborted(String reason) {
+                abortions.add(new Abortion(reason, Thread.currentThread()));
             }
         });
         manager.start();
@@ -353,6 +365,121 @@ class HandbackOverrunBackoffTest {
         millisUntilAccepted(CANDIDATE);
         awaitOverrun(3);
         assertTrue(overruns.get(2).getMessage().contains("consecutive=1 "), overruns.get(2).getMessage());
+    }
+
+    // --------------------------------------------- o aceite: papel, par, horário e congelamento
+
+    @Test
+    void verificacaoPeriodicaNoMeioDoAceiteNaoJulgaPeloHorarioDaTentativaAnterior() throws Exception {
+        missDeadline(1);
+        AtomicInteger accepting = whileAccepting(() -> Thread.sleep(SEVERAL_CHECKS_MS));
+        transport.clearSent();
+        millisUntilAccepted(CANDIDATE);
+        assertEquals(1, accepting.get());
+        assertGoesOnAndTheNextIsAccepted();
+    }
+
+    @Test
+    void verificacaoPeriodicaNoMeioDoPrimeiroAceiteNaoAborta() throws Exception {
+        AtomicInteger accepting = whileAccepting(() -> Thread.sleep(SEVERAL_CHECKS_MS));
+        tryStart(CANDIDATE);
+        assertEquals(1, accepting.get());
+        assertGoesOnAndTheNextIsAccepted();
+    }
+
+    @Test
+    void liderancaPerdidaNoMeioDoAceiteEncerraSemPararAAplicacao() throws Exception {
+        AtomicInteger accepting = whileAccepting(() ->
+                coordinator.acceptHandbackWinner(CANDIDATE.nodeId(), coordinator.getLeaderEpoch() + 1L));
+        tryStart(CANDIDATE);
+        assertEquals(1, accepting.get());
+        assertFalse(coordinator.isLeader());
+        assertFalse(manager.isHandoverFreezing(), "congelado sem devolução");
+        assertFalse(manager.isHandbackInProgress());
+        assertEquals("incumbent lost leadership", awaitLastAbort());
+        assertEquals(0, preparations.get(), "a aplicação não é parada por quem já não lidera");
+        leadAgainAndMissDeadline();
+    }
+
+    @Test
+    void abortRecebidoNoMeioDoAceiteEIgnorado() throws Exception {
+        AtomicInteger accepting = whileAccepting(() -> {
+            field("handbackPeer").set(manager, CANDIDATE.nodeId()); // o que o aceite grava na linha seguinte
+            manager.onMessage(fromPeer(CANDIDATE, MessageType.HANDBACK_ABORT, new HandbackAbortPayload("no topics")));
+        });
+        tryStart(CANDIDATE);
+        assertEquals(1, accepting.get());
+        assertGoesOnAndTheNextIsAccepted();
+    }
+
+    @Test
+    void aceiteQuePerdeOPapelDesfazOCongelamento() throws Exception {
+        AtomicInteger accepting = whileAccepting(() -> {
+            @SuppressWarnings("unchecked")
+            AtomicReference<Enum<?>> role = (AtomicReference<Enum<?>>) field("handbackRole").get(manager);
+            role.set(role.get().getDeclaringClass().getEnumConstants()[0]); // NONE
+        });
+        tryStart(CANDIDATE);
+        assertEquals(1, accepting.get());
+        assertFalse(manager.isHandoverFreezing(), "congelado sem devolução");
+        assertEquals("handback already in progress", awaitLastAbort());
+    }
+
+    @Test
+    void perdaDaLiderancaNoMeioDaDevolucaoAvisaAAplicacaoUmaVezEForaDaThreadDoCoordenador() throws Exception {
+        assertTrue(tryStart(CANDIDATE));
+        await(() -> !transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), "o interino deve conceder");
+        assertEquals(1, preparations.get());
+        coordinator.acceptHandbackWinner(OTHER.nodeId(), coordinator.getLeaderEpoch() + 1L); // avisa nesta thread
+        assertFalse(coordinator.isLeader());
+        await(() -> !abortions.isEmpty(), "a aplicação parada na preparação precisa saber que a devolução acabou");
+        Thread.sleep(1_000L + SEVERAL_CHECKS_MS); // além do prazo da devolução
+        assertEquals(1, abortions.size(), abortions::toString);
+        assertTrue(abortions.get(0).reason().contains("leadership lost"), abortions::toString);
+        assertNotEquals(Thread.currentThread(), abortions.get(0).thread(), "o aviso não pode segurar o coordenador");
+        assertEquals("incumbent lost leadership", awaitLastAbort());
+    }
+
+    private record Abortion(String reason, Thread thread) {
+    }
+
+    /** A devolução aceita segue até conceder; encerrada, a escrita volta e o pedido seguinte é aceito. */
+    private void assertGoesOnAndTheNextIsAccepted() throws Exception {
+        assertTrue(manager.isHandoverFreezing() && manager.isHandbackInProgress(), "aceita, com papel e congelamento");
+        await(() -> !transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), "o interino deve conceder");
+        manager.onMessage(fromPeer(CANDIDATE, MessageType.HANDBACK_ABORT, new HandbackAbortPayload("no topics")));
+        assertFalse(manager.isHandoverFreezing() || manager.isHandbackInProgress(), "encerrada, sem papel nem congelamento");
+        millisUntilAccepted(CANDIDATE);
+    }
+
+    /** Roda {@code action} uma vez dentro do aceite do próximo pedido, na thread dele; conta quantas vezes rodou. */
+    private AtomicInteger whileAccepting(Action action) throws ReflectiveOperationException {
+        AtomicInteger runs = new AtomicInteger();
+        field("handoverServed").set(manager, new ConcurrentHashMap<String, Object>() {
+            @Override
+            public void clear() {
+                super.clear();
+                if (runs.getAndIncrement() == 0) {
+                    try {
+                        action.run();
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            }
+        });
+        return runs;
+    }
+
+    @FunctionalInterface
+    private interface Action {
+        void run() throws Exception;
+    }
+
+    private static Field field(String name) throws ReflectiveOperationException {
+        Field field = ReplicationManager.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
     }
 
     // ------------------------------------------------------------------ apoio

@@ -178,6 +178,26 @@ class HandbackWriteWindowTest {
                 "o tópico que ficou por realinhar: " + errors);
     }
 
+    /** Entre deixar o papel e descer, no registro do que vai fazer ou depois de realinhar os tópicos. */
+    @ParameterizedTest
+    @ValueSource(strings = {"completed cutover", "re-anchored per topic"})
+    void falhaAntesDeDescerNaoImpedeADescidaNemDeixaCongelado(String message) throws Exception {
+        long granted = startAndGrant(true);
+        logStop = new LogStop(message, () -> {
+            throw new AssertionError("falha simulada");
+        });
+        manager.onMessage(complete(granted));
+
+        assertEquals(0L, logStop.reached.getCount(), "a falha devia ter acontecido antes da descida");
+        assertDemoted(granted);
+        assertTrue(errors.stream().anyMatch(e -> e.contains("before stepping down")), errors::toString);
+        // Seguidor, sem papel: um pedido não é mais respondido como devolução em andamento.
+        transport.clearSent();
+        manager.onMessage(request());
+        assertEquals("not an eligible leader", awaitSent(MessageType.HANDBACK_ABORT)
+                .payload(HandbackAbortPayload.class).reason());
+    }
+
     @Test
     void falhaAoDescerNaoDeixaCongelado() throws Exception {
         long granted = startAndGrant(true);
