@@ -1617,8 +1617,10 @@ Cada tentativa de devolução congela a escrita e começa do zero. Se ela não t
 nada confirmado se perde, e ele registra uma destas linhas:
 
 ```
-NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=copy handoverMaxDurationMs=... served={...} notFullyServed=[...]: ...
-NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=local-applies grantDeadlineMs=... pendingByTopic={...}: ...
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=copy <prazo> served={...} notFullyServed=[...]: ...
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=copy-not-started <prazo>: ...
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=local-applies <prazo> pendingByTopic={...}: ...
+NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextAttemptInMs=... reason=preparation <prazo>: ...
 ```
 
 - A espera até aceitar outro pedido **do mesmo nó** dobra a cada estouro seguido: 60 s, 2 min, 4 min, até 1 hora. O nó
@@ -1627,9 +1629,17 @@ NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextA
 - A contagem volta ao início quando uma devolução conclui, quando o interino perde a liderança ou é reiniciado, e
   quando outro nó recebe a devolução. Ela fica só na memória do interino: reiniciar o nó preferido não a zera.
 - A partir do terceiro estouro seguido a linha sai como `SEVERE`.
-- `reason=copy`: a cópia não coube em `handoverMaxDuration`. Aumente o prazo da devolução em **todos** os nós, ou baixe
-  a prioridade do nó que não consegue recebê-la. `served` mostra quantos blocos de cada tópico saíram, e
-  `notFullyServed`, os tópicos que não terminaram.
+- `<prazo>` é o que venceu: `handoverMaxDurationMs=...` (o do interino), `grantDeadlineMs=...` (o de esvaziar a fila de
+  aplicação antes de conceder) ou `candidateDeadline=...`, quando quem desistiu foi o nó preferido. Ele não diz qual dos
+  prazos dele venceu: antes da concessão só pode ser o do pedido; depois dela, a linha cita os dois possíveis.
+- `reason=copy`: a cópia não coube no prazo. Aumente o prazo da devolução (`ngrrd.handback.timeout`) em **todos** os
+  nós, ou baixe a prioridade do nó que não consegue recebê-la. `served` mostra quantos blocos de cada tópico saíram, e
+  `notFullyServed`, os tópicos que não terminaram. `notFullyServed=[]` quer dizer que o último bloco já tinha saído e o
+  nó preferido ainda gravava a cópia: olhe o disco dele.
+- `reason=copy-not-started`: a devolução foi concedida e o nó preferido não pediu cópia nenhuma. A concessão pode ter se
+  perdido ou atrasado: olhe a rede entre os dois e o log do nó preferido. Aumentar o prazo não é o primeiro passo.
+- `reason=preparation`: o interino ainda preparava a devolução. Em geral é a aplicação demorando em
+  `HandoverListener.onHandoverPrepare`.
 - `reason=local-applies`: antes de conceder, o interino precisa terminar de aplicar as escritas que já aceitou, e não
   terminou. Aumentar o prazo da devolução **não** resolve. `pendingByTopic` mostra em que tópicos e quantas operações
   faltavam: reduza a escrita neles, ou corrija o disco ou o handler lento do interino.
