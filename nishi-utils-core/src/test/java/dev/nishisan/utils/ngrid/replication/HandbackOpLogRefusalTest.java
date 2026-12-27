@@ -41,7 +41,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static dev.nishisan.utils.ngrid.replication.CrashTestNode.opLogDirectory;
 import static dev.nishisan.utils.ngrid.replication.LeaderApplyTestNode.LOCAL;
 import static dev.nishisan.utils.ngrid.replication.LeaderApplyTestNode.RIVAL;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
@@ -66,10 +65,7 @@ class HandbackOpLogRefusalTest {
     private Path data;
     private Path obstacle;
 
-    /**
-     * Duas operações em cada tópico, parada limpa e, no op-log de um deles, um diretório com nome de segmento: a
-     * abertura falha para qualquer usuário do sistema, e o conserto é um passo só, sem corrida com as tentativas do nó.
-     */
+    /** Duas operações em cada tópico, parada limpa e o op-log de um deles impedido de abrir. */
     @BeforeEach
     void breakOneOpLog() throws Exception {
         data = root.resolve("data");
@@ -79,7 +75,7 @@ class HandbackOpLogRefusalTest {
                 write(node, BROKEN, value);
             }
         }
-        obstacle = Files.createDirectory(opLogDirectory(data, BROKEN).resolve("seg-0000000099.dat"));
+        obstacle = CrashTestNode.breakOpLog(data, BROKEN);
     }
 
     @Test

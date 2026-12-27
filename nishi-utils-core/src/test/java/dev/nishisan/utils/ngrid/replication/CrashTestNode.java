@@ -20,6 +20,7 @@ package dev.nishisan.utils.ngrid.replication;
 import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinator;
 import dev.nishisan.utils.ngrid.cluster.coordination.ClusterCoordinatorConfig;
 import dev.nishisan.utils.ngrid.common.ClusterMessage;
+import dev.nishisan.utils.ngrid.common.HeartbeatPayload;
 import dev.nishisan.utils.ngrid.common.MessageType;
 import dev.nishisan.utils.ngrid.common.NodeId;
 import dev.nishisan.utils.ngrid.common.NodeInfo;
@@ -44,8 +45,8 @@ import java.util.concurrent.TimeUnit;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
 
 /**
- * Apoio dos testes do contador de sequência depois de uma queda do processo (8.16.0): um nó sozinho, sobre transporte
- * em memória, e a cópia do disco que a queda deixaria.
+ * Apoio dos testes do contador de sequência depois de uma queda do processo (8.16.0): um nó sozinho, ou ao lado de um
+ * líder simulado, sobre transporte em memória, e a cópia do disco que a queda deixaria.
  *
  * <p>A queda não é cronometrada. O op-log vem de um líder de verdade, copiado depois que as escritas foram
  * confirmadas, e o {@code sequence-state.dat} é escrito pelo teste com o valor que a gravação anterior teria deixado.
@@ -54,6 +55,9 @@ final class CrashTestNode implements AutoCloseable {
 
     static final NodeId LOCAL = NodeId.of("aaa-leader");
     static final NodeId FOLLOWER = NodeId.of("mmm-follower");
+    /** Líder simulado de um nó criado por {@link #besideLeader}. */
+    static final NodeId LEADER = NodeId.of("zzz-leader");
+    private static final long LEADER_EPOCH = 7L;
 
     final ScriptedTransport transport;
     final ClusterCoordinator coordinator;
@@ -62,9 +66,19 @@ final class CrashTestNode implements AutoCloseable {
     private final Map<String, ListHandler> handlers = new ConcurrentHashMap<>();
 
     CrashTestNode(Path data) {
-        transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1), List.of());
+        this(data, List.of(), 1);
+    }
+
+    /** Nó que volta ao lado de outro que já lidera: segue-o depois de {@link #follow}. */
+    static CrashTestNode besideLeader(Path data) {
+        return new CrashTestNode(data, List.of(new NodeInfo(LEADER, "127.0.0.1", 2)), 2);
+    }
+
+    private CrashTestNode(Path data, List<NodeInfo> peers, int minClusterSize) {
+        transport = new ScriptedTransport(new NodeInfo(LOCAL, "127.0.0.1", 1), peers);
         coordinator = new ClusterCoordinator(transport, ClusterCoordinatorConfig.of(Duration.ofMillis(100),
-                Duration.ofSeconds(5), Duration.ofSeconds(60), 1, null).withPairMode(true), scheduler);
+                Duration.ofSeconds(5), Duration.ofSeconds(60), minClusterSize, null).withPairMode(peers.isEmpty()),
+                scheduler);
         manager = new ReplicationManager(transport, coordinator, ReplicationConfig.builder(1)
                 .strictConsistency(false)
                 .followerIngestMode(FollowerIngestMode.RELAY_STREAM)
@@ -94,6 +108,29 @@ final class CrashTestNode implements AutoCloseable {
         awaitCondition(() -> coordinator.isLeader() && manager.isLeadershipEligible() && !manager.isLeaderSyncing(),
                 20_000, "o nó sozinho deve liderar");
         return this;
+    }
+
+    /** Entra na eleição e segue o líder simulado, que anuncia estas fronteiras. */
+    CrashTestNode follow(Map<String, Long> leaderFrontiers) throws InterruptedException {
+        long watermark = leaderFrontiers.values().stream().mapToLong(Long::longValue).sum();
+        coordinator.start();
+        scheduler.scheduleAtFixedRate(() -> transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb",
+                LEADER, null, HeartbeatPayload.now(watermark, LEADER_EPOCH, true, leaderFrontiers))), 0, 50,
+                TimeUnit.MILLISECONDS);
+        awaitCondition(() -> LEADER.equals(coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null)), 10_000,
+                "o nó deve seguir o líder simulado");
+        return this;
+    }
+
+    /** Onde começa cada pedido de stream que este nó já fez para o tópico, em ordem. */
+    List<Long> fetchStarts(String topic) {
+        return transport.sentOfType(MessageType.RELAY_STREAM_FETCH).stream()
+                .map(message -> message.payload(RelayStreamFetchPayload.class))
+                .filter(fetch -> fetch.topic().equals(topic)).map(RelayStreamFetchPayload::fromSequence).toList();
+    }
+
+    ListHandler handler(String topic) {
+        return handlers.get(topic);
     }
 
     List<String> state(String topic) {
@@ -144,6 +181,16 @@ final class CrashTestNode implements AutoCloseable {
     /** Diretório do op-log do tópico dentro do diretório de dados. */
     static Path opLogDirectory(Path data, String topic) {
         return data.resolve("resend-log").resolve(ResendLogStore.dirName(topic));
+    }
+
+    /**
+     * Impede o op-log do tópico de abrir: um diretório com nome de segmento, que nenhum usuário do sistema lê como
+     * arquivo. Apagá-lo é o conserto, num passo só, sem corrida com as tentativas do nó.
+     *
+     * @return o diretório a apagar para o op-log abrir
+     */
+    static Path breakOpLog(Path data, String topic) throws IOException {
+        return Files.createDirectory(opLogDirectory(data, topic).resolve("seg-0000000099.dat"));
     }
 
     /**

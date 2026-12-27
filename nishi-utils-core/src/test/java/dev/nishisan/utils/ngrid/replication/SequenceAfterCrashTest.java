@@ -29,6 +29,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,7 @@ import java.util.logging.Level;
 import static dev.nishisan.utils.ngrid.replication.CrashTestNode.crashImage;
 import static dev.nishisan.utils.ngrid.replication.CrashTestNode.values;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.frontier;
 import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.status;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -211,6 +213,105 @@ class SequenceAfterCrashTest {
         }
     }
 
+    @Test
+    @DisplayName("Sem o arquivo de estado, a numeração sai toda do op-log")
+    void semOArquivoDeEstadoNumeraPeloOpLog() throws Exception {
+        List<String> old = writeAndCrash(5, 3L);
+        Files.delete(root.resolve("after").resolve("sequence-state.dat"));
+        try (LogCapture capture = LogCapture.attach(); CrashTestNode restarted = restart(old)) {
+            assertTrue(capture.contains(Level.WARNING, SEEDED + " topic=" + TOPIC
+                    + " savedFrontier=0 savedCounter=0 opLogNewest=5 inDoubt=5 "));
+            restarted.write(TOPIC, "new-1");
+
+            RelayStreamBatchPayload batch = restarted.fetch(TOPIC, 6L);
+            assertEquals(List.of("new-1"), values(batch));
+            assertEquals(6L, batch.leaderHighWatermark());
+            assertEquals(6L, restarted.snapshot(TOPIC).sequence());
+        }
+    }
+
+    @Test
+    @DisplayName("Duas e três quedas seguidas sem gravar o estado continuam a mesma numeração")
+    void quedasSeguidasSemGravarOEstadoContinuamANumeracao() throws Exception {
+        List<String> state = new ArrayList<>(writeAndCrash(5, 3L));
+        Path second = root.resolve("second");
+        Path third = root.resolve("third");
+        try (CrashTestNode ignored = restart(state)) {
+            crashImage(root.resolve("after"), second, Map.of(TOPIC, 3L));
+        }
+        try (CrashTestNode restarted = restart(second, state)) {
+            restarted.write(TOPIC, "new-1");
+            state.add("new-1");
+            crashImage(second, third, Map.of(TOPIC, 3L));
+        }
+        try (CrashTestNode restarted = restart(third, state)) {
+            restarted.write(TOPIC, "new-2");
+
+            RelayStreamBatchPayload batch = restarted.fetch(TOPIC, 4L);
+            assertEquals(List.of("old-4", "old-5", "new-1", "new-2"), values(batch));
+            assertEquals(7L, batch.leaderHighWatermark());
+        }
+    }
+
+    /** Numa volta suja sem líder conhecido, os laços do tópico não passam do bootstrap: só a própria subida numera. */
+    @ParameterizedTest(name = "handler registrado antes de start()={0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("O tópico já sai numerado de start() e de registerHandler(), antes de haver líder")
+    void topicoSaiNumeradoAntesDeHaverLider(boolean registeredBeforeStart) throws Exception {
+        List<String> old = writeAndCrash(5, 3L);
+        try (CrashTestNode restarted = new CrashTestNode(root.resolve("after"))) {
+            if (registeredBeforeStart) {
+                restarted.register(TOPIC, old).start();
+            } else {
+                restarted.start().register(TOPIC, old);
+            }
+
+            assertEquals(5L, frontier(restarted.manager, TOPIC));
+        }
+    }
+
+    /** Sem dados de relay do tópico, a volta não arma bootstrap: só o op-log diz de onde seguir. */
+    @ParameterizedTest(name = "handler registrado antes de start()={0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("Quem volta como seguidor busca a partir do que o próprio op-log já tem")
+    void seguidorBuscaAPartirDoProprioOpLog(boolean registeredBeforeStart) throws Exception {
+        List<String> old = writeAndCrash(5, 3L);
+        Path after = root.resolve("after");
+        Files.delete(after.resolve("relay").resolve(RelayStore.dirName(TOPIC)));
+        try (CrashTestNode restarted = CrashTestNode.besideLeader(after)) {
+            if (registeredBeforeStart) {
+                restarted.register(TOPIC, old).start();
+            } else {
+                restarted.start().register(TOPIC, old);
+            }
+            restarted.follow(Map.of(TOPIC, 20L));
+
+            awaitCondition(() -> !restarted.fetchStarts(TOPIC).isEmpty(), 10_000, "o nó segue o líder");
+            assertEquals(6L, restarted.fetchStarts(TOPIC).get(0));
+        }
+    }
+
+    @Test
+    @DisplayName("O seguidor descarta do relay o que o próprio op-log já tem e aplica só o resto")
+    void seguidorDescartaDoRelayOQueOOpLogJaTem() throws Exception {
+        List<String> old = writeAndCrash(5, 3L);
+        Path relayDirectory = root.resolve("after").resolve("relay");
+        RelayStore relay = new RelayStore(relayDirectory, Duration.ofHours(1));
+        for (byte[] frame : TopicHoldTestSupport.frames(TOPIC, 1L, CrashTestNode.LEADER, 4, 7, "left-")) {
+            relay.relayFor(TOPIC).offer(frame);
+        }
+        relay.close();
+        RelayStore.writeCleanMarker(relayDirectory); // sem ele, o snapshot do líder substituiria o tópico
+        try (CrashTestNode restarted = CrashTestNode.besideLeader(root.resolve("after")).register(TOPIC, old).start()
+                .follow(Map.of(TOPIC, 20L))) {
+            awaitCondition(() -> frontier(restarted.manager, TOPIC) == 7L, 10_000, "o relay drena");
+
+            List<String> expected = new ArrayList<>(old);
+            expected.addAll(List.of("left-6", "left-7"));
+            assertEquals(expected, restarted.state(TOPIC), "left-4 e left-5 repetiriam as operações 4 e 5");
+        }
+    }
+
     /** Grava {@code old-1..old-n} e deixa em {@code after} o disco da queda, com o contador gravado em {@code saved}. */
     private List<String> writeAndCrash(int written, long saved) throws Exception {
         List<String> old = new ArrayList<>();
@@ -239,6 +340,10 @@ class SequenceAfterCrashTest {
     }
 
     private CrashTestNode restart(List<String> restored) throws InterruptedException {
-        return new CrashTestNode(root.resolve("after")).register(TOPIC, restored).start().lead();
+        return restart(root.resolve("after"), restored);
+    }
+
+    private static CrashTestNode restart(Path data, List<String> restored) throws InterruptedException {
+        return new CrashTestNode(data).register(TOPIC, restored).start().lead();
     }
 }

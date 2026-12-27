@@ -34,11 +34,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
+import static dev.nishisan.utils.ngrid.replication.CrashTestNode.LEADER;
+import static dev.nishisan.utils.ngrid.replication.CrashTestNode.breakOpLog;
 import static dev.nishisan.utils.ngrid.replication.CrashTestNode.crashImage;
 import static dev.nishisan.utils.ngrid.replication.CrashTestNode.opLogDirectory;
 import static dev.nishisan.utils.ngrid.replication.CrashTestNode.values;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.awaitCondition;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.serveSyncRequest;
+import static dev.nishisan.utils.ngrid.replication.TopicHoldTestSupport.syncRequests;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -130,6 +136,50 @@ class OpLogOpenFailureTest {
         }
     }
 
+    /** Sem dados de relay do tópico, a volta não arma bootstrap: só o op-log diz de onde seguir. */
+    @Test
+    @DisplayName("Seguidor não busca o tópico enquanto o op-log não abre, e depois busca a partir do que já tem")
+    void seguidorSoBuscaDepoisQueOOpLogAbre() throws Exception {
+        Path data = crash();
+        for (String topic : List.of(TOPIC, OTHER_TOPIC)) {
+            Files.delete(data.resolve("relay").resolve(RelayStore.dirName(topic)));
+        }
+        Path obstacle = breakOpLog(data, TOPIC);
+        try (CrashTestNode follower = CrashTestNode.besideLeader(data).register(TOPIC, OLD)
+                .register(OTHER_TOPIC, List.of("t-1")).start().follow(Map.of(TOPIC, 20L, OTHER_TOPIC, 20L))) {
+            awaitCondition(() -> follower.fetchStarts(OTHER_TOPIC).size() >= 2, 20_000, "o outro tópico segue o líder");
+            assertEquals(List.of(), follower.fetchStarts(TOPIC), "buscaria de novo as operações 4 e 5");
+
+            Files.delete(obstacle);
+            awaitCondition(() -> !follower.fetchStarts(TOPIC).isEmpty(), 10_000, "a busca volta sozinha");
+            assertEquals(6L, follower.fetchStarts(TOPIC).get(0));
+        }
+    }
+
+    /** Durante a instalação nada mais abre o op-log: se a própria virada não o der por aberto, nada o faz. */
+    @Test
+    @DisplayName("O snapshot que esvazia o op-log já consertado também dá o tópico por recuperado")
+    void snapshotComOOpLogConsertadoRecuperaOTopico() throws Exception {
+        Path data = crash();
+        Path obstacle = breakOpLog(data, TOPIC);
+        try (LogCapture capture = LogCapture.attach();
+                CrashTestNode follower = CrashTestNode.besideLeader(data).register(TOPIC, OLD).start()) {
+            AtomicInteger recoveredAtCutover = new AtomicInteger(-1);
+            follower.handler(TOPIC).onCutover = () -> recoveredAtCutover.set(
+                    capture.count(Level.INFO, RECOVERED + " topic=" + TOPIC + " "));
+            follower.follow(Map.of(TOPIC, 20L));
+            awaitCondition(() -> syncRequests(follower.transport, TOPIC) >= 1, 10_000, "a volta suja pede snapshot");
+            assertEquals(1, capture.count(Level.SEVERE, FAILED + " topic=" + TOPIC + " "));
+
+            Files.delete(obstacle);
+            serveSyncRequest(follower.transport, LEADER, TOPIC, 1, 10L, List.of("s1"));
+
+            awaitCondition(() -> follower.fetchStarts(TOPIC).contains(11L), 10_000, "segue o líder depois do snapshot");
+            assertEquals(1, recoveredAtCutover.get());
+            assertEquals(List.of("s1"), follower.state(TOPIC));
+        }
+    }
+
     /** Escreve quando o relay do tópico acabar; até lá, a única recusa aceitável é a de líder em sincronização. */
     private static void writeOnceDrained(CrashTestNode node, String value) throws Exception {
         long deadline = System.currentTimeMillis() + 15_000L;
@@ -149,8 +199,8 @@ class OpLogOpenFailureTest {
         return assertThrows(ExecutionException.class, () -> node.write(TOPIC, value)).getCause();
     }
 
-    /** Disco de uma queda com cinco operações no op-log, o contador gravado em 3 e o op-log impedido de abrir. */
-    private Path crashWithBlockedOpLog() throws Exception {
+    /** Disco de uma queda com cinco operações no op-log e o contador gravado em 3. */
+    private Path crash() throws Exception {
         Path before = root.resolve("before");
         Path after = root.resolve("after");
         try (CrashTestNode leader = new CrashTestNode(before).register(TOPIC, List.of())
@@ -159,6 +209,12 @@ class OpLogOpenFailureTest {
             leader.write(OTHER_TOPIC, "t-1");
             crashImage(before, after, Map.of(TOPIC, 3L, OTHER_TOPIC, 1L));
         }
+        return after;
+    }
+
+    /** Como {@link #crash}, com um arquivo no lugar do diretório do op-log. */
+    private Path crashWithBlockedOpLog() throws Exception {
+        Path after = crash();
         Files.move(opLogDirectory(after, TOPIC), after.resolve("aside"));
         Files.createFile(opLogDirectory(after, TOPIC));
         return after;

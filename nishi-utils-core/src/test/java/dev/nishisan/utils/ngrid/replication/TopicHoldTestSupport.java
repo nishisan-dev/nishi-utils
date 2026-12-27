@@ -196,9 +196,16 @@ final class TopicHoldTestSupport {
             return true;
         }
 
+        /** Chamado logo depois da virada de uma instalação de snapshot, na mesma thread. */
+        volatile Runnable onCutover;
+
         @Override
         public void onSnapshotCommitted() {
             preReset = null;
+            Runnable hook = onCutover;
+            if (hook != null) {
+                hook.run();
+            }
         }
 
         /** Chamado no checkpoint final da instalação ({@code onSnapshotInstalled}); o teste pode segurá-lo. */
