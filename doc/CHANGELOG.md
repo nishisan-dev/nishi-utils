@@ -364,6 +364,18 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
 - **`offer()` distribuído com prazo estourado tem resultado desconhecido** (limite, sem mudança de comportamento). O item
   pode ter entrado na fila, e repetir a chamada pode duplicá-lo.
 
+### Fila distribuída: posição do consumidor na troca de líder (`nishi-utils-core`, NGrid)
+- **Marcador novo `NGRID_QUEUE_POSITION_PAST_END`** (`WARNING`, no máximo um por minuto para cada consumidor): a posição
+  do consumidor passou do fim da fila do líder. Ele recebe vazio até a fila alcançá-la, e pula o que chegar até lá:
+  `skips` diz quantos itens. Antes não havia sinal nenhum. A posição não é alterada. O que fazer está em "Consumidor
+  parado com itens na fila" no [guia de utilização](ngrid/guia-utilizacao.md).
+- **Limites conhecidos, iguais na 8.15.0:**
+  - **Diferença de uma posição:** entre um nó que tem a fila desde o início e outro que a recebeu por snapshot, a troca
+    de líder repete ou pula 1 item por consumidor. Nos testes, repetiu em 2 de 5 rodadas; na 8.15.0, pulou em 1 de 5.
+  - **Perda grande:** quando o líder volta com o disco apagado e se refaz por snapshot, a contagem recomeça, também em
+    filas com retenção. Se ele lidera de novo, o consumidor fica além do fim e não recebe os itens novos até a contagem
+    alcançar a antiga. Nos testes, foram 20 de 20 itens novos, e de 99 a 250 itens em outros casos.
+
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the
   leader" ao `CLIENT_REQUEST` de mapa em vez de descartá-lo em silêncio. O chamador repete o pedido, como já fazia,

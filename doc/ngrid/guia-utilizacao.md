@@ -591,10 +591,50 @@ Limites que valem para todas as chamadas:
 - **`peek()` não reserva o item.** Se o líder muda entre o `peek()` e o `poll()`, o `poll()` pode avançar por cima de um item diferente do que foi lido.
 - **Replicação assíncrona.** Uma escrita confirmada, inclusive a do cursor, pode se perder na queda do líder.
 - **Retenção.** Um consumidor atrasado além da retenção é avançado para o item mais antigo disponível.
-- **Cursor e snapshot.** O cursor guarda o número do registro na fila do líder, e cada nó numera os registros da própria fila. Um nó reinstalado por snapshot recomeça a numeração. Se ele vira líder, um consumidor com o cursor maior que o fim da fila dele recebe vazio até a fila alcançar aquele número, e o que chegar até lá é pulado. Com o cursor dentro da fila, ele pode pular ou repetir itens na troca, sem nenhum sinal.
+- **Cursor e snapshot.** O cursor guarda o número do registro na fila do líder, e cada nó numera os registros da própria fila. Um nó reinstalado por snapshot recomeça a numeração. Se ele vira líder, um consumidor com o cursor maior que o fim da fila dele recebe vazio até a fila alcançar aquele número, e o que chegar até lá é pulado: ver "Consumidor parado com itens na fila". Com o cursor dentro da fila, ele pode pular ou repetir itens na troca, sem nenhum sinal.
 - **Vários consumidores.** Consumidores com o mesmo par `groupId`/`consumerId`, em qualquer nó, dividem os itens: cada item vai para um deles. O líder atende as chamadas do par uma por vez, na ordem de chegada. Se o prazo da operação acaba antes da vez, a chamada lança sem ler nem mudar nada. Usar o mesmo par em mais consumidores não aumenta a vazão de leitura, e a ordem de tratamento entre eles não é garantida. As chamadas de outros pares e os `offer()` não esperam. Até a 8.15.0, com produtores ao mesmo tempo, um `poll()` podia estourar o prazo e pular o item. Numa fila `DELETE_ON_CONSUME`, os `poll()` simultâneos no líder são atendidos um por vez, na ordem de chegada, e a espera conta no prazo da operação: se ele acaba antes da vez, o `poll()` lança e nada foi removido. Até a 8.15.0, eles podiam entregar o mesmo item duas vezes e tirar outro da fila sem entregar: nessas versões, use um só consumidor por fila. Quais filas são `DELETE_ON_CONSUME`: ver "Modos de consumo (Queue vs Log)".
 
-Quando o líder muda, só relê itens o consumidor cujo cursor nenhum nó lembra. Quem continua no mesmo nó envia o cursor que tem ali, e o novo líder parte dele. Há uma exceção: o nó que reinstalou a fila por snapshot apagou os cursores que guardava. Na troca de líder seguinte, o consumidor que está nele pode reler desde o começo da fila: itens se repetem, e nenhum é pulado. Já era assim na 8.15.0.
+Quando o líder muda, só relê itens o consumidor cujo cursor nenhum nó lembra. Quem continua no mesmo nó envia o cursor que tem ali, e o novo líder parte dele. Há uma exceção: o nó que reinstalou a fila por snapshot apagou os cursores que guardava. Na troca de líder seguinte, o consumidor que está nele pode reler desde o começo da fila: itens se repetem, e nenhum é pulado. O consumidor precisa tolerar essa repetição. Já era assim na 8.15.0.
+
+### Consumidor parado com itens na fila
+
+O cursor do consumidor pode passar do fim da fila depois de uma troca de líder. O sinal sai no log do líder, no máximo uma vez por minuto para cada consumidor:
+
+```
+NGRID_QUEUE_POSITION_PAST_END queue=eventos group=billing consumer=worker-1 position=270 end=21 skips=248: ...
+```
+
+O consumidor está na posição 270, e o último registro da fila deste líder é o 21. Ele recebe vazio, e os próximos 248 itens gravados são pulados (`skips`). Um consumidor em dia (posição igual a `end + 1`) não gera o aviso. O NGrid não muda a posição sozinho, porque dela não dá para saber em que item o consumidor parou.
+
+O que fazer depende de `skips`.
+
+#### `skips=1`: o normal é aceitar
+
+Um nó que tem a fila desde o início numera a partir de 0. Um nó que a recebeu por snapshot numera a partir de 1. Quando a liderança passa de um para o outro, o consumidor repete um item num sentido e pula um no outro. Em testes com troca de líder, um item se repetiu em 2 de 5 rodadas; na 8.15.0, um item foi pulado em 1 de 5. O consumidor segue sozinho a partir do item seguinte.
+
+Recuperar custa mais que esse item: é preciso parar o consumidor e trocar o `consumerId` dele. Sem `seek`, o novo relê a fila inteira. Com `seek(end + 1)` antes do primeiro `poll()`, o item não se perde. Só vale a pena quando nenhum item pode faltar e o próximo ainda não foi gravado.
+
+#### `skips` maior que 1: recupere
+
+Acontece quando o líder foi reinstalado por snapshot depois de perder o disco, também em filas com retenção, ou quando assumiu sem ter recebido os últimos registros do anterior. No primeiro caso, a contagem recomeça, e o consumidor fica parado até ela alcançar a antiga. Tudo o que é gravado nesse tempo é pulado: num teste, os 20 itens novos enviados ao grupo; em outros, de 99 a 250.
+
+Para sair, a aplicação abre o consumidor com um **`consumerId` que nunca foi usado** naquele grupo:
+
+1. Pare o consumidor antigo.
+2. Escolha de onde o novo começa:
+   - **sem perder nada que ainda está na fila, com repetição:** não faça mais nada. O consumidor novo começa no registro mais antigo que a retenção guardou.
+   - **só o que chegar daqui em diante:** chame `seek(end + 1)` antes do primeiro `poll()`, com o `end` do aviso mais recente. Vêm só os itens gravados depois daquele aviso. O que o consumidor antigo não leu antes disso fica para trás.
+   - **um meio-termo:** `seek(n)`, com `n` menor que `end + 1`, relê os últimos `end + 1 - n` registros.
+3. Troque o `consumerId` em toda configuração que abre esse consumidor. O antigo volta parado se for reaberto.
+
+```java
+DistributedQueueConsumer<String> consumer = events.openConsumer("billing", "worker-1b");
+consumer.seek(22L); // opcional: end + 1
+```
+
+Não há como retomar exatamente do ponto em que o consumidor parou. Não use `seek()` para trás no consumidor antigo: o mapa de cursores do cluster só aceita posição maior que a gravada, e a chamada pode ser ignorada sem erro.
+
+O `poll()` do próprio `DistributedQueue` usa o identificador do nó como consumidor (`node=` no aviso). Ele não tem `seek()`, e não há como reposicioná-lo: passe a usar `openConsumer`.
 
 ### Resiliencia em filas (catch-up e reenvio)
 
