@@ -1538,7 +1538,15 @@ public class ReplicationManager
 
     private void completeOperation(PendingOperation operation) {
         advanceLeaderFrontier(operation.topic, operation.sequence);
-        operation.complete(OperationStatus.COMMITTED);
+        // 8.16.0: a node that was paused, or replaced, between accepting the write and this point must not confirm it:
+        // the substitute may never have seen it. Only the answer to the caller changes. The operation is numbered,
+        // logged and possibly applied: skipping the bookkeeping would leave the frontier behind the state, and the
+        // operation would be applied twice. Same meaning as losing the leadership with the write in flight.
+        if (coordinator.hasValidLease()) {
+            operation.complete(OperationStatus.COMMITTED);
+        } else {
+            operation.fail(new IllegalStateException("Lost leadership before the write was confirmed"));
+        }
         log.computeIfPresent(operation.operationId, (id, record) -> {
             record.status(OperationStatus.COMMITTED);
             return record;
