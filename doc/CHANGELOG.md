@@ -370,11 +370,13 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   `skips` diz quantos itens. Antes não havia sinal nenhum. A posição não é alterada. O que fazer está em "Consumidor
   parado com itens na fila" no [guia de utilização](ngrid/guia-utilizacao.md).
 - **Limites conhecidos, iguais na 8.15.0:**
-  - **Diferença de uma posição:** entre um nó que tem a fila desde o início e outro que a recebeu por snapshot, a troca
-    de líder repete ou pula 1 item por consumidor. Nos testes, repetiu em 2 de 5 rodadas; na 8.15.0, pulou em 1 de 5.
+  - **Diferença de uma posição:** cada nó numera a fila a partir de 0 ou de 1, também num cluster novo. Toda troca de
+    líder entre numerações diferentes repete 1 item por consumidor num sentido e pula 1 no outro (10 de 10 rodadas de
+    teste). O pulo não gera o aviso quando itens novos chegam antes do primeiro `poll()` (5 das 10).
   - **Perda grande:** quando o líder volta com o disco apagado e se refaz por snapshot, a contagem recomeça, também em
     filas com retenção. Se ele lidera de novo, o consumidor fica além do fim e não recebe os itens novos até a contagem
     alcançar a antiga. Nos testes, foram 20 de 20 itens novos, e de 99 a 250 itens em outros casos.
+  - **Nó reinstalado com a fila parada:** pode ficar sem cópia da fila até a próxima escrita nela.
 
 ### Correções (`nishi-utils-core`, NGrid)
 - **Pedido de mapa durante a subida do nó:** o nó que ainda não registrou os mapas passa a responder "Not the

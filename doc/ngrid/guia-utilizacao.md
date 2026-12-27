@@ -610,7 +610,16 @@ O que fazer depende de `skips`.
 
 #### `skips=1`: o normal é aceitar
 
-Um nó que tem a fila desde o início numera a partir de 0. Um nó que a recebeu por snapshot numera a partir de 1. Quando a liderança passa de um para o outro, o consumidor repete um item num sentido e pula um no outro. Em testes com troca de líder, um item se repetiu em 2 de 5 rodadas; na 8.15.0, um item foi pulado em 1 de 5. O consumidor segue sozinho a partir do item seguinte.
+Cada nó numera a própria fila a partir de 0 ou de 1. Começa em 1 quem recebeu a primeira cópia por snapshot, e isso inclui seguidores de um cluster novo, em que nenhum nó foi reinstalado. Por isso a diferença de uma posição entre dois nós é comum.
+
+Toda troca de líder entre numerações diferentes afeta um item por consumidor:
+
+- de um nó que começou em 0 para um que começou em 1, o consumidor **repete** o último item que leu;
+- no sentido contrário, ele **pula** um item, o primeiro que é gravado depois da troca.
+
+Num teste com 10 rodadas de ida e volta, foi assim nas 10. Já era assim na 8.15.0. O consumidor segue sozinho a partir do item seguinte.
+
+**Esse pulo pode não gerar aviso.** Se itens novos chegam ao novo líder antes do primeiro `poll()` do consumidor, a posição dele já está dentro da fila, e nada indica que faltou um item. Foi o que aconteceu em 5 das 10 rodadas. Quem não pode perder nenhum item precisa conferir por conta própria, por exemplo com um número de sequência dentro do item.
 
 Recuperar custa mais que esse item: é preciso parar o consumidor e trocar o `consumerId` dele. Sem `seek`, o novo relê a fila inteira. Com `seek(end + 1)` antes do primeiro `poll()`, o item não se perde. Só vale a pena quando nenhum item pode faltar e o próximo ainda não foi gravado.
 
@@ -624,7 +633,7 @@ Para sair, a aplicação abre o consumidor com um **`consumerId` que nunca foi u
 2. Escolha de onde o novo começa:
    - **sem perder nada que ainda está na fila, com repetição:** não faça mais nada. O consumidor novo começa no registro mais antigo que a retenção guardou.
    - **só o que chegar daqui em diante:** chame `seek(end + 1)` antes do primeiro `poll()`, com o `end` do aviso mais recente. Vêm só os itens gravados depois daquele aviso. O que o consumidor antigo não leu antes disso fica para trás.
-   - **um meio-termo:** `seek(n)`, com `n` menor que `end + 1`, relê os últimos `end + 1 - n` registros.
+   - **um meio-termo:** `seek(end + 1 - n)` relê também os últimos `n` registros antes do aviso. Se você sabe quantos itens o consumidor antigo deixou de ler, use esse número: nada se perde nem se repete.
 3. Troque o `consumerId` em toda configuração que abre esse consumidor. O antigo volta parado se for reaberto.
 
 ```java
@@ -632,7 +641,16 @@ DistributedQueueConsumer<String> consumer = events.openConsumer("billing", "work
 consumer.seek(22L); // opcional: end + 1
 ```
 
-Não há como retomar exatamente do ponto em que o consumidor parou. Não use `seek()` para trás no consumidor antigo: o mapa de cursores do cluster só aceita posição maior que a gravada, e a chamada pode ser ignorada sem erro.
+O que cada saída entrega. Os números são de um teste em que o aviso saiu com 20 itens na fila, 10 deles ainda não lidos, e depois chegaram mais 25:
+
+| Saída | Itens já lidos | Não lidos antes do aviso | Gravados depois do aviso |
+|---|---|---|---|
+| `consumerId` novo, sem `seek` | repete todos os que a retenção guardou (10) | entrega todos (10 de 10) | entrega todos (25 de 25) |
+| `consumerId` novo, `seek(end + 1)` | não repete | **perde todos** (0 de 10) | entrega todos (25 de 25) |
+| `consumerId` novo, `seek(end + 1 - n)`, com `n` = 10 não lidos | não repete | entrega os `n` últimos (10 de 10) | entrega todos (25 de 25) |
+| não fazer nada | não repete | **perde todos** | **pula os próximos `skips`** |
+
+O aviso não diz quantos itens o consumidor antigo deixou de ler. Sem esse número, não há como retomar exatamente do ponto em que ele parou. Não use `seek()` para trás no consumidor antigo: o mapa de cursores do cluster só aceita posição maior que a gravada, e a chamada pode ser ignorada sem erro.
 
 O `poll()` do próprio `DistributedQueue` usa o identificador do nó como consumidor (`node=` no aviso). Ele não tem `seek()`, e não há como reposicioná-lo: passe a usar `openConsumer`.
 
@@ -644,6 +662,8 @@ Quando um follower fica atrasado, o NGrid combina **reenvio de sequencias** com 
 - **Gap grande**: se o atraso ultrapassar o limiar de sincronizacao (por padrao ~500 operacoes), o follower inicia **catch-up por snapshot**, em chunks (ex.: 1000 itens por chunk).
 
 Isso garante que um no que ficou offline consiga recuperar rapidamente o estado da fila, mesmo que muitos eventos tenham ocorrido.
+
+**Nó reinstalado com a fila parada.** Um nó que volta com o disco vazio pode ficar sem nenhuma cópia da fila enquanto ninguém grava nela. Num teste, foi assim em 6 de 8 rodadas durante os 90 segundos de espera; na 8.15.0, em 7 de 8. Com as escritas seguintes, a cópia se completou em todas. Depois de reinstalar um nó, grave um item em cada fila parada antes de contar com essa cópia ou de reiniciar outro nó.
 
 ```java
 // Exemplo conceitual: follower atrasado entra no cluster
