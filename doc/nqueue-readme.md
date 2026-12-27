@@ -239,6 +239,14 @@ Quando `withMemoryBuffer(true)`:
 - Quando o buffer esta cheio, produtores podem bloquear ate haver espaco.
 - O item e serializado dentro do `offer`, na thread do produtor e fora do lock da fila. Ate a 8.15.0, isso acontecia
   depois, na gravacao em lote.
+- **O custo da serializacao e de quem chama o `offer`, e cresce com o tamanho do objeto.** Em media, 8 us com 600 B e
+  59 us com 8 KB, numa placa ARM de 8 nucleos com JDK 21. Com 4 produtores, o p99 do `offer` foi de 58 us com 600 B a
+  10 mil itens/s, e de 252 us com 8 KB a 3 mil itens/s; na 8.15.0, 13 e 25 us. Com produtores sem pausa, a vazao e
+  maior que a da 8.15.0. As medidas estao no [CHANGELOG](CHANGELOG.md).
+- Se a thread e sensivel a latencia, nao chame o `offer` nela: entregue o item a outra thread, que chama o `offer`, e
+  nao altere o objeto ate la.
+- Mantenha o consumidor acompanhando os produtores. Com ele muito atrasado e o buffer cheio, um `offer` pode parar por
+  mais de 1 s enquanto a compactacao troca o arquivo. Acontece tambem na 8.15.0.
 - Quando os itens em memoria nao podem ser gravados, `offer` lanca `IOException` em vez de aceitar mais um.
 - Cada item em espera ocupa o objeto e os bytes serializados. Conte cerca do dobro de memoria por item em relacao a
   8.15.0; o tamanho do buffer continua em numero de itens.

@@ -250,6 +250,30 @@ passar disso e então espera o cancelamento **sem prazo**: com a E/S presa no si
   lote. O que é gravado é o estado do objeto naquela hora: alterá-lo depois que o `offer` voltou não muda o registro.
   Antes mudava, enquanto o item esperava em memória. A entrega direta a um consumidor em espera (`withShortCircuit`,
   ligada por padrão) continua passando o próprio objeto, sem serializar nem copiar.
+  - **O custo da serialização passa para quem chama o `offer()`, e cresce com o tamanho do objeto.** Medido contra a
+    8.15.0, sem fsync, numa placa ARM de 8 núcleos com JDK 21, com um mapa de 8 campos (cerca de 600 B serializado) e
+    um de 100 (cerca de 8 KB). Cada valor é a mediana de 5 rodadas:
+
+    | Carga | `offer()` p99 na 8.15.0 | `offer()` p99 agora |
+    |---|---|---|
+    | 600 B, 10 mil itens/s, 1 produtor | 7 µs | 22 µs |
+    | 600 B, 10 mil itens/s, 4 produtores | 13 µs | 58 µs |
+    | 8 KB, 3 mil itens/s, 1 produtor | 24 µs | 209 µs |
+    | 8 KB, 3 mil itens/s, 4 produtores | 25 µs | 252 µs |
+
+    Com mil itens por segundo de 600 B, não há diferença. Só serializar o objeto leva em média
+    8 µs com 600 B e 59 µs com 8 KB, com 1 produtor a 10 mil itens/s. É quase todo o processamento a mais do `offer()`.
+  - **O que melhora.** Com produtores sem pausa e itens de 600 B, a vazão sobe de 81 para 113 mil itens/s com 1
+    produtor, de 67 para 253 mil com 4 e de 77 para 295 mil com 16. Com 4 produtores, o p99 do `offer()` cai de 3,5 ms
+    para 30 µs; com 1, sobe de 1,6 para 16 µs. Com 8 KB e o consumidor acompanhando, a fila sustenta de 6 a 7 mil
+    itens/s, contra 3 a 4 mil. Abaixo do limite da 8.15.0, a vazão não muda.
+  - **Consumidor atrasado:** com o buffer cheio, um `offer()` pode parar por mais de 1 s enquanto a compactação troca o
+    arquivo ou o dreno espera pela vez. A 8.15.0 também para, mas agora isso aparece mais: o consumidor lê mais rápido e
+    dispara mais compactações, com mais dados por copiar. Com 8 KB a 10 mil itens/s, acima do que a fila sustenta, o
+    pior `offer()` por rodada foi de 1,1 a 2,6 s, contra até 0,7 s. Com o consumidor acompanhando, nenhuma passou de
+    0,3 s.
+  - **Se a thread não pode esperar**, não chame o `offer()` nela: entregue o item a outra thread, que chama o `offer()`.
+    O objeto não pode mudar até lá.
 - **Item que não serializa:** o `offer` lança `IOException`, com ou sem buffer. Uma `RuntimeException` da serialização
   vem como causa, e a mensagem traz o nome da fila e a classe do item. `NotSerializableException` e as outras
   `IOException` sobem como estão, e um `Error` não é embrulhado. Nada do item fica na fila, e os outros não são

@@ -60,7 +60,7 @@ Controles principais:
 - `withRetentionTime(Duration)`: retenção em `TIME_BASED`.
 - `withExpireAfterWrite(Duration)`: expiração por tempo de escrita (ortogonal à política; `0` desabilita). Itens expirados são descartados no `poll`/`peek` ou via `flushExpired()`.
 - `withCompactionWasteThreshold(double)` e `withCompactionInterval(Duration)`: compactação.
-- `withMemoryBuffer(boolean)` e `withMemoryBufferSize(int)`: buffering em memória para burst.
+- `withMemoryBuffer(boolean)` e `withMemoryBufferSize(int)`: buffering em memória para burst. O `offer` serializa o item na thread de quem chama, e o custo cresce com o tamanho do objeto: numa thread sensível a latência, entregue o item a outra thread antes do `offer`.
 - `withShortCircuit(boolean)`: handoff direto para consumidor bloqueado.
 - `withOrderDetection(boolean)`: detector interno de violação de ordem.
 - `withResetOnRestart(boolean)`: ignora `queue.meta` e reconstrói do log.
