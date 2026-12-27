@@ -1268,37 +1268,44 @@ public class ReplicationManager
         pending.put(operationId, operation);
         log.put(operationId, new ReplicatedRecord(operationId, topic, wirePayload, OperationStatus.PENDING));
 
-        refuseIfNoLongerServing(operation, acceptedUnder);
-
         // Local node acknowledges receipt, but defers application until quorum
         operation.ack(transport.local().nodeId());
 
-        replicateToFollowers(operation);
+        replicateToFollowers(operation, acceptedUnder);
         return operation.future();
     }
 
     /**
-     * Repeats the gates of a write once it is visible in {@link #pending} (8.16.0). The handback freezes first and looks
-     * at {@link #pending} afterwards, and a write does the opposite, so one always sees the other: a write that stalled
-     * between the first check and here either holds the GRANT back or is refused, and never gets a sequence above the
-     * granted frontier. The order matters: the freeze is lifted only after this node stepped down, so "not frozen" read
-     * first makes the leadership read afterwards the current one.
+     * Repeats the gates of a write under the emission lock of its topic, right before it gets a sequence (8.16.0). The
+     * handback freezes first and passes through that lock afterwards ({@link #awaitLocalAppliesDrained}), so a write
+     * either is numbered before the frontiers are read, and the GRANT covers it, or finds the freeze here and is refused.
+     * It never gets a sequence above the granted frontier.
      *
      * <p>The generation covers a node that stepped down and leads again meanwhile. Every leadership change notifies
      * {@link #onLeaderChanged} under the coordinator's lock before the next one can start, so a second mandate is only
      * visible with the generation already changed. The epoch cannot tell: it also rises within the same mandate.
      *
-     * <p>Runs before the local acknowledgement, so nothing can commit the operation while it may still be refused.
+     * <p>Nothing can commit the operation while it may still be refused: {@link #checkCompletion} only looks at an
+     * operation already emitted. Another path can fail it, though (the operation timeout, or the loss of leadership), and
+     * a failed write must not get a sequence either.
+     *
+     * <p>Not covered: a thread stopped between this check and the sequence while the node steps down outside a handback.
+     * That write is numbered in a mandate that already ended, like the tail of any write the followers did not pull yet.
+     *
+     * @return whether the write may be numbered; {@code false} when its future already carries the failure
      */
-    private void refuseIfNoLongerServing(PendingOperation operation, long acceptedUnder) {
+    private boolean refuseIfNoLongerServing(PendingOperation operation, long acceptedUnder) {
         RuntimeException refusal;
         if (handoverFreezing.get()) {
             refusal = new LeaderSyncingException(HANDOVER_FROZEN);
         } else if (!coordinator.hasValidLease() || leadershipGeneration.get() != acceptedUnder) {
             refusal = new LeaseExpiredException("Leadership or its lease was lost while the write was being accepted,"
                     + " write rejected to prevent data divergence");
+        } else if (operation.isDone()) {
+            log.remove(operation.operationId); // never emitted: there is nothing to resend nor to look up
+            return false;
         } else {
-            return;
+            return true;
         }
         // No caller has the future yet: if another path already failed the operation, this refusal is the only outcome.
         failOperation(operation, refusal);
@@ -1327,10 +1334,13 @@ public class ReplicationManager
         return Math.max(1, Math.min(requested, members));
     }
 
-    private void replicateToFollowers(PendingOperation operation) {
+    private void replicateToFollowers(PendingOperation operation, long acceptedUnder) {
         ReentrantLock emissionLock = leaderEmissionLock(operation.topic);
         emissionLock.lock();
         try {
+            if (!refuseIfNoLongerServing(operation, acceptedUnder)) {
+                return;
+            }
             globalSequence.incrementAndGet();
             producedSinceElection.incrementAndGet();
             long seq = nextSequenceForTopic(operation.topic);
@@ -1352,6 +1362,7 @@ public class ReplicationManager
                                 + "); write not durable in the stream source"));
                 return;
             }
+            operation.markEmitted();
 
             // RELAY_STREAM does NOT push: the leader records the op in its durable op-log (the binlog,
             // appended above and indexed in completeOperation) and followers PULL it as a sequential
@@ -1469,6 +1480,11 @@ public class ReplicationManager
 
     private void checkCompletion(PendingOperation operation) {
         if (operation.isCommitted()) {
+            return;
+        }
+        if (!operation.isEmitted()) {
+            // 8.16.0: the retry and a peer disconnect also get here, while the writer still waits for the emission lock.
+            // Completing the operation then would confirm a write that has no sequence and is not in the op-log.
             return;
         }
         if (operation.ackCount() >= operation.quorum) {
@@ -5216,6 +5232,10 @@ public class ReplicationManager
      * label while a third node had already pulled the range above it from this node's op-log, and could
      * later skip as many operations in silence.
      *
+     * <p>First it passes once through the emission lock of each served topic (8.16.0): a write that found production
+     * open there may have left {@link #pending} by its timeout and still be on its way to the op-log, with the sequence
+     * taken or about to be. Whoever takes the lock afterwards finds the freeze and is refused.
+     *
      * <p>Bounded by half of the candidate's request window ({@code handoverRequestTimeout}, counted from
      * this node's acceptance) — the GRANT must reach the candidate before it gives up — and by the
      * operation timeout. Short polling off the transport thread (this runs on the replication executor),
@@ -5228,6 +5248,26 @@ public class ReplicationManager
         long now = System.currentTimeMillis();
         long deadline = Math.min(handbackStartedMs + config.handoverRequestTimeout().toMillis() / 2L,
                 now + config.operationTimeout().toMillis());
+        for (String topic : handlers.keySet()) {
+            ReentrantLock emissionLock = leaderEmissionLock(topic);
+            while (true) {
+                try {
+                    if (emissionLock.tryLock(5L, TimeUnit.MILLISECONDS)) {
+                        emissionLock.unlock();
+                        break;
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return LocalAppliesDrain.INTERRUPTED;
+                }
+                if (handbackRole.get() != HandbackRole.LEADER_PREPARING) {
+                    return LocalAppliesDrain.INTERRUPTED;
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    return LocalAppliesDrain.DEADLINE_MISSED;
+                }
+            }
+        }
         while (hasPendingLocalApplies()) {
             if (handbackRole.get() != HandbackRole.LEADER_PREPARING) {
                 return LocalAppliesDrain.INTERRUPTED;
@@ -5260,6 +5300,12 @@ public class ReplicationManager
         localAppliesInFlightByTopic.forEach((topic, inFlight) -> {
             if (!inFlight.isEmpty()) {
                 pendingByTopic.merge(topic, inFlight.size(), Math::max);
+            }
+        });
+        // Likewise for one that timed out before it finished going to the op-log.
+        leaderEmissionLocksByTopic.forEach((topic, emissionLock) -> {
+            if (emissionLock.isLocked()) {
+                pendingByTopic.merge(topic, 1, Math::max);
             }
         });
         return "reason=local-applies grantDeadlineMs="
@@ -6004,6 +6050,7 @@ public class ReplicationManager
         private final Set<NodeId> acknowledgements = ConcurrentHashMap.newKeySet();
         private final CompletableFuture<ReplicationResult> future = new CompletableFuture<>();
         private volatile OperationStatus status = OperationStatus.PENDING;
+        private volatile boolean emitted;
         private final Instant createdAt = Instant.now();
         private final java.util.concurrent.atomic.AtomicBoolean localApplied = new java.util.concurrent.atomic.AtomicBoolean(
                 false);
@@ -6053,6 +6100,15 @@ public class ReplicationManager
 
         boolean isLocallyApplied() {
             return localApplied.get();
+        }
+
+        /** Marks the operation as numbered and in the op-log; only then may it be applied and confirmed. */
+        void markEmitted() {
+            emitted = true;
+        }
+
+        boolean isEmitted() {
+            return emitted;
         }
 
         boolean isCommitted() {
