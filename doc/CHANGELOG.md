@@ -40,8 +40,10 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   (processo parado, pausa longa de GC, máquina sem CPU), o nó desce ao acordar, recusa escrita e espera dois heartbeats antes
   de poder se eleger. Se outro nó assumiu, a liderança volta pela devolução ordenada. Sem outro nó no lugar, o cluster
   fica sem líder por até dois heartbeats (6 s com o intervalo de 3 s) depois de uma parada dessas; antes a reeleição
-  levava milissegundos. A eleição comum, com a queda ou a saída do líder, não ficou mais lenta. Marcadores novos:
-  `NGRID_NODE_WAS_PAUSED` (`WARNING`) e `NGRID_SELF_ELECTION_HELD` (`INFO`).
+  levava milissegundos. O nó único e o par sozinho também descem. Também desce um líder saudável cuja thread do
+  coordenador fique presa por mais que o prazo de heartbeat; antes o que decidia era o lease. A eleição comum, com a queda
+  ou a saída do líder, não ficou mais lenta. Marcadores novos: `NGRID_NODE_WAS_PAUSED` (`WARNING`) e
+  `NGRID_SELF_ELECTION_HELD` (`INFO`, só quando há outro votante elegível).
 - **`CLOSE` não revoga mais a reabertura automática** da série no nó.
 - **Nó em manutenção** não recebe séries novas, não entra no rebalanceamento e recusa `drain` até o
   `maintenance <nó> --off`.
@@ -269,9 +271,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   acumulados com os mais antigos na frente, concluía que ninguém liderava e se reelegia em milissegundos. O substituto
   cedia, e as escritas que ele tinha confirmado durante a parada se perdiam. O nó também confirmava escritas nos
   instantes entre acordar e descer. Agora ele percebe a própria parada, desce antes de anunciar
-  qualquer coisa, recusa escritas com `LeaseExpiredException` e só pode se eleger dois heartbeats depois.
+  qualquer coisa, recusa escritas e só pode se eleger dois heartbeats depois. A recusa é `LeaseExpiredException`, ou
+  `IllegalStateException("Leader lease expired, cannot accept writes")` na escrita local de um `DistributedMap` no líder.
   Uma escrita aceita antes da parada e concluída depois dela falha para quem chamou em vez de ser confirmada: como em
-  qualquer perda de liderança com escrita em andamento, ela pode ter sido aplicada.
+  qualquer perda de liderança com escrita em andamento, ela pode ter sido aplicada, e repetir um `offer` pode duplicar o
+  item.
 - **Escrita congelada sem devolução em andamento** (defeito anterior): o líder interino marcava a devolução como iniciada
   antes de gravar o horário dela. Se a verificação periódica de prazo rodasse exatamente nesse intervalo, julgava pelo
   horário da tentativa anterior e abortava, e o congelamento era ligado em seguida, sem ninguém para desligá-lo. Na 8.15
@@ -294,7 +298,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   nó preferido anuncia que não tem estado e recusa servir. Um terceiro nó que subisse nesse intervalo e ouvisse isso
   antes do primeiro heartbeat do líder concluía que o cluster estava sem líder e assumia, com perda do que confirmasse
   até ceder. Agora essa saída de emergência só vale dois heartbeats depois de o nó subir. A eleição comum na subida
-  não espera.
+  não espera. Custo: quando todos os nós sobem juntos e o preferido recusa servir, a saída leva cerca de 1,3 a 1,5
+  intervalo de heartbeat a mais (medido num coordenador com pares simulados, não em cluster real).
 - `ClusterCoordinator.assumeLeadershipForHandback(long)` fica obsoleto (`@Deprecated`): não confere se a concessão
   ainda vale. A biblioteca passa a usar `assumeLeadershipForHandback(long, NodeId, long)` com
   `leaderMandateGeneration(NodeId)`, ambos de uso interno.
@@ -322,6 +327,8 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   líderes agir. O tratamento do aviso atrasado fica para uma próxima versão.
 - A retomada de um líder que parou só está protegida quando **ele** está na 8.16. Um nó 8.15 que acorda continua se
   reelegendo e fazendo o substituto ceder.
+- A espera de quem acabou de subir conta do início do coordenador (`start()`). Se a conexão com quem lidera demorar mais
+  de dois heartbeats, o nó ainda pode assumir no meio de uma devolução.
 - A parada é a maior lacuna entre o relógio monotônico e o de parede. Numa máquina virtual suspensa em que os dois param, o
   nó só a percebe quando o relógio de parede for acertado. Um acerto para a frente maior que o prazo de heartbeat conta
   como parada: o líder desce e volta em até dois heartbeats.
