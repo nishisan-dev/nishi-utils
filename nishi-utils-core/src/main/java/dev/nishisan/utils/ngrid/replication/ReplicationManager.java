@@ -151,8 +151,11 @@ public class ReplicationManager
     // under sequenceBufferLock made the lock hold time bounded by disk latency — a throughput
     // bottleneck and a freeze hazard on any I/O stall.
     private volatile boolean sequenceStateDirty = false;
-    /** Serializes {@link #saveSequenceState}; nothing else is locked while holding it. */
-    private final ReentrantLock sequenceStateFileLock = new ReentrantLock();
+    /**
+     * Serializes {@link #saveSequenceState} and the read of {@link #sequenceStateDirty} that decides it; nothing else is
+     * locked while holding it. Package-visible for tests.
+     */
+    final ReentrantLock sequenceStateFileLock = new ReentrantLock();
     // Serializes apply-frontier advances (commitRelayBatch) against snapshot cutover and frontier
     // reads. Named historically; it now guards only the durable apply frontier of the relay stream.
     private final ReentrantLock sequenceBufferLock = new ReentrantLock();
@@ -6582,15 +6585,22 @@ public class ReplicationManager
      * dirty-mark during the write re-arms it for the next flush (no lost update).
      */
     private boolean flushSequenceStateIfDirty() {
-        if (!sequenceStateDirty) {
-            return true;
+        // 8.16.0: the flag is read under the lock too. Another flush clears it before its image is on disk, and stop()
+        // would take that for "saved" and declare the shutdown clean over the old file.
+        sequenceStateFileLock.lock();
+        try {
+            if (!sequenceStateDirty) {
+                return true;
+            }
+            sequenceStateDirty = false;
+            boolean saved = saveSequenceState();
+            if (!saved) {
+                sequenceStateDirty = true; // re-arm so the next periodic flush retries
+            }
+            return saved;
+        } finally {
+            sequenceStateFileLock.unlock();
         }
-        sequenceStateDirty = false;
-        boolean saved = saveSequenceState();
-        if (!saved) {
-            sequenceStateDirty = true; // re-arm so the next periodic flush retries
-        }
-        return saved;
     }
 
     /**

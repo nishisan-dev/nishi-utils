@@ -265,6 +265,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   informa o intervalo em dúvida. `NGRID_OPLOG_SEQUENCE_REUSED` aponta um op-log que já tem números repetidos, gravados por
   uma versão anterior; a atualização não os conserta. Ver "Operações em dúvida depois de uma queda do processo" no guia
   do NGrid.
+- **Parada limpa com o estado de sequência incompleto no disco:** a gravação periódica do contador e a gravação final do
+  fechamento usavam o mesmo arquivo temporário ao mesmo tempo. Quando coincidiam, o nó podia parar sem o marcador de
+  parada limpa e pedir um snapshot à toa no start seguinte. Mais raro, podia parar com o marcador e um contador antigo, ou
+  um `sequence-state.dat` ilegível. Agora há uma gravação por vez, e o marcador só sai com o estado final no disco. O
+  defeito vinha de versões anteriores.
 - **O op-log de cada tópico passa a ser aberto no registro do tópico**, e não na primeira escrita ou busca. Com op-logs
   grandes, a subida do nó demora mais e a primeira escrita, menos.
 - **Tópico cujo op-log não abre:** além de recusar as escritas, o nó deixa de responder buscas e pedidos de snapshot do
