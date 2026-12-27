@@ -560,7 +560,8 @@ watermark do líder servindo → o nó que volta herda a escala exata da linhage
 
 Com `affinityHandbackMode` ligado, o Cardinal força `leaderPauseOnReclaim=false` (o freeze explícito
 substitui o reclaim-quiesce). O app implementa `HandoverListener` (`onHandoverPrepare` pausa o consumo
-e drena o pipe; `onHandoverAborted` retoma).
+e drena o pipe; `onHandoverAborted` retoma. Desde a 8.16.0 ele também é chamado quando a devolução acaba porque o
+interino perdeu a liderança: o motivo diz isso, e o nó segue como seguidor).
 
 ### Validação
 

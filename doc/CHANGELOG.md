@@ -272,6 +272,15 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   qualquer coisa, recusa escritas com `LeaseExpiredException` e só pode se eleger depois de ouvir os outros nós de novo.
   Uma escrita aceita antes da parada e concluída depois dela falha para quem chamou em vez de ser confirmada: como em
   qualquer perda de liderança com escrita em andamento, ela pode ter sido aplicada.
+- **Escrita congelada sem devolução em andamento** (defeito anterior): o líder interino marcava a devolução como iniciada
+  antes de gravar o horário dela. Se a verificação periódica de prazo rodasse exatamente nesse intervalo, julgava pelo
+  horário da tentativa anterior e abortava, e o congelamento era ligado em seguida, sem ninguém para desligá-lo. Na 8.15
+  o estado se desfazia no pedido seguinte do nó preferido ou na perda da liderança. O intervalo é de microssegundos, e o
+  caso foi encontrado por leitura do código. Agora nada encerra a devolução enquanto ela está sendo aceita, e um erro
+  inesperado no fim da devolução não impede mais o interino de descer nem o deixa congelado.
+- `HandoverListener.onHandoverAborted` também é chamado, uma vez, quando a devolução acaba porque o interino perdeu a
+  liderança para outro nó; o motivo diz isso. A aplicação que parou em `onHandoverPrepare` sai da pausa, mas o nó já é
+  um seguidor.
 - `ClusterCoordinator.assumeLeadershipForHandback(long)` fica obsoleto (`@Deprecated`): não confere se a concessão
   ainda vale. A biblioteca passa a usar `assumeLeadershipForHandback(long, NodeId, long)` com
   `leaderMandateGeneration(NodeId)`, ambos de uso interno.
