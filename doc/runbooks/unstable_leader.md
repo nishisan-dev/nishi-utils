@@ -133,8 +133,8 @@ de linhagem (`counter-scale desync symptom`) **desaparece** após o handback (cu
    drain-gate; o backlog drena depois (lag, não perda — o Kafka bufferiza).
 2. Se aparecer `handover ... aborted`/`exceeded max duration`: o incumbente **retém** a liderança e
    retoma o consumo (seguro). Investigar por que o candidato não completou (transfer travado, snapshot
-   muito grande vs `handoverMaxDuration`, candidato instável). O backstop de dual-leader (D10c)
-   continua valendo para qualquer aborto sujo.
+   muito grande vs `handoverMaxDuration`, candidato instável); se o motivo foi prazo, o item 4 diz qual e o que
+   ajustar. O backstop de dual-leader (D10c) continua valendo para qualquer aborto sujo.
 3. Se aparecer `Affinity handback aborted by peer ...: incumbent lost leadership` ou, quando esse aviso não chega a
    tempo, `NGRID_HANDBACK_GRANT_EXPIRED` no nó preferido (8.16.0): o líder interino perdeu a liderança durante a
    cópia, ou um tópico passou da fronteira concedida, e a concessão deixou de valer. O preferido segue como seguidor e
@@ -142,11 +142,13 @@ de linhagem (`counter-scale desync symptom`) **desaparece** após o handback (cu
    candidate ... completed`. Repetido a cada tentativa, investigue por que o interino perde a liderança durante a cópia
    (heartbeats sem processar, pausa de GC, rede). Não reinicie outro nó enquanto uma devolução estiver em curso.
 4. Se aparecer `NGRID_HANDBACK_DEADLINE_MISSED` no interino (8.16.0): ele segue líder, e a espera até a próxima tentativa
-   do mesmo nó dobra a cada estouro seguido, até 1 h. Com `reason=copy`, a cópia não coube em `handoverMaxDuration`:
+   do mesmo nó dobra a cada estouro seguido, até 1 h. Com `reason=copy`, a cópia não coube no prazo:
    aumente `handoverMaxDuration` e `handoverSnapshotTimeout` em **todos** os nós, ou baixe a prioridade do candidato.
    Com `reason=local-applies`, o interino não terminou de aplicar o que já tinha aceitado (`pendingByTopic`): reduza a
    escrita nesses tópicos, ou corrija o disco ou o handler lento. O prazo dessa etapa é o menor entre metade de
-   `handoverRequestTimeout` e o prazo da operação de replicação.
+   `handoverRequestTimeout` e o prazo da operação de replicação. Com `reason=preparation`, a preparação não terminou
+   (`onHandoverPrepare` demorado). Com `reason=copy-not-started`, a concessão saiu e o candidato não pediu cópia: olhe a
+   rede e o log dele. `notFullyServed=[]` diz que todos os blocos saíram e o candidato ainda gravava.
 5. Para desligar o handback e voltar ao caminho legado (D10b): `affinityHandbackMode=false` (a config
    reativa `leaderPauseOnReclaim`).
 

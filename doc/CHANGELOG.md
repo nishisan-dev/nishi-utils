@@ -35,7 +35,7 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   `handoverMaxDuration`, ou o interino não esvazia a fila de aplicação local a tempo de conceder, o líder interino volta
   a servir e só aceita novo pedido do mesmo nó depois de 60 s, 2 min, 4 min e assim por diante, até 1 hora. Antes repetia
   a cada 60 s, para sempre, com a escrita congelada em cada tentativa. Aviso novo: `NGRID_HANDBACK_DEADLINE_MISSED`
-  (`WARNING`, `SEVERE` a partir do terceiro seguido).
+  (`WARNING`, `SEVERE` a partir do terceiro seguido), com o motivo, o prazo que venceu e o que ajustar.
 - **Líder que ficou parado não retoma a liderança sozinho.** Depois de uma pausa maior que o prazo de heartbeat
   (processo parado, pausa longa de GC, máquina sem CPU), o nó desce ao acordar, recusa escrita e espera dois heartbeats antes
   de poder se eleger. Se outro nó assumiu, a liderança volta pela devolução ordenada. Sem outro nó no lugar, o cluster

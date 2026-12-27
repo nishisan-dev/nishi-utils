@@ -556,7 +556,7 @@ watermark do líder servindo → o nó que volta herda a escala exata da linhage
 | `handoverMaxDuration` | 120s | 120s | backstop do freeze (snapshot multi-GB) → aborta e retém |
 | `handoverSnapshotTimeout` | 120s | 120s | timeout do install no candidato |
 | `handoverRequestTimeout` | 30s | 30s | espera do GRANT antes de reabandonar |
-| `handoverCooldown` | 60s | 60s | cooldown pós-aborto |
+| `handoverCooldown` | 60s | 60s | cooldown pós-aborto; dobra a cada estouro de prazo seguido do mesmo candidato, até 1 h (8.16.0) |
 
 Com `affinityHandbackMode` ligado, o Cardinal força `leaderPauseOnReclaim=false` (o freeze explícito
 substitui o reclaim-quiesce). O app implementa `HandoverListener` (`onHandoverPrepare` pausa o consumo
