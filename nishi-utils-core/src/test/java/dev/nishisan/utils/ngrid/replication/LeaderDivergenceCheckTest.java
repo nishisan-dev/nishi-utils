@@ -193,6 +193,86 @@ class LeaderDivergenceCheckTest {
         assertEquals(0L, check.divergences());
     }
 
+    /** A resposta do primeiro mandato vale para a sequência de então, não para a que se confere agora. */
+    @Test
+    void respostaAtrasadaDeOutraSequenciaNaoDecideAConferenciaNova() {
+        ask();
+        check.leaderChanged(null);
+        assertUnverified("noAnswer");
+        check.beforeFetch(TOPIC, LEADER, LAST + 3L);
+
+        assertTrue(check.consumes(LEADER, answer(LAST, "leader")));
+        check.observed(LEADER, position(LAST + 3L, 1L));
+
+        assertEquals(0L, check.divergences());
+        assertUnverified("noAnswer");
+        assertEquals(List.of(LEADER + ":" + LAST, LEADER + ":" + (LAST + 3L)), follower.asked);
+    }
+
+    /** O líder que recusa a liderança não disse nada sobre a operação: a pergunta continua valendo. */
+    @Test
+    void recusaDoLiderNaoEncerraAConferencia() {
+        ask();
+
+        assertTrue(check.consumes(LEADER, new RelayStreamBatchPayload(TOPIC, LAST, List.of(), -1L, -1L, false, true)));
+
+        assertEquals(List.of(), logs);
+        check.observed(LEADER, position(LAST, 1L));
+        assertEquals(2, follower.asked.size());
+        assertTrue(check.consumes(LEADER, answer(LAST, "leader")));
+        assertEquals(1L, check.divergences());
+    }
+
+    @Test
+    void logDoLiderQueComecaExatamenteNaSequenciaEConferivel() {
+        check.beforeFetch(TOPIC, LEADER, LAST);
+
+        check.observed(LEADER, position(LAST + 5L, LAST));
+
+        assertEquals(List.of(LEADER + ":" + LAST), follower.asked);
+        assertEquals(List.of(), logs);
+    }
+
+    @Test
+    void mesmoLiderReadotadoEConferidoDeNovo() {
+        ask();
+        assertTrue(check.consumes(LEADER, answer(LAST, "local")));
+        check.leaderChanged(null);
+        check.beforeFetch(TOPIC, LEADER, LAST);
+        check.observed(LEADER, position(LAST, 1L));
+        assertEquals(2, follower.asked.size());
+
+        assertTrue(check.consumes(LEADER, answer(LAST, "leader")));
+
+        assertEquals(1L, check.divergences());
+    }
+
+    /** O lote chegou antes do primeiro pedido deste mandato: compara o que o nó tinha antes dele. */
+    @Test
+    void loteAntesDoPrimeiroPedidoFixaASequenciaAnteriorAoLote() {
+        check.beforeIngest(TOPIC, LEADER, LAST);
+        check.beforeIngest(TOPIC, LEADER, LAST + 10L);
+        check.beforeFetch(TOPIC, LEADER, LAST + 20L);
+
+        check.observed(LEADER, position(LAST + 20L, 1L));
+
+        assertEquals(List.of(LEADER + ":" + LAST), follower.asked);
+        assertEquals(List.of(), logs);
+    }
+
+    /** O stream pode ver o líder novo antes do aviso da troca; o que estava pendente não some calado. */
+    @Test
+    void conferenciaPendenteTrocadaPelaDoLiderNovoDizQueNaoConferiu() {
+        check.beforeFetch(TOPIC, OTHER, LAST);
+        check.observed(OTHER, position(LAST - 1L, 1L));
+
+        check.beforeIngest(TOPIC, LEADER, LAST);
+
+        assertUnverified("leaderBehind");
+        check.leaderChanged(LEADER);
+        assertUnverified("leaderBehind");
+    }
+
     /** O cursor caiu para antes da sequência conferida, e a busca normal pediu a mesma. */
     @Test
     void colisaoComABuscaNormalRefazABuscaNoMaximoUmaVezPorPedido() {

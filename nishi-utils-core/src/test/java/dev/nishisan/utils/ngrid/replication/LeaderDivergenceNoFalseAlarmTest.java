@@ -113,18 +113,21 @@ class LeaderDivergenceNoFalseAlarmTest {
         write(preferred, 10);
         other = start(otherInfo, preferredInfo);
         awaitLevel();
+        assertEquals(0L, other.replicationManager().getSyncRequestCount(), "sem cópia, a conferência é que decide");
         write(preferred, 5);
 
         assertEqualAndSilent();
     }
 
+    /** Depois de uma queda o seguidor sempre refaz o tópico por cópia, então não há o que comparar. */
     @Test
-    void reinicioSujoDoSeguidorNaoAvisa() throws Exception {
+    void reinicioSujoDoSeguidorRefazPorCopiaSemAvisar() throws Exception {
         stop(other);
         assertTrue(Files.deleteIfExists(replicationDir(otherInfo).resolve("relay").resolve(RelayStore.CLEAN_MARKER)));
         write(preferred, 10);
         other = start(otherInfo, preferredInfo);
         awaitLevel();
+        assertTrue(other.replicationManager().getSyncRequestCount() > 0L, "o tópico deveria vir de uma cópia");
         write(preferred, 5);
 
         assertEqualAndSilent();

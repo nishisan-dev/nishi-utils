@@ -84,6 +84,11 @@ final class LeaderTermTestNode implements AutoCloseable {
 
     LeaderTermTestNode(Path dataDir, ScheduledExecutorService scheduler, boolean leaderLocalApply, boolean handbackMode)
             throws IOException {
+        this(dataDir, scheduler, leaderLocalApply, handbackMode, 512);
+    }
+
+    LeaderTermTestNode(Path dataDir, ScheduledExecutorService scheduler, boolean leaderLocalApply, boolean handbackMode,
+            int fetchBatch) throws IOException {
         TopicHoldTestSupport.writeSequenceState(dataDir, Map.of(ORDERS, APPLIED, EVENTS, APPLIED));
         // Heartbeat de 30 s: um par só some quando o teste manda.
         coordinator = new ClusterCoordinator(transport, ClusterCoordinatorConfig.of(Duration.ofMillis(100),
@@ -100,6 +105,7 @@ final class LeaderTermTestNode implements AutoCloseable {
                 .followerIngestMode(FollowerIngestMode.RELAY_STREAM)
                 .operationTimeout(Duration.ofSeconds(30))
                 .affinityHandbackMode(handbackMode)
+                .relayStreamFetchBatch(fetchBatch)
                 .handoverRequestTimeout(Duration.ofSeconds(20))
                 .handoverSnapshotTimeout(Duration.ofSeconds(20))
                 .dataDirectory(dataDir)
@@ -218,8 +224,16 @@ final class LeaderTermTestNode implements AutoCloseable {
     }
 
     void leaderHeartbeat(NodeId peer, long watermark, long epoch) {
+        heartbeat(peer, watermark, epoch, true);
+    }
+
+    void followerHeartbeat(NodeId peer, long watermark) {
+        heartbeat(peer, watermark, 0L, false);
+    }
+
+    private void heartbeat(NodeId peer, long watermark, long epoch, boolean leader) {
         transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", peer, null,
-                HeartbeatPayload.now(watermark, epoch, true)));
+                HeartbeatPayload.now(watermark, epoch, leader)));
     }
 
     /** O seguidor pede o stream a partir de {@code from}; devolve quantas operações este nó lhe mandou. */

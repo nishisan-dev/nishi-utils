@@ -3277,6 +3277,7 @@ public class ReplicationManager
                 return;
             }
             java.util.concurrent.atomic.AtomicLong cursor = relayStreamCursor(topic);
+            leaderDivergence.beforeIngest(topic, leader, cursor.get()); // the last position not given by this leader
             for (byte[] frame : batch.frames()) {
                 RelayEntry entry;
                 try {
@@ -4025,9 +4026,9 @@ public class ReplicationManager
             noteFollowerAheadDetectedByLeader(message.source(), topic, from - 1L, hwm);
         }
 
-        // A request for a single entry is a divergence check: the follower compares the answer and does not store it.
-        boolean streamRequest = request.maxBatch() > 1 || config.relayStreamFetchBatch() == 1;
-        if (!frames.isEmpty() && streamRequest) {
+        // A request for a single entry may be a divergence check: the follower compares the answer and does not store
+        // it. It never counts as delivered, so a follower that pulls one entry at a time confirms nothing.
+        if (!frames.isEmpty() && request.maxBatch() > 1) {
             ownWriteLedger.batchServed(message.source(), topic, from, from + frames.size() - 1L);
         }
         RelayStreamBatchPayload batch = new RelayStreamBatchPayload(topic, from, frames, hwm, oldest, needSnapshot);
@@ -4247,7 +4248,8 @@ public class ReplicationManager
      * stream requests it made while this node led; what the source received without confirming, or got from another
      * node, counts too, and so do operations appended but not confirmed to the caller yet. The excess has no fixed
      * limit. It stays within one {@code relayStreamFetchBatch} only when the source was already up to date with this
-     * node when the leader changed.
+     * node when the leader changed. A source with {@code relayStreamFetchBatch=1} confirms nothing, and all this node
+     * wrote as leader counts.
      *
      * <p>Every install that replaces local state enters here once, whatever led to it (handback, dual-leader yield,
      * resync), once the copy is complete. Not covered: what this node produced before its last restart, even a clean

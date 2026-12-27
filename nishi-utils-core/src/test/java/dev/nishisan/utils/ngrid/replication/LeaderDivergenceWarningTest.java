@@ -113,7 +113,7 @@ class LeaderDivergenceWarningTest {
                     + " seq=10003 localEpoch=" + own.epoch() + " leaderEpoch=" + own.epoch() + " localOperationId="
                     + own.operationId() + " leaderOperationId=" + leader.at(10_003L).operationId()
                     + " (the last operation this node held is not the one the leader holds at that sequence, so their"
-                    + " contents differ. Nothing was changed; this node keeps following)"), logs);
+                    + " contents differ. This check only warns: it changes nothing here)"), logs);
             assertNothingArmed(node);
         }
     }
@@ -201,14 +201,14 @@ class LeaderDivergenceWarningTest {
         }
     }
 
+    /** Ao ceder, a busca só começa depois da cópia: sem o encerramento, a conferência abriria no rótulo dela. */
     @Test
     void noQueAcabouDeCopiarNaoConfereComAOrigemDaCopia() throws Exception {
         try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
             node.awaitLeadership();
-            node.connectRival();
-            node.follow(RIVAL, LEADER_WATERMARK);
-            node.installCopyBecauseBehind(RIVAL, ORDERS, 10_050L);
-            logs.clear();
+            node.yieldToRival(0L);
+            node.leaderHeartbeat(RIVAL, LEADER_WATERMARK, 0L);
+            node.serveSnapshot(RIVAL, ORDERS, 1, 10_050L);
             ScriptedLeader leader = new ScriptedLeader(node, RIVAL).produces(9L, 10_040, 10_055);
             leader.ignoreEarlierRequests();
 
@@ -248,6 +248,62 @@ class LeaderDivergenceWarningTest {
 
             assertNothingArmed(node);
             assertEquals(0L, node.manager.getLeaderDivergenceCount());
+        }
+    }
+
+    /**
+     * Um lote pedido ao líder no primeiro mandato chega no segundo, antes do primeiro pedido deste nó, e passa da
+     * última sequência que o líder do meio deu. A comparação é nessa sequência, e não no fim do lote.
+     */
+    @Test
+    void loteAtrasadoDoMesmoLiderNaoEscondeADivergencia() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
+            List<RelayEntry> own = leadAndWrite(node, 3);
+            node.follow(RIVAL, LEADER_WATERMARK);
+            ScriptedLeader rival = new ScriptedLeader(node, RIVAL);
+            own.forEach(rival::holds);
+            rival.serveUntil(() -> rival.checksAnswered == 1);
+            node.connect(THIRD, 200);
+            node.follow(THIRD, LEADER_WATERMARK);
+            ScriptedLeader third = new ScriptedLeader(node, THIRD);
+            own.forEach(third::holds);
+            third.produces(7L, 10_004, 10_006)
+                    .serveUntil(() -> third.checksAnswered == 1 && frontier(node.manager, ORDERS) == 10_006L);
+            assertEquals(List.of(), logs);
+
+            rival.produces(8L, 10_004, 10_020);
+            rival.ignoreEarlierRequests();
+            node.beforeManagerOnDemotion.set(() -> rival.serve(10_004L, 17));
+            node.follow(RIVAL, LEADER_WATERMARK);
+            node.beforeManagerOnDemotion.set(null);
+            rival.serveUntil(() -> rival.checksAnswered == 2 && frontier(node.manager, ORDERS) == 10_020L);
+            rival.serveNormal(3);
+
+            assertEquals(1, logs.size(), logs::toString);
+            assertEquals(1, logs.stream().filter(line -> line.startsWith("NGRID_LEADER_DIVERGENCE ")
+                    && line.contains(" leader=" + RIVAL + " topic=" + ORDERS + " seq=10006 ")
+                    && line.contains(" leaderOperationId=" + rival.at(10_006L).operationId() + " ")).count(),
+                    logs::toString);
+            assertEquals(1L, node.manager.getLeaderDivergenceCount());
+            assertNothingArmed(node);
+        }
+    }
+
+    @Test
+    void paradaDoNoDizOQueFicouSemConferir() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
+            leadAndWrite(node, 3);
+            node.follow(RIVAL, LEADER_WATERMARK);
+            ScriptedLeader leader = new ScriptedLeader(node, RIVAL);
+            leader.draining = true;
+            leader.serveNormal(3);
+            assertEquals(List.of(), logs);
+
+            node.manager.stop();
+
+            assertEquals(1, logs.size(), logs::toString);
+            assertEquals(1, logs.stream().filter(line -> line.contains("_UNVERIFIED ")
+                    && line.contains(" seq=10003 reason=leaderDraining:")).count(), logs::toString);
         }
     }
 

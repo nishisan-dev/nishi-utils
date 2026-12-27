@@ -304,6 +304,60 @@ class SnapshotLocalWritesAtRiskTest {
         }
     }
 
+    /** Com lote 1 a busca normal e a conferência são iguais no fio, e o rival aqui tem outra operação em 10003. */
+    @Test
+    void comLoteUmAConferenciaNaoBaixaOTeto() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false, false, 1)) {
+            node.awaitLeadership();
+            node.connectRival();
+            node.write(ORDERS, 3);
+            node.fetch(RIVAL, ORDERS, 10_004L, 1);
+            assertEquals(1, node.fetch(RIVAL, ORDERS, 10_003L, 1));
+            node.fetch(RIVAL, ORDERS, 10_004L, 1);
+            node.follow(RIVAL);
+
+            node.installCopyBecauseBehind(RIVAL, ORDERS, 10_050L);
+
+            assertOnlyMarker(" atMost=3 seq=[10001..10003] ", " sourceReportedUpTo=unknown ");
+        }
+    }
+
+    /** O preço do caso acima: quem busca uma operação por vez recebeu tudo, e o teto conta tudo mesmo assim. */
+    @Test
+    void seguidorDeLoteUmNaoConfirmaNada() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false, false, 1)) {
+            node.awaitLeadership();
+            node.connectRival();
+            node.write(ORDERS, 3);
+            for (long from = 10_001L; from <= 10_004L; from++) {
+                node.fetch(RIVAL, ORDERS, from, 1);
+            }
+            node.follow(RIVAL);
+
+            node.installCopyBecauseBehind(RIVAL, ORDERS, 10_050L);
+
+            assertOnlyMarker(" atMost=3 seq=[10001..10003] ", " sourceReportedUpTo=unknown ");
+        }
+    }
+
+    /** O heartbeat de um seguidor não diz nada sobre o lote a caminho. */
+    @Test
+    void heartbeatDeSeguidorNaoDesfazAConfirmacaoDoLote() throws Exception {
+        try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {
+            node.awaitLeadership();
+            node.connectRival();
+            node.write(ORDERS, 3);
+            node.fetch(RIVAL, ORDERS, 10_001L, 5);
+            node.followerHeartbeat(RIVAL, 10L);
+            node.fetch(RIVAL, ORDERS, 10_004L, 5);
+            node.follow(RIVAL);
+
+            node.installCopyBecauseBehind(RIVAL, ORDERS, 10_050L);
+
+            assertSilent(node);
+        }
+    }
+
     @Test
     void doisEpisodiosContamCadaUmUmaVez() throws Exception {
         try (LeaderTermTestNode node = new LeaderTermTestNode(tempDir, scheduler, false)) {

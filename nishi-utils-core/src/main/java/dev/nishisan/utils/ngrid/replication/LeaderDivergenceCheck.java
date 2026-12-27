@@ -95,21 +95,48 @@ final class LeaderDivergenceCheck {
 
     /** A normal request is about to go to the leader, by a follower that holds up to {@code lastSequence}. */
     void beforeFetch(String topic, NodeId leader, long lastSequence) {
-        Check rewound = null;
+        Check unverified = null;
         lock.lock();
         try {
             Check check = checks.get(topic);
             if (check == null || !check.leader.equals(leader)) {
-                checks.put(topic, new Check(topic, leader, lastSequence, lastSequence > 0L));
+                unverified = open(topic, leader, lastSequence);
             } else if (check.open && lastSequence < check.sequence && check.giveUp("localRewound")) {
-                rewound = check;
+                unverified = check;
             }
         } finally {
             lock.unlock();
         }
-        if (rewound != null) {
-            logUnverified(rewound);
+        if (unverified != null) {
+            logUnverified(unverified);
         }
+    }
+
+    /**
+     * Entries of the leader are about to be stored, by a follower that holds up to {@code lastSequence}. A batch asked
+     * for in an earlier term of the same leader can arrive before the first request of this one, and would move the
+     * last sequence past the one to compare. Does nothing when there is already a check with this leader.
+     */
+    void beforeIngest(String topic, NodeId leader, long lastSequence) {
+        Check unverified = null;
+        lock.lock();
+        try {
+            Check check = checks.get(topic);
+            if (check == null || !check.leader.equals(leader)) {
+                unverified = open(topic, leader, lastSequence);
+            }
+        } finally {
+            lock.unlock();
+        }
+        if (unverified != null) {
+            logUnverified(unverified);
+        }
+    }
+
+    /** Replaces the check of the previous leader; returns it when it was still pending and has to be reported. */
+    private Check open(String topic, NodeId leader, long lastSequence) {
+        Check previous = checks.put(topic, new Check(topic, leader, lastSequence, lastSequence > 0L));
+        return previous != null && previous.open && previous.giveUp(previous.reason) ? previous : null;
     }
 
     /** A copy served by {@code source} replaced the topic: what this node holds is the leader's, nothing to compare. */
@@ -124,7 +151,7 @@ final class LeaderDivergenceCheck {
 
     /**
      * The leader changed, or this node is stopping ({@code null}): what is pending with another leader will not be
-     * verified. A check already opened with the new one stays: the fetch loop may see the new leader before this call.
+     * verified. A check already opened with the new one stays: the stream may see the new leader before this call.
      */
     void leaderChanged(NodeId newLeader) {
         List<Check> pending = new ArrayList<>();
@@ -271,7 +298,7 @@ final class LeaderDivergenceCheck {
                 + check.topic + " seq=" + check.sequence + " localEpoch=" + localEpoch + " leaderEpoch="
                 + check.leaderOperation.epoch() + " localOperationId=" + localOperation + " leaderOperationId="
                 + check.leaderOperation.operationId() + " (the last operation this node held is not the one the leader"
-                + " holds at that sequence, so their contents differ. Nothing was changed; this node keeps following)");
+                + " holds at that sequence, so their contents differ. This check only warns: it changes nothing here)");
     }
 
     /** Waiting for the leader to get there has no limit, but is not silent; anything else gives up here. */
