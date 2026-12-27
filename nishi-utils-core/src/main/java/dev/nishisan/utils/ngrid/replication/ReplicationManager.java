@@ -5318,8 +5318,10 @@ public class ReplicationManager
                     + " replication threads busy";
         }
         return handoverServed.isEmpty()
-                ? "reason=copy-not-started " + deadline + ": the handback was granted, but the candidate asked for no"
-                + " copy. The GRANT may have been lost or late: check the network between both nodes and the log of the candidate"
+                ? "reason=copy-not-started " + deadline + ": the handback was granted, but no chunk of the copy had"
+                + " been served yet. This node may be slow to capture the first chunk, or the GRANT or the request for the"
+                + " copy was lost or late: check the load and the disk of this node, the network between both nodes and the"
+                + " log of the candidate"
                 : describeUnfinishedCopy(deadline);
     }
 

@@ -147,8 +147,10 @@ de linhagem (`counter-scale desync symptom`) **desaparece** após o handback (cu
    Com `reason=local-applies`, o interino não terminou de aplicar o que já tinha aceitado (`pendingByTopic`): reduza a
    escrita nesses tópicos, ou corrija o disco ou o handler lento. O prazo dessa etapa é o menor entre metade de
    `handoverRequestTimeout` e o prazo da operação de replicação. Com `reason=preparation`, a preparação não terminou
-   (`onHandoverPrepare` demorado). Com `reason=copy-not-started`, a concessão saiu e o candidato não pediu cópia: olhe a
-   rede e o log dele. `notFullyServed=[]` diz que todos os blocos saíram e o candidato ainda gravava.
+   (`onHandoverPrepare` demorado). Com `reason=copy-not-started`, a concessão saiu e nenhum bloco da cópia foi
+   servido: o interino pode estar demorando a capturar o primeiro bloco, ou a concessão ou o pedido de cópia se perdeu ou
+   atrasou. Olhe a carga e o disco do interino, a rede e o log do candidato. `notFullyServed=[]` diz que todos os blocos
+   saíram e o candidato ainda gravava.
 5. Para desligar o handback e voltar ao caminho legado (D10b): `affinityHandbackMode=false` (a config
    reativa `leaderPauseOnReclaim`).
 
