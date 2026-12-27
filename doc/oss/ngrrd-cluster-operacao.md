@@ -469,7 +469,7 @@ equilíbrio: também pode não haver movimentos elegíveis, haver falhas ou falt
 | Série não migra e o log cita `maxSeriesBytes` | Compare o tamanho da imagem com o limite padrão de 64 MiB. Ajuste somente após dimensionar memória e transferência nos participantes; uma imagem maior pode impedir a drenagem completa. |
 | Latência ou backlog aumentam na expansão | Confira disco/rede, `bufferedSamples` e latência das confirmações. Dimensione `maxBytesPerSecond` pela folga disponível e reduza a concorrência para limitar memória e I/O das cópias; não é necessário parar a ingestão para rebalancear. |
 | `series changed too fast for a bounded cutover` | A cópia incremental acumulou mais de 256 KiB para a troca final. A tentativa preserva a origem. Ajuste banda de migração e concorrência conforme a folga do destino e acompanhe a próxima tentativa; não aumente a carga além da capacidade física disponível. |
-| `MIGRATING` dura além do esperado | Confira logs de origem, destino e líder, conectividade e prazos do storage e cliente. Não há duração fixa garantida por série. |
+| `MIGRATING` dura além do esperado | Confira logs de origem, destino e líder, conectividade e prazos do storage e cliente. Não há duração fixa garantida por série. Sem migração em curso para a série, veja [série apagada sem prova no nó](#série-apagada-sem-prova-no-nó). |
 | Administração não responde durante uma queda | Verifique maioria e eleição. `status`, `drain`, `activate` e `rebalance` dependem do líder. O protocolo de métricas do nó é local, mas a descoberta/conexão da ferramenta também precisa funcionar. |
 | `WRONG_OWNER` alternando entre nós (issue #177) | Confira `CAT_LAG` no `status`: um destino recém-promovido com lag alto, `sync` ou `boot` responde pela réplica atrasada até confirmar no líder. Compare `REDIRECT_OVERRIDES`/`REDIRECT_CONFIRMATIONS`/`REDIRECT_CONFIRMATION_FAILURES` (`ngrrd_admin metrics <nodeId>`) — `REDIRECT_CONFIRMATION_FAILURES` alto indica líder inacessível ou lento a partir daquele nó; `ownerLookups()` alto em `client.metrics()` (`ClientMetricsSnapshot`) indica dicas contraditórias sendo resolvidas no líder, não um laço quente sem controle — compare com `redirectCycles()` para ver quantas dicas foram classificadas como contraditórias. Ajustar `maxDestinationCatalogLag` para baixo reduz a janela em que um destino atrasado é escolhido, à custa de menos destinos elegíveis por ciclo. |
 
@@ -1920,6 +1920,78 @@ líder. Marcadores e métricas `custody.*` na [seção 10](ngrrd-cluster.md#10-m
   dupla do operador e não é detectada. Restaure os dois arquivos do mesmo backup, ou nenhum.
 - **Exposição que fica:** séries **sem** marca (cortadas antes do upgrade, ou por um par sem custódia) seguem
   expostas à regressão do catálogo forte na coleta de órfãs, como antes da 8.16.
+
+### Série apagada sem prova no nó
+
+`SERIES_DELETED` é terminal: o cliente descarta as amostras da série, conta-as em `samplesFailed` e lança o erro nas
+operações do handle. Por isso, na 8.16, o storage só responde assim com prova:
+
+- a lápide confirmada da geração do pedido, no journal do próprio nó; ou
+- a geração seguinte da série em serviço neste nó, com a posse confirmada: a série foi aberta neste processo, ou o
+  líder acabou de confirmar o nó como dono dela. Depois de um restart, inclusive o da atualização da 8.15, a entrada do
+  journal sozinha não basta: a escrita da geração antiga pode responder `MIGRATING` até a geração nova ser usada no nó.
+
+Sem prova, o nó segue a decisão de dono: `WRONG_OWNER` com o dono conhecido, `NOT_OPEN` quando a série é dele e basta
+reabrir, ou `MIGRATING`. As três são retentáveis, e o cliente guarda as amostras. A ausência de placement no líder não
+prova a exclusão, porque ele pode estar atrasado. A resposta depende do que o nó sabe da série:
+
+- sem registro dela no journal, ou com o registro de outra geração ou de uma cópia removida: `MIGRATING`;
+- com o registro `ACTIVE` da geração do pedido e a série fechada no nó: escrita, leitura, `checkpoint` e `flush`
+  respondem `WRONG_OWNER` **sem dono**, como na 8.15, e o cliente procura o dono de novo no líder.
+
+**Efeito colateral.** Uma série apagada de verdade pode não ter lápide no nó consultado: nó registrado depois da
+exclusão, participante pulado por não ter a série, ou lápide substituída (por exemplo, por um
+`reconcile --purge-orphans`). É raro. As amostras que um cliente ainda tinha dela ficam retidas e sendo reenviadas;
+`flush` e `checkpoint` dessa série falham com `TIMEOUT` em `retryTimeout`; sem amostras pendentes no cliente, o
+`checkpoint` vai ao storage e termina com `MIGRATING`. Elas ocupam o buffer do nó: com
+`bufferFullPolicy=BLOCK` e o buffer cheio, a escrita **das outras séries do mesmo nó também trava**. Com `SPILL`,
+elas vão para o disco e as outras séries só travam se ele também encher.
+
+Como reconhecer:
+
+- no cliente, o WARN `Série <chave> em retry (MIGRATING)` repetido e `retriesByStatus[MIGRATING]` subindo, **sem
+  migração em curso para a série** (o catálogo não a mostra em `MIGRATING`); com o buffer cheio, `bufferedSamples` do
+  nó parado na capacidade ou acima e `bufferByNode` com `bufferBlockedNanos` subindo;
+- no storage, `errorsByStatus[MIGRATING]` subindo; a mensagem da resposta diz a causa (`exclusão da geração ... não
+  confirmada`, `sem placement no líder` ou `o líder mostra a geração ...`).
+
+Quanto tempo há para agir: com `BLOCK`, as outras séries do nó travam quando as amostras retidas enchem o buffer, em
+cerca de `capacidade do buffer ÷ taxa de escrita da série apagada`.
+
+Como sair: **a aplicação reabre a série** com `open(...)`. As amostras pendentes da geração apagada são **descartadas**
+e contam em `samplesFailed`; não passam para a geração nova. As séries travadas voltam a escrever sem perder nenhuma
+amostra. Soltar a série com `release` (termina em `TIMED_OUT`) ou fechar o handle **não** libera o buffer.
+
+**Com o líder fora do ar.** Uma série retida cujo placement o nó não tem na réplica local custa uma consulta ao líder
+por lote de escrita, com os locks do lote presos e sem intervalo entre uma falha e a próxima. As **outras séries do mesmo
+lote** são gravadas, mas esperam essa consulta falhar. A lentidão acaba quando o líder volta.
+
+**Cópia removida por `--purge-orphans` com o catálogo mostrando a série neste nó.** Se o catálogo regride depois da
+purga, o líder volta a mostrar a mesma geração `ACTIVE` num nó que já não tem o arquivo. O nó não cria uma série vazia
+no lugar: `open` responde `MIGRATING` e as amostras ficam retidas, sem saída automática. A saída é em dois passos:
+
+1. `ngrrd-admin series-delete <chave>`. **Apaga a série no cluster inteiro, inclusive uma cópia da mesma geração que
+   exista em outro nó.** Antes, confira se não há cópia ou backup a recuperar. A exclusão conclui, mas não libera o
+   buffer sozinha: o nó continua sem a lápide confirmada.
+2. A aplicação reabre a série com `open(...)`, que cria a geração nova. As amostras retidas são descartadas e contam em
+   `samplesFailed`.
+
+**Marca de exclusão perdida no catálogo.** Se uma troca de líder perde a marca de exclusão depois de um participante já
+ter apagado o arquivo, o líder volta a mostrar a série `ACTIVE`, sem dado. A lápide confirmada do participante continua
+sendo prova: o nó responde `SERIES_DELETED`, sem criar uma série vazia, e a perda aparece em `samplesFailed` e no erro
+do handle. A recuperação do participante refaz a exclusão no catálogo, e só depois `open` cria uma geração nova. O prazo
+depende da fase local: cerca de 1 s se ela ainda é `DELETED` (falta o último passo da exclusão) ou logo após um restart
+do participante; de 10 a 12 min se já é `FINISHED`, porque uma exclusão concluída só é relida nesse intervalo.
+
+**Limite conhecido.** A segunda prova confia na posse deste processo e não consulta o líder. Um nó que ainda tem a
+geração **anterior** aberta, com a réplica do catálogo atrasada mostrando essa geração nele, responde `SERIES_DELETED`
+a uma escrita da geração **nova**, viva noutro nó, e o cliente descarta as amostras. As duas condições bastam. O caminho
+conhecido até elas é um nó retirado com `forget-node` cujo processo segue no ar: pare o processo antes de retirá-lo.
+Qualquer outro nó que não tenha recebido a exclusão da geração anterior fica no mesmo caso.
+
+**Versões misturadas.** A correção está no storage. Um nó 8.16 protege também os clientes 8.15. Um nó 8.15 continua
+exposto com qualquer cliente, inclusive quando um nó 8.16 redireciona a escrita para ele. A proteção só é completa com
+todos os storages na 8.16.
 
 ### Sonda de virtual threads e chaves com barra
 
