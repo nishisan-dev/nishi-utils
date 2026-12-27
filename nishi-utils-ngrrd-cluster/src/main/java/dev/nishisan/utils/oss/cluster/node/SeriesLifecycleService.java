@@ -43,6 +43,14 @@ public final class SeriesLifecycleService {
     /** Gatilho do resolvedor da custódia (8.16.0, marca "cedida"); no-op sem ele. */
     private volatile java.util.function.Consumer<String> custodyResolver = key -> { };
     private final LongAdder custodyRefusals = new LongAdder();
+    /** Intervalo mínimo entre dois {@code NGRRD_DELETED_UNCONFIRMED} deste nó. */
+    static final long UNCONFIRMED_LOG_WINDOW_MS = 60_000L;
+    /** Pedidos de geração que o journal não serve e cuja exclusão não está provada (8.16). */
+    private final LongAdder unconfirmedDeletions = new LongAdder();
+    /** Instante ({@link #clock}) a partir do qual o próximo aviso sai; {@code Long.MIN_VALUE} = já. */
+    private final java.util.concurrent.atomic.AtomicLong unconfirmedLogDueMs =
+            new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
+    private final java.util.concurrent.atomic.AtomicLong unconfirmedSuppressed = new java.util.concurrent.atomic.AtomicLong();
 
     public SeriesLifecycleService(SeriesLifecycleJournal journal, BlobVolume volume, CatalogView catalog,
             SeriesHandleRegistry registry, String self, String prefix, Clock clock, long interval) {
@@ -140,7 +148,7 @@ public final class SeriesLifecycleService {
      * Métricas de exclusão de série. As chaves {@code seriesDelete.<STATUS>} (sem prefixo) contam tentativas,
      * inclusive as da recuperação, e são obsoletas até a 9.0; valem as chaves {@code seriesDelete.requests.*},
      * {@code completed}, {@code cancelled}, {@code attemptFailed.*}, {@code recoveryAttempts} e {@code pending}.
-     * A 8.16 acrescenta {@code participantSkipped} (contador) e {@code conflicted} (gauge).
+     * A 8.16 acrescenta {@code participantSkipped} e {@code unconfirmed} (contadores) e {@code conflicted} (gauge).
      */
     Map<String, Long> deleteMetrics() {
         Map<String, Long> metrics = new LinkedHashMap<>();
@@ -156,7 +164,36 @@ public final class SeriesLifecycleService {
         metrics.put("seriesDelete.pending", pendingDeletes.get());
         metrics.put("seriesDelete.participantSkipped", participantsSkipped.sum());
         metrics.put("seriesDelete.conflicted", conflictedDeletes.get());
+        metrics.put("seriesDelete.unconfirmed", unconfirmedDeletions.sum());
         return metrics;
+    }
+    /**
+     * Pedido recusado sem prova de que a geração dele foi apagada e sem outro dono a indicar, ou seja, com as amostras
+     * retidas no cliente: conta e avisa com {@code NGRRD_DELETED_UNCONFIRMED}, no máximo uma vez por
+     * {@link #UNCONFIRMED_LOG_WINDOW_MS} no nó. O limite é do nó, não por série: três contadores, seja qual for o número
+     * de séries.
+     *
+     * @param entry    entrada local, ou {@code null} se o journal não conhece a série
+     * @param owner    dono da decisão, {@code nenhum} (sem placement) ou {@code desconhecido} (a consulta ao líder falhou)
+     * @param byLeader se a decisão veio agora do líder ({@code false} = réplica local, cache ou líder indisponível)
+     */
+    void recordUnconfirmedDeletion(String key, String generation, SeriesLifecycleJournal.Entry entry,
+            SeriesStatus answer, String owner, boolean byLeader) {
+        unconfirmedDeletions.increment();
+        long now = clock.millis();
+        long due = unconfirmedLogDueMs.get();
+        // Um prazo além da janela só acontece com relógio que recuou: vale como vencido.
+        boolean waiting = now < due && due - now <= UNCONFIRMED_LOG_WINDOW_MS;
+        if (waiting || !unconfirmedLogDueMs.compareAndSet(due, now + UNCONFIRMED_LOG_WINDOW_MS)) {
+            unconfirmedSuppressed.incrementAndGet();
+            return;
+        }
+        LOG.warning("NGRRD_DELETED_UNCONFIRMED série=" + key + " geraçãoPedido=" + generation + " geraçãoLocal="
+                + (entry == null ? "nenhuma" : entry.generationId()) + " fase=" + (entry == null ? "nenhuma" : entry.phase())
+                + " resposta=" + answer + " dono=" + owner
+                + " fonteDono=" + (byLeader ? "líder" : "réplica") + " suprimidos=" + unconfirmedSuppressed.getAndSet(0)
+                + " ação='se repetir por mais de 5 min sem migração da série, reabra-a na aplicação (descarta as amostras"
+                + " retidas); ver doc/oss/ngrrd-cluster-operacao.md#série-apagada-sem-prova-no-nó'");
     }
     /** Resposta devolvida a um pedido de cliente. */
     void recordRequest(DeleteStatus status) { requestOutcomes.computeIfAbsent(status, ignored -> new LongAdder()).increment(); }

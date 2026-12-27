@@ -765,6 +765,12 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                     if (entryGate.status() != null && (!readFailed || owners[i].status() == SeriesStatus.OK
                             || owners[i].owner() == null)) {
                         blocked = entryRefusal(series.getKey(), entryGate);
+                        if (blocked.status() != SeriesStatus.WRONG_OWNER) {
+                            registry.lifecycle().recordUnconfirmedDeletion(series.getKey(),
+                                    series.getValue().getFirst().generationId(), null, blocked.status(),
+                                    readFailed ? "desconhecido" : entryGate.placement()
+                                            .map(SeriesPlacement::ownerNodeId).orElse("nenhum"), !readFailed);
+                        }
                     }
                     if (entryGate.placement() != null) {
                         if (gatePlacements == null) gatePlacements = new HashMap<>();
@@ -1397,6 +1403,12 @@ public final class StorageRequestHandler extends RequestHandlerSupport {
                 SeriesLifecycleJournal.Entry entry = lifecycle.journal().get(seriesKey);
                 SeriesStatus status = unconfirmedStatus(seriesKey, generation, entry, decision);
                 boolean proven = status == SeriesStatus.SERIES_DELETED;
+                if (!proven && status != SeriesStatus.WRONG_OWNER) {
+                    lifecycle.recordUnconfirmedDeletion(seriesKey, generation, entry, status,
+                            decision == Ownership.UNKNOWN ? "desconhecido"
+                                    : Objects.requireNonNullElse(decision.owner(), "nenhum"),
+                            decision.confirmedByLeader());
+                }
                 yield new Refusal(status, status == SeriesStatus.WRONG_OWNER ? decision.owner() : null,
                         lifecycle.message(status, seriesKey, proven ? null : unconfirmedCause(generation, entry, decision)),
                         proven);
