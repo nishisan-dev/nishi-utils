@@ -36,6 +36,12 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   a servir e só aceita novo pedido do mesmo nó depois de 60 s, 2 min, 4 min e assim por diante, até 1 hora. Antes repetia
   a cada 60 s, para sempre, com a escrita congelada em cada tentativa. Aviso novo: `NGRID_HANDBACK_DEADLINE_MISSED`
   (`WARNING`, `SEVERE` a partir do terceiro seguido).
+- **Líder que ficou parado não retoma a liderança sozinho.** Depois de uma pausa maior que o prazo de heartbeat
+  (processo parado, pausa longa de GC, máquina sem CPU), o nó desce ao acordar, recusa escrita e espera dois heartbeats antes
+  de poder se eleger. Se outro nó assumiu, a liderança volta pela devolução ordenada. Sem outro nó no lugar, o cluster
+  fica sem líder por até dois heartbeats (6 s com o intervalo de 3 s) depois de uma parada dessas; antes a reeleição
+  levava milissegundos. A eleição comum, com a queda ou a saída do líder, não ficou mais lenta. Marcadores novos:
+  `NGRID_NODE_WAS_PAUSED` (`WARNING`) e `NGRID_SELF_ELECTION_HELD` (`INFO`).
 - **`CLOSE` não revoga mais a reabertura automática** da série no nó.
 - **Nó em manutenção** não recebe séries novas, não entra no rebalanceamento e recusa `drain` até o
   `maintenance <nó> --off`.
@@ -252,6 +258,13 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   ligado que recebem escrita durante a devolução. Agora o interino só volta a aceitar escritas depois de descer, e cada
   escrita confere de novo o congelamento, o lease e o mandato depois de registrada e antes de ser confirmada. A escrita
   recusada devolve os mesmos erros de sempre (`LeaderSyncingException` ou `LeaseExpiredException`) e o cliente a repete no novo líder.
+- **Líder que parou e voltou por cima do substituto** (defeito anterior): ao acordar, o nó processava os heartbeats
+  acumulados com os mais antigos na frente, concluía que ninguém liderava e se reelegia em milissegundos. O substituto
+  cedia, e as escritas que ele tinha confirmado durante a parada se perdiam. O nó também confirmava escritas nos
+  instantes entre acordar e descer. Agora ele percebe a própria parada, desce antes de anunciar
+  qualquer coisa, recusa escritas com `LeaseExpiredException` e só pode se eleger depois de ouvir os outros nós de novo.
+  Uma escrita aceita antes da parada e concluída depois dela falha para quem chamou em vez de ser confirmada: como em
+  qualquer perda de liderança com escrita em andamento, ela pode ter sido aplicada.
 - `ClusterCoordinator.assumeLeadershipForHandback(long)` fica obsoleto (`@Deprecated`): não confere se a concessão
   ainda vale. A biblioteca passa a usar `assumeLeadershipForHandback(long, NodeId, long)` com
   `leaderMandateGeneration(NodeId)`, ambos de uso interno.
@@ -271,12 +284,22 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   heartbeat dele chega ao preferido negando a liderança, quem protege é o aviso do próprio interino, que exige os dois
   nós na 8.16. Com o interino ainda na 8.15, sobra a conferência da fronteira dos tópicos, que só acusa se ele já tiver
   escrito antes de servir a cópia. Esperar a devolução terminar entre um nó e outro evita o caso.
-- A conferência da concessão só olha para quem concedeu. Se ele continua líder, com a escrita congelada, e um terceiro
-  nó, de prioridade maior, volta de uma parada e se elege no meio da devolução, a concessão continua válida: a devolução
-  conclui e apaga o que esse terceiro nó confirmou.
+- A conferência da concessão só olha para quem concedeu. Um terceiro nó, de prioridade maior, que volta de uma parada no
+  meio da devolução não é barrado por ela, e sim pela espera de quem parou: ele segue o interino até a devolução acabar.
+  Se esse terceiro nó ainda é 8.15, ele se elege, e a devolução apaga o que ele confirmou.
 - Devolução da liderança abortada porque o preferido ficou fora do cluster: se ele já tinha terminado a cópia e o aviso
   de conclusão dele chega depois do aborto, os dois podem liderar por alguns heartbeats, até a resolução de dois
   líderes agir. O tratamento do aviso atrasado fica para uma próxima versão.
+- A retomada de um líder que parou só está protegida quando **ele** está na 8.16. Um nó 8.15 que acorda continua se
+  reelegendo e fazendo o substituto ceder.
+- A parada é a maior lacuna entre o relógio monotônico e o de parede. Numa máquina virtual suspensa em que os dois param, o
+  nó só a percebe quando o relógio de parede for acertado. Um acerto para a frente maior que o prazo de heartbeat conta
+  como parada: o líder desce e volta em até dois heartbeats.
+- O pedido de leitura que chegou antes da parada ainda pode ser respondido pelo nó que acorda, com o valor de antes dela.
+- Rede cortada sem parada do processo: o líder isolado que volta a ter contato antes de descer, com o substituto já
+  eleito, ainda se resolve pela regra de dois líderes, que descarta o que um dos dois confirmou.
+- Uma pausa um pouco menor que o prazo de heartbeat, somada ao tempo desde o último heartbeat recebido, pode fazer o
+  líder descer por isolamento; ele volta em até dois heartbeats.
 - Dois líderes por alguns segundos na subida de um cluster novo (issue #217); o NGrid resolve sozinho.
 - Spill em falha fica em `BLOCK` até o restart do cliente (issue #219); as amostras no disco são perdidas.
 - A admissão no spill pela soma dos spills (`client.spill.maxBytesTotal`) lê o uso dos outros spills sem
