@@ -257,9 +257,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Contador de sequência depois de uma queda do processo:** o contador do tópico vai ao disco cerca de uma vez por
   segundo, e o op-log, a cada escrita. Se o processo do líder caía nesse intervalo e o nó voltava a liderar sem outro nó
   no ar, as escritas novas recebiam números que o op-log já tinha. Um seguidor em dia nunca as recebia, sem aviso. Agora
-  o nó numera a partir da maior sequência do op-log ao registrar o tópico. Ele não reaplica nada: as últimas operações
-  que ainda não tinha aplicado, nunca confirmadas a quem escreveu, ficam de fora do estado dele, e seguidores que já as
-  tinham buscado continuam com elas. Numa fila, essa diferença pode ser permanente. `NGRID_SEQUENCE_SEEDED_FROM_OPLOG`
+  o nó numera a partir da maior sequência do op-log ao registrar o tópico. Ele não reaplica nada: ficam
+  de fora do estado dele as últimas operações que não tinha aplicado, nunca confirmadas a quem escreveu, e as que o mapa,
+  que grava de forma assíncrona, ainda não tinha posto em disco, que podem já estar confirmadas. Qualquer seguidor as
+  recebe do op-log, inclusive um novo ou atrasado, e fica diferente do líder. Numa fila, essa diferença pode ser
+  permanente. `NGRID_SEQUENCE_SEEDED_FROM_OPLOG`
   informa o intervalo em dúvida. `NGRID_OPLOG_SEQUENCE_REUSED` aponta um op-log que já tem números repetidos, gravados por
   uma versão anterior; a atualização não os conserta. Ver "Operações em dúvida depois de uma queda do processo" no guia
   do NGrid.
@@ -268,7 +270,9 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
 - **Tópico cujo op-log não abre:** além de recusar as escritas, o nó deixa de responder buscas e pedidos de snapshot do
   tópico e de aplicar o relay dele, porque não sabe até onde ele foi numerado. Os outros tópicos seguem, e ele volta
   sozinho quando o op-log abre. `NGRID_OPLOG_OPEN_FAILED` sai no máximo uma vez por minuto e por tópico, no lugar de um
-  WARNING por escrita, e `NGRID_OPLOG_OPEN_RECOVERED` marca a volta.
+  WARNING por escrita, e `NGRID_OPLOG_OPEN_RECOVERED` marca a volta. Um líder nesse estado continua líder e recusa o
+  handback com `no usable op-log for [...]`, sem congelar as escritas dos outros tópicos: para outro nó assumir antes do
+  conserto, pare o líder.
 - **Instalação de snapshot com sobra do op-log antigo:** se um arquivo do op-log substituído não puder ser apagado, a
   instalação falha e é repetida. Antes, ela concluía com um aviso, e a sobra voltava a ser servida depois de um reinício.
 - **O líder aplica as escritas na ordem do op-log:** cada tópico passa a ter uma fila e uma thread próprias

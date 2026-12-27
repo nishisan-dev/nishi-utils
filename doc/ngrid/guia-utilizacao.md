@@ -932,9 +932,24 @@ seguem. Cada escrita e cada pedido tentam abrir de novo, e não é preciso reini
   `The op-log of topic ... does not open, write rejected`;
 - `NGRID_OPLOG_OPEN_RECOVERED topic= dir= failures= opLogNewest=` (INFO), quando ele abre.
 
-Num seguidor, o marcador não recusa escrita de ninguém: o nó continua aplicando o que recebe, mas a cópia dele do op-log
-fica sem os registros desse período. Se ele assumir a liderança, um seguidor atrasado que precise desse trecho pode
-parar de avançar.
+Um líder com um op-log que não abre continua líder, porque os outros tópicos funcionam. Ele também recusa o pedido de
+handback, com `no usable op-log for [...]`, sem parar de aceitar escritas, e o candidato pede de novo mais tarde: o nó
+preferido não teria como copiar esse tópico. A recusa acaba sozinha quando o op-log abre e o tópico termina de aplicar o
+que o líder anterior deixou. Se o conserto demorar e for preciso que outro nó assuma, pare o líder.
+
+**Num seguidor**, os dois casos são diferentes:
+
+- `NGRID_OPLOG_WRITES_REFUSED` não recusa escrita de ninguém: o nó continua aplicando o que recebe, mas a cópia dele do
+  op-log fica sem os registros desse período. Se ele assumir a liderança, um seguidor atrasado que precise desse trecho
+  pode parar de avançar;
+- com `NGRID_OPLOG_OPEN_FAILED`, o tópico para de seguir o líder até o op-log abrir, e fica cada vez mais atrasado nesse
+  nó.
+
+**Sobra de op-log depois de um handback.** `the op-log of topic ... was not emptied on demotion at N` (SEVERE) sai no nó
+que entregou a liderança quando um arquivo do op-log dele não pôde ser apagado. A troca de líder conclui mesmo assim, e o
+nó segue o líder novo. Até o arquivo sair, o nó não grava no op-log desse tópico e, se voltar a liderar, recusa as
+escritas dele. Cada gravação tenta apagar de novo: confira as permissões e o disco do diretório do tópico em
+`resend-log`. Reiniciar o nó antes disso não muda a numeração.
 
 **O que fazer.**
 
@@ -1023,7 +1038,8 @@ nesse nó:
 
 A parada termina quando o disco volta, quando um snapshot do tópico é instalado com sucesso ou quando o nó é parado. Se o nó
 voltar a liderar ainda parado, só esse tópico recusa escritas. Um pedido de handback feito a um líder com tópico parado é
-recusado com `local apply stalled for [...]` e repetido pelo candidato mais tarde.
+recusado com `local apply stalled for [...]` e repetido pelo candidato mais tarde. O mesmo vale para um tópico cujo op-log
+não abre, com `no usable op-log for [...]`.
 
 ### Vazão, fila e fechamento com a aplicação em ordem
 
@@ -1185,11 +1201,18 @@ replicação. As operações desse intervalo estão **em dúvida**: o nó não s
 gravada cerca de uma vez por segundo, então o normal é que todas, ou quase todas, já estivessem aplicadas, inclusive as
 que foram confirmadas a quem escreveu. As escritas novas são numeradas depois delas.
 
-Só as que o nó **não** tinha aplicado ficam de fora do estado dele, e essas **nunca foram confirmadas**: quem escreveu
-recebeu erro, estouro de tempo ou nenhuma resposta, e deve tratar o resultado como desconhecido. O nó não as aplica de
-novo, porque não consegue separá-las das que já aplicou e repetir duplicaria itens de fila. Seguidores que já as tinham
-buscado continuam com elas, e os nós podem ficar diferentes nessas operações até que um deles instale um snapshot do
-outro.
+Duas espécies de operação ficam de fora do estado do nó que voltou:
+
+- as que ele **não tinha aplicado**. Nunca foram confirmadas: quem escreveu recebeu erro, estouro de tempo ou nenhuma
+  resposta, e deve tratar o resultado como desconhecido;
+- as que ele **aplicou, mas o mapa ainda não tinha gravado em disco**. O mapa grava de forma assíncrona, então podem ser
+  escritas **já confirmadas** a quem escreveu. Sob escrita intensa podem ser centenas. O mesmo vale para uma fila com
+  estágio em memória.
+
+O nó não as aplica de novo, porque não consegue separá-las das que já aplicou, e repetir duplicaria itens de fila. Mas
+elas continuam no op-log dele, e **qualquer seguidor as recebe**: o que já as tinha buscado e também o que está atrasado
+ou é novo e começa pelo op-log. Os seguidores ficam então com operações que o líder não tem, e isso não se corrige com
+mais escritas, até que um dos nós instale um snapshot do outro.
 
 - **Num mapa**, uma escrita nova na mesma chave também iguala os nós. **Numa fila**, a diferença pode ser permanente: nada
   a corrige sozinho, e nenhum detector a percebe, porque a numeração é igual nos dois.
@@ -1201,14 +1224,16 @@ participar.
 
 O aviso `NGRID_SEQUENCE_SEEDED_FROM_OPLOG topic= savedFrontier= savedCounter= opLogNewest= inDoubt= uncleanRestart=`
 (WARNING) informa o tópico, o intervalo e a quantidade em dúvida, uma vez por tópico em cada subida. Ele não quer dizer
-que algo se perdeu, e não há ação do operador.
+que algo se perdeu. Se o nó voltou a liderar, compare o tópico nele e num seguidor. Se estiverem diferentes, só o
+seguidor tem essas operações: guarde o que ele tem a mais antes de igualar os nós pelo snapshot do líder, como em "Nós
+que já divergiram".
 
 Até a 8.15.0, o contador podia voltar atrás do log de replicação nessa situação, e escritas novas recebiam números já
 usados. Um seguidor em dia não as recebia, e nada avisava. `NGRID_OPLOG_SEQUENCE_REUSED topic= seq= file=` (SEVERE), uma
 vez a cada abertura do log, indica que isso já aconteceu com o tópico: existem duas operações diferentes com o número
 `seq`. A atualização não conserta o que já está assim. Trate os nós do tópico como descrito em "Nós que já divergiram".
 
-Isto não cobre o que o próprio armazenamento perde numa queda: mapa com persistência desligada ou assíncrona e fila com
+A 8.16.0 não muda o que o próprio armazenamento perde numa queda: mapa com persistência desligada ou assíncrona e fila com
 estágio em memória podem perder escritas confirmadas, como antes.
 
 ### Nós que já divergiram

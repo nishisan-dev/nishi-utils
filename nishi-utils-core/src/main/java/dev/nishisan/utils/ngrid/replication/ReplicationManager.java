@@ -1174,8 +1174,9 @@ public class ReplicationManager
      *
      * <p>The produced counter and the next expected sequence go up to the newest sequence of the op-log, never down.
      * Nothing is applied: the op-log does not say which of its last operations this node applied, and a queue would
-     * take them twice. The ones it had not applied were never confirmed to their writer; the
-     * {@value #SEQUENCE_SEEDED_MARKER} line says how many may be in that case.
+     * take them twice. The ones it had not applied were never confirmed to their writer, but a map
+     * saves asynchronously and may also have lost some that it had applied and confirmed. Followers get both kinds from
+     * the op-log; the {@value #SEQUENCE_SEEDED_MARKER} line says how many may be in that case.
      *
      * <p>Runs once per topic, before its handler is visible (or, for a handler registered before {@link #start()},
      * before its relay loops), so the pull cursor of the topic is anchored on the new value.
@@ -1362,9 +1363,10 @@ public class ReplicationManager
                 + " inDoubt=" + (newest - savedFrontier) + " uncleanRestart=" + relayUncleanRestart
                 + ": operations " + (savedFrontier + 1L) + ".." + newest + " are in the op-log and the saved state does"
                 + " not say whether this node applied them. The frontier is saved about once per second, so after a"
-                + " process crash most or all of them are usually already applied. Any that were not applied were"
-                + " never confirmed to their writer; they are not re-applied here, and followers that fetched them"
-                + " may hold them. If this node installs a snapshot from a leader, this no longer applies.");
+                + " process crash most or all of them are usually already applied. The ones missing here"
+                + " were never confirmed to their writer, or were confirmed and lost before a map saved them to disk."
+                + " They are not re-applied, and any follower, a new one included, still gets them from the op-log."
+                + " If this node installs a snapshot from a leader, this no longer applies.");
     }
 
     /**
@@ -3112,7 +3114,10 @@ public class ReplicationManager
         }
     }
 
-    /** Caller owns the topic install lock; never performs I/O under the global lifecycle lock. */
+    /**
+     * Caller owns the topic install lock. This restore does no I/O under the global lifecycle lock. The cutover does:
+     * {@link #completeSnapshotCutover} empties the op-log, saves the sequence state and purges the relay under it.
+     */
     private void restoreSnapshotInstallation(String topic, SnapshotInstall install) throws Exception {
         if (physicalSnapshotInstalls.get(topic) != install) return;
         ReplicationHandler handler = handlers.get(topic);
