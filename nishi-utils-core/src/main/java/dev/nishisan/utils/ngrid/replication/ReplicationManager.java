@@ -433,6 +433,8 @@ public class ReplicationManager
     static final String OPLOG_OPEN_FAILED_MARKER = "NGRID_OPLOG_OPEN_FAILED";
     /** Log marker (INFO) of the op-log of a topic opening after {@link #OPLOG_OPEN_FAILED_MARKER}. */
     static final String OPLOG_OPEN_RECOVERED_MARKER = "NGRID_OPLOG_OPEN_RECOVERED";
+    /** Why a handback is refused, before the list of topics: see {@link #topicsWithoutUsableOpLog} (8.16.0). */
+    private static final String NO_USABLE_OPLOG_REASON = "no usable op-log for ";
     /** Log marker of a HANDBACK_COMPLETE vector entry that does not match the frozen frontier (8.11.2). */
     static final String HANDBACK_VECTOR_MISMATCH_MARKER = "NGRID_HANDBACK_VECTOR_MISMATCH";
     // INTERIM-LEADER production freeze: gates replicate() so nothing is produced above the frozen
@@ -1312,7 +1314,7 @@ public class ReplicationManager
      * writes still wait for the relay loop to apply what the former leader left there.
      */
     private IllegalStateException refusalOfUnnumberedTopic(String topic) {
-        if (!isStreamMode() || (opLogSeededTopics.contains(topic) && !opLogOpenFailures.containsKey(topic))) {
+        if (!isStreamMode() || hasUsableOpLog(topic)) {
             return null;
         }
         if (!seedTopicFromOpLog(topic, true)) {
@@ -1864,6 +1866,21 @@ public class ReplicationManager
             }
         });
         return stalled;
+    }
+
+    /**
+     * Whether this node knows where the topic stands, as leader: its op-log opened and nothing a former leader left
+     * waits in its relay (8.16.0). Reads known state only, no file. Once {@code true} it stays so.
+     */
+    private boolean hasUsableOpLog(String topic) {
+        return opLogSeededTopics.contains(topic) && !opLogOpenFailures.containsKey(topic);
+    }
+
+    /** Topics this node serves without a usable op-log: see {@link #hasUsableOpLog}. */
+    private Set<String> topicsWithoutUsableOpLog() {
+        Set<String> unusable = new TreeSet<>(handlers.keySet());
+        unusable.removeIf(this::hasUsableOpLog);
+        return unusable;
     }
 
     /**
@@ -4114,6 +4131,9 @@ public class ReplicationManager
             throw applyError;
         }
         if (!progressed) {
+            if (opLogOpenFailures.containsKey(topic) && relay.peek().isEmpty()) {
+                opLogOpenFailures.remove(topic); // 8.16.0: usable again without waiting for a write to find out
+            }
             // Relay fully drained for this topic — release the failover drain-gate if one is held
             // (no-op otherwise), so a promoted node can finish draining and activate leadership.
             maybeReleaseRelayDrainGate(topic);
@@ -5608,6 +5628,13 @@ public class ReplicationManager
             sendHandbackAbort(candidate, "local apply stalled for " + stalledTopics);
             return;
         }
+        Set<String> unusableTopics = topicsWithoutUsableOpLog();
+        if (!unusableTopics.isEmpty()) {
+            // 8.16.0: the snapshot request of such a topic is not answered, so the candidate could never install it and
+            // every topic would stay frozen until handoverMaxDuration, at every request.
+            sendHandbackAbort(candidate, NO_USABLE_OPLOG_REASON + unusableTopics);
+            return;
+        }
         if (!handbackRole.compareAndSet(HandbackRole.NONE, HandbackRole.LEADER_PREPARING)) {
             sendHandbackAbort(candidate, "handback already in progress");
             return;
@@ -5652,8 +5679,6 @@ public class ReplicationManager
             }
             return;
         }
-        long frozen = leaderQuiesceTarget();
-        handoverFrozenWatermark = frozen;
         // Revisão #178 (C2): freeze EVERY topic's frontier, not an arbitrary "primary" one — the
         // demotion re-anchors each topic on its own watermark (backstop path) and the candidate
         // bootstraps all of them.
@@ -5663,9 +5688,23 @@ public class ReplicationManager
         // (handleSyncRequest ignores a topic without handler) and the handback would loop — INSTALLING
         // until the snapshot timeout, abort, cooldown, again — with production frozen on every attempt.
         Map<String, Long> frozenByTopic = new TreeMap<>();
+        Set<String> unusableTopics = new TreeSet<>();
         for (String servedTopic : handlers.keySet()) {
+            // 8.16.0: asked again for a topic registered after the request was accepted, and before its frontier is
+            // read, because a topic that becomes usable in between may have moved it.
+            if (!hasUsableOpLog(servedTopic)) {
+                unusableTopics.add(servedTopic);
+            }
             frozenByTopic.put(servedTopic, topicFrontier(servedTopic));
         }
+        if (!unusableTopics.isEmpty()) {
+            LOGGER.warning(() -> "Affinity handback: " + NO_USABLE_OPLOG_REASON + unusableTopics
+                    + "; aborting and retaining leadership");
+            abortHandover(NO_USABLE_OPLOG_REASON + unusableTopics);
+            return;
+        }
+        long frozen = leaderQuiesceTarget();
+        handoverFrozenWatermark = frozen;
         handoverFrozenByTopic = Collections.unmodifiableMap(frozenByTopic);
         handbackRole.set(HandbackRole.LEADER_SERVING);
         String topic = primaryTopic();
