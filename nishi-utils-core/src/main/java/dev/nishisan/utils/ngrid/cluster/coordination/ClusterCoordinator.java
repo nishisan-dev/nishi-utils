@@ -105,6 +105,8 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
     static final String OWN_PAUSE_MARKER = "NGRID_NODE_WAS_PAUSED";
     /** {@link System#nanoTime()} until which this node does not elect itself; {@code null} = not held. */
     private volatile Long selfElectionHeldUntilNanos;
+    /** {@link System#nanoTime()} until which this node, just started, does not break a stalemate (8.16.0). */
+    private volatile long stalemateEscapeFromNanos;
     /** {@link System#nanoTime()} of the last periodic heartbeat task (8.16.0). See {@link #pausedBeyondTimeout()}. */
     private volatile long lastTickNanos;
     /** Wall clock of the same task, for the suspensions during which {@link System#nanoTime()} stands still. */
@@ -744,6 +746,7 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
         }
         tickedAtEpochMs = System.currentTimeMillis();
         lastTickNanos = System.nanoTime();
+        stalemateEscapeFromNanos = lastTickNanos + 2L * config.heartbeatInterval().toNanos();
         running = true;
         // Initialize lease so a freshly started leader has a valid window
         this.leaseExpiresAt = Instant.now().plus(config.leaseTimeout());
@@ -1460,7 +1463,11 @@ public final class ClusterCoordinator implements TransportListener, Closeable {
                         && localAheadOfPeer(electedId)
                         && assertingLeaderPeer(localId) == null
                         && localIsBestEscapeCandidate(localId, electedId)
-                        && !selfElectionHeld()) {
+                        && !selfElectionHeld()
+                        // 8.16.0: a node that has just started may hear the refusal of the elected peer, in the middle
+                        // of a handback, before the first heartbeat of the leader that is serving it. Two intervals
+                        // are enough to hear every live peer. Only this escape waits; the election below does not.
+                        && System.nanoTime() - stalemateEscapeFromNanos >= 0) {
                     LOGGER.warning(() -> "[" + localId + "] Affinity-elected " + electedId + " refuses leadership and is not"
                             + " ahead (peer=" + electedWatermark + ", local=" + localApplied
                             + describePeerDivergence(electedId)
