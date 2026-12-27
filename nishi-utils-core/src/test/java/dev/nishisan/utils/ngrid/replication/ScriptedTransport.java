@@ -47,6 +47,8 @@ final class ScriptedTransport implements Transport {
     volatile Runnable onLocal;
     /** Recebe cada difusão, na thread de quem envia: liga este transporte a outros do mesmo teste. */
     volatile Consumer<ClusterMessage> onBroadcast;
+    /** Recebe cada mensagem com destino, na thread de quem envia, com o mesmo fim. */
+    volatile Consumer<ClusterMessage> onSend;
 
     ScriptedTransport(NodeInfo local, List<NodeInfo> initialPeers) {
         this.local = local;
@@ -180,6 +182,10 @@ final class ScriptedTransport implements Transport {
     @Override
     public void send(ClusterMessage message) {
         sent.add(message);
+        Consumer<ClusterMessage> hook = onSend;
+        if (hook != null) {
+            hook.accept(message);
+        }
     }
 
     @Override

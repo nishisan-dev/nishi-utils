@@ -34,8 +34,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ObjectOutputStream;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -45,8 +48,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -245,6 +250,64 @@ class StaleHandbackGrantTest {
         assertEquals(0, handlers.get(NODES).resets, "a cópia da concessão vencida não pode apagar o que o nó tem");
         assertExpired("mandate");
         assertFollowerWithoutCutover();
+    }
+
+    /**
+     * O vigia de sync parado não derruba um bloco em gravação, mas isso não protege a cópia de uma concessão que venceu:
+     * ela morre com o bloco ainda em gravação, com ou sem troca do líder adotado, e o fim do bloco não a retoma.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void blocoLentoEmGravacaoNaoRetomaACopiaDaConcessaoVencida(boolean leaderChanges) throws Exception {
+        long savedStuck = ReplicationManager.SYNC_STUCK_TIMEOUT_MS;
+        ReplicationManager.SYNC_STUCK_TIMEOUT_MS = 500L;
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        try {
+            startCandidate();
+            requestAndGrant();
+            await(() -> !syncRequests(CATALOG).isEmpty(), "a cópia deve ser pedida");
+            handlers.get(CATALOG).onInstall = () -> {
+                writing.countDown();
+                awaitQuietly(finish);
+            };
+            ClusterMessage voided = syncRequests(CATALOG).get(0);
+            respond(voided, 0, true, CATALOG_W);
+            assertTrue(writing.await(10, TimeUnit.SECONDS), "o primeiro bloco deve estar em gravação");
+
+            if (leaderChanges) {
+                transport.disconnect(INTERIM.nodeId());
+                long limit = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+                while (coordinator.leaderInfo().isPresent()) {
+                    assertTrue(System.nanoTime() < limit, "sem conexão, o interino deixa de ser o líder adotado");
+                    Thread.sleep(20);
+                }
+                assertFalse(copying(CATALOG), "a troca de líder derruba a cópia na hora");
+                transport.connect(INTERIM);
+            } else {
+                bootstrapping = true;
+                interimHeartbeat(true);
+                bootstrapping = false;
+            }
+            interimEpoch = EPOCH + 2;
+            interimFrontiers = Map.of(CATALOG, CATALOG_W + 5L, NODES, NODES_W);
+            await(() -> !sent(MessageType.HANDBACK_ABORT).isEmpty(), "o candidato deve desfazer a devolução");
+            assertExpired("mandate");
+            assertFalse(copying(CATALOG), "a cópia da concessão vencida morre com o bloco em gravação");
+
+            // O vigia passa do prazo com o bloco antigo ainda em gravação e solta o tópico: outra cópia é pedida.
+            await(() -> syncRequests(CATALOG).size() > 1, "a cópia comum deve ser pedida");
+            finish.countDown();
+            serve(CATALOG, CATALOG_W + 5L);
+            assertEquals(2, handlers.get(CATALOG).resets, "a cópia comum começa do zero");
+            assertEquals(List.of(), syncRequests(CATALOG).stream()
+                    .filter(m -> m.payload(SyncRequestPayload.class).chunkIndex() > 0).toList(),
+                    "a cópia da concessão vencida continuou depois do bloco lento");
+            assertFollowerWithoutCutover();
+        } finally {
+            finish.countDown();
+            ReplicationManager.SYNC_STUCK_TIMEOUT_MS = savedStuck;
+        }
     }
 
     /** Um líder que se protege (cópia dele pendente) anuncia -1: o que ele concedeu não vale até isso passar. */
@@ -552,9 +615,28 @@ class StaleHandbackGrantTest {
     }
 
     private void respond(ClusterMessage request, long label) {
+        respond(request, 0, false, label);
+    }
+
+    private void respond(ClusterMessage request, int chunk, boolean hasMore, long label) {
         transport.deliver(new ClusterMessage(null, request.messageId(), MessageType.SYNC_RESPONSE,
-                request.qualifier(), INTERIM.nodeId(), request.source(),
-                new SyncResponsePayload(request.payload(SyncRequestPayload.class).topic(), label, new byte[0]), 5));
+                request.qualifier(), INTERIM.nodeId(), request.source(), new SyncResponsePayload(
+                        request.payload(SyncRequestPayload.class).topic(), label, chunk, hasMore, new byte[0]), 5));
+    }
+
+    /** Se há uma cópia do tópico em curso. */
+    private boolean copying(String topic) throws ReflectiveOperationException {
+        Field installs = ReplicationManager.class.getDeclaredField("snapshotInstalls");
+        installs.setAccessible(true);
+        return ((Map<?, ?>) installs.get(manager)).containsKey(topic);
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private List<ClusterMessage> syncRequests(String topic) {
@@ -645,8 +727,9 @@ class StaleHandbackGrantTest {
         fail(message);
     }
 
-    /** Aceita qualquer cópia e conta as confirmadas; a ação opcional roda uma vez, dentro do corte. */
+    /** Aceita qualquer cópia e conta as confirmadas; cada ação opcional roda uma vez, no bloco ou dentro do corte. */
     private static final class HookedHandler implements ReplicationHandler {
+        private volatile Runnable onInstall;
         private volatile Runnable onCommitted;
         private volatile int commits;
         private volatile int resets;
@@ -663,6 +746,15 @@ class StaleHandbackGrantTest {
         @Override
         public void resetState() {
             resets++;
+        }
+
+        @Override
+        public void installSnapshot(Object snapshot) {
+            Runnable action = onInstall;
+            onInstall = null;
+            if (action != null) {
+                action.run();
+            }
         }
 
         @Override
