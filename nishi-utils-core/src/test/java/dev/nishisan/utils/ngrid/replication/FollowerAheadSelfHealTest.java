@@ -261,7 +261,9 @@ class FollowerAheadSelfHealTest {
             awaitCondition(() -> !status(env.manager).relayPendingBootstrap(), 10_000,
                     "a instalação do snapshot desarma o bootstrap");
             assertTrue(env.handler.resetCalled.get(), "o snapshot substitui o estado local");
-            assertEquals(label, env.manager.getRelayStreamCursor(TOPIC), "o cursor reancora no rótulo do líder");
+            // A instalação tira o tópico do bootstrap antes de limpar o op-log e o relay; o cursor só muda depois disso.
+            awaitCondition(() -> env.manager.getRelayStreamCursor(TOPIC) == label, 10_000,
+                    "o cursor reancora no rótulo do líder");
             assertEquals(label, frontier(env.manager), "a fronteira reancora no rótulo do líder");
 
             // As operações novas do líder já não são descartadas como duplicadas.
