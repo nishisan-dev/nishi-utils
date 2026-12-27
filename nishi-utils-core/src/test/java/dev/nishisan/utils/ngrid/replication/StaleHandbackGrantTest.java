@@ -99,6 +99,8 @@ class StaleHandbackGrantTest {
     /** Estado anunciado pelo interino roteirizado. */
     private long interimEpoch = EPOCH;
     private volatile Map<String, Long> interimFrontiers = FROZEN;
+    /** O interino lidera, mas anuncia -1: não confia no próprio estado. */
+    private volatile boolean bootstrapping;
 
     @BeforeEach
     void setUp() {
@@ -223,6 +225,81 @@ class StaleHandbackGrantTest {
         assertExpired("mandate");
         assertFollowerWithoutCutover();
         assertTrue(sent(MessageType.SYNC_REQUEST).isEmpty(), "nenhuma cópia é pedida com GRANT vencido");
+    }
+
+    @Test
+    void copiaDaConcessaoVencidaNaoEInstalada() throws Exception {
+        startCandidate();
+        requestAndGrant();
+        serve(CATALOG, CATALOG_W);
+        long limit = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (syncRequests(NODES).isEmpty() && System.nanoTime() < limit) {
+            Thread.sleep(20);
+        }
+        // Mandato encerrado sem trocar o líder adotado, e a cópia pedida antes chega em seguida.
+        bootstrapping = true;
+        interimHeartbeat(true);
+        assertEquals(INTERIM.nodeId(), coordinator.leaderInfo().map(NodeInfo::nodeId).orElse(null));
+        respond(syncRequests(NODES).get(0), NODES_W);
+        Thread.sleep(500);
+        assertEquals(0, handlers.get(NODES).resets, "a cópia da concessão vencida não pode apagar o que o nó tem");
+        assertExpired("mandate");
+        assertFollowerWithoutCutover();
+    }
+
+    /** Um líder que se protege (cópia dele pendente) anuncia -1: o que ele concedeu não vale até isso passar. */
+    @Test
+    void interinoComAProtecaoArmadaNaoDeixaConcluirEADevolucaoConcluiDepoisQueElaAbre() throws Exception {
+        startCandidate();
+        requestAndGrant();
+        int granted = 1;
+        serve(CATALOG, CATALOG_W);
+        bootstrapping = true;
+        long limit = System.nanoTime() + COOLDOWN.multipliedBy(3).toNanos();
+        while (System.nanoTime() < limit) {
+            if (sent(MessageType.HANDBACK_REQUEST).size() > granted) {
+                granted++;
+                grant();
+            }
+            interimHeartbeat(true);
+            // As cópias chegam mesmo assim: o que impede a conclusão é a proteção, não a falta delas.
+            answerNewRequest(CATALOG, CATALOG_W);
+            answerNewRequest(NODES, NODES_W);
+            Thread.sleep(25);
+        }
+        assertTrue(handlers.get(NODES).commits >= 1, "todos os tópicos foram copiados");
+        assertTrue(expiredWarnings().size() >= 1, "a concessão deve vencer");
+        assertTrue(sent(MessageType.HANDBACK_COMPLETE).isEmpty(), "não conclui com a proteção armada");
+        assertFalse(coordinator.isLeader());
+
+        bootstrapping = false;
+        int before = granted;
+        await(() -> {
+            answerNewRequest(CATALOG, CATALOG_W);
+            answerNewRequest(NODES, NODES_W);
+            return sent(MessageType.HANDBACK_REQUEST).size() > before;
+        }, "o candidato deve pedir de novo");
+        grant();
+        serve(CATALOG, CATALOG_W);
+        serve(NODES, NODES_W);
+        await(() -> !sent(MessageType.HANDBACK_COMPLETE).isEmpty(), "a devolução deve concluir");
+        assertTrue(coordinator.isLeader());
+    }
+
+    /** Nó que o transporte esqueceu de vez: se voltar com o mesmo nome, é outro mandato. */
+    @Test
+    void noEsquecidoPeloTransporteEncerraOMandato() throws Exception {
+        startCandidate();
+        awaitRequest();
+        transport.disconnect(INTERIM.nodeId());
+        long limit = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (coordinator.leaderInfo().map(NodeInfo::nodeId).filter(INTERIM.nodeId()::equals).isPresent()) {
+            assertTrue(System.nanoTime() < limit, "sem conexão, deixa de ser o líder adotado");
+            Thread.sleep(20);
+        }
+        long before = coordinator.leaderMandateGeneration(INTERIM.nodeId());
+        coordinator.onPeerLeft(INTERIM.nodeId());
+        assertTrue(coordinator.leaderMandateGeneration(INTERIM.nodeId()) > before);
     }
 
     @Test
@@ -461,16 +538,23 @@ class StaleHandbackGrantTest {
         long limit = System.nanoTime() + Duration.ofSeconds(15).toNanos();
         while (handlers.get(topic).commits == installed) {
             assertTrue(System.nanoTime() < limit, "a cópia de " + topic + " deve ser pedida e instalada");
-            List<ClusterMessage> requests = syncRequests(topic);
-            if (requests.size() > servedRequests.getOrDefault(topic, 0)) {
-                servedRequests.put(topic, requests.size());
-                ClusterMessage request = requests.get(requests.size() - 1);
-                transport.deliver(new ClusterMessage(null, request.messageId(), MessageType.SYNC_RESPONSE,
-                        request.qualifier(), INTERIM.nodeId(), request.source(),
-                        new SyncResponsePayload(topic, label, new byte[0]), 5));
-            }
+            answerNewRequest(topic, label);
             Thread.sleep(20);
         }
+    }
+
+    private void answerNewRequest(String topic, long label) {
+        List<ClusterMessage> requests = syncRequests(topic);
+        if (requests.size() > servedRequests.getOrDefault(topic, 0)) {
+            servedRequests.put(topic, requests.size());
+            respond(requests.get(requests.size() - 1), label);
+        }
+    }
+
+    private void respond(ClusterMessage request, long label) {
+        transport.deliver(new ClusterMessage(null, request.messageId(), MessageType.SYNC_RESPONSE,
+                request.qualifier(), INTERIM.nodeId(), request.source(),
+                new SyncResponsePayload(request.payload(SyncRequestPayload.class).topic(), label, new byte[0]), 5));
     }
 
     private List<ClusterMessage> syncRequests(String topic) {
@@ -494,8 +578,8 @@ class StaleHandbackGrantTest {
 
     private void deliverInterimHeartbeat(boolean leader, long epoch) {
         long total = interimFrontiers.values().stream().mapToLong(Long::longValue).sum();
-        transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", INTERIM.nodeId(), null,
-                HeartbeatPayload.now(total, epoch, leader, interimFrontiers)));
+        transport.deliver(ClusterMessage.lightweight(MessageType.HEARTBEAT, "hb", INTERIM.nodeId(), null, bootstrapping
+                ? HeartbeatPayload.now(-1L, epoch, leader) : HeartbeatPayload.now(total, epoch, leader, interimFrontiers)));
     }
 
     private void peerHeartbeat(NodeInfo peer, boolean leader, long watermark, long epoch) {
@@ -565,6 +649,7 @@ class StaleHandbackGrantTest {
     private static final class HookedHandler implements ReplicationHandler {
         private volatile Runnable onCommitted;
         private volatile int commits;
+        private volatile int resets;
 
         @Override
         public void apply(UUID operationId, Object payload) {
@@ -573,6 +658,11 @@ class StaleHandbackGrantTest {
         @Override
         public Object getSnapshot() {
             return new byte[] {1};
+        }
+
+        @Override
+        public void resetState() {
+            resets++;
         }
 
         @Override

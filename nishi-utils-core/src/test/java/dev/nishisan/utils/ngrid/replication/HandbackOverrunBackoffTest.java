@@ -441,6 +441,53 @@ class HandbackOverrunBackoffTest {
         assertEquals("incumbent lost leadership", awaitLastAbort());
     }
 
+    @Test
+    void perdaDaLiderancaDuranteAPreparacaoEncerraSemEsperarAAplicacao() throws Exception {
+        CountDownLatch prepared = new CountDownLatch(1);
+        onPrepare = () -> awaitQuietly(prepared);
+        try {
+            assertTrue(tryStart(CANDIDATE));
+            await(() -> preparations.get() == 1, "a preparação deve começar");
+            coordinator.acceptHandbackWinner(OTHER.nodeId(), coordinator.getLeaderEpoch() + 1L);
+            assertFalse(manager.isHandoverFreezing(), "congelado sem devolução");
+            assertFalse(manager.isHandbackInProgress());
+            assertEquals("incumbent lost leadership", awaitLastAbort());
+        } finally {
+            prepared.countDown();
+        }
+        Thread.sleep(SEVERAL_CHECKS_MS);
+        assertTrue(transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), "nada a conceder");
+        assertFalse(manager.isHandbackInProgress());
+    }
+
+    @Test
+    void abortRecebidoEnquantoAsFronteirasSaoLidasNaoDeixaConceder() throws Exception {
+        AtomicInteger reads = new AtomicInteger();
+        ConcurrentHashMap<String, ReplicationHandler> handlers = new ConcurrentHashMap<>() {
+            @Override
+            public KeySetView<String, ReplicationHandler> keySet() {
+                // A leitura das fronteiras é a única que parte direto do método que concede.
+                boolean granting = StackWalker.getInstance().walk(frames -> frames
+                                .dropWhile(frame -> frame.getMethodName().equals("keySet")).findFirst())
+                        .map(StackWalker.StackFrame::getMethodName).filter("prepareAndGrantHandback"::equals).isPresent();
+                if (granting && reads.getAndIncrement() == 0) {
+                    manager.onMessage(fromPeer(CANDIDATE, MessageType.HANDBACK_ABORT, new HandbackAbortPayload("no topics")));
+                }
+                return super.keySet();
+            }
+        };
+        handlers.put(CATALOG, catalog);
+        handlers.put(NODES, new AcceptingHandler());
+        field("handlers").set(manager, handlers);
+        tryStart(CANDIDATE);
+        await(() -> reads.get() == 1, "a concessão deve ler as fronteiras");
+        Thread.sleep(SEVERAL_CHECKS_MS);
+        assertTrue(transport.sentOfType(MessageType.HANDBACK_GRANT).isEmpty(), "abortada: nada a conceder");
+        assertFalse(manager.isHandoverFreezing());
+        assertFalse(manager.isHandbackInProgress(), "papel sem congelamento");
+        millisUntilAccepted(CANDIDATE);
+    }
+
     private record Abortion(String reason, Thread thread) {
     }
 
