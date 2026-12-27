@@ -99,8 +99,9 @@ import java.util.function.Function;
  *                                  congela a produção, entrega um snapshot e só então cede. Custo aceito
  *                                  pelo default {@code true}: se o handback é abortado (o candidato cai,
  *                                  o snapshot não fecha a tempo, etc.), o core aplica um cooldown de 60 s
- *                                  ({@code reclaimQuiesceCooldown}) antes de deixar outro handback ser
- *                                  tentado — um nó de maior afinidade que reinicia pode passar até esse
+ *                                  ({@code handoverCooldown}) antes de deixar outro handback ser tentado
+ *                                  (dobra a cada estouro de prazo seguido do mesmo nó, até 1 h, 8.16)
+ *                                  — um nó de maior afinidade que reinicia pode passar até esse
  *                                  período inteiro sem conseguir assumir a liderança de volta, mesmo já
  *                                  saudável e alcançável (a malha continua servindo normalmente pelo
  *                                  incumbente atual nesse meio-tempo; só a REASSUNÇÃO de liderança fica
@@ -1516,7 +1517,8 @@ public record StorageNodeConfig(
         /**
          * Handback orquestrado de liderança do NGrid (D11), repassado ao {@code NGridNodeBuilder}
          * (default {@code true}) — ver Javadoc do record, inclusive o custo aceito: um handback
-         * abortado entra num cooldown de 60 s antes do próximo, período em que um nó de maior afinidade
+         * abortado entra num cooldown de 60 s antes do próximo (dobra a cada estouro de prazo seguido
+         * do mesmo nó, até 1 h, 8.16), período em que um nó de maior afinidade
          * que acabou de voltar não reassume a liderança mesmo saudável. {@code false} volta ao reclaim
          * por watermark (comportamento legado do NGrid, sujeito a perda da cauda do incumbente sob carga).
          */

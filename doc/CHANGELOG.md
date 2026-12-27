@@ -32,10 +32,11 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   Parar outro nó nesse intervalo era o caminho do líder que assumia com cópia velha, corrigido nesta versão (ver
   "Correções"). Detalhes em [`ngrrd-cluster-operacao.md`](oss/ngrrd-cluster-operacao.md#espere-a-devolução-da-liderança).
 - **Devolução da liderança que não cabe no prazo espera cada vez mais.** Quando a cópia não termina dentro de
-  `handoverMaxDuration`, ou o interino não esvazia a fila de aplicação local a tempo de conceder, o líder interino volta
-  a servir e só aceita novo pedido do mesmo nó depois de 60 s, 2 min, 4 min e assim por diante, até 1 hora. Antes repetia
-  a cada 60 s, para sempre, com a escrita congelada em cada tentativa. Aviso novo: `NGRID_HANDBACK_DEADLINE_MISSED`
-  (`WARNING`, `SEVERE` a partir do terceiro seguido), com o motivo, o prazo que venceu e o que ajustar.
+  `handoverMaxDuration` (nos storage nodes, `ngrrd.handback.timeout`), ou o interino não esvazia a fila de aplicação
+  local a tempo de conceder, o líder interino volta a servir e só aceita novo pedido do mesmo nó depois de 60 s, 2 min,
+  4 min e assim por diante, até 1 hora. Antes repetia a cada 60 s, para sempre, com a escrita congelada em cada
+  tentativa. Aviso novo: `NGRID_HANDBACK_DEADLINE_MISSED` (`WARNING`, `SEVERE` a partir do terceiro seguido), com o
+  motivo, o prazo que venceu e o que ajustar.
 - **Líder que ficou parado não retoma a liderança sozinho.** Depois de uma pausa maior que o prazo de heartbeat
   (processo parado, pausa longa de GC, máquina sem CPU), o nó desce ao acordar, recusa escrita e espera dois heartbeats antes
   de poder se eleger. Se outro nó assumiu, a liderança volta pela devolução ordenada. Sem outro nó no lugar, o cluster
@@ -264,7 +265,7 @@ comandos e campos aditivos, e o journal de lifecycle passa a gravar o carimbo `w
   terminava de copiar e ficava sem poder liderar. Agora o vigia só conta o tempo entre blocos: um bloco já recebido,
   em gravação ou à espera de uma thread, não derruba a cópia. Uma resposta perdida entre blocos continua sendo
   detectada em 15 s. A devolução de liderança também copia os tópicos e mantém o prazo dela: só conclui se a cópia
-  couber nesse prazo.
+  couber nesse prazo. Uma cópia que recomeça dentro da devolução não ganha prazo novo e conta como um estouro só.
   - Aviso novo: `NGRID_SNAPSHOT_CHUNK_SLOW topic=... chunk=... elapsedMs=... action=wait
     cause=slow-disk-or-many-topics` (WARNING), quando um bloco passa de 15 s; no máximo um por minuto por tópico. O
     `elapsedMs` conta desde a chegada do bloco e inclui a espera por uma das 4 threads da replicação. O aviso indica

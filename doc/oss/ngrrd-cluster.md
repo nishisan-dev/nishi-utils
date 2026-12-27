@@ -662,8 +662,9 @@ Repassados ao `NGridNodeBuilder` por baixo do `StorageNodeConfig`:
   **vazia**). Com o handback ligado, o incumbente congela a produção, entrega um snapshot e só
   então cede.
   **Custo aceito do `true`:** se um handback é abortado (o candidato cai, o snapshot não fecha a
-  tempo, etc.), o core aplica um **cooldown de 60 s** (`reclaimQuiesceCooldown`) antes de permitir
-  que outro handback seja tentado — um nó de maior afinidade que acabou de reiniciar pode passar
+  tempo, etc.), o core aplica um **cooldown de 60 s** (`handoverCooldown`) antes de permitir
+  que outro handback seja tentado. Se o motivo foi o prazo, a espera dobra a cada estouro seguido do mesmo
+  nó, até 1 h (8.16.0) — um nó de maior afinidade que acabou de reiniciar pode passar
   até esse período inteiro sem conseguir **reassumir** a liderança, mesmo já saudável e alcançável
   (a malha continua sendo servida normalmente pelo incumbente atual nesse meio-tempo; só a
   reassunção de liderança fica represada). Aceito porque a alternativa — reclaim imediato por
@@ -677,7 +678,8 @@ Repassados ao `NGridNodeBuilder` por baixo do `StorageNodeConfig`:
   o líder recusa toda escrita replicada, então o prazo é também o teto dessa pausa. A subida falha, citando a chave e o valor, se ele for `<= 30s` (o prazo do
   próprio pedido, `handoverRequestTimeout`), se passar de 1 h ou se, acima do padrão, não for menor que
   `ngrrd.rebalance.migrationTimeout`. Quem não usa a chave não passa por essa última regra. O prazo do
-  pedido (30 s) e o intervalo entre tentativas (60 s) não são configuráveis. Quando e como mudar:
+  pedido (30 s) e o intervalo entre tentativas (60 s, que dobra a cada estouro seguido do prazo, até 1 h)
+  não são configuráveis. Quando e como mudar:
   [guia de operação](ngrrd-cluster-operacao.md#prazo-da-devolução-de-liderança-ngrrdhandbacktimeout).
 - **`placementGraceAfterLeadership` (default 3 s, não exposto no YAML):** janela após este nó
   assumir a liderança durante a qual `PlacementRequestHandler` recusa criar placements **novos**

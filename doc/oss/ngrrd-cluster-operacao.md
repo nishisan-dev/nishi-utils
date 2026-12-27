@@ -1627,7 +1627,9 @@ NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextA
 ```
 
 - A espera até aceitar outro pedido **do mesmo nó** dobra a cada estouro seguido: 60 s, 2 min, 4 min, até 1 hora. O nó
-  preferido continua pedindo a cada 60 s; a recusa (`handback cooling down`) não congela a escrita nem refaz a cópia.
+  preferido termina a cópia como seguidor, com a escrita já liberada, e depois volta a pedir a cada 60 s; a recusa
+  (`handback cooling down`) não congela a escrita nem refaz a cópia.
+- Uma cópia que recomeça dentro da devolução continua sendo a mesma tentativa, com o mesmo prazo, e conta um estouro só.
 - Só o estouro do prazo conta. As outras causas de aborto mantêm a espera de 60 s.
 - A contagem volta ao início quando uma devolução conclui, quando o interino perde a liderança ou é reiniciado, e
   quando outro nó recebe a devolução. Ela fica só na memória do interino: reiniciar o nó preferido não a zera.
@@ -1638,7 +1640,10 @@ NGRID_HANDBACK_DEADLINE_MISSED candidate=<nó> consecutive=<n> spentMs=... nextA
 - `reason=copy`: a cópia não coube no prazo. Aumente o prazo da devolução (`ngrrd.handback.timeout`) em **todos** os
   nós, ou baixe a prioridade do nó que não consegue recebê-la. `served` mostra quantos blocos de cada tópico saíram, e
   `notFullyServed`, os tópicos que não terminaram. `notFullyServed=[]` quer dizer que o último bloco já tinha saído e o
-  nó preferido ainda gravava a cópia: olhe o disco dele.
+  nó preferido ainda gravava a cópia: olhe o disco dele. Os números são os da última volta da cópia. Antes de aumentar o
+  prazo, confira no log do nó preferido se ela recomeçou: `stuck without a chunk` (resposta perdida, 15 s sem receber
+  nada), `Failed to install snapshot chunk` ou `Cannot schedule snapshot chunk`. Nesses casos corrija a causa; um prazo
+  maior só alonga a pausa.
 - `reason=copy-not-started`: a devolução foi concedida, mas nenhum bloco da cópia tinha sido servido. Ou o interino demorou
   a capturar o primeiro bloco, ou a concessão ou o pedido de cópia se perdeu ou atrasou. Olhe a carga e o disco do
   interino, a rede entre os dois e o log do nó preferido. Aumentar o prazo não é o primeiro passo.
@@ -2062,9 +2067,10 @@ Métricas, em `metrics <nó>`: por nó, `writerEpoch.ceiling`, `.mv`, `.usable` 
 
 Quando o nó de maior afinidade volta, ele pede a liderança ao líder interino, copia os mapas replicados e só
 então assume. O prazo dessa devolução é de 120 s por padrão. Num catálogo grande, ou com disco ou rede lentos, a
-cópia pode não caber: a tentativa é abandonada, o líder interino continua, e depois de 60 s o nó tenta de novo.
-Cada tentativa congela a escrita replicada, então uma devolução que nunca cabe no prazo vira uma pausa que se
-repete.
+cópia pode não caber: a tentativa é abandonada e o líder interino continua. Cada tentativa congela a escrita
+replicada, então uma devolução que nunca cabe no prazo vira uma pausa que se repete. O intervalo entre elas dobra a cada
+estouro seguido: 60 s, 2 min, 4 min, até 1 hora
+([devolução que não cabe no prazo](#devolução-que-não-cabe-no-prazo)).
 
 **Só mude o prazo se a cópia não cabe nele.** Os dois lados contam o próprio prazo, e quem estoura primeiro varia.
 Procure nos dois nós:
@@ -2074,6 +2080,7 @@ Procure nos dois nós:
 | Nó que volta, se estourou primeiro | `Affinity handback (candidate) timed out in CANDIDATE_INSTALLING with required topics not installed [...]` |
 | Nó que lidera, se estourou primeiro | `Affinity handback exceeded max duration; aborting and retaining leadership (...)` |
 | Nó que volta, avisado pelo que lidera | `Affinity handback aborted by peer <nó>: handover timed out` |
+| Nó que lidera, nos dois casos | `NGRID_HANDBACK_DEADLINE_MISSED ... reason=copy ...`. Com outro `reason=`, o prazo não é o problema |
 
 **Como escolher.** No log do nó que volta, meça o tempo entre `Affinity handback: GRANT received` e
 `Affinity handback: cutover complete`, numa devolução que terminou, e use **pelo menos o dobro**. O prazo conta
@@ -2084,7 +2091,10 @@ conta quando o catálogo crescer.
 
 Um `Sync for topic=... stuck without a chunk for ...` na mesma tentativa não é falta de prazo: depois de 15 s sem
 receber nada do líder, a cópia daquele tópico recomeça do início, dentro do mesmo prazo. Se ele se repete, o
-problema é a rede ou o líder, e aumentar o prazo só alonga a pausa.
+problema é a rede ou o líder, e aumentar o prazo só alonga a pausa. Um bloco que já chegou e ainda está sendo gravado
+não conta para esses 15 s: ele não derruba a cópia, só gera `NGRID_SNAPSHOT_CHUNK_SLOW` no nó que volta. Aí a cópia é
+mesmo lenta: veja o disco dele e, se for o caso, aumente o prazo. O limite é 60 s por bloco: acima disso o líder já
+descartou a transferência, não atende o bloco seguinte, e a cópia recomeça.
 
 ```yaml
 ngrrd:
@@ -2141,7 +2151,7 @@ então **a relação com os prazos do cliente não é validada na subida**: conf
 | Reserva da migração no destino (igual ao `migrationTimeout`) | a de uma migração que já corria pode vencer; a migração falha | igual, com mais chance de vencer | Acompanha o `migrationTimeout` |
 | Gravação do desfecho de uma migração (cerca de 10 s, fixo) | vence na pausa; a série fica `MIGRATING` | igual, por mais tempo | Não há. Evite rebalancear e drenar durante uma devolução |
 | `drain`, `activate`, `maintenance` | recusados com erro | igual, por mais tempo | Não. Repita depois da pausa |
-| Guarda da cópia sem progresso (15 s, fixa) | depois de 15 s sem receber nada, a cópia do tópico recomeça | igual; cabem mais recomeços no prazo | Não |
+| Guarda da cópia sem progresso (15 s, fixa) | depois de 15 s sem receber nada, a cópia do tópico recomeça; um bloco em gravação não conta | igual; cabem mais recomeços no prazo | Não |
 | `ngrrd.nodeStatusStaleAfter` (50 s) | depois dele os nós parecem desatualizados, e criar série falha com `NO_STORAGE_NODE_AVAILABLE` até o próximo status | igual, por mais tempo | Não. Aumentá-lo atrasaria a detecção de um nó fora do ar |
 | Janela de 3 s depois de assumir a liderança | começa depois da pausa | igual | Não |
 | Custódia da migração (tentativas de 1 a 30 s, alerta aos 60 s) | repete até conseguir; o alerta pode aparecer | igual, por mais tempo | Não |

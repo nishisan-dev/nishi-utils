@@ -143,7 +143,8 @@ de linhagem (`counter-scale desync symptom`) **desaparece** após o handback (cu
    (heartbeats sem processar, pausa de GC, rede). Não reinicie outro nó enquanto uma devolução estiver em curso.
 4. Se aparecer `NGRID_HANDBACK_DEADLINE_MISSED` no interino (8.16.0): ele segue líder, e a espera até a próxima tentativa
    do mesmo nó dobra a cada estouro seguido, até 1 h. Com `reason=copy`, a cópia não coube no prazo:
-   aumente `handoverMaxDuration` e `handoverSnapshotTimeout` em **todos** os nós, ou baixe a prioridade do candidato.
+   aumente `handoverMaxDuration` e `handoverSnapshotTimeout` em **todos** os nós (nos storage nodes do ngrrd,
+   `ngrrd.handback.timeout`), ou baixe a prioridade do candidato.
    Com `reason=local-applies`, o interino não terminou de aplicar o que já tinha aceitado (`pendingByTopic`): reduza a
    escrita nesses tópicos, ou corrija o disco ou o handler lento. O prazo dessa etapa é o menor entre metade de
    `handoverRequestTimeout` e o prazo da operação de replicação. Com `reason=preparation`, a preparação não terminou
