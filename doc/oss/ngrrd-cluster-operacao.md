@@ -1595,7 +1595,10 @@ Depois de subir o nó de maior afinidade, siga para o próximo só quando aparec
 Affinity handback: candidate <nó> completed cutover at <W> (epoch <N>); demoting
 ```
 
-e, no nó que voltou, `Affinity handback: cutover complete at <W>`; e quando os seguidores estiverem em dia (`CAT_LAG`
+Essa linha não sai quando o interino desce pelo heartbeat do novo líder, antes de o aviso de conclusão chegar. No lugar
+dela aparece, no interino, `Affinity handback: demoted incumbent re-anchored per topic {...}`, sem `aborted` antes.
+
+E, no nó que voltou, `Affinity handback: cutover complete at <W>`; e quando os seguidores estiverem em dia (`CAT_LAG`
 pequeno e `ngridBootstrapPending=0`). A ordem dos nós continua a da lista acima.
 
 Se quem concede a devolução ainda é um nó 8.15 (a linha `granting handover to` no log dele), a proteção é parcial: não
